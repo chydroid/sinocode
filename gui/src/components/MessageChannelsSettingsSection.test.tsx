@@ -35,10 +35,10 @@ describe("ClawBot 扫码绑定", () => {
         />
       </I18nProvider>
     );
-    fireEvent.click(screen.getAllByText("配置")[2]);
+    fireEvent.click(screen.getAllByText("配置")[3]);
     await screen.findByText("微信 ClawBot");
     const configButtons = screen.getAllByText("配置");
-    fireEvent.click(configButtons[3]);
+    fireEvent.click(configButtons[4]);
     await screen.findByText("扫码绑定");
   }
 
@@ -90,9 +90,9 @@ describe("消息渠道配置步骤", () => {
   }
 
   it.each([
-    [1, "1. 打开 open.dingtalk.com → 开发者后台 → 创建企业内部应用（或使用已有机器人应用）。"],
-    [2, "1. 打开 developer.work.weixin.qq.com → 进入企业微信开发者中心，使用管理员账号登录。"],
-    [3, "1. 点本页「扫码绑定」，页面会显示二维码；用微信扫码并在手机上确认授权。"],
+    [2, "1. 打开 open.dingtalk.com → 开发者后台 → 创建企业内部应用（或使用已有机器人应用）。"],
+    [3, "1. 打开 developer.work.weixin.qq.com → 进入企业微信开发者中心，使用管理员账号登录。"],
+    [4, "1. 点本页「扫码绑定」，页面会显示二维码；用微信扫码并在手机上确认授权。"],
   ])("渠道 %i 的步骤默认收起，点击后才展开", async (index, firstStep) => {
     await openChannel(index);
     expect(screen.queryByText(firstStep)).not.toBeInTheDocument();

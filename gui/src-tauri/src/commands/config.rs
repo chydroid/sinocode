@@ -157,6 +157,9 @@ pub(crate) async fn get_config(
         wecom_bot_id: config.general.wecom_bot_id.clone(),
         wecom_bot_secret: config.general.wecom_bot_secret.clone(),
         clawbot_credentials: config.general.clawbot_credentials.clone(),
+        qq_enabled: config.general.qq_enabled,
+        qq_app_id: config.general.qq_app_id.clone(),
+        qq_app_secret: config.general.qq_app_secret.clone(),
     })
 }
 

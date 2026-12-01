@@ -26,7 +26,7 @@ use sinocode_tools::registry::ToolRegistry;
 use sinocode_tools::types::ToolContext;
 
 use crate::dto::{QueuedMessage, SkillSearchCache};
-use crate::{feishu, plugin_catalog};
+use crate::{feishu, plugin_catalog, qq};
 
 /// 运行中 Agent 的实时历史镜像句柄（双重 Arc/RwLock：外层可整体替换，内层供 Agent 写回）
 pub type AgentMessagesMirror = Arc<RwLock<Option<Arc<RwLock<Vec<ModelChatMessage>>>>>>;
@@ -143,6 +143,7 @@ pub struct AppState {
     /// GoalEvaluator 从未拿到目标——注册链路是断的。
     pub goal_condition: Arc<RwLock<Option<sinocode_core::goal_evaluator::GoalCondition>>>,
     pub feishu_bridge: Arc<feishu::FeishuBridge>,
+    pub qq_bridge: Arc<qq::QQBridge>,
 
     /// 当前会话的插件按需 MCP 连接中枢（切换会话时旧 Hub 被 deactivate）
     pub on_demand_session: plugin_catalog::OnDemandSession,
@@ -292,7 +293,12 @@ impl AppState {
         // 工作区信任管理器先于配置加载初始化：未信任工作区的项目配置不参与加载
         sinocode_core::init_default_workspace_trust_manager();
         // 加载配置
-        let config = SinoCodeConfig::load();
+        let mut config = SinoCodeConfig::load();
+        // 消息渠道凭据：旧版本明文落盘的敏感字段迁移进系统凭据库，并从凭据库回填；
+        // 发生迁移时把去明文后的配置重写回盘，确保配置文件不再残留明文。
+        if crate::secret_store::migrate_legacy_and_hydrate(&mut config) {
+            crate::config_store::rewrite_stripped(&config);
+        }
         // 第二个窗口实例：不恢复上一个窗口正在使用的项目，显示空项目状态。
         // 注意：只影响**本窗口的工作目录**，绝不修改 `config.general.project_root`
         // （该字段是持久化值，见 `resolve_working_dir` 的注释）。
@@ -589,6 +595,7 @@ impl AppState {
             context_snapshot: Arc::new(RwLock::new(None)),
             goal_condition: Arc::new(RwLock::new(None)),
             feishu_bridge: Arc::new(feishu::FeishuBridge::new()),
+            qq_bridge: Arc::new(qq::QQBridge::new()),
             on_demand_session: Arc::new(RwLock::new(None)),
             on_demand_table: Arc::new(RwLock::new(HashMap::new())),
             dashboard_session_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -762,6 +769,23 @@ impl AppState {
                     tracing::info!("GUI 配置热重载：feishu_bridge 已 reload_config");
                 }
 
+                // 5b. QQ 桥热重载：与飞书同因——用户改完 qq_enabled / app_id /
+                //     app_secret 后保存到 config.toml → ConfigWatcher 触发热重载，
+                //     桥不重载则必须重启应用才生效。
+                {
+                    let qc = qq::QQConfig {
+                        enabled: new_config.general.qq_enabled,
+                        app_id: new_config.general.qq_app_id.clone(),
+                        app_secret: new_config.general.qq_app_secret.clone(),
+                        timeout_minutes: 30,
+                    };
+                    let bridge = app_state.qq_bridge.clone();
+                    tokio::spawn(async move {
+                        bridge.reload_config(qc).await;
+                    });
+                    tracing::info!("GUI 配置热重载：qq_bridge 已 reload_config");
+                }
+
                 // 6. G6 加固：通知前端配置已重载
                 // 此前前端仅靠 Settings.tsx 派发的 DOM CustomEvent "config-changed"
                 // 感知设置面板内的修改，无法感知外部编辑 config.toml 触发的热重载。
@@ -901,9 +925,6 @@ impl AppState {
             }
             "lmstudio" | "custom_openai" | "custom" => "openai".to_string(),
             "custom_anthropic" => "anthropic".to_string(),
-            // Magpie 本地网关走 OpenAI 兼容协议（接入时配置里存的就是 openai，
-            // 这里兜底手改成 magpie 的配置）
-            "magpie" => "openai".to_string(),
             other => other.to_lowercase(),
         }
     }
@@ -927,7 +948,7 @@ impl AppState {
         let mut config = match provider_type.to_lowercase().as_str() {
             // v1.0.284 修复：自定义 OpenAI 兼容提供商（provider_type 为 custom/custom_openai/lmstudio）
             // 在编辑保存后仍能按 OpenAI 兼容协议路由，避免此前"编辑后提供商失效"的问题。
-            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" | "magpie" => {
+            "openai" | "mimo" | "custom" | "custom_openai" | "lmstudio" => {
                 ProviderConfig::openai(api_key)
             }
             "anthropic" => ProviderConfig::anthropic(api_key),

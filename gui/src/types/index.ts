@@ -120,6 +120,10 @@ export interface AppConfig {
   wecom_bot_id?: string;
   wecom_bot_secret?: string;
   clawbot_credentials?: string;
+  // QQ 官方机器人（WS 网关入站 + REST 被动回复出站）
+  qq_enabled?: boolean;
+  qq_app_id?: string;
+  qq_app_secret?: string;
 }
 
 // 工具信息

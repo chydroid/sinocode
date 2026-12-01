@@ -103,6 +103,8 @@ const en: TranslationDict = {
   "settings.channels.desc": "External messages are handled and answered by the local AI.",
   "settings.channels.feishu_name": "Feishu Bot",
   "settings.channels.feishu_desc": "Register a Feishu app to receive and reply to messages.",
+  "settings.channels.qq_name": "QQ Official Bot",
+  "settings.channels.qq_desc": "Register a QQ Official Bot to receive and passively reply to messages via the WebSocket gateway.",
   "settings.channels.dingtalk_name": "DingTalk Bot",
   "settings.channels.dingtalk_desc": "Register an internal DingTalk app; receive and reply via Stream mode.",
   "settings.channels.wecom_name": "WeCom Bot",
@@ -178,6 +180,22 @@ const en: TranslationDict = {
   "settings.feishu.fill_open_id_not_connected": "Long connection not started. Please check \"Enable Feishu notifications\" and fill App ID / App Secret, then wait a few seconds for the config to auto-apply before retrying.",
   "settings.feishu.fill_open_id_done": "open_id filled: ",
 
+  "settings.qq.title": "QQ Official Bot Two-way Notifications",
+  "settings.qq.enabled": "Enable QQ notifications",
+  "settings.qq.enabled_desc": "Send QQ messages via passive reply when Agent finishes a task or ask_user waits > 30 minutes",
+  "settings.qq.app_id": "App ID",
+  "settings.qq.app_secret": "App Secret",
+  "settings.qq.test_conn": "Test connection",
+  "settings.qq.test_send": "Send test message",
+  "settings.qq.testing": "Testing...",
+  "settings.qq.test_send_hint": "QQ Official Bot only supports passive replies: send a message to the bot in QQ first (group @bot or DM), the test message will reply to that message",
+  "settings.qq.guide_title": "QQ Official Bot Setup Steps",
+  "settings.qq.guide_1": "1. Open q.qq.com → tab \"Bots\" → click \"Create Bot\"; after review you get AppID / AppSecret",
+  "settings.qq.guide_2": "2. Left nav \"Dev Settings\" → \"Sandbox Config\" → add a group or user (DM) to the sandbox; production requires review",
+  "settings.qq.guide_3": "3. Left nav \"Dev Settings\" → \"Event Config\" → subscribe GROUP_AT_MESSAGE_CREATE (group @bot) and C2C_MESSAGE_CREATE (DM); subscription mode: WebSocket",
+  "settings.qq.guide_4": "4. Left nav \"Dev Settings\" → \"Callback Config\" → nothing to configure (this bridge uses the WebSocket gateway for inbound events, no public callback URL needed)",
+  "settings.qq.guide_5": "5. No recipient to fill: QQ Official Bot only supports passive replies (referencing the latest inbound message); just send a message to the bot in QQ to start chatting",
+
 
   // Input area
   "chat.send": "Send message",
@@ -230,6 +248,12 @@ const en: TranslationDict = {
   "chat.copy": "Copy",
   "chat.copy.tooltip": "Copy message content",
   "chat.copy.success": "Copied to clipboard",
+  // Copy button under a Markdown fenced-code card
+  "chat.code.copy": "Copy",
+  "chat.code.copy.done": "Copied",
+  "chat.code.copy.tooltip": "Copy the whole content of this code card",
+  "chat.code.copy.success": "Code card content copied to clipboard",
+  "chat.code.copy.failed": "Copy failed: the UI denied clipboard access",
   "chat.copy.link": "Message link copied",
   "chat.copy-link.tooltip": "Copy jump link to this message",
 

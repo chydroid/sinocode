@@ -29,6 +29,7 @@ mod instance;
 mod message_channels;
 mod persistence;
 mod plugin_catalog;
+mod qq;
 mod rawlog;
 mod state;
 mod update;
@@ -519,6 +520,24 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 bridge.reload_config(fc).await;
                 tracing::info!("[feishu] auto-init on app start");
+            });
+        }
+    }
+
+    // QQ 官方机器人：同飞书，启动时自动初始化（配置已启用则连 WS 网关）
+    {
+        let bridge = app_state.qq_bridge.clone();
+        let cfg = tauri::async_runtime::block_on(async { app_state.config.read().await.clone() });
+        let qc = qq::QQConfig {
+            enabled: cfg.general.qq_enabled,
+            app_id: cfg.general.qq_app_id.clone(),
+            app_secret: cfg.general.qq_app_secret.clone(),
+            timeout_minutes: 30,
+        };
+        if qc.enabled && !qc.app_id.is_empty() && !qc.app_secret.is_empty() {
+            tauri::async_runtime::spawn(async move {
+                bridge.reload_config(qc).await;
+                tracing::info!("[qq] auto-init on app start");
             });
         }
     }
@@ -1199,13 +1218,6 @@ Start-Sleep -Milliseconds 300
             commands::config::add_custom_provider,
             commands::config::remove_custom_provider,
             commands::config::save_provider,
-            // Magpie 本地网关
-            commands::magpie::magpie_status,
-            commands::magpie::magpie_connect,
-            commands::magpie::magpie_disconnect,
-            commands::magpie::magpie_refresh_models,
-            commands::magpie::magpie_select_model,
-            commands::magpie::magpie_settings_path,
             commands::config::test_connection,
             commands::config::fetch_provider_models,
             commands::config::get_env_var,
@@ -1349,6 +1361,9 @@ Start-Sleep -Milliseconds 300
             commands::feishu::feishu_test_connection,
             commands::feishu::feishu_last_sender_open_id,
             commands::feishu::feishu_send_test_message,
+            commands::qq::qq_test_connection,
+            commands::qq::qq_last_sender_open_id,
+            commands::qq::qq_send_test_message,
             commands::channels::message_channel_test,
             commands::channels::message_channel_notify,
             commands::channels::message_channel_connect,

@@ -14,6 +14,7 @@ import type { AppConfig } from "../types";
 import { useI18n, type TranslationKey } from "../i18n";
 import { toast } from "./Toast";
 import FeishuSettingsSection from "./FeishuSettingsSection";
+import QQSettingsSection from "./QQSettingsSection";
 
 interface Props {
   config: AppConfig | null;
@@ -21,7 +22,7 @@ interface Props {
   onSave: () => Promise<void>;
 }
 
-type ChannelId = "feishu" | "dingtalk" | "wecom" | "clawbot";
+type ChannelId = "feishu" | "qq" | "dingtalk" | "wecom" | "clawbot";
 
 const WEBHOOK_CHANNELS: Array<{
   id: Exclude<ChannelId, "feishu">;
@@ -166,9 +167,31 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
     );
   }
 
+  if (active === "qq") {
+    return (
+      <div className="space-y-3">
+        <button
+          type="button"
+          onClick={() => setActive(null)}
+          className="text-xs text-accent hover:underline"
+        >
+          ← {t("settings.channels.back")}
+        </button>
+        <QQSettingsSection config={config} onFieldChange={onFieldChange} onSave={onSave} />
+      </div>
+    );
+  }
+
   const webhookChannel = WEBHOOK_CHANNELS.find((c) => c.id === active);
 
   const channelGuideKeys: Record<Exclude<ChannelId, "feishu">, TranslationKey[]> = {
+    qq: [
+      "settings.qq.guide_1",
+      "settings.qq.guide_2",
+      "settings.qq.guide_3",
+      "settings.qq.guide_4",
+      "settings.qq.guide_5",
+    ],
     dingtalk: [
       "settings.channels.dingtalk_guide_1",
       "settings.channels.dingtalk_guide_2",
@@ -213,6 +236,25 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
           <button
             type="button"
             onClick={() => setActive("feishu")}
+            className="px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors"
+          >
+            {t("settings.channels.config")}
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border bg-surface">
+          <div className="flex items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent font-semibold">
+              Q
+            </span>
+            <div>
+              <div className="text-sm font-medium text-text">{t("settings.channels.qq_name")}</div>
+              <div className="text-xs text-text-tertiary">{t("settings.channels.qq_desc")}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActive("qq")}
             className="px-3 py-1.5 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors"
           >
             {t("settings.channels.config")}

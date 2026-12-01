@@ -101,6 +101,8 @@ const zhCN = {
   "settings.channels.desc": "外部消息将由本机 AI 执行并回复。",
   "settings.channels.feishu_name": "飞书机器人",
   "settings.channels.feishu_desc": "注册飞书应用以通过飞书接收和回复消息。",
+  "settings.channels.qq_name": "QQ 官方机器人",
+  "settings.channels.qq_desc": "注册 QQ 官方机器人，通过 WebSocket 网关接收和被动回复消息。",
   "settings.channels.dingtalk_name": "钉钉机器人",
   "settings.channels.dingtalk_desc": "注册钉钉企业内部应用，通过 Stream 模式接收和回复消息。",
   "settings.channels.wecom_name": "企业微信机器人",
@@ -176,6 +178,22 @@ const zhCN = {
   "settings.feishu.fill_open_id_not_connected": "长连接未启动。请先勾选「启用飞书通知」并填好 App ID / App Secret，稍等几秒让配置自动生效后再试",
   "settings.feishu.fill_open_id_done": "已填入 open_id：",
 
+  "settings.qq.title": "QQ 官方机器人双向通知",
+  "settings.qq.enabled": "启用 QQ 通知",
+  "settings.qq.enabled_desc": "Agent 完成任务或 ask_user 等待超时 30 分钟时，通过被动回复发送 QQ 消息",
+  "settings.qq.app_id": "App ID",
+  "settings.qq.app_secret": "App Secret",
+  "settings.qq.test_conn": "测试连接",
+  "settings.qq.test_send": "发送测试消息",
+  "settings.qq.testing": "测试中...",
+  "settings.qq.test_send_hint": "QQ 官方机器人只能被动回复：发送测试前请先在 QQ 里给机器人发一条消息（群聊 @机器人 或单聊），测试消息会引用该消息回复",
+  "settings.qq.guide_title": "QQ 官方机器人配置步骤",
+  "settings.qq.guide_1": "1. 打开 q.qq.com → 顶部「机器人」→ 点「创建机器人」，完成审核后获得 AppID / AppSecret",
+  "settings.qq.guide_2": "2. 左侧「开发设置」→「沙箱配置」→ 添加群或用户（单聊）进入沙箱；正式环境需提交审核",
+  "settings.qq.guide_3": "3. 左侧「开发设置」→「事件配置」→ 订阅 GROUP_AT_MESSAGE_CREATE（群 @机器人）与 C2C_MESSAGE_CREATE（单聊）两个事件，订阅方式选 WebSocket",
+  "settings.qq.guide_4": "4. 左侧「开发设置」→「回调配置」→ 无需配置（本桥走 WebSocket 网关入站，不需要公网回调地址）",
+  "settings.qq.guide_5": "5. 接收方无需填写：QQ 官方机器人只能被动回复（引用最近一次入站消息），先在 QQ 里给机器人发一条消息即可开始对话",
+
 
   // 输入区
   "chat.send": "发送消息",
@@ -228,6 +246,12 @@ const zhCN = {
   "chat.copy": "复制",
   "chat.copy.tooltip": "复制消息内容",
   "chat.copy.success": "已复制到剪贴板",
+  // 代码卡片（Markdown 围栏）左下角的一键复制
+  "chat.code.copy": "复制",
+  "chat.code.copy.done": "已复制",
+  "chat.code.copy.tooltip": "复制这段代码卡片的全部内容",
+  "chat.code.copy.success": "已复制代码卡片内容到剪贴板",
+  "chat.code.copy.failed": "复制失败：界面拒绝了剪贴板访问",
   "chat.copy.link": "消息链接已复制",
   "chat.copy-link.tooltip": "复制此消息的跳转链接",
 

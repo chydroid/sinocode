@@ -58,6 +58,8 @@ reqwest = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true, features = ["fs"] }
 larksuite-oapi-sdk-rs = { workspace = true }
+# QQ 官方机器人 WebSocket 网关直连（adapter-qq 协议：HELLO/IDENTIFY/RESUME/DISPATCH）
+tokio-tungstenite = "0.28"
 dirs-next = "2.0.0"
 
 # Windows 平台：为 toast 通知显式设置进程 AppUserModelID（AUMID）

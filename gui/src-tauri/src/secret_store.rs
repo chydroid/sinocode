@@ -17,11 +17,12 @@ use std::sync::Mutex;
 use sinocode_core::config::SinoCodeConfig;
 
 /// 需要进凭据库的敏感字段（与 SinoCodeConfig.general 字段名一致）。
-pub const SECRET_FIELDS: [&str; 4] = [
+pub const SECRET_FIELDS: [&str; 5] = [
     "feishu_app_secret",
     "dingtalk_client_secret",
     "wecom_bot_secret",
     "clawbot_credentials",
+    "qq_app_secret",
 ];
 
 #[cfg(windows)]

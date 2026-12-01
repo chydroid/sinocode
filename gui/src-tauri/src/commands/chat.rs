@@ -767,6 +767,10 @@ pub(crate) async fn send_message(
         .feishu_bridge
         .set_user_input_tx(user_input_sender.clone())
         .await;
+    state
+        .qq_bridge
+        .set_user_input_tx(user_input_sender.clone())
+        .await;
     // 消息渠道长连接（钉钉/企微/ClawBot）复用同一个用户输入通道。
     crate::channel_connectors::manager()
         .set_user_input_tx(user_input_sender)
@@ -1350,6 +1354,24 @@ pub(crate) async fn send_message(
                                             targets,
                                             "SinoCode 任务已完成",
                                         );
+                                        // 飞书长连接渠道：send_text 此前从未接线（死代码），
+                                        // 在此补上——失败只记日志，不阻塞事件排空。
+                                        if let Err(e) = ec_state
+                                            .feishu_bridge
+                                            .send_text("SinoCode 任务已完成")
+                                            .await
+                                        {
+                                            tracing::warn!("飞书完成通知发送失败: {e}");
+                                        }
+                                        // QQ 官方机器人：被动回复（引用最近一次入站消息），
+                                        // 无入站消息时 send_text 内部静默跳过。
+                                        if let Err(e) = ec_state
+                                            .qq_bridge
+                                            .send_text("SinoCode 任务已完成")
+                                            .await
+                                        {
+                                            tracing::warn!("QQ 完成通知发送失败: {e}");
+                                        }
                                     }
                                     // v1.0.202：事件数据构造提取为 build_agent_event_data，
                                     // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此
@@ -2006,6 +2028,10 @@ pub(crate) async fn stop_inference(
         // 清除 ask_user 用户输入通道（避免泄漏）
         *state.user_input_tx.write().await = None;
         state.feishu_bridge.set_user_input_tx(None).await;
+        state.qq_bridge.set_user_input_tx(None).await;
+        crate::channel_connectors::manager()
+            .set_user_input_tx(None)
+            .await;
 
         // v1.0.434：中断提示精简为**一行**。
         //

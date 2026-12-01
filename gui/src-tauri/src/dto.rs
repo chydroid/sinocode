@@ -267,6 +267,13 @@ pub(crate) struct AppConfig {
     pub(crate) wecom_bot_secret: String,
     #[serde(default)]
     pub(crate) clawbot_credentials: String,
+    // ── QQ 官方机器人（WS 网关入站 + REST 被动回复出站） ──
+    #[serde(default)]
+    pub(crate) qq_enabled: bool,
+    #[serde(default)]
+    pub(crate) qq_app_id: String,
+    #[serde(default)]
+    pub(crate) qq_app_secret: String,
 }
 
 /// 聊天请求（前端格式）

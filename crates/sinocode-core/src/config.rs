@@ -280,17 +280,6 @@ pub struct GeneralConfig {
     #[serde(default)]
     pub auto_fallback_model: String,
 
-    /// 接入 Magpie 前用户正在使用的默认 provider（断开时精确恢复）
-    ///
-    /// 仅在「连接 Magpie」时写入，断开后清空。不用它做任何路由决策，
-    /// 纯粹是「加法式接入」的还原点。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub magpie_previous_provider: Option<String>,
-
-    /// 接入 Magpie 前用户正在使用的默认模型（断开时精确恢复）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub magpie_previous_model: Option<String>,
-
     /// 思考过程折叠预览字符数（0 表示不折叠，最大 1000）
     #[serde(default = "default_reasoning_preview_len")]
     pub reasoning_preview_len: usize,
@@ -338,6 +327,14 @@ pub struct GeneralConfig {
     /// 微信 ClawBot 扫码登录后的凭据（JSON，来自 wechat-ilink Credentials）。
     #[serde(default)]
     pub clawbot_credentials: String,
+
+    // ── QQ 官方机器人（WS 网关入站 + REST 被动回复出站） ──
+    #[serde(default)]
+    pub qq_enabled: bool,
+    #[serde(default)]
+    pub qq_app_id: String,
+    #[serde(default)]
+    pub qq_app_secret: String,
 
     // ── GUI 快捷键 ──
     /// 全局快捷键自定义绑定（JSON 字符串，Record<action, chord>）；空串表示恢复默认。
@@ -647,8 +644,6 @@ impl Default for GeneralConfig {
             complex_model: String::new(),
             auto_select_models: Vec::new(),
             auto_fallback_model: String::new(),
-            magpie_previous_provider: None,
-            magpie_previous_model: None,
             reasoning_preview_len: default_reasoning_preview_len(),
             collapse_completed_process: default_collapse_completed_process(),
             feishu_enabled: false,
@@ -667,6 +662,9 @@ impl Default for GeneralConfig {
             wecom_bot_id: String::new(),
             wecom_bot_secret: String::new(),
             clawbot_credentials: String::new(),
+            qq_enabled: false,
+            qq_app_id: String::new(),
+            qq_app_secret: String::new(),
             gui_hotkeys: String::new(),
             send_enter_mode: default_send_enter_mode(),
         }
@@ -4140,7 +4138,7 @@ anything-goes = "sk-x"
 
     #[test]
     fn test_optional_fields_are_not_reported_as_unknown() {
-        // general.project_root / magpie_previous_* 是 skip_serializing_if 的 Option 字段，
+        // general.project_root 是 skip_serializing_if 的 Option 字段，
         // 不能因为默认配置序列化时不出现就误报为未知键
         let dir = tempfile::tempdir().unwrap();
         let path = write_temp_config(
@@ -4149,7 +4147,6 @@ anything-goes = "sk-x"
             r#"
 [general]
 project_root = "D:\\work"
-magpie_previous_provider = "openai"
 
 [agent.tool_permissions]
 edit_file = "allow"
