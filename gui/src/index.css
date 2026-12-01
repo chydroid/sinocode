@@ -366,6 +366,52 @@ button {
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 3%);
 }
 
+/* 代码卡片：围栏代码块外面的一层"卡片框"。
+   .md-code-card 自身不留内边距，卡片本体仍是原来的 pre 边框（背景/边框/圆角
+   全部沿用 .prose pre），因此外观与改动前一致。
+   复制条是它的最后一个子元素，处在 pre 之下 = 卡片下边框之外的正下方，
+   也就是正文里紧跟的 `---` 分隔线之上；它只占那原本就有的一段行距。 */
+.prose .md-code-card {
+  margin: 0.75rem 0 0;
+}
+
+.prose .md-code-card > .md-code-card-pre {
+  margin: 0;
+}
+
+/* 代码卡片复制条：卡片边框外部、分隔线之上；按钮靠左 → 卡片左下角。 */
+.prose .md-code-card-bar {
+  display: flex;
+  justify-content: flex-start;
+  margin: 2px 0 0;
+  padding: 0;
+}
+
+.prose .md-code-card-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.125rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.6875rem;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.prose .md-code-card-copy:hover {
+  color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.prose .md-code-card-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .prose code {
   font-family: "JetBrains Mono", "Fira Code", monospace;
   font-size: 0.85em;

@@ -8,6 +8,7 @@ import {
   FiLoader,
   FiAlertCircle,
   FiCheck,
+  FiCopy,
   FiExternalLink,
 } from "react-icons/fi";
 import { invoke } from "@tauri-apps/api/core";
@@ -15,6 +16,7 @@ import { toast } from "./Toast";
 import { preprocessMarkdown, stripEmptyLinkRefs } from "../utils/summary";
 import { useTheme } from "../hooks/useTheme";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { useI18nOptional } from "../i18n";
 
 /// 检测 Git 仓库 URL（支持 GitHub/GitLab/Bitbucket），返回可克隆的 URL（null 表示非仓库链接）
 function extractGitRepoUrl(href: string): string | null {
@@ -181,6 +183,80 @@ function isTaskListItem(children: ReactNode): boolean {
   );
 }
 
+/// 从 hast 节点里递归取出纯文本（用于 Prism 高亮后代码块的原样复制）。
+/// 高亮子节点是 `<span class="token">` 嵌套，直接读 children 拿不到字符串，
+/// 必须递归到做高亮的原始文本，否则复制出来是空串或丢字。
+function hastToText(node: unknown): string {
+  if (!node || typeof node !== "object") return "";
+  const n = node as { type?: string; value?: string; children?: unknown[] };
+  if (n.type === "text") return n.value ?? "";
+  if (!Array.isArray(n.children)) return "";
+  return n.children.map(hastToText).join("");
+}
+
+/// 围栏代码块原文：Markdown 的围栏内容天然以换行结尾，直接复制会在剪贴板里多出
+/// 一个空行；去掉尾部的这一处换行，粘贴到新会话开头时不多空一行。
+export function extractFencedCodeText(node: unknown): string {
+  return hastToText(node).replace(/\n$/, "");
+}
+
+/// mermaid 围栏：它的 `<pre><code class="language-mermaid">` 由 MermaidDiagram
+/// 渲染成图，不能再套「代码卡片 + 复制按钮」（复制一段 mermaid 源码没有意义，
+/// 也会把图表框进一个空卡片）。
+function isMermaidPre(node: unknown): boolean {
+  const first = (node as { children?: unknown[] } | undefined)?.children?.[0] as
+    | { tagName?: string; properties?: { className?: unknown } }
+    | undefined;
+  if (!first || first.tagName !== "code") return false;
+  const cls = first.properties?.className;
+  const classes = Array.isArray(cls) ? cls.join(" ") : String(cls ?? "");
+  return classes.includes("language-mermaid");
+}
+
+/// 代码卡片左下角的复制条（位于卡片边框**外部**、下方紧跟的 `---` 分隔线之上）。
+///
+/// 需求来源：聊天里像「新会话交接提示词」这种整段交给用户复制的 Markdown 卡片，
+/// 原文只能靠鼠标拖选，长文本极难复制干净。这里给每个代码卡片补一个一键复制按钮，
+/// 复制的内容是**未做任何高亮包装的原始代码文本**（不是 DOM 里 token 拼接的 HTML）。
+const CodeCardCopyBar = memo(function CodeCardCopyBar({ text }: { text: string }) {
+  const { t } = useI18nOptional();
+  const [copied, setCopied] = useState(false);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      toast("success", t("chat.code.copy.success"));
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast("error", t("chat.code.copy.failed"), 3000);
+    }
+  };
+
+  return (
+    <div className="md-code-card-bar select-none" data-testid="md-code-card-bar">
+      <button
+        type="button"
+        onClick={handleCopy}
+        title={t("chat.code.copy.tooltip")}
+        aria-label={t("chat.code.copy.tooltip")}
+        className="md-code-card-copy"
+      >
+        {copied ? <FiCheck className="w-3 h-3" /> : <FiCopy className="w-3 h-3" />}
+        <span>{copied ? t("chat.code.copy.done") : t("chat.code.copy")}</span>
+      </button>
+    </div>
+  );
+});
+
 export interface MarkdownRendererProps {
   content: string;
   /** 对 AI 输出做格式修复（标题空格/中文序号/断行），聊天消息用 true，文件预览用 false */
@@ -302,6 +378,31 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
           </div>
         );
       },
+      // 代码围栏卡片：默认的 `<pre><code>` 外面包一层「卡片 + 卡片外复制条」。
+      //
+      // 结构（对应需求里的「卡片边框外部、分隔线上面」）：
+      //   <div class="md-code-card">              ← 卡片本体（仍是 .prose pre 的背景/边框/圆角）
+      //     <pre class="md-code-card-pre">…</pre>  ← 原样渲染 react-markdown/SyntaxHighlighter
+      //     <div class="md-code-card-bar">…</div> ← 卡片下边框之外、靠左的复制条（左下角）
+      //   </div>
+      //
+      // 复制条是 pre 的兄弟元素、排在它后面，因此天然落在卡片边框外部；
+      // 它只占原正文中那段行距（`margin: 2px 0 0`），不会挤压代码区，
+      // 下方紧跟的 `---` 分隔线仍在它下面。流式输出中不渲染（内容还在变，
+      // 复制半截没有意义，也避免每帧给每个代码块重建按钮）。
+      pre({ node, children, ...props }) {
+        // mermaid：保留原 `pre`（MermaidDiagram 渲染 readiness/错误态时用得到），
+        // 不追加复制条，也不包卡片。
+        if (isMermaidPre(node)) {
+          return <pre {...props}>{children}</pre>;
+        }
+        return (
+          <div className="md-code-card">
+            <pre className="md-code-card-pre" {...props}>{children}</pre>
+            {streaming ? null : <CodeCardCopyBar text={extractFencedCodeText(node)} />}
+          </div>
+        );
+      },
       // 链接：Git 仓库链接旁渲染「安装 skill」按钮（聊天场景）
       a({ href, children, ...props }) {
         const gitUrl = href ? extractGitRepoUrl(href) : null;
@@ -323,7 +424,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         );
       },
     }),
-    [isDark, enableSkillInstall]
+    [isDark, enableSkillInstall, streaming]
   );
 
   return (

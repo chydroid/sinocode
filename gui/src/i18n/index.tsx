@@ -143,3 +143,20 @@ export function useI18n(): I18nContextValue {
 export function translateStatic(key: TranslationKey): string {
   return zhCN[key] ?? String(key);
 }
+
+/// 可选 Provider 的翻译 Hook：不在 I18nProvider 内时回退到中文静态字典。
+///
+/// MarkdownRenderer 同时被聊天消息与 Markdown 文件预览复用，单测里常只包
+/// ThemeProvider，硬性 useI18n() 会直接抛错把已有的渲染测试全部打挂。
+/// 需要新增翻译的通用渲染组件请用这个 Hook（新增文案仍要中英双份注册）。
+const STATIC_FALLBACK_I18N: I18nContextValue = {
+  language: "zh-CN",
+  t: translateStatic,
+  setLanguage: writeLocalLanguage,
+  ready: true,
+};
+
+export function useI18nOptional(): I18nContextValue {
+  const ctx = useContext(I18nContext);
+  return ctx ?? STATIC_FALLBACK_I18N;
+}
