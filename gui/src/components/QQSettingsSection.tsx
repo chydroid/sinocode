@@ -4,8 +4,9 @@
 // 与飞书区块的差异：QQ 官方机器人只能「被动回复」（引用最近一次入站消息），
 // 没有 target 字段；出站通知复用最近入站消息的被动窗口。
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { FiLoader, FiSend, FiMessageCircle, FiInfo } from "react-icons/fi";
 import type { AppConfig } from "../types";
 import { useI18n } from "../i18n";
@@ -22,6 +23,25 @@ export default function QQSettingsSection({ config, onFieldChange, onSave }: Pro
   const [testing, setTesting] = useState(false);
   const [sending, setSending] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  // 后端在网关循环状态变化时 emit qq-conn-state；消费它以呈现连接死活与失败原因。
+  const [conn, setConn] = useState<{ connected: boolean; reason: string } | null>(null);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    listen<{ connected: boolean; reason: string }>("qq-conn-state", (event) => {
+      if (!cancelled) setConn(event.payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const enabled = config?.qq_enabled ?? false;
   const appId = config?.qq_app_id ?? "";
@@ -71,6 +91,16 @@ export default function QQSettingsSection({ config, onFieldChange, onSave }: Pro
           <h3 className="text-sm font-semibold text-text">
             {t("settings.qq.title")}
           </h3>
+          {conn && (
+            <span
+              className={`text-2xs ${conn.connected ? "text-accent" : "text-text-tertiary"}`}
+              title={conn.reason}
+            >
+              ({conn.connected
+                ? t("settings.channels.connected")
+                : t("settings.channels.disconnected")})
+            </span>
+          )}
         </div>
         <button
           type="button"

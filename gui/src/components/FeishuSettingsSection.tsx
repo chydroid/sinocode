@@ -2,8 +2,9 @@
 // SinoCode 设置页 - 飞书双向通知区块（R-v1.0.309）
 // =============================================================================
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { FiLoader, FiSend, FiMessageCircle, FiInfo } from "react-icons/fi";
 import type { AppConfig } from "../types";
 import { useI18n } from "../i18n";
@@ -21,6 +22,26 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
   const [sending, setSending] = useState(false);
   const [filling, setFilling] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  // 后端在长连接建立/断开时 emit feishu-conn-state；消费它让用户能看到连接死活，
+  // 否则 emit 无监听、状态上报形同虚设（对齐报告「状态上报已修复」的声明）。
+  const [conn, setConn] = useState<{ connected: boolean; reason: string } | null>(null);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    listen<{ connected: boolean; reason: string }>("feishu-conn-state", (event) => {
+      if (!cancelled) setConn(event.payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const enabled = config?.feishu_enabled ?? false;
   const appId = config?.feishu_app_id ?? "";
@@ -98,6 +119,16 @@ export default function FeishuSettingsSection({ config, onFieldChange, onSave }:
           <h3 className="text-sm font-semibold text-text">
             {t("settings.feishu.title")}
           </h3>
+          {conn && (
+            <span
+              className={`text-2xs ${conn.connected ? "text-accent" : "text-text-tertiary"}`}
+              title={conn.reason}
+            >
+              ({conn.connected
+                ? t("settings.channels.connected")
+                : t("settings.channels.disconnected")})
+            </span>
+          )}
         </div>
         <button
           type="button"
