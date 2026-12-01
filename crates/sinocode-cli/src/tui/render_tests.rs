@@ -172,14 +172,28 @@ fn assert_fits(lines: &[String], max_width: usize, ctx: &str) {
 
 // ── 空态欢迎页 ──
 
+/// 把欢迎页动画推进到指定文案行数（0..=3）：先逐帧播完 LOGO，再逐行显现文案。
+/// 渲染测试不跑主循环，必须像真实 tick 一样喂递增时钟。
+fn advance_splash_until(a: &mut App, target_reveal: usize) {
+    assert!(target_reveal <= crate::pixel_logo::TAGLINE_ROWS);
+    let step = std::time::Duration::from_millis(crate::pixel_logo::ANIM_FRAME_MS);
+    let mut at = std::time::Instant::now();
+    while a.splash.frame().is_some() || a.splash.text_reveal() < target_reveal {
+        at += step;
+        a.splash.tick(at, true);
+    }
+}
+
 #[test]
 fn welcome_splash_shows_pixel_logo_beside_brand_text() {
     // 空 App = 启动 / `/clear` 之后的空态：对话区画出「像素机器人在左、
     // 三行文案在右」的并排欢迎页。这里渲染真实 ui() 管线守住布局：
     // 1) 像素徽标（半块字符 ▀▄█）出现在文案左侧、同一行；
-    // 2) 名称/版本 + 双标语垂直居中在徽标右侧的第 2/3/4 行；
+    // 2) 名称/版本 + 双标语在徽标右侧第 1/3/5 行（行间各空一行，动画播完逐行出现）；
     // 3) 整体 8 行徽标 + 引导，不折行丢字。
     let mut a = app();
+    // 用户要求文案在 LOGO 动画播完后逐行出现：先推进到三行全部显示。
+    advance_splash_until(&mut a, crate::pixel_logo::TAGLINE_ROWS);
     let (lines, _) = render(&mut a, 80, 24);
 
     // 像素机器人用半块字符绘制，且位于文案左侧（同一物理行）。
@@ -231,6 +245,76 @@ fn welcome_splash_shows_pixel_logo_beside_brand_text() {
     );
     assert!(flat.contains("快·稳·强"), "欢迎页应含主标语: {flat}");
     assert!(flat.contains("懂你的编码伙伴"), "欢迎页应含副标语: {flat}");
+}
+
+/// 用户要求（2026-12-01）：LOGO 动画播完后右侧文字才逐行出现，且每行之间
+/// 空一行。这里锁住三个时点：动画中无文案 → 播完仅品牌 → 全部显示时行距为 2。
+#[test]
+fn welcome_splash_reveals_taglines_after_logo_with_blank_lines() {
+    // 时点 1：LOGO 动画仍在播放（frame 0），右侧文案整体隐藏。
+    let mut a = app();
+    let (during, _) = render(&mut a, 80, 24);
+    for line in &during {
+        let flat = squeezed(line);
+        assert!(!flat.contains("快·稳·强"), "动画中不应出现主标语: {line:?}");
+        assert!(
+            !flat.contains("懂你的编码伙伴"),
+            "动画中不应出现副标语: {line:?}"
+        );
+    }
+    assert!(
+        !during
+            .iter()
+            .any(|l| l.contains("SinoCode") && (l.contains('▀') || l.contains('▄'))),
+        "动画中不应出现并排品牌文案: {during:?}"
+    );
+
+    // 时点 2：动画播完，仅第一行（品牌）出现，主/副标语尚未出现。
+    advance_splash_until(&mut a, 1);
+    let (first, _) = render(&mut a, 80, 24);
+    assert!(
+        first
+            .iter()
+            .any(|l| l.contains("SinoCode") && (l.contains('▀') || l.contains('▄'))),
+        "播完第一行品牌应立即出现: {first:?}"
+    );
+    for line in &first {
+        let flat = squeezed(line);
+        assert!(!flat.contains("快·稳·强"), "第二行尚未出现: {line:?}");
+        assert!(!flat.contains("懂你的编码伙伴"), "第三行尚未出现: {line:?}");
+    }
+
+    // 时点 3：三行全部显示，相邻文案行之间各空一行（行号相差 2）。
+    advance_splash_until(&mut a, crate::pixel_logo::TAGLINE_ROWS);
+    let (lines, _) = render(&mut a, 80, 24);
+    let brand_idx = lines
+        .iter()
+        .position(|l| l.contains("SinoCode") && (l.contains('▀') || l.contains('▄')))
+        .expect("品牌行应可见");
+    let main_idx = lines
+        .iter()
+        .position(|l| squeezed(l).contains("快·稳·强"))
+        .expect("主标语行应可见");
+    let sub_idx = lines
+        .iter()
+        .position(|l| squeezed(l).contains("懂你的编码伙伴"))
+        .expect("副标语行应可见");
+    assert_eq!(main_idx, brand_idx + 2, "品牌与主标语之间应空一行");
+    assert_eq!(sub_idx, main_idx + 2, "主标语与副标语之间应空一行");
+    // 左侧 LOGO 每行都有像素，所以「空一行」只能校验**右栏文案区**：
+    // 从品牌文案起始列到行尾必须全是空白。
+    let text_col = lines[brand_idx].find("SinoCode").expect("品牌列号");
+    let tail_blank = |line: &str| line.chars().skip(text_col).all(|c| c.is_whitespace());
+    assert!(
+        tail_blank(&lines[brand_idx + 1]),
+        "品牌与主标语之间的右栏必须是空行: {:?}",
+        lines[brand_idx + 1]
+    );
+    assert!(
+        tail_blank(&lines[main_idx + 1]),
+        "主标语与副标语之间的右栏必须是空行: {:?}",
+        lines[main_idx + 1]
+    );
 }
 
 // ── CJK 折行 ──

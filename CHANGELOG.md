@@ -1,3 +1,16 @@
+## [1.0.617] — 2026-12-01
+
+### 改进：TUI 欢迎页文案在 LOGO 动画播完后逐行显现
+
+用户要求：欢迎页的 LOGO 动画播放完毕之后，右侧三行文案再逐行出现。
+
+- **文案逐行显现**：`SplashAnim` 新增 `text_reveal` 计数——LOGO 动画播完的那一帧立即显示第 1 行（品牌/版本），之后每 `TEXT_LINE_MS`（180ms = 2 帧）各出一行，主标语、副标语依次跟上；动画期间文案整体隐藏。
+- **行间距空一行**：右栏文案从「第 2/3/4 行连排」改为「第 1/3/5 行」，相邻两行之间各留一整行空白（垂直居中仍对准机器人的脸），避免三行挤成一坨。
+- **空闲重播一致**：3 分钟空闲重播时 `text_reveal` 归零，动画重新播放后文案再逐行出现，不会出现「动画在播、文案已全显示」的错位。
+- **回归测试**：`splash_reveals_taglines_line_by_line_after_logo`（纯状态机：动画中 0 行 → 播完 1 行 → 180ms 递增 → 三行封顶后 tick 不再返回重绘）与 `welcome_splash_reveals_taglines_after_logo_with_blank_lines`（真实渲染缓冲：动画中无文案 → 播完仅品牌 → 三行齐全且行号相差 2、右栏中间行全空白）。
+
+验证：`cargo fmt --all -- --check`、`cargo clippy -p sinocode-cli --all-targets -- -D warnings`、`cargo test -p sinocode-cli --bin sinocode tui::`（400 passed）、`cargo test -p sinocode-cli --bin sinocode pixel_logo`（21 passed）。
+
 ## [1.0.616] — 2026-12-01
 
 ### 修复：会话自动命名从不生效（四处叠加缺陷）；复核最近 5 次提交

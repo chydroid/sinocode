@@ -840,7 +840,8 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
 /// 居中单元定位，图标与文字的相对位置永远固定。
 ///
 /// 右侧文案：名称/版本（青、粗）、主标语（琥珀 warn）、副标语（暗 muted），
-/// 垂直居中到第 2/3/4 行对准机器人脸部。整体 8 行 + 1 空行 + 1 引导行。
+/// LOGO 动画播完后逐行显现（品牌 → 主标语 → 副标语），占第 1/3/5 行、
+/// 行间各空一行，对准机器人脸部。整体 8 行 + 1 空行 + 1 引导行。
 ///
 /// 只在对话区零物理行时由 [`render_chat_area`] 调用。纯展示、不改 `App`；
 /// 终端放不下时退化成纯文字，绝不挤压布局。
@@ -925,15 +926,24 @@ fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
             },
         );
 
-        // 右框：文案。垂直居中到第 2/3/4 行（对准脸部）；左对齐保证三行
-        // 起始 x 相同。用空行补齐到 BANNER_ROWS，避免 Paragraph 自行居中。
-        let top = crate::pixel_logo::BANNER_ROWS.saturating_sub(3) / 2;
+        // 右框：文案。用户要求「LOGO 动画播完后文字再逐行出现，且每行之间
+        // 空一行」。三行 + 两个空行共 5 行，垂直居中到徽标 8 行内（第 1/3/5 行，
+        // 对准机器人脸部）；左对齐保证三行起始 x 相同。用空行补齐到
+        // BANNER_ROWS，避免 Paragraph 自行居中。
+        let top = crate::pixel_logo::BANNER_ROWS.saturating_sub(5) / 2;
         let mut right_lines: Vec<Line<'static>> = (0..crate::pixel_logo::BANNER_ROWS)
             .map(|_| Line::from(""))
             .collect();
-        right_lines[top] = brand;
-        right_lines[top + 1] = main_line;
-        right_lines[top + 2] = sub_line;
+        let reveal = app.splash.text_reveal();
+        if reveal >= 1 {
+            right_lines[top] = brand;
+        }
+        if reveal >= 2 {
+            right_lines[top + 2] = main_line;
+        }
+        if reveal >= 3 {
+            right_lines[top + 4] = sub_line;
+        }
         f.render_widget(
             Paragraph::new(right_lines).alignment(Alignment::Left),
             Rect {

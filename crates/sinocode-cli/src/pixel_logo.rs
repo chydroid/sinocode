@@ -7,9 +7,10 @@
 //      文案渲染到右侧另一个 Rect——两者物理隔离，避免同行居中导致图标错位；
 //   3. 可信沙箱确认标题（`interactive.rs`）：`compact_icon()` 简单图标。
 //
-// 并排布局：徽标渲染成 8 行半块字符，右侧文案垂直居中到第 2~5 行（对准脸部），
-// 整体正好 8 行——既保留像素机器人的品牌辨识度，又比旧的「8 行图标 + 3 行
-// 文案上下堆 11 行」紧凑。
+// 并排布局：徽标渲染成 8 行半块字符，右侧文案垂直居中（对准脸部），整体
+// 正好 8 行——既保留像素机器人的品牌辨识度，又比旧的「8 行图标 + 3 行文案
+// 上下堆 11 行」紧凑。REPL 三行连续占第 2~4 行；TUI 在 LOGO 动画播完后
+// 逐行显现，三行占第 1/3/5 行（行间各空一行，用户 2026-12-01 要求）。
 //
 // TUI 与 REPL 的差异：REPL 是普通文本流，所有字符等宽，拼进一行即可对齐；
 // TUI 的 `Paragraph` 会按**整行显示宽度**逐行居中，而三行文案宽度不同，
@@ -257,6 +258,13 @@ pub(crate) const ANIM_FRAME_COUNT: usize =
 /// 每帧时长（毫秒）。20 帧 × 90ms ≈ 1.8s。
 pub(crate) const ANIM_FRAME_MS: u64 = 90;
 
+/// 右侧文案行数（品牌 / 主标语 / 副标语）。
+pub(crate) const TAGLINE_ROWS: usize = 3;
+
+/// 右侧文案逐行显现的间隔：动画播完后每 2 帧出 1 行（180ms）。
+/// 用户要求「等 LOGO 动画播放完毕后，右侧文字再逐行出现」。
+pub(crate) const TEXT_LINE_MS: u64 = ANIM_FRAME_MS * 2;
+
 /// 马赛克 tile 尺寸（4×4 像素）：20×16 网格切成 5 列 × 4 行 = 20 个 tile。
 const TILE: usize = 4;
 const TILES_X: usize = WIDTH / TILE;
@@ -375,6 +383,11 @@ pub(crate) struct SplashAnim {
     frame: Option<usize>,
     /// 上次推进帧的时刻（90ms 节流）。
     clock: Instant,
+    /// 右侧文案已显示的行数（0 = LOGO 动画仍在播放，`TAGLINE_ROWS` = 全部显示）。
+    /// 动画播完的那一帧置 1，之后按 [`TEXT_LINE_MS`] 逐行递增。
+    text_reveal: usize,
+    /// 上次推进文案逐行显现的时刻。
+    text_clock: Instant,
     /// 最后一次用户输入的时刻（空闲重播基准）。
     last_input: Instant,
     /// 自动重播累计次数（诊断用，测试据此断言「只重播该重播的次数」）。
@@ -387,6 +400,8 @@ impl SplashAnim {
         Self {
             frame: Some(0),
             clock: now,
+            text_reveal: 0,
+            text_clock: now,
             last_input: now,
             replays: 0,
         }
@@ -395,6 +410,11 @@ impl SplashAnim {
     /// 当前应渲染的动画帧；`None` 表示展示静态徽标。
     pub(crate) fn frame(&self) -> Option<usize> {
         self.frame
+    }
+
+    /// 右侧文案当前应显示的行数；`0` 表示 LOGO 动画尚未播完（文案整体隐藏）。
+    pub(crate) fn text_reveal(&self) -> usize {
+        self.text_reveal
     }
 
     /// 用户产生了输入（按键/粘贴/鼠标点击）：重置空闲计时。
@@ -415,14 +435,26 @@ impl SplashAnim {
             }
             let next = frame + 1;
             if next >= ANIM_FRAME_COUNT {
-                self.frame = None; // 播完：静止，等下一次空闲触发
+                // 播完：静止，第一行文案立即出现，其余行按 TEXT_LINE_MS 逐行跟上。
+                self.frame = None;
+                self.text_reveal = 1;
+                self.text_clock = now;
             } else {
                 self.frame = Some(next);
                 self.clock = now;
             }
             true
+        } else if self.text_reveal < TAGLINE_ROWS {
+            // LOGO 动画播完后文字逐行出现（每行一个空行由渲染侧排版）。
+            if now.duration_since(self.text_clock) < Duration::from_millis(TEXT_LINE_MS) {
+                return false;
+            }
+            self.text_reveal += 1;
+            self.text_clock = now;
+            true
         } else if at_welcome && now.duration_since(self.last_input) >= IDLE_REPLAY {
             self.frame = Some(0);
+            self.text_reveal = 0; // 重播动画时文案重新隐藏，播完再逐行出现
             self.clock = now;
             // 关键：重播本身把空闲基准推到当前时刻。否则 last_input 仍是启动
             // 时刻，重播播完的下一帧又满足 ≥180s，导致「播完立刻再播」的死循环。
@@ -795,17 +827,49 @@ mod tests {
         let t0 = Instant::now();
         let mut s = SplashAnim::new(t0);
         assert_eq!(s.frame(), Some(0), "构造即启动首次动画");
+        assert_eq!(s.text_reveal(), 0, "动画期间文案整体隐藏");
 
         let mut now = t0;
         for expected in 1..ANIM_FRAME_COUNT {
             now += Duration::from_millis(ANIM_FRAME_MS);
             assert!(s.tick(now, true), "每帧推进都返回需重绘");
             assert_eq!(s.frame(), Some(expected));
+            assert_eq!(s.text_reveal(), 0, "动画未播完文案不出现");
         }
         now += Duration::from_millis(ANIM_FRAME_MS);
         assert!(s.tick(now, true), "收尾帧返回需重绘");
         assert_eq!(s.frame(), None, "播完应静止");
+        assert_eq!(s.text_reveal(), 1, "播完立即出现第一行文案");
         assert_eq!(s.replays(), 0, "首次播放不算重播");
+    }
+
+    #[test]
+    fn splash_reveals_taglines_line_by_line_after_logo() {
+        let t0 = Instant::now();
+        let mut s = SplashAnim::new(t0);
+        let step = Duration::from_millis(ANIM_FRAME_MS);
+        let mut at = t0 + step;
+        while s.frame().is_some() {
+            s.tick(at, true);
+            at += step;
+        }
+        assert_eq!(s.frame(), None, "动画应已播完");
+        assert_eq!(s.text_reveal(), 1, "动画播完第一行立即出现");
+
+        // 每 TEXT_LINE_MS（2 帧）出一行：90ms 不足、180ms 推进。
+        s.tick(at, true);
+        at += step;
+        assert_eq!(s.text_reveal(), 1, "90ms 不足一行间隔");
+        assert!(s.tick(at, true));
+        at += step;
+        assert_eq!(s.text_reveal(), 2, "180ms 后第二行出现");
+        s.tick(at, true);
+        at += step;
+        assert_eq!(s.text_reveal(), 2, "再 90ms 仍不足一行间隔");
+        assert!(s.tick(at, true));
+        at += step;
+        assert_eq!(s.text_reveal(), TAGLINE_ROWS, "180ms 后第三行出现");
+        assert!(!s.tick(at, true), "全部显示后无状态变化");
     }
 
     #[test]
@@ -814,6 +878,11 @@ mod tests {
         let mut s = SplashAnim::new(t0);
         let mut now = t0 + Duration::from_millis((ANIM_FRAME_COUNT as u64) * ANIM_FRAME_MS);
         while s.frame().is_some() {
+            s.tick(now, true);
+            now += Duration::from_millis(ANIM_FRAME_MS);
+        }
+        // 先把文案逐行显现跑完，再校验空闲重播计时（否则下一次 tick 会先推进文案）。
+        while s.text_reveal() < TAGLINE_ROWS {
             s.tick(now, true);
             now += Duration::from_millis(ANIM_FRAME_MS);
         }
@@ -834,6 +903,10 @@ mod tests {
 
         let mut now2 = at_180;
         while s.frame().is_some() {
+            s.tick(now2, true);
+            now2 += Duration::from_millis(ANIM_FRAME_MS);
+        }
+        while s.text_reveal() < TAGLINE_ROWS {
             s.tick(now2, true);
             now2 += Duration::from_millis(ANIM_FRAME_MS);
         }
@@ -858,6 +931,10 @@ mod tests {
             at += step;
         }
         assert_eq!(s.frame(), None);
+        while s.text_reveal() < TAGLINE_ROWS {
+            s.tick(at, true);
+            at += step;
+        }
 
         s.note_input(t0 + Duration::from_secs(170));
         assert!(
