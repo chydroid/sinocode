@@ -1125,6 +1125,43 @@ fn status_cell_is_rightmost_and_survives_narrow_width() {
     );
 }
 
+/// 用户要求（2026-12-01）：新版本安装提醒的显示优先级高于品牌显示与
+/// `/hotkeys 键位` 入口。这里用真实渲染缓冲锁住丢弃顺序：100 列先丢品牌、
+/// 44 列再丢键位入口，而安装提醒始终保留到状态段之前。
+#[test]
+fn status_bar_update_notice_outranks_brand_and_key_hints() {
+    let mut a = app();
+    a.update_notice = Some("9.9.9".to_string());
+
+    // 100 列：品牌（优先级 6）先让位，安装提醒与键位入口都保留。
+    let medium = status_bar_drawn(&a, 100);
+    assert!(medium.contains("新版本"), "安装提醒应保留: {medium}");
+    assert!(!medium.contains("SinoCode"), "品牌应最先让位: {medium}");
+    assert!(medium.ends_with("就绪"), "状态段最右且不让位: {medium}");
+
+    // 44 列：品牌已丢，键位入口（13）也必须排在提醒（14）之后让位。
+    let narrow = status_bar_drawn(&a, 44);
+    assert!(narrow.contains("新版本"), "窄屏仍须保留安装提醒: {narrow}");
+    assert!(
+        !narrow.contains("/hotkeys"),
+        "键位入口应排在安装提醒之后让位: {narrow}"
+    );
+    assert!(narrow.ends_with("就绪"), "状态段仍最右: {narrow}");
+
+    // 「已装·重启可应用」与「可用」共用同一个提醒格，优先级同样生效。
+    a.update_notice = None;
+    a.update_installed = Some("9.9.9".to_string());
+    let installed = status_bar_drawn(&a, 44);
+    assert!(
+        installed.contains("已装"),
+        "已装提醒也应高优先级保留: {installed}"
+    );
+    assert!(
+        !installed.contains("/hotkeys"),
+        "已装提醒下键位入口先让位: {installed}"
+    );
+}
+
 #[test]
 fn status_bar_right_segment_is_flush_right() {
     // 右段（键位提示）贴最右缘：合并前底栏就是这个口径（更新提示固定在右端）。
@@ -2044,7 +2081,7 @@ fn input_placeholder_shows_only_when_empty_and_editing() {
 
 // ═══ 本地命令输入态（`!` / `!!`）的输入框反馈 ═══
 
-/// `!cmd`：绿色边框 + 「CLI 命令」标题 + 底部说明「结果进入模型上下文」，
+/// `!cmd`：绿色边框 + 上边框「CLI 命令 · 结果进入模型上下文」提示，
 /// 引导符换成 `❯`；输入文本本身不改（`!` 前缀仍由发送路径解析）。
 #[test]
 fn shell_input_context_mode_styles_the_box_and_explains_context() {
@@ -2058,7 +2095,7 @@ fn shell_input_context_mode_styles_the_box_and_explains_context() {
     assert!(all.contains("CLI命令"), "标题应标明 CLI 命令: {lines:?}");
     assert!(
         all.contains("结果进入模型上下文"),
-        "底部应说明结果去向: {lines:?}"
+        "上边框应说明结果去向: {lines:?}"
     );
     assert!(
         !all.contains("仅本端可见"),
@@ -2084,7 +2121,7 @@ fn shell_input_context_mode_styles_the_box_and_explains_context() {
     assert_eq!(buf[(2, y)].symbol(), "!", "输入原文（含 ! 前缀）应原样显示");
 }
 
-/// `!!cmd`：琥珀色边框 + 「仅本端可见」标题 + 底部说明「不进入模型上下文」。
+/// `!!cmd`：琥珀色边框 + 上边框「CLI 命令 · 仅本端可见 · 不进入模型上下文」提示。
 #[test]
 fn shell_input_local_only_mode_warns_about_excluded_context() {
     let mut a = app();
@@ -2098,7 +2135,7 @@ fn shell_input_local_only_mode_warns_about_excluded_context() {
     assert!(all.contains("仅本端可见"), "!! 应明确仅本端可见: {lines:?}");
     assert!(
         all.contains("结果不进入模型上下文"),
-        "!! 底部应说明不进上下文: {lines:?}"
+        "!! 上边框应说明不进上下文: {lines:?}"
     );
 
     let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
@@ -2116,6 +2153,37 @@ fn shell_input_local_only_mode_warns_about_excluded_context() {
         super::theme::Theme::dark().warn,
         "!! 输入态应用主题警告色"
     );
+}
+
+/// 用户反馈：`!` / `!!` 的提示文字全部画在上边框，下边框不留任何提示。
+#[test]
+fn shell_hint_text_lives_only_on_top_border() {
+    for (input, marker) in [
+        ("!git status", "结果进入模型上下文"),
+        ("!!rm -rf target", "结果不进入模型上下文"),
+    ] {
+        let mut a = app();
+        a.input_mode = InputMode::Editing;
+        a.input = input.to_string();
+        a.cursor_position = a.input.len();
+
+        let (lines, _, info) = render_with_info(&mut a, 60, 20);
+        // text_rect 是内容区，上边框在其上一行，下边框在其 height 行之后。
+        let top_y = info.input_view.text_rect.y - 1;
+        let bottom_y = info.input_view.text_rect.y + info.input_view.text_rect.height;
+
+        let top = squeezed(&lines[top_y as usize]);
+        assert!(top.contains("CLI命令"), "上边框应标明 CLI 命令: {lines:?}");
+        assert!(top.contains(marker), "上边框应含结果去向: {lines:?}");
+
+        let bottom = squeezed(&lines[bottom_y as usize]);
+        assert!(
+            !bottom.contains("CLI命令")
+                && !bottom.contains("结果")
+                && !bottom.contains("仅本端可见"),
+            "下边框不应有任何提示文字: {lines:?}"
+        );
+    }
 }
 
 /// 只有 `!` / `!!` 时仍算 CLI 输入态（用户还在敲命令），但不该影响发送路径；

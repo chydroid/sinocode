@@ -120,7 +120,7 @@ function FilePreview({
       <iframe
         title={`预览 ${name}`}
         src={`${htmlPreviewUrl}/${encodedName}`}
-        sandbox="allow-scripts allow-modals allow-forms allow-popups allow-same-origin"
+        sandbox="allow-scripts allow-modals allow-forms allow-popups"
         className="w-full h-full bg-white"
       />
     );

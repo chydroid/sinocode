@@ -569,6 +569,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     setSteerItems(next);
   };
   const clearSteerItems = () => updateSteerItems([]);
+  // agent 由 useAgent() 每次渲染返回新对象，直接作为 effect 依赖会导致每次渲染重跑；
+  // 用 ref 镜像最新实例，effect 内通过 agentRef.current 访问。
+  const agentRef = useRef(agent);
+  agentRef.current = agent;
   // Agent 是否正在运行（镜像，供异步 flush 轮询使用）
   const agentRunningRef = useRef(false);
   useEffect(() => {
@@ -580,6 +584,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const stopInFlightRef = useRef(false);
   // 自动发送队列的串行锁，防止 isRunning 多次翻转触发重入
   const flushLockRef = useRef(false);
+  // 队列续跑等待空闲的轮询定时器句柄，flush 结束（含卸载/失败退出）时统一清理
+  const flushTimerRef = useRef<number | null>(null);
   // HTML5 拖拽排序：记录被拖动项的索引
   const dragIndexRef = useRef<number | null>(null);
   // 跟踪最新的 loadSession 请求，防止快速切换会话时旧请求的 resume_session 后端调用
@@ -958,7 +964,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         pendingMessagesRef.current = [...pendingMessagesRef.current];
         setPendingMessages([...pendingMessagesRef.current]);
         // 自动发送下一条
-        agent.clearEvents();
+        agentRef.current.clearEvents();
         const targetSessionId = activeSessionId;
         const imagesToSend = next.images.map(({ media_type, data }) => ({ media_type, data }));
         
@@ -973,13 +979,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           prev.map((s) => (s.id === targetSessionId ? { ...s, isLoading: true, streamingAssistant: null } : s))
         );
 
-        agent.sendMessage(next.text, selectedModel, imagesToSend).catch((err) => {
+        agentRef.current.sendMessage(next.text, selectedModel, imagesToSend).catch((err) => {
           console.error("队列消息发送失败:", err);
           toast("error", `队列消息发送失败: ${err}`);
         });
       }
     }
-  }, [agent.isRunning, agent, activeSessionId, selectedModel]);
+  }, [agent.isRunning, activeSessionId, selectedModel]);
 
   // 提示词优化：调用后端 optimize_prompt，用 LLM 重写当前输入
   const handleOptimizePrompt = useCallback(async () => {
@@ -1565,7 +1571,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             isLoading: false,
           }]);
           setActiveSessionId("default");
-          agent.clearEvents();
+          agentRef.current.clearEvents();
           processedEventCountRef.current = 0;
           runningSessionIdRef.current = null;
           sessionEventsRef.current.clear();
@@ -1585,7 +1591,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       mounted = false;
       window.removeEventListener("config-changed", configHandler);
     };
-  }, [agent, t]);
+    // agent 经 agentRef 镜像访问，仅挂载时执行一次；t 为稳定引用。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // 监听"添加到对话"事件（FileTree 右键菜单触发），在输入框追加 @file 引用
   useEffect(() => {
@@ -2682,9 +2690,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           const iv = window.setInterval(() => {
             if (idle()) {
               window.clearInterval(iv);
+              flushTimerRef.current = null;
               resolve();
             }
           }, 250);
+          flushTimerRef.current = iv;
         });
       for (;;) {
         await waitIdle();
@@ -2715,6 +2725,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         }
       }
     } finally {
+      if (flushTimerRef.current !== null) {
+        window.clearInterval(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
       flushLockRef.current = false;
     }
   }, [agent, selectedModel]);

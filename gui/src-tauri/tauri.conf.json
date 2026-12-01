@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/refs/heads/main/tauri/tauri.conf.schema.json",
   "productName": "SinoCode",
-  "version": "1.0.614",
+  "version": "1.0.615",
   "identifier": "com.sinocode.app",
   "build": {
     "beforeDevCommand": "npm run dev",

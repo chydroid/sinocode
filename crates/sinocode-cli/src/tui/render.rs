@@ -457,10 +457,14 @@ fn status_bar_optional(app: &App) -> Vec<BarCell> {
     vec![BarCell::new(project_label, faint, 8)]
 }
 
-/// 新版本提示（在右段键位提示之后、状态段之前，放不下时最先让位）
+/// 新版本提示（在右段键位提示之后、状态段之前）
 ///
 /// 2026-11-17：打开期间自动装好（staging 完成）优先显示「已装·重启可应用」
 /// （绿色）；仅「可用」提示（自动安装失败的回退态）保持旧样（青色）。
+///
+/// 2026-12-01：用户要求新版本安装提醒的显示优先级高于品牌、`/hotkeys 键位`
+/// 入口，因此固定优先级为 14（见 `render_status_bar`）：窄屏先丢键位入口与
+/// 品牌，最后才丢这条提醒；只有最右侧状态段（99）比它更高。
 fn status_bar_notice(app: &App) -> Option<(String, Color)> {
     if let Some(v) = app.update_installed.clone() {
         Some((format!("✓ v{v} 已装 · 重启可应用 "), Color::Green))
@@ -517,15 +521,15 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     let mut left: Vec<BarCell> = status_bar_cells(app);
     left.extend(status_bar_optional(app));
 
-    // 右段：键位表入口优先级 13（高于权限 12），更新通知最低（2）。
-    // 状态段固定在**最右端**且优先级 99：窄屏时先丢通知/键位/项目/品牌，
-    // 最后才动状态——等待审批时这是最该被看见的信息。
+    // 右段：键位表入口优先级 13（高于权限 12）；新版本安装提醒优先级 14
+    // （用户要求高于品牌 6 与键位入口 13，窄屏时最后才让位给状态段）。
+    // 状态段固定在**最右端**且优先级 99：等待审批时这是最该被看见的信息。
     let mut hints: Vec<BarCell> = key_hint_segs(app)
         .into_iter()
         .map(|s| BarCell::new(s, faint, 13))
         .collect();
     if let Some((text, color)) = status_bar_notice(app) {
-        hints.push(BarCell::new(text, Style::default().fg(color), 2));
+        hints.push(BarCell::new(text, Style::default().fg(color), 14));
     }
     hints.push(status_cell(app));
 
@@ -1379,6 +1383,13 @@ impl ShellInputKind {
         }
     }
 
+    /// 上边框提示文案：把「命令类型」与「结果去向」合并成一条。
+    ///
+    /// 用户反馈：提示文字全放输入框上边线，下边线不要留任何提示。
+    fn top_hint(self) -> String {
+        format!("{} · {}", self.title(), self.footer())
+    }
+
     fn color(self, theme: Theme) -> Color {
         match self {
             Self::ModelContext => theme.ok,
@@ -1446,12 +1457,12 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
                 primary_label(app, keymap::TuiAction::EnterEdit).unwrap_or_else(|| "i".to_string())
             );
             match shell_input {
-                Some(kind) => format!(" {} · {edit_hint} ", kind.title()),
+                Some(kind) => format!(" {} · {edit_hint} ", kind.top_hint()),
                 None => format!(" {edit_hint} "),
             }
         }
         InputMode::Editing => shell_input
-            .map(|kind| format!(" {} ", kind.title()))
+            .map(|kind| format!(" {} ", kind.top_hint()))
             .unwrap_or_default(),
     };
     if !app.queue_is_empty() {
@@ -1470,8 +1481,8 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
 
     // 输入提示条（编辑态那条蓝字）同样压暗：终端字号是单一尺寸，这里用
     // DIM 降低视觉权重，让它看起来比上面的对话正文轻一档。
-    // 本地命令输入态整框换语义色（`!` 绿 / `!!` 琥珀），并在底部边框说明
-    // 结果去向——这是与普通聊天输入最直接的区分。
+    // 本地命令输入态整框换语义色（`!` 绿 / `!!` 琥珀），并把命令类型与结果
+    // 去向合并到上边框提示（用户反馈：提示文字全放上边线，下边线不留字）。
     let shell_color = shell_input.map(|kind| kind.color(app.theme));
     let title_style = match (app.input_mode, shell_color) {
         (_, Some(color)) => Style::default().fg(color).add_modifier(Modifier::DIM),
@@ -1499,14 +1510,7 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
             (InputMode::Normal, None) => Style::default().fg(Color::DarkGray),
             (InputMode::Editing, None) => Style::default().fg(Color::Cyan),
         })
-        .title(Line::from(Span::styled(title, title_style)))
-        .title_bottom(match (shell_input, shell_color) {
-            (Some(kind), Some(color)) => Line::from(Span::styled(
-                format!(" {} ", kind.footer()),
-                Style::default().fg(color).add_modifier(Modifier::DIM),
-            )),
-            _ => Line::default(),
-        });
+        .title(Line::from(Span::styled(title, title_style)));
 
     // 内容区几何：横向内缩 [`INPUT_LEAD`] 列（`>` + 半角空格），纵向与 area 等高
     // （上下边框在 `visible` 里单独扣除）。不要退回对称的 `area.inner(Margin)`：
