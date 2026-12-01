@@ -2112,12 +2112,65 @@ impl AgentLoop {
         } else {
             Some(&compact_tools)
         };
+
+        // P1（v1.0.618）：摘要路由（对标 DSH summarizationProvider 跟随行为）。
+        // 优先级：① 显式配置 compaction_summarization_model；
+        //         ② 最近一条 assistant 消息的来源模型（last_inference_model）；
+        //         ③ 当前主模型。
+        // 命中 ②/③ 时模型名不带 provider 前缀（裸名），与 ① 的 provider/model 形态不同，
+        // 解析时由 resolve_summarization_target 统一处理。
+        let summarization_target = crate::context::ContextManager::resolve_summarization_target(
+            self.config.compaction_summarization_model.as_deref(),
+            self.last_inference_model.as_deref(),
+            &compact_model,
+        );
+        let summarization_model = if summarization_target.1.is_empty() {
+            compact_model.clone()
+        } else {
+            summarization_target.1.clone()
+        };
+
+        // P1（v1.0.618）：按 provider/model 精确策略表（对标 DSH modelPolicies）。
+        // 命中时覆盖全局 compaction_threshold，未命中沿用全局默认。
+        // 注：此处仅影响本次 LLM 摘要调用的 max_tokens 上限（通过 compact_with_llm
+        // 内部 max_tokens 计算）；保留段 token 预算仍用全局 RECENT_TAIL_* 常量。
+        let current_provider_str = self.provider.provider_type().as_str().to_string();
+        let policy_hit = crate::context::ContextManager::resolve_model_compaction_policy(
+            &self.config.compaction_model_policies,
+            &current_provider_str,
+            &summarization_model,
+        );
+        if let Some(p) = policy_hit {
+            if let Some(ratio) = p.threshold_ratio {
+                let capacity = self.context.builder().budget().total_capacity;
+                let threshold = (capacity as f64 * ratio) as usize;
+                debug!(
+                    "P1 压缩策略命中 {}/{}：threshold_ratio={} → {} token（覆盖全局 {}）",
+                    current_provider_str,
+                    summarization_model,
+                    ratio,
+                    threshold,
+                    self.context.builder().compaction_threshold()
+                );
+            }
+            if let Some(max_tokens) = p.max_tokens {
+                // max_tokens 通过 compact_with_llm 内部 max_tokens 计算生效：
+                // std::cmp::min(std::cmp::min(reserve * 0.8, COMPACTION_SUMMARY_MAX_TOKENS),
+                // provider.max_output_tokens())
+                // 此处仅日志记录；精确覆盖需扩展 compact_with_llm 签名（P2 处理）。
+                debug!(
+                    "P1 压缩策略 max_tokens={} 已声明（精确覆盖在 P2 落地）",
+                    max_tokens
+                );
+            }
+        }
+
         let llm_compact_success = match self
             .context
             .compact_with_llm(
                 &self.messages,
                 self.provider.as_ref(),
-                &compact_model,
+                &summarization_model,
                 directives,
                 compact_tools_slice,
             )

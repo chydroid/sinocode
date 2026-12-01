@@ -2,32 +2,13 @@
  * 模型下拉列表的分组工具（纯函数，便于单测）。
  *
  * 设置页的自动选择模型链与兜底模型按提供商分为一级分组；聊天输入框的模型
- * 下拉在 Magpie 分组内再按 Magpie 的上游提供商做二级分组。
+ * 下拉同样按提供商分组。
  */
 import { AUTO_MODEL_SELECT } from "../types";
-
-/** Magpie 网关 provider 名称（与后端 `MAGPIE_PROVIDER_NAME` 一致） */
-export const MAGPIE_PROVIDER_NAME = "magpie";
-
-/** Magpie 目录里路由组的前缀（`group/<id>`，不是上游提供商） */
-const MAGPIE_ROUTING_GROUP_PREFIX = "group";
-/** 不符合 `provider/model` 形态的模型归入该二级分组 */
-const MAGPIE_UNGROUPED_LABEL = "其他";
-/** 路由组的展示名（避免直接显示英文前缀 group） */
-const MAGPIE_ROUTING_GROUP_LABEL = "路由组";
-
-export interface ModelSubgroup {
-  /** 二级分组标题（Magpie 上游提供商名或「路由组」） */
-  label: string;
-  /** 分组内的模型 ID（完整名，用于请求与持久化） */
-  models: string[];
-}
 
 export interface ProviderModelGroup {
   provider: string;
   models: string[];
-  /** 仅 Magpie 有：按上游提供商再分组；无 `provider/model` 形态时为 undefined */
-  subgroups?: ModelSubgroup[];
 }
 
 export interface ConfiguredProviderLike {
@@ -36,7 +17,7 @@ export interface ConfiguredProviderLike {
   available_models?: string[];
 }
 
-/** 原生 select 的单层 optgroup（二级分组展开为「provider › 上游提供商」标签） */
+/** 原生 select 的单层 optgroup */
 export interface SelectModelGroup {
   /** React key：保证同一 select 内唯一 */
   key: string;
@@ -81,71 +62,15 @@ export function groupModelsByProvider(
 }
 
 /**
- * 构造原生 `<select>` 的分组：HTML 的 `<optgroup>` 不能嵌套，因此把 Magpie
- * 的二级分组展开为多个单层分组，标签写成「magpie › anthropic」保留层级关系。
+ * 构造原生 `<select>` 的单层 optgroup 分组（一个提供商一组）。
  */
 export function buildSelectModelGroups(
   providers: readonly ConfiguredProviderLike[],
 ): SelectModelGroup[] {
-  return groupModelsByProvider(providers).flatMap((group) => {
-    if (group.provider !== MAGPIE_PROVIDER_NAME) {
-      return [{ key: group.provider, label: group.provider, provider: group.provider, models: group.models }];
-    }
-    const subgroups = splitMagpieSubgroups(group.models);
-    if (subgroups.length === 0) {
-      return [{ key: group.provider, label: group.provider, provider: group.provider, models: group.models }];
-    }
-    return subgroups.map((subgroup) => ({
-      key: `${group.provider}:${subgroup.label}`,
-      label: `${group.provider} › ${subgroup.label}`,
-      provider: group.provider,
-      models: subgroup.models,
-    }));
-  });
-}
-
-/**
- * 把 Magpie 的 `provider/model` 目录按上游提供商切成二级分组。
- *
- * - 顺序跟随目录原始顺序（首次出现即分组顺序）；
- * - `group/<id>` 归入「路由组」而非上游提供商；
- * - 缺少 `/` 的模型归入「其他」；
- * - 目录里没有任何 `provider/model` 形态时返回空数组，调用方按扁平列表渲染。
- */
-export function splitMagpieSubgroups(models: readonly string[]): ModelSubgroup[] {
-  const order: string[] = [];
-  const byLabel = new Map<string, string[]>();
-  let hasProviderPrefix = false;
-
-  for (const model of models) {
-    const slash = model.indexOf("/");
-    let label = MAGPIE_UNGROUPED_LABEL;
-    if (slash > 0) {
-      const prefix = model.slice(0, slash);
-      label = prefix === MAGPIE_ROUTING_GROUP_PREFIX
-        ? MAGPIE_ROUTING_GROUP_LABEL
-        : prefix;
-      hasProviderPrefix = true;
-    }
-    let bucket = byLabel.get(label);
-    if (!bucket) {
-      bucket = [];
-      byLabel.set(label, bucket);
-      order.push(label);
-    }
-    bucket.push(model);
-  }
-
-  if (!hasProviderPrefix) return [];
-  return order.map((label) => ({ label, models: byLabel.get(label)! }));
-}
-
-/**
- * Magpie 模型在二级分组下的展示短名：去掉 `provider/` 或 `group/` 前缀。
- * 分组标题已经表达了归属，行内只留模型名。
- */
-export function magpieModelDisplayName(model: string): string {
-  const slash = model.indexOf("/");
-  if (slash <= 0 || slash === model.length - 1) return model;
-  return model.slice(slash + 1);
+  return groupModelsByProvider(providers).map((group) => ({
+    key: group.provider,
+    label: group.provider,
+    provider: group.provider,
+    models: group.models,
+  }));
 }

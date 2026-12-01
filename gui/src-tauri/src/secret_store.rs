@@ -8,11 +8,11 @@
 //! 边界：仅 Windows 构建链接 keyring；非 Windows 退化为进程内内存兜底（不落盘、不持久）。
 //! 凭据库读写失败只记日志、不 panic。
 
-use std::sync::OnceLock;
 #[cfg(not(windows))]
 use std::collections::HashMap;
 #[cfg(not(windows))]
 use std::sync::Mutex;
+use std::sync::OnceLock;
 
 use sinocode_core::config::SinoCodeConfig;
 
@@ -56,8 +56,8 @@ impl Backend for SystemBackend {
             .map_err(|e| mkerr("写入凭据库失败: ", e))
     }
     fn get(&self, account: &str) -> Result<Option<String>, String> {
-        let entry = keyring::Entry::new(SERVICE, account)
-            .map_err(|e| mkerr("打开凭据库条目失败: ", e))?;
+        let entry =
+            keyring::Entry::new(SERVICE, account).map_err(|e| mkerr("打开凭据库条目失败: ", e))?;
         match entry.get_password() {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -65,8 +65,8 @@ impl Backend for SystemBackend {
         }
     }
     fn delete(&self, account: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(SERVICE, account)
-            .map_err(|e| mkerr("打开凭据库条目失败: ", e))?;
+        let entry =
+            keyring::Entry::new(SERVICE, account).map_err(|e| mkerr("打开凭据库条目失败: ", e))?;
         match entry.delete_credential() {
             Ok(()) => Ok(()),
             Err(keyring::Error::NoEntry) => Ok(()),
@@ -253,8 +253,14 @@ mod tests {
         let value = stripped_value(toml::Value::try_from(&cfg).unwrap());
         let general = value.get("general").unwrap().as_table().unwrap();
         assert_eq!(general.get("feishu_app_secret").unwrap().as_str(), Some(""));
-        assert_eq!(general.get("clawbot_credentials").unwrap().as_str(), Some(""));
-        assert_eq!(general.get("default_model").unwrap().as_str(), Some("keep-me"));
+        assert_eq!(
+            general.get("clawbot_credentials").unwrap().as_str(),
+            Some("")
+        );
+        assert_eq!(
+            general.get("default_model").unwrap().as_str(),
+            Some("keep-me")
+        );
     }
 
     #[test]
@@ -262,10 +268,15 @@ mod tests {
         let backend = InMemoryBackend::default();
         let mut legacy = SinoCodeConfig::default();
         legacy.general.feishu_app_secret = "old-plain".to_string();
-        let did = SECRET_FIELDS.iter().any(|f| !get_field(&legacy, f).is_empty());
+        let did = SECRET_FIELDS
+            .iter()
+            .any(|f| !get_field(&legacy, f).is_empty());
         capture_into(&legacy, &backend);
         hydrate_from(&mut legacy, &backend);
         assert!(did);
-        assert_eq!(backend.get("feishu_app_secret").unwrap().as_deref(), Some("old-plain"));
+        assert_eq!(
+            backend.get("feishu_app_secret").unwrap().as_deref(),
+            Some("old-plain")
+        );
     }
 }

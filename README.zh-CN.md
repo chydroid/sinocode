@@ -13,11 +13,11 @@
   <a href="README.md">English documentation</a>
 </p>
 
-🟢 **Stable** | 当前版本 `1.0.617`
+🟢 **Stable** | 当前版本 `1.0.618`
 
 ## 主要特性
 
-- **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用；原生支持magpie一键接入。
+- **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用。
 - **Agent Loop 状态机**：分层上下文压缩、检查点/回退、超时熔断、自动重试与指数退避；工具完成后的检查/审计/封顶统一走单一共享实现（`finalize_tool_call`），串行与并行路径不再有两套逻辑
 - **`script` 沙箱脚本**：在受限沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文——N 次调用的模型可见 token 从 O(N × 输出大小) 降为 O(1)，大输出不再先灌满上下文再被截断
 - **工具系统**：5 个核心内置工具（`read_file` / `edit_file` / `search_files` / `run_command` / `todo_write`）每轮携带完整 schema；另有 22 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / `write_file` / 会话历史 / 记忆 / 子代理派发与控制 / `goal_*` 目标 / `job_*` 后台作业 / `read_attachment`）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`sinocode tools` 可列出实时清单

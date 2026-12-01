@@ -600,6 +600,60 @@ impl ContextManager {
         }
     }
 
+    /// P1（v1.0.618）：按 provider/model 精确解析压缩策略（对标 DSH `modelPolicies`）。
+    ///
+    /// `policies` 为 `AgentLoopConfig.compaction_model_policies`；`provider` / `model`
+    /// 为当前路由。匹配规则：`provider` 与 `model` 同时精确匹配（忽略大小写）。
+    /// 命中时返回 `Some(policy)`，未命中返回 `None`（调用方沿用全局默认）。
+    pub fn resolve_model_compaction_policy<'a>(
+        policies: &'a [crate::agent::ModelCompactionPolicy],
+        provider: &str,
+        model: &str,
+    ) -> Option<&'a crate::agent::ModelCompactionPolicy> {
+        let provider_lower = provider.to_ascii_lowercase();
+        let model_lower = model.to_ascii_lowercase();
+        policies.iter().find(|p| {
+            p.provider.to_ascii_lowercase() == provider_lower
+                && p.model.to_ascii_lowercase() == model_lower
+        })
+    }
+
+    /// P1（v1.0.618）：解析摘要路由模型（对标 DSH `summarizationProvider` 跟随行为）。
+    ///
+    /// 优先级：
+    /// 1. 显式配置 `compaction_summarization_model`（provider/model）；
+    /// 2. 最近一条 assistant 消息的来源模型（`last_assistant_model`）；
+    /// 3. 当前 provider 默认模型（`current_model`）。
+    ///
+    /// 返回 (provider, model) 元组。`last_assistant_model` 为 `None` 时跳过第 2 级。
+    pub fn resolve_summarization_target(
+        configured: Option<&str>,
+        last_assistant_model: Option<&str>,
+        current_model: &str,
+    ) -> (String, String) {
+        // 解析 "provider/model" 字符串（与 auto_select_models 条目同形态）
+        let parse = |s: &str| -> (String, String) {
+            match s.find('/') {
+                Some(pos) => (s[..pos].to_string(), s[pos + 1..].to_string()),
+                None => (String::new(), s.to_string()),
+            }
+        };
+        if let Some(c) = configured {
+            let (p, m) = parse(c);
+            if !m.is_empty() {
+                return (p, m);
+            }
+        }
+        if let Some(a) = last_assistant_model {
+            let (p, m) = parse(a);
+            if !m.is_empty() {
+                return (p, m);
+            }
+        }
+        let (p, m) = parse(current_model);
+        (p, m)
+    }
+
     /// 获取分层摘要树长度
     pub fn summary_hierarchy_len(&self) -> usize {
         self.summary_hierarchy.len()
@@ -1180,6 +1234,10 @@ impl ContextManager {
             summary_chars: Some(summary.chars().count()),
             active_messages: Some(result.len()),
             timestamp: chrono::Utc::now(),
+            // 规则式压缩：无 LLM 摘要请求，三个审计字段均为 None（与 CompactionEvent::new 默认值一致）。
+            usage: None,
+            is_llm_stream: None,
+            summarization_model: None,
         };
         let sid = self.session_id.clone().unwrap_or_default();
         record_compaction_event_global(&sid, event);
@@ -1759,7 +1817,18 @@ impl ContextManager {
         } else {
             estimated_tokens_before
         };
-        if estimated_tokens_after > effective_threshold * 80 / 100 {
+
+        // ── P0：裁剪短路 LLM（对标 DSH toolResultPruner 路径）──
+        // 第 1/2/3 层已把水位压到 POST_COMPACTION_TARGET_RATIO（60%）以下时，
+        // 直接跳过第 4 层 LLM 摘要，省一次 LLM 调用。这是「裁剪够就跳过 LLM」
+        // 的短路，避免长工具调用会话（子代理 2M token 结果）反复烧摘要成本。
+        let post_target = effective_threshold * POST_COMPACTION_TARGET_RATIO / 100;
+        if estimated_tokens_after <= post_target {
+            debug!(
+                "第 4 层压缩（LLM 摘要）: 前 3 层裁剪已把水位压到 {} tokens（≤ 目标 {}），跳过 LLM 摘要",
+                estimated_tokens_after, post_target
+            );
+        } else if estimated_tokens_after > effective_threshold * 80 / 100 {
             result.llm_compacted = true;
             debug!(
                 "第 4 层压缩（LLM 摘要）: 需要触发，当前估算 {} tokens",
@@ -1791,6 +1860,8 @@ impl ContextManager {
             } else {
                 CompactionTrigger::Auto
             };
+            // P2（v1.0.618）：摘要事件可审计——4 层管线触发 LLM 摘要时，
+            // is_llm_stream 置 Some(true)；前 3 层裁剪时不填 usage / summarization_model。
             let event = CompactionEvent {
                 trigger,
                 pre_tokens: Some(estimated_tokens_before as u64),
@@ -1804,6 +1875,9 @@ impl ContextManager {
                 summary_chars: result.summary.as_ref().map(|s| s.chars().count()),
                 active_messages: Some(messages.len()),
                 timestamp: chrono::Utc::now(),
+                usage: None,
+                is_llm_stream: result.llm_compacted.then_some(true),
+                summarization_model: None,
             };
             let sid = self.session_id.clone().unwrap_or_default();
             record_compaction_event_global(&sid, event);
@@ -3640,12 +3714,33 @@ impl ContextManager {
             body_budget,
         );
         summary_text.push_str(&manifest_suffix);
+
+        // ── 7a. Shrink validation（对标 DSH compaction-basic region.ts:423-428）：
+        // 摘要必须比「被替换的历史段」小，否则白压。
+        // 计算口径：摘要 token 估算 vs 待压缩消息 token 估算。
+        // 若摘要 ≥ 被替换段，拒绝本次 LLM 摘要，回退到规则式压缩（auto_compact），
+        // 避免「压了反而更大」的最后一类根因。
+        let shadowed_owned: Vec<ChatMessage> = to_summarize.iter().map(|m| (*m).clone()).collect();
+        let shadowed_tokens = Self::estimate_messages_tokens(&shadowed_owned);
+        let framed_summary_tokens = TokenCounter::count_tokens(&summary_text);
+        if framed_summary_tokens >= shadowed_tokens {
+            warn!(
+                "compact_with_llm: 摘要 {} token ≥ 被替换段 {} token（shrink validation 失败），\
+                 拒绝 LLM 摘要，回退规则式压缩",
+                framed_summary_tokens, shadowed_tokens
+            );
+            self.compacted_summary = None;
+            return Ok((false, None));
+        }
+
         debug!(
-            "compact_with_llm: LLM 摘要成功, chars={}, is_incremental={}, manifest(read={}, modified={})",
+            "compact_with_llm: LLM 摘要成功, chars={}, is_incremental={}, manifest(read={}, modified={}), shrink {} → {} token",
             summary_text.chars().count(),
             is_incremental,
             file_manifest.read.len(),
             file_manifest.modified.len(),
+            shadowed_tokens,
+            framed_summary_tokens,
         );
 
         // finalize 内部会做：摘要 + 用户消息摘录 + verbatim tail 裁剪 + 重建 builder
@@ -3860,6 +3955,7 @@ Never invent details: write "not specified" if the conversation does not state s
 - UPDATE "Next Steps" based on what was accomplished
 - PRESERVE exact file paths, function names, and error messages
 - Remove items that are no longer relevant
+- **MERGE, DO NOT FORWARD VERBATIM**: the <previous-summary> block is a PRIOR checkpoint. Do not copy it forward verbatim — it is already in this summary's structure. Preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure. Never nest a <compaction count> block inside another <compaction count> block; that is the recursive-growth bug that caused 21 consecutive compactions in one session.
 
 Use this EXACT format:
 

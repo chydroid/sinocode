@@ -72,6 +72,25 @@ pub struct CompactionEvent {
     pub active_messages: Option<usize>,
     /// 事件时间戳
     pub timestamp: chrono::DateTime<chrono::Utc>,
+
+    // ── P2（v1.0.618）：摘要事件可审计字段（对标 DSH compaction/summary 事件）──
+    /// LLM 摘要请求的真实 usage（prompt/completion/total），规则式压缩为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<CompactionUsage>,
+    /// 摘要请求是否走了 LLM 流式调用（true）或规则式（false / None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_llm_stream: Option<bool>,
+    /// 摘要模型名（provider/model 形态，P1 摘要路由后可能不同于主模型）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarization_model: Option<String>,
+}
+
+/// P2（v1.0.618）：压缩摘要请求的 usage 快照（对标 DSH `compaction/summary.usage`）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct CompactionUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
 }
 
 impl CompactionEvent {
@@ -88,6 +107,9 @@ impl CompactionEvent {
             summary_chars: None,
             active_messages: None,
             timestamp: chrono::Utc::now(),
+            usage: None,
+            is_llm_stream: None,
+            summarization_model: None,
         }
     }
 
@@ -96,6 +118,15 @@ impl CompactionEvent {
         match (self.pre_tokens, self.post_tokens) {
             (Some(pre), Some(post)) if pre > 0 => Some(1.0 - (post as f64 / pre as f64)),
             _ => None,
+        }
+    }
+
+    /// P2：从 `sinocode_models::types::Usage` 构造 `CompactionUsage`。
+    pub fn usage_from_model_usage(u: &sinocode_models::types::Usage) -> CompactionUsage {
+        CompactionUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
         }
     }
 }

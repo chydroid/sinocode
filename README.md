@@ -13,11 +13,11 @@
   <a href="README.zh-CN.md">中文文档</a>
 </p>
 
-🟢 **Stable** | Current version `1.0.617`
+🟢 **Stable** | Current version `1.0.618`
 
 ## Key features
 
-- **Multi-provider support**: OpenAI / Anthropic / DeepSeek / Qwen / Zhipu / ERNIE / MiMo / Ollama / LM Studio / custom OpenAI- and Anthropic-compatible endpoints; Chinese providers work out of the box; native one-click magpie integration.
+- **Multi-provider support**: OpenAI / Anthropic / DeepSeek / Qwen / Zhipu / ERNIE / MiMo / Ollama / LM Studio / custom OpenAI- and Anthropic-compatible endpoints; Chinese providers work out of the box.
 - **Agent Loop state machine**: layered context compaction, checkpoints/rewind, timeout circuit breakers, automatic retry with exponential backoff. Post-tool checks, auditing and truncation all go through one shared implementation (`finalize_tool_call`); serial and parallel paths no longer have two sets of logic.
 - **`script` sandbox scripting**: call other tools in batches inside a restricted sandbox and filter their results yourself — only the summary enters the model context. Model-visible tokens for N calls drop from O(N × output size) to O(1), so large outputs no longer fill the context before being truncated.
 - **Tool system**: 5 core built-in tools (`read_file` / `edit_file` / `search_files` / `run_command` / `todo_write`) carry a full schema every turn; 22 additional **deferred, on-demand** tools (`script` / `web_search` / `web_fetch` / `read_tool_result` / `write_file` / session history / memory / subagent dispatch and control / `goal_*` / `job_*` / `read_attachment`). Only a one-line index is kept in the system prompt; the executor loads a deferred tool the moment the model calls it by name. `sinocode tools` prints the live list.

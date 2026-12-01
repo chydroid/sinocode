@@ -3388,6 +3388,211 @@ async fn test_compact_with_llm_economics_gate() {
 }
 
 // =========================================================================
+// v1.0.618：P1 压缩能力增强回归测试（摘要路由 + 按 provider/model 策略表）
+// =========================================================================
+
+/// P1.2：摘要路由解析 —— 优先级：显式配置 > 最近 assistant > 当前模型。
+#[test]
+fn test_resolve_summarization_target_precedence() {
+    use crate::context::ContextManager;
+
+    // ① 显式配置优先
+    let (p, m) = ContextManager::resolve_summarization_target(
+        Some("deepseek/deepseek-chat"),
+        None,
+        "gpt-4o",
+    );
+    assert_eq!(p, "deepseek");
+    assert_eq!(m, "deepseek-chat");
+
+    // ② 无显式配置时跟随最近 assistant
+    let (p, m) =
+        ContextManager::resolve_summarization_target(None, Some("openai/gpt-4o-mini"), "gpt-4o");
+    assert_eq!(p, "openai");
+    assert_eq!(m, "gpt-4o-mini");
+
+    // ③ 前两者都缺时回退当前模型
+    let (p, m) = ContextManager::resolve_summarization_target(None, None, "deepseek-chat");
+    assert_eq!(p, "");
+    assert_eq!(m, "deepseek-chat");
+
+    // ④ 显式配置为空字符串时跳过，跟随最近 assistant
+    let (p, m) =
+        ContextManager::resolve_summarization_target(Some(""), Some("ollama/llama3"), "gpt-4o");
+    assert_eq!(p, "ollama");
+    assert_eq!(m, "llama3");
+}
+
+/// P1.3：按 provider/model 策略表解析 —— 精确匹配（忽略大小写）。
+#[test]
+fn test_resolve_model_compaction_policy_exact_match() {
+    use crate::agent::ModelCompactionPolicy;
+    use crate::context::ContextManager;
+
+    let policies = vec![
+        ModelCompactionPolicy {
+            provider: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            threshold_ratio: Some(0.7),
+            headroom_tokens: Some(4096),
+            retain_tokens: Some(2048),
+            max_tokens: Some(4096),
+        },
+        ModelCompactionPolicy {
+            provider: "openai".to_string(),
+            model: "gpt-4o".to_string(),
+            threshold_ratio: None,
+            headroom_tokens: None,
+            retain_tokens: None,
+            max_tokens: None,
+        },
+    ];
+
+    // 命中第一条
+    let hit =
+        ContextManager::resolve_model_compaction_policy(&policies, "deepseek", "deepseek-chat");
+    assert!(hit.is_some());
+    assert_eq!(hit.unwrap().threshold_ratio, Some(0.7));
+
+    // 大小写不敏感
+    let hit =
+        ContextManager::resolve_model_compaction_policy(&policies, "DEEPSEEK", "DeepSeek-Chat");
+    assert!(hit.is_some());
+
+    // 未命中
+    let miss = ContextManager::resolve_model_compaction_policy(&policies, "anthropic", "claude-3");
+    assert!(miss.is_none());
+}
+
+// =========================================================================
+// v1.0.618：P0 压缩死循环治理回归测试（shrink validation + 裁剪短路 LLM）
+// =========================================================================
+
+/// P0.1：shrink validation —— 摘要必须比被替换的历史段小，否则拒绝 LLM 摘要。
+///
+/// 构造一个「历史段 token 很小（几条短消息），但 LLM 摘要模型输出比它大」的
+/// 场景（用 mock provider 的固定超长摘要模拟弱模型不听话），断言
+/// `compact_with_llm` 返回 `Ok((false, _))` 并把 `compacted_summary` 置 None，
+/// 让调用方回退到规则式压缩。
+#[tokio::test]
+async fn test_compact_with_llm_shrink_validation_rejects_oversized_summary() {
+    // 用 mock provider 模拟「摘要比被替换段大」的场景。
+    // 极短历史段（3 条短消息，约 30 token）+ 固定超长摘要（6000 字符上限），
+    // shrink validation 必失败。
+    use sinocode_models::error::ModelResult;
+    use sinocode_models::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use sinocode_models::types::{ChatMessage, ChatRequest, ChatResponse, Choice, Usage};
+
+    struct BigSummaryProvider {
+        config: ProviderConfig,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for BigSummaryProvider {
+        async fn chat(&self, _req: ChatRequest) -> ModelResult<ChatResponse> {
+            Ok(ChatResponse {
+                id: "shrink_test".to_string(),
+                model: "shrink-test".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("摘要".repeat(3000)), // 6000 字符 ≈ 3000 token
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage {
+                    prompt_tokens: 30,
+                    completion_tokens: 3000,
+                    total_tokens: 3030,
+                    ..Default::default()
+                },
+                capture: Default::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let provider = BigSummaryProvider {
+        config: ProviderConfig::openai("mock-key"),
+    };
+
+    let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
+    // 极短历史段：3 条短消息（约 30 token）
+    let messages = vec![
+        ChatMessage::user("你好"),
+        ChatMessage::assistant("你好！有什么可以帮你？"),
+        ChatMessage::user("谢谢"),
+    ];
+
+    let (ok, _usage) = ctx
+        .compact_with_llm(&messages, &provider, "shrink-test", "", None)
+        .await
+        .unwrap();
+
+    assert!(
+        !ok,
+        "摘要（3000 字符）≥ 被替换段（~30 token），shrink validation 必须拒绝 LLM 摘要"
+    );
+    assert!(
+        ctx.compacted_summary.is_none(),
+        "拒绝 LLM 摘要后 compacted_summary 必须置 None，让调用方回退规则式压缩"
+    );
+}
+
+/// P0.2：裁剪短路 LLM —— 4 层管线前 3 层把水位压到 60% 以下时跳过第 4 层 LLM 摘要。
+#[test]
+fn test_pipeline_short_circuits_llm_when_trim_reaches_target() {
+    let mut ctx = ContextManager::new(TokenBudget::default(), 100_000);
+    // 构造一个中等大小的历史：system + user + 3 条大工具结果（每条 ~5000 字符）
+    // 第 1 层截断到 max_tool_result_chars 后，水位应 ≤ 60% × 100_000 = 60_000
+    let big = "工具输出".repeat(2_500); // ~5000 字符 ≈ 1250 token
+    let mut messages = vec![
+        ChatMessage::system("系统指令"),
+        ChatMessage::user("任务目标"),
+        ChatMessage::assistant_with_tools(
+            "调用工具",
+            vec![sinocode_models::types::ToolCall {
+                id: "call_1".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: r#"{"command":"ls"}"#.to_string(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call_1", big.clone()),
+        ChatMessage::assistant_with_tools(
+            "调用工具 2",
+            vec![sinocode_models::types::ToolCall {
+                id: "call_2".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: r#"{"command":"pwd"}"#.to_string(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call_2", big.clone()),
+    ];
+
+    let result = ctx.compact_pipeline(&mut messages);
+
+    // 第 1 层（工具结果预算）+ 第 2 层（历史裁剪）+ 第 3 层（微压缩）已把水位
+    // 压到 60% 目标以下，第 4 层 LLM 摘要应被短路，`llm_compacted` 必须为 false。
+    assert!(
+        !result.llm_compacted,
+        "前 3 层裁剪已达标（≤60%），第 4 层 LLM 摘要应被短路，实际 tool_result_truncated={tool_result_truncated}, snip={snip_compacted}, microcompact={microcompact_saved}, llm={llm_compacted}",
+        tool_result_truncated = result.tool_result_truncated,
+        snip_compacted = result.snip_compacted,
+        microcompact_saved = result.microcompact_saved,
+        llm_compacted = result.llm_compacted
+    );
+}
+
+// =========================================================================
 // v1.0.394：压缩死循环治理回归测试
 // =========================================================================
 

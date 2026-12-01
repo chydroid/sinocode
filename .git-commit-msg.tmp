@@ -1,0 +1,19 @@
+feat(gui): 代码卡片左下角一键复制按钮
+
+聊天里的 Markdown 围栏卡片（如「新会话交接提示词」）原先只能鼠标拖选，长文本
+复制不便。现在每个代码卡片下方、卡片边框外部（下方 --- 分隔线之上）的左下角
+渲染一个复制按钮：
+
+- MarkdownRenderer 新增 pre 覆盖：卡片本体仍是 .prose pre 的原样式，复制条是
+  pre 的兄弟元素，天然落在下边框之外，按钮 flex-start 靠左（左下角）
+- 复制内容为高亮前的原始文本（递归还原 hast 文本、去掉围栏尾部换行），不带
+  Prism 的 token 包装与反引号；成功后按钮切「已复制」1.5s 并 toast
+- 流式输出中不渲染按钮；mermaid 围栏仍走 MermaidDiagram，不套卡片
+- i18n 新增 useI18nOptional()：MarkdownRenderer 被聊天与文件预览共用，缺
+  I18nProvider 时回退中文静态字典，避免历史渲染测试整体打挂
+- 回归测试 8 条：结构/兄弟顺序、普通与带语言围栏、逐字复制内容、成功与失败态、
+  流式与 mermaid 边界、无 Provider 回退
+
+验证：tsc typecheck 通过；npm run test 637 passed / 1 skipped（含新增 8 条）；
+playwright e2e 8/8；check-wiring 145 条契约全通过；check-file-sizes 通过。
+真实样式下量得按钮距卡片下边框 2px、距下方分隔线 16px、与左边缘 0px 偏差。

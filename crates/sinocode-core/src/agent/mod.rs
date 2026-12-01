@@ -2033,6 +2033,57 @@ pub struct AgentLoopConfig {
     /// 但仍占用图片张数配额。
     #[serde(default = "default_max_inline_image_bytes")]
     pub max_inline_image_bytes: usize,
+
+    // ── P1（v1.0.618）：压缩能力增强 ──
+
+    /// 摘要路由模型（provider/model，可选）。
+    ///
+    /// 对标 DSH `compaction-basic` 的 `summarizationProvider` + `summarizationModel`：
+    /// 配置后，LLM 摘要调用使用此模型（可以是比主模型窗口更小更便宜的模型），
+    /// 避免「摘要用主模型」的浪费。未配置时默认跟随「最近一条 assistant 消息
+    /// 的来源模型」（DSH 行为），再回退到当前 provider 默认模型。
+    /// 格式：`provider/model`（与 `auto_select_models` 条目同形态）。
+    /// None = 跟随最近 assistant 来源模型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_summarization_model: Option<String>,
+
+    /// 按 provider/model 精确覆盖压缩策略（对标 DSH `modelPolicies`）。
+    ///
+    /// 匹配规则：`provider` 与 `model` 同时精确匹配（忽略大小写）才命中。
+    /// 命中时：`threshold_ratio` / `headroom_tokens` / `retain_tokens` 覆盖全局默认；
+    /// 未命中时：沿用 `compaction_threshold` / `context_window_override`。
+    /// 例：小窗口模型（32K）单独一档 `threshold_ratio: 0.7, headroom_tokens: 4096`，
+    /// 避免全局 65K headroom 直接吃掉窗口。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compaction_model_policies: Vec<ModelCompactionPolicy>,
+}
+
+/// 按 provider/model 精确覆盖的压缩策略（对标 DSH `modelPolicies`）。
+///
+/// 所有字段均为 `Option`：未设置时沿用全局默认。`retain_ratio` 与 `retain_tokens`
+/// 互斥（DSH 行为）；`headroom_tokens` 为 0 时要求 `retain_tokens` 显式设置。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ModelCompactionPolicy {
+    /// 精确匹配 provider（如 "deepseek"、"openai"、"ollama"）。
+    pub provider: String,
+    /// 精确匹配 model（如 "deepseek-chat"、"gpt-4o"）。
+    pub model: String,
+
+    /// 压缩阈值占窗口比例（0..=1）。未设置时沿用全局 `compaction_threshold`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_ratio: Option<f64>,
+
+    /// 额外压力余量（token 数）。未设置时沿用全局默认 65536。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headroom_tokens: Option<usize>,
+
+    /// 保留段 token 预算（绝对值）。未设置时沿用全局 `RECENT_TAIL_*` 常量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_tokens: Option<usize>,
+
+    /// 摘要输出上限（token 数）。未设置时沿用 `COMPACTION_SUMMARY_MAX_TOKENS`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
 }
 
 impl AgentLoop {
@@ -2129,6 +2180,8 @@ impl Default for AgentLoopConfig {
             emit_messages_synced: false,
             max_inline_images: default_max_inline_images(),
             max_inline_image_bytes: default_max_inline_image_bytes(),
+            compaction_summarization_model: None,
+            compaction_model_policies: Vec::new(),
         }
     }
 }
@@ -2262,6 +2315,60 @@ impl AgentLoopConfig {
                 "AgentLoopConfig.command_idle_timeout_secs={} 越界，运行期会钳制到 {}（合法区间 60..=900）",
                 self.command_idle_timeout_secs, clamped
             );
+        }
+
+        // P1（v1.0.618）：压缩模型策略表校验
+        // - threshold_ratio 必须在 (0, 1]
+        // - headroom_tokens / retain_tokens / max_tokens 若设置必须为正
+        // - 同一 provider/model 不允许重复（DSH 行为）
+        let mut seen_policies: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for (i, p) in self.compaction_model_policies.iter().enumerate() {
+            if p.provider.is_empty() || p.model.is_empty() {
+                return Err(ContextError(format!(
+                    "AgentLoopConfig.compaction_model_policies[{}]: provider 与 model 必须非空",
+                    i
+                )));
+            }
+            if let Some(r) = p.threshold_ratio {
+                if !r.is_finite() || r <= 0.0 || r > 1.0 {
+                    return Err(ContextError(format!(
+                        "AgentLoopConfig.compaction_model_policies[{}].threshold_ratio={} 必须在 (0, 1] 区间",
+                        i, r
+                    )));
+                }
+            }
+            for (name, v) in [
+                ("headroom_tokens", p.headroom_tokens),
+                ("retain_tokens", p.retain_tokens),
+            ] {
+                if let Some(v) = v {
+                    if v == 0 {
+                        return Err(ContextError(format!(
+                            "AgentLoopConfig.compaction_model_policies[{}].{} 必须为正整数",
+                            i, name
+                        )));
+                    }
+                }
+            }
+            if let Some(v) = p.max_tokens {
+                if v == 0 {
+                    return Err(ContextError(format!(
+                        "AgentLoopConfig.compaction_model_policies[{}].max_tokens 必须为正整数",
+                        i
+                    )));
+                }
+            }
+            let key = (
+                p.provider.to_ascii_lowercase(),
+                p.model.to_ascii_lowercase(),
+            );
+            if !seen_policies.insert(key.clone()) {
+                return Err(ContextError(format!(
+                    "AgentLoopConfig.compaction_model_policies[{}]: 重复的 provider/model 组合 '{}'/'{}'",
+                    i, key.0, key.1
+                )));
+            }
         }
 
         Ok(())

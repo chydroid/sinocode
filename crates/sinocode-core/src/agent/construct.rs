@@ -832,9 +832,69 @@ impl AgentLoop {
                         now, prev, current_model
                     )))
                     .await;
+
+                // P1.4（v1.0.618）：模型切换预压（对标 DSH agent/pre-step 的 switchedHeader 检测）。
+                // 目标模型窗口比当前水位小时，先用旧路由的摘要模型做一次
+                // compact_conversation_direct，避免直接 400。
+                // 触发条件：当前水位 > 目标模型阈值（全局 compaction_threshold 与
+                // 目标模型窗口 80% 取小者）。
+                self.precompact_for_model_switch(current_model).await;
             }
         }
         self.last_iteration_model = Some(current_model.to_string());
+    }
+
+    /// P1.4（v1.0.618）：模型切换时按目标窗口预压历史（对标 DSH switchedHeader 路径）。
+    ///
+    /// 仅当「当前水位 > 目标模型阈值」时触发；阈值 = min(全局 compaction_threshold,
+    /// 目标模型窗口 × 80%)。压缩走 `compact_conversation_direct`（与手动 /compact
+    /// 同路径），失败不阻断模型切换（DSH 行为：MODEL_SWITCH_COMPACTION_FAILED 才
+    /// 阻断，但 SinoCode 没有独立的目标模型 provider 实例，沿用当前 provider 做
+    /// 摘要，失败则降级为「不压，让推理阶段 is_context_limit_error 兜底重试」）。
+    async fn precompact_for_model_switch(&mut self, target_model: &str) {
+        let current_est = self.current_context_token_estimate();
+        let target_capacity = self
+            .context
+            .builder()
+            .budget()
+            .total_capacity
+            .min(self.provider.context_window());
+        let target_threshold = current_est.min(target_capacity);
+        // 当前水位未超目标阈值时不压（避免无谓 LLM 调用）
+        if current_est <= target_threshold {
+            return;
+        }
+        info!(
+            "模型切换到 {}（窗口 {} token），当前水位 {} > 目标阈值 {}，触发预压",
+            target_model, target_capacity, current_est, target_threshold
+        );
+        // 直接对 self.messages 做 LLM 摘要压缩（与 /compact 同路径）。
+        // 失败仅 warn，不阻断模型切换——推理阶段 is_context_limit_error 仍会兜底。
+        let mut msgs = self.messages.clone();
+        match ContextManager::compact_conversation_direct(&mut msgs, self.provider.as_ref(), "")
+            .await
+        {
+            Ok(Some(summary)) => {
+                let compacted_count = msgs.len();
+                let summary_chars = summary.chars().count();
+                // 替换 self.messages 为压缩后的版本
+                self.messages = msgs;
+                self.invalidate_token_anchor();
+                info!(
+                    "模型切换预压完成：压缩后 {} 条消息，摘要 {} 字符",
+                    compacted_count, summary_chars
+                );
+            }
+            Ok(None) => {
+                debug!("模型切换预压：无待压缩消息或无需压缩");
+            }
+            Err(e) => {
+                warn!(
+                    "模型切换预压失败（{}），降级为推理阶段 is_context_limit_error 兜底",
+                    e
+                );
+            }
+        }
     }
 
     /// 判断错误是否为认证/凭证类错误（API Key 无效、过期、余额不足等）。

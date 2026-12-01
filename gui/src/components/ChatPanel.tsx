@@ -55,10 +55,6 @@ import {
 import { detectAtReference, getTypeCandidates } from "../utils/refAutocomplete";
 import { decideFollowOnScroll } from "../utils/chatScrollFollow";
 import {
-  MAGPIE_PROVIDER_NAME,
-  splitMagpieSubgroups,
-} from "../utils/modelGroups";
-import {
   sessionToMarkdown,
   sessionToHtml,
   downloadSession,
@@ -1296,24 +1292,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, [renderItems.length, attemptAnchorJump]);
 
   // 按提供商分组的模型列表（用于下拉框分组显示）
-  // Magpie 目录是「上游提供商/模型」，额外按上游提供商做二级分组
   const groupedModels = useMemo(() => {
     const groups: {
       provider: string;
       models: string[];
-      subgroups?: { label: string; models: string[] }[];
     }[] = [];
     for (const [provider, models] of providerModelsMap) {
       // 过滤掉已不存在的模型（availableModels 是全集的真子集理论上不会出现此情况，但容错处理）
       const validModels = models.filter(m => availableModels.includes(m));
       if (validModels.length === 0) continue;
-      const subgroups = provider === MAGPIE_PROVIDER_NAME
-        ? splitMagpieSubgroups(validModels)
-        : [];
       groups.push({
         provider,
         models: validModels,
-        subgroups: subgroups.length > 0 ? subgroups : undefined,
       });
     }
     // 如果没有分组信息（providerModelsMap 为空），回退为单一"全部模型"组
@@ -1325,9 +1315,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // v1.0.536：跨分组同名的**显示标签**集合——裸名显示后，同一模型名出现在多个
   // 提供商分组时必须在选项上补回提供商标识，否则分不清（用户明确要求）。
-  // Magpie 例外（用户 11-02 追加）：其模型名里的上游前缀（auto/、deepseek/ 等）
-  // 是模型身份的一部分，**保留显示**——要剥的只是 magpie/ 这个提供商前缀
-  //（分组标题已示），因此 Magpie 的显示标签就是目录名本身，天然区分上游。
   // 高亮不受此影响：active 一直按完整 value（provider/model）比较，同名项各自
   // 的 value 不同，绝不互相高亮。
   const ambiguousModelLabels = useMemo(() => {
@@ -1342,7 +1329,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, [groupedModels]);
 
   // v1.0.536：选中模型的**显示**口径——分组内剥掉提供商前缀，其余原样显示
-  //（Magpie 目录名的上游前缀保留，见上）。仅显示层：selectedModel 的值与
+  //（目录名自带的上游前缀保留）。仅显示层：selectedModel 的值与
   // 持久化/路由口径（provider/model）不变；找不到归属分组（如历史遗留值）
   // 时原样显示；显示名跨分组同名时补回提供商标识。
   const selectedModelDisplay = useMemo(() => {
@@ -3684,8 +3671,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 模型下拉的单行选项：选项值统一为 `provider/model`（区分不同提供商的同名模型，
   // 后端按前缀精确路由）；provider 为空（无分组信息的回退列表）时退回裸模型名。
-  // v1.0.536：**显示**口径——分组内剥掉提供商前缀，其余（含 Magpie 目录名的
-  // 上游前缀，用户确认可显示）原样展示；分组标题已标明提供商，选项里再带一遍
+  // v1.0.536：**显示**口径——分组内剥掉提供商前缀，其余原样展示；
+  // 分组标题已标明提供商，选项里再带一遍
   // provider/ 长前缀会把真正的模型名挤到后面。仅显示层：value 与持久化/路由
   // 口径不变；title 悬浮保留完整选项值供核对；ambiguousHint 非空表示该显示名
   // 跨分组同名，补回「（提供商）」尾巴以满足同名可辨识（用户明确要求）。
@@ -4734,41 +4721,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                               {group.provider}
                             </span>
                           </div>
-                          {/* 分组内的模型选项；Magpie 再按上游提供商做二级分组，
-                              选项文本保留目录名的上游前缀（用户确认可显示）。
+                          {/* 分组内的模型选项；
                               无分组信息时的回退列表（"全部模型"）没有提供商归属，
                               选项值退回裸模型名。跨分组同名的项补回「（提供商）」
                               尾巴（用户要求同名可辨识），高亮不受影响 */}
-                          {group.subgroups
-                            ? group.subgroups.map((subgroup) => (
-                                <div key={subgroup.label}>
-                                  <div className="ml-3 pl-2 border-l border-border/60 py-0.5">
-                                    <span className="text-2xs text-text-tertiary">
-                                      {subgroup.label}
-                                    </span>
-                                  </div>
-                                  {subgroup.models.map((model) =>
-                                    renderModelOption(
-                                      model,
-                                      group.provider,
-                                      ambiguousModelLabels.has(model)
-                                        ? group.provider
-                                        : undefined,
-                                    ),
-                                  )}
-                                </div>
-                              ))
-                            : group.models.map((model) => {
-                                const provider =
-                                  group.provider === "全部模型" ? "" : group.provider;
-                                return renderModelOption(
-                                  model,
-                                  provider,
-                                  provider && ambiguousModelLabels.has(model)
-                                    ? provider
-                                    : undefined,
-                                );
-                              })}
+                          {group.models.map((model) => {
+                            const provider =
+                              group.provider === "全部模型" ? "" : group.provider;
+                            return renderModelOption(
+                              model,
+                              provider,
+                              provider && ambiguousModelLabels.has(model)
+                                ? provider
+                                : undefined,
+                            );
+                          })}
                         </div>
                       ))}
                     </div>

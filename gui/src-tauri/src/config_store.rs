@@ -135,6 +135,27 @@ pub(crate) fn commit_delta(
     commit_delta_at(&user_path, || load_latest(after), before, after)
 }
 
+/// 启动迁移用：把配置去明文后原子写回用户级配置文件（仅当发生明文迁移时调用）。
+pub(crate) fn rewrite_stripped(config: &SinoCodeConfig) {
+    let Some(path) = SinoCodeConfig::user_config_path_pub() else {
+        return;
+    };
+    let mut value = match config_to_value(config) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("迁移后重写配置失败（序列化）: {e}");
+            return;
+        }
+    };
+    crate::secret_store::strip_secrets_in_value(&mut value);
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Err(e) = write_user_value(&path, &value) {
+        tracing::warn!("迁移后重写配置失败: {e}");
+    }
+}
+
 /// `commit_delta` 的可测试内核：目标文件路径与「锁内重读」策略由调用方给出。
 fn commit_delta_at<L>(
     user_config_path: &Path,
@@ -145,11 +166,15 @@ fn commit_delta_at<L>(
 where
     L: FnOnce() -> SinoCodeConfig,
 {
+    // 渠道敏感字段（飞书/钉钉/企微 AppSecret、ClawBot 凭据）转存系统凭据库，
+    // 且绝不进差异 / 落盘：明文永不写进配置文件。
+    crate::secret_store::capture_secrets(after);
+
     // 差异在锁外算：两边都是内存里的值，不需要挡住别的窗口
     let mut delta: Delta = Vec::new();
     collect_diff(
-        &config_to_value(before)?,
-        &config_to_value(after)?,
+        &crate::secret_store::stripped_value(config_to_value(before)?),
+        &crate::secret_store::stripped_value(config_to_value(after)?),
         &mut Vec::new(),
         &mut delta,
     );
@@ -173,7 +198,7 @@ where
     let latest = reload();
     let mut merged_value = config_to_value(&latest)?;
     apply_delta(&mut merged_value, &delta);
-    let merged: SinoCodeConfig = match merged_value.clone().try_into() {
+    let mut merged: SinoCodeConfig = match merged_value.clone().try_into() {
         Ok(config) => config,
         Err(e) => {
             // 差异值都来自 `after` 的类型化序列化，理论上不会反解失败；真失败就退回
@@ -185,7 +210,9 @@ where
 
     // 整份写回：配置文件必须能独立反序列化 —— core 的 `load_from_file` 是严格解析
     // （嵌套结构体没有逐字段 serde 默认值），只写半份会让 `--config <该文件>` 直接报错。
-    write_user_value(user_config_path, &config_to_value(&merged)?)?;
+    // 落盘前再剥离一次敏感字段（双保险），随后写盘；内存配置稍后从凭据库回填。
+    crate::secret_store::strip_secrets_in_value(&mut merged_value);
+    write_user_value(user_config_path, &merged_value)?;
 
     // 与旧的 `SinoCodeConfig::save_to_file` 对齐：配置变更会改写 system prompt 前缀，
     // 记一笔缓存失效，便于排查「明明改了设置，prompt cache 还命中旧前缀」。
@@ -204,6 +231,8 @@ where
         user_config_path.display()
     );
     // ── 临界区结束：drop(lock) ──
+    // 回填敏感字段：磁盘上是空串，内存交还给上层的配置需带上凭据库里的真实值。
+    crate::secret_store::hydrate_secrets(&mut merged);
     Ok(merged)
 }
 

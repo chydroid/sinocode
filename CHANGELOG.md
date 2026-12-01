@@ -1,3 +1,19 @@
+## [1.0.618] — 2026-12-01
+
+### 修复：消息渠道「连不上」根因逐行对标 the agent harness 加固；飞书/QQ 连接状态前端可见
+
+用户反馈各消息渠道从未实际连接测试，最担心「连接不上」。将飞书/QQ/钉钉/企微/webhook 连接层与 the agent harness（deepseek-harness）逐行对标，逐项移植其已验证的连接加固细节。完整对比见 `docs/message-channel-dsh-comparison.md`。
+
+- **QQ 配置无法从 UI 保存（致命）**：`config.rs` 的 `set_config` 缺 `qq` 分支，前端保存 QQ 配置直接失败，QQ 渠道永远无法通过 UI 启用。补齐分支并提取 `apply_qq_config_field` 纯函数配接线测试。
+- **飞书 WS 首连无重试**：建连失败即放弃，网络抖动或临时不可达时首连直接失败。对标加首连重试（带退避），连接异常退出不再静默。
+- **QQ 心跳 ACK miss 不判死**：只发心跳不看 ACK，假活连接一直占位。对标加 ACK 超时计数与断连判定，提取纯函数接线，miss 达阈值即重连。
+- **退避无抖动（惊群）**：QQ/企微/webhook 固定退避间隔，多实例同时重连形成惊群。统一加随机抖动并提取纯函数接线。
+- **钉钉状态未回写**：钉钉连接状态未写入 `ConnectorStatus`，前端拿不到死活。补齐状态回写。
+- **webhook 出站无重试**：临时失败即丢消息。加指数退避重试并提取纯函数。
+- **连接状态前端不可见（接线闭环）**：新增 `feishu-conn-state` / `qq-conn-state` / `channel-status-changed` 事件后前端无监听点，状态上报「发了没人听」。飞书/QQ 设置页补 Tauri 事件监听，连接状态实时展示为「已连接/未连接」徽标，复用已有 i18n key。
+
+验证：`rustfmt --check`（改动的 6 个 Rust 文件）、`cargo check -p sinocode-gui --all-targets`、`cargo clippy -p sinocode-gui --all-targets -- -D warnings`、`cargo test -p sinocode-gui --lib`（6 个新增接线测试通过）、GUI `npm run typecheck` / `npm run test`（58 文件 / 637 用例通过，1 skipped）、`pwsh ./scripts/check-wiring.ps1`、`cargo metadata --locked --format-version 1`。全量 workspace 验证由发布质量门执行。
+
 ## [1.0.617] — 2026-12-01
 
 ### 改进：TUI 欢迎页文案在 LOGO 动画播完后逐行显现

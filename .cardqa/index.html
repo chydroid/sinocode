@@ -1,0 +1,68 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>code card QA</title>
+<link rel="stylesheet" href="./card.css" />
+<style>
+  body { margin: 0; padding: 24px; background: #1a1a1a; font-family: system-ui; }
+  .chat-col { width: 720px; }
+  .prose { font-weight: 300; line-height: 1.7; color: #d0d0d0; font-size: 0.875rem; }
+  .prose p { margin: 0.625rem 0; }
+  .prose pre { margin: 0.75rem 0; }
+  .prose .md-code-card-pre > div {
+    background: #161616 !important; border: none !important; margin: 0 !important;
+    padding: 14px !important; border-radius: 0 !important;
+    color: #d4d4d4 !important; font-family: monospace; font-size: 13px; overflow-x: auto;
+  }
+  .prose .md-code-card-pre > div > code { background: none !important; color: inherit !important; font-family: monospace; }
+  hr { border: none; border-top: 1px solid #333; margin: 1rem 0; }
+</style>
+</head>
+<body>
+<div class="chat-col">
+  <div class="prose" id="root">
+    <p>上下文确实接近上限，我直接把新会话所需的完整交接提示词整理如下：</p>
+    <hr />
+    <div class="md-code-card">
+      <pre class="md-code-card-pre"><div><code class="language-text">【新会话交接提示词 — SinoCode 消息渠道补齐任务】
+
+## 原始任务目标
+"其实我现在担心咱们的消息渠道还有连接不上的，因为我没有实际连接测试。"
+
+## QQ 协议细节（已从 DSH adapter-qq/src 提取）
+- Token：POST https://bots.qq.com/app/getAppAccessToken
+- 网关发现：GET /gateway → {url}，再连 wss。
+- WS op 码：HELLO=10、IDENTIFY=2、RESUME=6、HEARTBEAT=1
+- 出站发送：POST /v2/groups/{group_openid}/messages
+
+## 待做清单（按序）
+1. 新建 gui/src-tauri/src/qq.rs
+2. Cargo.toml 加 tokio-tungstenite 直接依赖</code></div></pre>
+      <div class="md-code-card-bar select-none" data-testid="md-code-card-bar"><button type="button" title="复制这段代码卡片的全部内容" class="md-code-card-copy">📋<span>复制</span></button></div>
+    </div>
+    <hr />
+    <p>当前状态一句话：审计与协议提取已全部完成。</p>
+  </div>
+</div>
+<script>
+  const card = document.querySelector(".md-code-card");
+  const pre = document.querySelector(".md-code-card-pre");
+  const bar = document.querySelector('[data-testid="md-code-card-bar"]');
+  const btn = document.querySelector(".md-code-card-copy");
+  const r = card.getBoundingClientRect();
+  const br = bar.getBoundingClientRect();
+  const tr = btn.getBoundingClientRect();
+  window.__QA = {
+    cardBottom: r.bottom, cardLeft: r.left,
+    barTop: br.top, barBottom: br.bottom,
+    btnTop: tr.top, btnLeft: tr.left, btnHeight: tr.height,
+    barIsInsideCard: br.top < r.bottom - 0.5,
+    barOutsideBelowCard: br.top >= r.bottom - 0.5,
+    btnInsideCardBox: tr.top < r.bottom - 0.5,
+    btnLeftOffset: tr.left - r.left,
+    cardHeight: r.height,
+  };
+</script>
+</body>
+</html>

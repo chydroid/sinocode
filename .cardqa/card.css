@@ -1,0 +1,141 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =============================================================================
+   主题 CSS 变量定义
+   ============================================================================= */
+
+/* 深色主题（默认）— 中性灰背景 + 深青色强调 */
+:root,
+[data-theme="dark"] {
+  /* 背景色：纯中性灰/黑色系，无紫蓝色调 */
+  --surface: #1a1a1a;
+  --surface-secondary: #161616;
+  --surface-tertiary: #111111;
+  --surface-hover: #242424;
+  --surface-active: #303030;
+  --surface-middle: #000000;
+
+  /* 边框：整体调淡一档，降低条块割裂感；保留 hover/active 供交互与 focus 态使用 */
+  --border: #2b2b2b;
+  --border-hover: #3f3f3f;
+  --border-active: #525252;
+
+  /* 分隔线：比边框更柔和，用于面板/区块间的横向与纵向骨线，降低界面割裂感 */
+  --divider: #232323;
+
+  --text: #e0e0e0;
+  --text-secondary: #a8a8a8;
+  --text-tertiary: #8c8c8c;
+  --text-inverse: #1a1a1a;
+
+  /* 强调色：深青色 (Teal) */
+  --accent: #14b8a6;
+  --accent-rgb: 20 184 166;
+  --accent-hover: #2dd4bf;
+  --accent-muted: rgba(20, 184, 166, 0.15);
+
+  --success: #4ade80;
+  --success-rgb: 74 222 128;
+  --warning: #facc15;
+  --warning-rgb: 250 204 21;
+  /* 深黄：比 warning 深一档，用于「已偏高但尚未危险」的进度提示（如 Ctx > 60%）。
+     深色背景下纯黄偏刺眼，压暗后才能和 warning 拉开层级。
+     取 #c78a00：对 #141414 仍有 6.2:1 对比度（不影响可读），与亮黄 ΔE≈19 足以区分 */
+  --warning-strong: #c78a00;
+  --warning-strong-rgb: 199 138 0;
+  --error: #f87171;
+  --error-rgb: 248 113 113;
+  --info: #38bdf8;
+  --info-rgb: 56 189 248;
+
+  /* 终端专用变量 */
+  --terminal-bg: #0d0d0d;
+  --terminal-toolbar: #1a1a1a;
+  --terminal-border: #333333;
+  --terminal-cursor: #aeafad;
+  --terminal-green: #4ade80;
+  --terminal-red: #f87171;
+  --terminal-yellow: #facc15;
+  --terminal-text: #e0e0e0;
+
+  /* Markdown 代码块 */
+  --code-bg: #161616;
+  --code-inline-bg: #262626;
+  --code-inline-color: #5eead4;
+  --code-border: #333333;
+
+  /* 滚动条 */
+  --scrollbar-thumb: #303030;
+  --scrollbar-thumb-hover: #454545;
+}
+.prose pre {
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  border-radius: 8px;
+  padding: 14px;
+  overflow-x: auto;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 3%);
+}
+
+/* 代码卡片：围栏代码块外面的一层"卡片框"。
+   .md-code-card 自身不留内边距，卡片本体仍是原来的 pre 边框（背景/边框/圆角
+   全部沿用 .prose pre），因此外观与改动前一致。
+   复制条是它的最后一个子元素，处在 pre 之下 = 卡片下边框之外的正下方，
+   也就是正文里紧跟的 `---` 分隔线之上；它只占那原本就有的一段行距。 */
+.prose .md-code-card {
+  margin: 0.75rem 0 0;
+}
+
+.prose .md-code-card > .md-code-card-pre {
+  margin: 0;
+}
+
+/* 代码卡片复制条：卡片边框外部、分隔线之上；按钮靠左 → 卡片左下角。 */
+.prose .md-code-card-bar {
+  display: flex;
+  justify-content: flex-start;
+  margin: 2px 0 0;
+  padding: 0;
+}
+
+.prose .md-code-card-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.125rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.6875rem;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.prose .md-code-card-copy:hover {
+  color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.prose .md-code-card-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+
+.prose code {
+  font-family: "JetBrains Mono", "Fira Code", monospace;
+  font-size: 0.85em;
+}
+
+.prose :not(pre) > code {
+  background: var(--code-inline-bg);
+  padding: 2px 7px;
+  border-radius: 5px;
+  color: var(--code-inline-color);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
+}
+
