@@ -4018,6 +4018,17 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         prompt
     }
 
+    /// P2.8（v1.0.618）：测试暴露 build_compaction_prompt（生产路径走 compact_with_llm，
+    /// 不直接调用本方法；仅测试断言 8 段固定结构 + 「合并而非转发」指令不被回退移除）。
+    #[cfg(test)]
+    fn build_compaction_prompt_for_test(
+        conversation_text: &str,
+        previous_summary: Option<&str>,
+        directives: &str,
+    ) -> String {
+        Self::build_compaction_prompt(conversation_text, previous_summary, directives)
+    }
+
     /// P0-2b：尝试用预生成轮次摘要拼装压缩摘要（零 LLM 调用）
     ///
     /// 条件（全部满足才返回 Some）：

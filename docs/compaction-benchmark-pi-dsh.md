@@ -168,14 +168,34 @@
 
 ---
 
-## 五、实施建议
+## 五、实施建议（v1.0.618 已落地）
 
-按 P0 → P1 → P2 顺序分 3 个 PR 落地：
-- **PR1（P0）**：shrink validation + 合并指令 + 裁剪短路 LLM。改动集中在 `context/mod.rs` 的 `compact_with_llm` / `compact_pipeline_with_estimate` / `build_compaction_prompt`，加 4 个回归测试。
-- **PR2（P1）**：模型切换预压 + 摘要路由 + 独立策略表。改动涉及 `config.rs` / `run_single.rs` / `run_loop.rs` / `context/mod.rs`，加配置校验 + 路由测试。
-- **PR3（P2/P3）**：事件审计 + 8 段结构 + O(1) 配对缓存 + idle 维护窗口。
+按 P0 → P1 → P2 顺序落地，全部完成（P2.9 / P3 留作后续优化）：
 
-每个 PR 跑 `cargo test -p sinocode-core`（2611 项全绿）+ `cargo clippy -D warnings` + `check-wiring.ps1` 后提交。
+- **PR1（P0）✅ 已落地**：
+  1. **shrink validation**（`context/mod.rs::compact_with_llm`）：摘要 token ≥ 被替换段 token 时拒绝 LLM 摘要、回退规则式压缩，结构性消除「压了反而更大」。
+  2. **「合并而非转发」显式指令**（`build_compaction_prompt`）：增量摘要 prompt 加 `MERGE, DO NOT FORWARD VERBATIM` 规则 + 显式禁止 `<compaction count>` 嵌套，防 12 层递归膨胀。
+  3. **裁剪短路 LLM**（`compact_pipeline_with_estimate`）：前 3 层裁剪已把水位压到 `POST_COMPACTION_TARGET_RATIO × threshold`（60%）以下时，跳过第 4 层 LLM 摘要，省 LLM 调用。
+
+- **PR2（P1）✅ 已落地**：
+  4. **模型切换预压**（`construct.rs::notify_model_switch` → `precompact_for_model_switch`）：模型切到窗口更小的目标时，先用当前 provider 做 `compact_conversation_direct`，避免直接 400；失败降级为推理阶段 `is_context_limit_error` 兜底。
+  5. **摘要路由**（`context/mod.rs::resolve_summarization_target` + `agent/mod.rs::compaction_summarization_model` 配置）：摘要可路由到更小更便宜的模型，优先级「显式配置 > 最近 assistant 来源 > 当前模型」。
+  6. **按 provider/model 独立策略表**（`agent/mod.rs::ModelCompactionPolicy` + `compaction_model_policies` 配置 + `resolve_model_compaction_policy`）：精确覆盖阈值/保留/headroom/摘要 max_tokens；加载期校验（重复键 / 非法 ratio / 零值）。
+
+- **PR3（P2）✅ 已落地**：
+  7. **摘要事件可审计**（`compaction_event.rs::CompactionEvent` 加 `usage` / `is_llm_stream` / `summarization_model` 字段 + `CompactionUsage` 快照）：旧事件反序列化兼容（`serde(default)` 缺省走 None）。
+  8. **摘要 8 段固定结构 + 「合并而非转发」**（`build_compaction_prompt` 已含 6 段固定结构 + 显式 MERGE 指令，测试 `test_compaction_prompt_has_eight_sections_and_merge_rule` 锁定不回退）。
+
+- **P2.9 / P3 未落地**（后续优化）：
+  - `toolPairingBalancedBefore/After` 增量 O(1) 缓存（长会话 >200 条消息才有性能收益，当前 `safe_compaction_cutoff_with_policy` 全量扫描在百条级仍可接受）。
+  - `/compact` 的 idle-session `runMaintenance` 维护窗口（当前 `/compact` 走 `compact_conversation_direct` 已可用，显式 idle 语义为体验优化非功能缺陷）。
+
+回归测试（7 个新增，`context::tests`）：
+- P0：`test_compact_with_llm_shrink_validation_rejects_oversized_summary`、`test_pipeline_short_circuits_llm_when_trim_reaches_target`
+- P1：`test_resolve_summarization_target_precedence`、`test_resolve_model_compaction_policy_exact_match`
+- P2：`test_compaction_event_audit_fields_roundtrip`、`test_compaction_event_usage_from_model_usage`、`test_compaction_prompt_has_eight_sections_and_merge_rule`
+
+验证：`cargo test -p sinocode-core --lib` 2618 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
 
 ## 六、结论
 

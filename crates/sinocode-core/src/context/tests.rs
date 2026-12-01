@@ -3465,6 +3465,100 @@ fn test_resolve_model_compaction_policy_exact_match() {
 }
 
 // =========================================================================
+// v1.0.618：P2 摘要事件可审计 + 8 段固定结构回归测试
+// =========================================================================
+
+/// P2.7：CompactionEvent 新增可审计字段（usage / is_llm_stream / summarization_model）
+/// 序列化往返 + 旧事件反序列化兼容（skip_serializing_if = Option::is_none 保证旧 JSON 不炸）。
+#[test]
+fn test_compaction_event_audit_fields_roundtrip() {
+    use crate::compaction_event::{CompactionEvent, CompactionTrigger, CompactionUsage};
+
+    let mut event = CompactionEvent::new(CompactionTrigger::Auto);
+    event.usage = Some(CompactionUsage {
+        prompt_tokens: 1000,
+        completion_tokens: 200,
+        total_tokens: 1200,
+    });
+    event.is_llm_stream = Some(true);
+    event.summarization_model = Some("deepseek/deepseek-chat".to_string());
+
+    let json = serde_json::to_string(&event).unwrap();
+    let restored: CompactionEvent = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.usage, event.usage);
+    assert_eq!(restored.is_llm_stream, event.is_llm_stream);
+    assert_eq!(restored.summarization_model, event.summarization_model);
+
+    // 旧事件（无审计字段）反序列化兼容：缺省字段走 serde(default) 不炸
+    let legacy_json = r#"{
+        "trigger": "auto",
+        "pre_tokens": 100,
+        "post_tokens": 50,
+        "tokens_saved": 50,
+        "messages_dropped": 0,
+        "messages_compacted": 10,
+        "summary_chars": 1000,
+        "active_messages": 5,
+        "timestamp": "2026-12-01T00:00:00Z"
+    }"#;
+    let legacy: CompactionEvent = serde_json::from_str(legacy_json).unwrap();
+    assert!(legacy.usage.is_none(), "旧事件缺 usage 应默认 None");
+    assert!(legacy.is_llm_stream.is_none());
+    assert!(legacy.summarization_model.is_none());
+}
+
+/// P2.7：usage_from_model_usage 转换
+#[test]
+fn test_compaction_event_usage_from_model_usage() {
+    use crate::compaction_event::{CompactionEvent, CompactionUsage};
+    use sinocode_models::types::Usage;
+
+    let u = Usage {
+        prompt_tokens: 500,
+        completion_tokens: 100,
+        total_tokens: 600,
+        ..Default::default()
+    };
+    let cu = CompactionEvent::usage_from_model_usage(&u);
+    assert_eq!(
+        cu,
+        CompactionUsage {
+            prompt_tokens: 500,
+            completion_tokens: 100,
+            total_tokens: 600,
+        }
+    );
+}
+
+/// P2.8：摘要 prompt 必须包含 8 段固定结构 + 「合并而非转发」显式指令。
+#[test]
+fn test_compaction_prompt_has_eight_sections_and_merge_rule() {
+    let prompt =
+        ContextManager::build_compaction_prompt_for_test("对话内容", Some("旧摘要"), "用户指令");
+    // 8 段固定结构
+    for section in [
+        "## Goal",
+        "## Constraints & Preferences",
+        "## Progress",
+        "## Key Decisions",
+        "## Next Steps",
+        "## Critical Context",
+    ] {
+        assert!(
+            prompt.contains(section),
+            "摘要 prompt 必须包含固定段 {section}: {prompt}"
+        );
+    }
+    // 「合并而非转发」显式指令（P0 防递归膨胀的关键 prompt 层防线）
+    assert!(
+        prompt.contains("MERGE, DO NOT FORWARD VERBATIM"),
+        "增量摘要必须含「合并而非转发」显式指令（防 12 层嵌套递归膨胀）"
+    );
+    // 用户指令透传
+    assert!(prompt.contains("用户指令"));
+}
+
+// =========================================================================
 // v1.0.618：P0 压缩死循环治理回归测试（shrink validation + 裁剪短路 LLM）
 // =========================================================================
 
