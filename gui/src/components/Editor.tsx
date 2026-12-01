@@ -1844,9 +1844,12 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
         ) : (
           <div className="flex items-center justify-center h-full text-text-tertiary overflow-auto">
             <div className="text-center max-w-md px-6 py-8">
-              <FiCode className="w-16 h-16 mx-auto mb-6 text-primary" />
+              <img src="/logo.png" alt="SinoCode" className="w-16 h-16 object-contain mx-auto mb-6" />
               <h1 className="text-2xl font-bold text-text mb-2">SinoCode</h1>
-              <p className="text-sm text-text-secondary mb-8">快稳强懂你的编码助手</p>
+              <p className="text-sm text-text-secondary mb-8">
+                <span className="block mb-1">快 · 稳 · 强</span>
+                <span className="block">懂你的编码伙伴</span>
+              </p>
 
               {/* 快捷键 */}
               <div className="bg-surface-variant rounded-lg p-4 mb-6 text-left">
