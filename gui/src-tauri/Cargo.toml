@@ -64,6 +64,9 @@ dirs-next = "2.0.0"
 # 复用 sinocode-tools 已引入的同一 windows 版本，避免额外拉取
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# 消息渠道凭据（飞书/钉钉/企微 AppSecret、ClawBot 凭据）写入 Windows 凭据管理器，
+# 配置文件不再保存明文。仅 Windows 构建拉取：非 Windows 平台 secret_store 走进程内兜底。
+keyring = { version = "3", features = ["windows-native"] }
 
 [build-dependencies]
 tauri-build = { version = "2.7", features = [] }

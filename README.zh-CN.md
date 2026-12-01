@@ -13,7 +13,7 @@
   <a href="README.md">English documentation</a>
 </p>
 
-🟢 **Stable** | 当前版本 `1.0.616`
+🟢 **Stable** | 当前版本 `1.0.617`
 
 ## 主要特性
 

@@ -48,6 +48,26 @@ impl Default for FeishuConfig {
 }
 
 // -----------------------------------------------------------------------------
+// 非阻塞注入 Agent 用户输入通道
+// -----------------------------------------------------------------------------
+// 【必须非阻塞】user_input_tx 是容量 4 的 mpsc::Sender，接收端（AgentLoop::run 的
+// ask_user 分支）只在等待用户输入时才 recv。用会 await 的 send 意味着 Agent 不在
+// 等待状态时，第 5 条渠道消息会永久阻塞调用它的任务——飞书这侧在 WS 事件循环里
+// 直接处理，一旦阻塞整个长连接停止消费（与 channel_connectors 已修复的 ClawBot
+// 卡死同源）。通道满说明 Agent 正忙且已有积压，直接丢弃并告警比卡死连接正确。
+async fn try_forward(tx: &mpsc::Sender<String>, text: &str, channel: &str) {
+    match tx.try_send(text.to_string()) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            warn!("[{channel}] 用户输入通道已满（Agent 忙碌），本条消息已丢弃");
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            warn!("[{channel}] 用户回答通道已关闭");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // FeishuBridge
 // -----------------------------------------------------------------------------
 
@@ -199,11 +219,7 @@ impl FeishuBridge {
                 if !text.is_empty() {
                     info!("[feishu] received im.message.receive_v1, text={}", text);
                     if let Some(tx) = bridge.user_input_tx.read().await.clone() {
-                        if let Err(e) = tx.send(text.clone()).await {
-                            warn!("[feishu] user_input_tx send failed: {:?}", e);
-                        } else {
-                            info!("[feishu] forwarded to agent user_input_tx");
-                        }
+                        try_forward(&tx, &text, "feishu").await;
                     } else {
                         info!(
                             "[feishu] user_input_tx not set, message dropped (agent not waiting)"
@@ -249,11 +265,7 @@ impl FeishuBridge {
                         value_text
                     );
                     if let Some(tx) = bridge.user_input_tx.read().await.clone() {
-                        if let Err(e) = tx.send(value_text.clone()).await {
-                            warn!("[feishu] user_input_tx send failed: {:?}", e);
-                        } else {
-                            info!("[feishu] forwarded card action to agent");
-                        }
+                        try_forward(&tx, &value_text, "feishu").await;
                     }
                 }
 
@@ -454,5 +466,31 @@ pub async fn test_connection(app_id: &str, app_secret: &str) -> Result<String, S
         Err(format!(
             "飞书凭证校验失败：code={code}, msg={msg}\n常见原因：App Secret 复制不全或已重置；应用未发布（需在「版本管理与发布」创建版本并通过审核）"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 回归：飞书入站注入在用户输入通道**已满**时必须立即返回，绝不阻塞 WS 事件循环。
+    ///
+    /// 缺陷背景：`try_forward` 前身是 `tx.send(...).await`，而 `user_input_tx` 容量只有 4、
+    /// 接收端只在 ask_user 等待时才 recv。飞书在 WS 事件回调里直接处理消息，通道一满
+    /// 整个长连接就停止消费（与 `channel_connectors::forward` 已修复的 ClawBot 卡死同源）。
+    #[tokio::test]
+    async fn try_forward_does_not_block_when_user_input_channel_full() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(4);
+        for i in 0..4 {
+            super::try_forward(&tx, &format!("msg-{i}"), "test").await;
+        }
+        // 第 5 条会命中 Full：必须在有限时间内返回（不能挂起）。
+        let overflow = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            super::try_forward(&tx, "msg-overflow", "test"),
+        )
+        .await;
+        assert!(
+            overflow.is_ok(),
+            "通道满时 try_forward 阻塞了调用任务（飞书 WS 事件循环会被卡死）"
+        );
     }
 }

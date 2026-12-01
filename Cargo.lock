@@ -3459,6 +3459,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyring"
+version = "3.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eebcc3aff044e5944a8fbaf69eb277d11986064cba30c468730e8b9909fb551c"
+dependencies = [
+ "byteorder",
+ "log",
+ "windows-sys 0.60.2",
+ "zeroize",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6337,7 +6349,7 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "sinocode-cli"
-version = "1.0.616"
+version = "1.0.617"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6431,7 +6443,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-gui"
-version = "1.0.616"
+version = "1.0.617"
 dependencies = [
  "async-trait",
  "axum",
@@ -6445,6 +6457,7 @@ dependencies = [
  "futures",
  "glob",
  "indexmap 1.9.3",
+ "keyring",
  "larksuite-oapi-sdk-rs",
  "notify",
  "regex",
@@ -6611,7 +6624,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-watchdog"
-version = "1.0.616"
+version = "1.0.617"
 dependencies = [
  "chrono",
  "dirs 5.0.1",

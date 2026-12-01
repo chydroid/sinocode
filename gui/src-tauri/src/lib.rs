@@ -19,6 +19,7 @@ mod channel_connectors;
 mod commands;
 mod config_store;
 mod crash_log;
+mod secret_store;
 mod dto;
 mod events;
 mod feishu;
