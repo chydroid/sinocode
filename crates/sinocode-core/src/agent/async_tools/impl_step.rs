@@ -2177,10 +2177,15 @@ impl AgentLoop {
             .await
         {
             Ok((true, llm_usage)) => {
-                info!("LLM 摘要压缩成功，已用 LLM 语义摘要替换历史");
-                // v1.0.392：压缩调用计入任务总结统计与用量账本
+                info!(
+                    "LLM 摘要压缩成功（摘要模型 {}，主模型 {}），已用 LLM 语义摘要替换历史",
+                    summarization_model, compact_model
+                );
+                // v1.0.392：压缩调用计入任务总结统计与用量账本。
+                // P1（v1.0.618）：按**实际摘要模型**记账（可能与主模型不同），
+                // 避免路由到更小模型后用量被记到主模型账上。
                 if let Some(u) = llm_usage {
-                    self.account_aux_usage(&u, &compact_model, "compaction");
+                    self.account_aux_usage(&u, &summarization_model, "compaction");
                 }
                 // LLM 压缩成功，从 builder 中同步压缩后的消息
                 let compacted = self.context.compacted_messages();

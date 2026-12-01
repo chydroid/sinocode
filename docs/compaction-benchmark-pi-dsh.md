@@ -192,13 +192,20 @@
 - **P3 未落地**（体验优化，非功能缺陷）：
   - `/compact` 的 idle-session `runMaintenance` 维护窗口：当前 `/compact` 已具备 busy/idle 双路径（运行中入队 `ManualCompact` 软中断 / 空闲直接 `compact_conversation_direct`），语义等价于 DSH `compactNow`，仅缺显式 `runMaintenance` 任务隔离（后续体验优化）。
 
-回归测试（9 个新增，`context::tests`）：
+回归测试（10 个新增，`context::tests`）：
 - P0：`test_compact_with_llm_shrink_validation_rejects_oversized_summary`、`test_pipeline_short_circuits_llm_when_trim_reaches_target`
-- P1：`test_resolve_summarization_target_precedence`、`test_resolve_model_compaction_policy_exact_match`
+- P1：`test_resolve_summarization_target_precedence`、`test_resolve_model_compaction_policy_exact_match`、`test_precompact_for_model_switch_preserves_stable_ids_via_carry_over`
 - P2：`test_compaction_event_audit_fields_roundtrip`、`test_compaction_event_usage_from_model_usage`、`test_compaction_prompt_has_eight_sections_and_merge_rule`
 - P2.9：`test_snip_cut_point_rolls_back_to_earliest_tool_use`、`test_snip_cut_point_orphan_tool_no_rollback`
 
-验证：`cargo test -p sinocode-core --lib` 2621 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
+验证：`cargo test -p sinocode-core --lib` 2622 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
+
+### 复查修复（v1.0.619）
+
+复查时发现两处实现缺陷并修复：
+
+- **P1.4 stable-id 丢失**：`precompact_for_model_switch` 调 `compact_conversation_direct` 后经 `prompt_message_to_chat` 重建消息，会丢 `id`/`tool_calls`/`tool_call_id`，违反 P3 稳定 id 迁移约定（`/rewind`、导出、checkpoint 全部会指向错误历史条目）。修复：调用 `crate::session_store::carry_over_message_ids(&self.messages, &mut new_msgs)` 把未改动的尾部消息继承回原 id。回归测试 `test_precompact_for_model_switch_preserves_stable_ids_via_carry_over`。
+- **P1.5 用量记账错模型**：摘要路由到 `summarization_model` 后，`account_aux_usage` 仍记到 `compact_model` 账上（路由到更小模型时用量被记到主模型，成本统计失真）。修复：按实际摘要模型 `summarization_model` 记账。
 
 ## 六、结论
 

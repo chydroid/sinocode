@@ -3559,6 +3559,75 @@ fn test_compaction_prompt_has_eight_sections_and_merge_rule() {
 }
 
 // =========================================================================
+// v1.0.618：P1.4 模型切换预压回归测试（stable id 保留）
+// =========================================================================
+
+/// P1.4：compact_conversation_direct 会丢 stable id / tool_calls（经
+/// prompt_message_to_chat 重建）。precompact_for_model_switch 调用方
+/// 必须用 carry_over_message_ids 把未改动的尾部消息继承回原 id，否则
+/// 同一条消息在预压前后拿到不同 id，违反 P3 稳定 id 迁移约定。
+///
+/// 本测试直接验证 carry_over_message_ids 的「尾部继承」行为：
+/// 构造 4 条原始消息（含 stable id），模拟预压后只保留尾部 2 条
+/// （前 2 条被摘要替换），断言尾部 2 条继承回原 id。
+#[test]
+fn test_precompact_for_model_switch_preserves_stable_ids_via_carry_over() {
+    use crate::session_store::carry_over_message_ids;
+
+    // 原始消息（带 stable id，模拟已持久化的历史）
+    let original = vec![
+        ChatMessage::user("任务目标"),
+        ChatMessage::assistant("我开始执行"),
+        ChatMessage::assistant_with_tools(
+            "调用工具",
+            vec![sinocode_models::types::ToolCall {
+                id: "call_X".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call_X", "结果 X"),
+    ];
+    // 模拟：每条消息已有 stable id（ensure_stable_id 在持久化时已生成）
+    let original_ids: Vec<_> = original
+        .iter()
+        .map(|m| m.id.clone().unwrap_or_default())
+        .collect();
+    assert!(
+        original_ids.iter().all(|id| !id.is_empty()),
+        "原始消息必须已带 stable id"
+    );
+
+    // 模拟预压：compact_conversation_direct 只保留尾部 2 条（前 2 条被摘要替换）。
+    // compacted_messages() 经 prompt_message_to_chat 重建，新消息 id=None。
+    let mut new_msgs: Vec<ChatMessage> = original[2..].to_vec();
+    for m in new_msgs.iter_mut() {
+        m.id = None; // 模拟重建后丢失 stable id
+    }
+
+    // carry_over_message_ids 按尾部逐字比对，把未改动尾部继承回原 id
+    carry_over_message_ids(&original, &mut new_msgs);
+
+    // 断言尾部 2 条继承回原 id
+    let new_ids: Vec<_> = new_msgs
+        .iter()
+        .map(|m| m.id.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(new_ids.len(), 2, "尾部 2 条消息保留");
+    assert_eq!(
+        new_ids[0], original_ids[2],
+        "尾部第 1 条（asst tool_calls）必须继承原 id"
+    );
+    assert_eq!(
+        new_ids[1], original_ids[3],
+        "尾部第 2 条（tool_result）必须继承原 id"
+    );
+}
+
+// =========================================================================
 // v1.0.618：P2.9 tool-pairing O(1) 平衡表回归测试
 // =========================================================================
 
