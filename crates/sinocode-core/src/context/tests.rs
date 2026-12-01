@@ -1143,6 +1143,93 @@ fn test_generate_summary_resolves_tool_names() {
     );
 }
 
+/// 回归：规则压缩 <user_intents> 不得把引擎注入的压缩续行提示整段复述。
+/// 16:33–16:55 连压 21 次的根因：forced_continue 是 user_injected 消息且自带上一轮
+/// 完整摘要，generate_summary 此前"用户指令完整保留"逐字塞入，导致摘要逐轮嵌套
+/// 膨胀到 112K 字符、压缩后水位不降反升。
+#[test]
+fn test_generate_summary_skips_injected_compaction_reminder() {
+    let budget = TokenBudget::default();
+    let ctx = ContextManager::new(budget, 150_000);
+
+    let injected = format!(
+        "=== 原始用户任务目标 ===\n{}\n\n<system-reminder>\n你的对话上下文刚被自动压缩（接近 Token 上限）。\n=== 压缩前进展摘要 ===\n<compaction count=\"21\">RECURSIVE_LEAK_MARKER</compaction>\n=== 压缩前进展摘要（结束） ===\n</system-reminder>",
+        "X".repeat(2_000)
+    );
+    let messages = vec![
+        ChatMessage::user("本轮真实任务：补齐 QQ 消息渠道"),
+        ChatMessage::user_injected(&injected),
+    ];
+
+    let summary = ctx.generate_summary(&messages);
+
+    assert!(
+        !summary.contains("RECURSIVE_LEAK_MARKER"),
+        "注入的压缩续行提示不得被复述进下一轮摘要: {summary}"
+    );
+    assert!(
+        summary.contains("补齐 QQ 消息渠道"),
+        "真实用户指令必须保留: {summary}"
+    );
+    assert!(
+        !summary.contains(&"X".repeat(100)),
+        "注入提示的长文本不得泄漏: {summary}"
+    );
+}
+
+/// 回归：规则压缩用户意图需剥离检索记忆并做有界保留，防单条巨型消息主导摘要。
+#[test]
+fn test_generate_summary_caps_user_text_and_strips_retrieved_context() {
+    let budget = TokenBudget::default();
+    let ctx = ContextManager::new(budget, 150_000);
+
+    let long_real_task = format!("真实任务{}", "汉字".repeat(900));
+    let messages = vec![ChatMessage::user(format!(
+        "<retrieved_context>\n[持久记忆-相关]\nSECRET_MEMORY_MARKER\n</retrieved_context>\n\n{long_real_task}"
+    ))];
+
+    let summary = ctx.generate_summary(&messages);
+
+    assert!(
+        !summary.contains("SECRET_MEMORY_MARKER"),
+        "retrieved_context 不是用户意图，必须剥离: {summary}"
+    );
+    let intent_line = summary
+        .lines()
+        .find(|l| l.contains("真实任务"))
+        .unwrap_or("");
+    assert!(
+        intent_line.chars().count() <= 640,
+        "单条用户意图必须截断到约 600 字符，实际 {}",
+        intent_line.chars().count()
+    );
+}
+
+/// 回归：压缩冷却闸门 + 无效熔断，防"压缩后立刻再压"空转循环。
+#[test]
+fn test_compaction_cooldown_and_ineffective_circuit_breaker() {
+    let mut ctx = ContextManager::new(TokenBudget::default(), 100_000);
+    let threshold = 100_000;
+
+    // 首次压缩永远放行。
+    assert!(ctx.llm_compaction_allowed(threshold, threshold));
+
+    // 压缩后水位 20K：新增不足阈值 20%（20K）时不许再压。
+    ctx.record_compaction_outcome(20_000, threshold);
+    assert!(!ctx.llm_compaction_allowed(25_000, threshold));
+    assert!(!ctx.llm_compaction_allowed(39_999, threshold));
+    assert!(ctx.llm_compaction_allowed(40_000, threshold));
+
+    // 压缩后水位 80K（≥70% 阈值）→ 无效熔断，本任务后续一律拒绝。
+    ctx.record_compaction_outcome(80_000, threshold);
+    assert!(!ctx.llm_compaction_allowed(threshold, threshold));
+    assert!(!ctx.llm_compaction_allowed(threshold * 2, threshold));
+
+    // 新任务入口清空状态后恢复。
+    ctx.clear_compaction_state();
+    assert!(ctx.llm_compaction_allowed(threshold, threshold));
+}
+
 #[test]
 fn test_generate_branch_summary_wraps_and_preserves_content() {
     // 差距二：分支摘要应包裹父分支 id，并复用结构化摘要管线。

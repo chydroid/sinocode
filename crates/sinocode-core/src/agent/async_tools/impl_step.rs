@@ -1337,6 +1337,16 @@ impl AgentLoop {
             .unwrap_or_default()
     }
 
+    /// 压缩完成后回填上下文水位，供 `ContextManager` 的压缩冷却 / 无效熔断闸门判定。
+    ///
+    /// 必须在强制续行提醒注入**之后**调用（提醒本身占 token），否则水位被低估、
+    /// 闸门会误判"新增内容足够"而立刻再压。
+    fn record_compaction_water_level(&mut self) {
+        let estimated = self.current_context_token_estimate();
+        let threshold = self.context.builder().compaction_threshold();
+        self.context.record_compaction_outcome(estimated, threshold);
+    }
+
     /// 生成进度摘要（Checkpoint Rebuild 核心方法）
     ///
     /// 对标 MiMo-Code 的 checkpoint-writer subagent 机制，
@@ -2037,6 +2047,9 @@ impl AgentLoop {
             self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 1 };
             self.stop_reminder_injected = false;
 
+            // 回填压缩后水位，供压缩冷却/无效熔断闸门判定（含强制截断路径）。
+            self.record_compaction_water_level();
+
             // 压缩完成，回到 BuildingPrompt
             self.handle_event(AgentEvent::CompactionComplete).await?;
             return Ok(());
@@ -2332,6 +2345,9 @@ impl AgentLoop {
             let hm = hook_manager.read().await;
             hm.execute_hooks(HookEvent::PostCompact, &context).await;
         }
+
+        // 回填压缩后水位，供压缩冷却/无效熔断闸门判定。
+        self.record_compaction_water_level();
 
         // 压缩完成，回到 BuildingPrompt
         self.handle_event(AgentEvent::CompactionComplete).await?;

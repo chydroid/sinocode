@@ -159,6 +159,10 @@ impl AgentLoop {
         // messages（中间无任何变更），管线内再全量扫一遍属纯重复工作。
         let estimated = self.current_context_token_estimate();
         let threshold = self.context.builder().compaction_threshold();
+        // 压缩冷却 / 无效熔断闸门（v1.0.617）：距上次压缩新增内容不足阈值 20%，
+        // 或上次压缩已被判定无效（水位仍 ≥70% 阈值）时，不再发起 LLM 压缩，
+        // 只走下方 4 层确定性管线。这是 16:33–16:55 连压 21 次事故的兜底闸门。
+        let compaction_allowed = self.context.llm_compaction_allowed(estimated, threshold);
         {
             const WINDOW_RESERVE_TOKENS: usize = 16_384; // 与 Pi DEFAULT_COMPACTION_ECONOMICS.windowReserveTokens 对齐
             let window_protection = estimated >= threshold.saturating_sub(WINDOW_RESERVE_TOKENS);
@@ -180,6 +184,11 @@ impl AgentLoop {
                     debug!(
                         "Plan-Boundary Compaction: 抑制 compaction（无 pending_boundary，context {estimated}/{threshold} 还够），等下一个 step 完成再触发"
                     );
+                } else if !compaction_allowed {
+                    debug!(
+                        "压缩冷却/无效熔断中（estimated={estimated}/{threshold}），跳过 LLM 压缩，仅走 4 层管线"
+                    );
+                    self.state.pending_boundary = None;
                 } else if self.state.compaction_no_reduction {
                     warn!("检测到零删减压缩标志，跳过空转压缩，改由 4 层管线裁剪");
                     self.state.pending_boundary = None;
@@ -209,7 +218,9 @@ impl AgentLoop {
             } else if background_trigger && self.state.pending_boundary.is_some() {
                 // 后台压缩档：未超阈值但已达 90%，且有 step 刚完成 → 提前触发，
                 // 避免等到超阈值才被动应对（长会话下能显著降低「压缩后溢出窗口」风险）。
-                if self.state.compaction_no_reduction {
+                if !compaction_allowed {
+                    debug!("后台压缩档：压缩冷却/熔断中，跳过 LLM 压缩");
+                } else if self.state.compaction_no_reduction {
                     debug!(
                         "后台压缩档：estimated {estimated}/{threshold} 已达 90%，但零删减压缩标志置位，跳过"
                     );
@@ -296,7 +307,9 @@ impl AgentLoop {
         if pipeline_result.llm_compacted {
             // FIX(防空转)：与上方 needs_compaction_for_messages 分支协同，4 层管线触发的
             // LLM 摘要同样不应在零删减后再触发，避免重复注入强制续行消息。
-            if self.state.compaction_no_reduction {
+            if !compaction_allowed {
+                warn!("4 层管线 LLM 摘要被压缩冷却/熔断闸门抑制，跳过空转压缩");
+            } else if self.state.compaction_no_reduction {
                 warn!("4 层管线 LLM 摘要被零删减标志抑制，跳过空转压缩");
             } else {
                 self.handle_event(AgentEvent::CompactionNeeded).await?;

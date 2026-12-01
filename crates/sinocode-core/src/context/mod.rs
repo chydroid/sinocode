@@ -117,6 +117,16 @@ pub struct ContextManager {
     /// 压缩次数
     pub compaction_count: usize,
 
+    /// 上次压缩完成时的 token 水位（压缩冷却闸门用，仅任务级运行时状态，不持久化）。
+    /// 距上次压缩新增内容不足阈值 20%（[`COMPACTION_COOLDOWN_DELTA_RATIO`]）时不再
+    /// 发起 LLM 压缩，只走 4 层确定性管线，防止"压缩后水位仍在再触发线 → 立刻再压"
+    /// 的空转循环。
+    tokens_at_last_compaction: usize,
+
+    /// 无效熔断：若某次压缩后水位仍 ≥70% 阈值（[`COMPACTION_INEFFECTIVE_RATIO`]），
+    /// 说明 LLM 压缩对本任务无效，后续一律走确定性裁剪，不再重复烧一次 LLM 调用。
+    llm_compaction_disabled: bool,
+
     /// 压缩记录（每次压缩一条，随 `ContextSnapshot` 落盘供审计与恢复）
     compaction_records: Vec<CompactionRecord>,
 
@@ -408,6 +418,8 @@ impl ContextManager {
             builder: PromptBuilder::new(budget, compaction_threshold),
             compacted_summary: None,
             compaction_count: 0,
+            tokens_at_last_compaction: 0,
+            llm_compaction_disabled: false,
             compaction_records: Vec::new(),
             compacted_keep: Vec::new(),
             auto_compact_threshold: 0.92,
@@ -557,6 +569,35 @@ impl ContextManager {
     /// 获取压缩次数
     pub fn compaction_count(&self) -> usize {
         self.compaction_count
+    }
+
+    /// 压缩冷却 / 无效熔断闸门：本次是否允许发起 LLM 压缩。
+    ///
+    /// - 已熔断（`llm_compaction_disabled`）→ 一律拒绝；
+    /// - 距上次压缩新增内容不足阈值 20% → 拒绝（只走 4 层确定性管线），
+    ///   防止"压缩后水位仍在再触发线 → 立刻再压"的空转循环；
+    /// - 尚未压缩过（`tokens_at_last_compaction == 0`）→ 放行首次压缩。
+    pub fn llm_compaction_allowed(&self, estimated: usize, threshold: usize) -> bool {
+        if self.llm_compaction_disabled {
+            return false;
+        }
+        if self.tokens_at_last_compaction == 0 || threshold == 0 {
+            return true;
+        }
+        let required_delta = threshold * COMPACTION_COOLDOWN_DELTA_RATIO / 100;
+        estimated.saturating_sub(self.tokens_at_last_compaction) >= required_delta
+    }
+
+    /// 压缩完成后回填水位；若压缩后水位仍 ≥70% 阈值则触发无效熔断。
+    pub fn record_compaction_outcome(&mut self, post_tokens: usize, threshold: usize) {
+        self.tokens_at_last_compaction = post_tokens;
+        if threshold > 0 && post_tokens >= threshold * COMPACTION_INEFFECTIVE_RATIO / 100 {
+            self.llm_compaction_disabled = true;
+            warn!(
+                "压缩后水位 {} 仍 ≥ {}% 阈值 {}，触发无效熔断：本任务后续只走确定性裁剪",
+                post_tokens, COMPACTION_INEFFECTIVE_RATIO, threshold
+            );
+        }
     }
 
     /// 获取分层摘要树长度
@@ -1382,8 +1423,30 @@ impl ContextManager {
                     tool_summaries.push(format!("{}: {}", tool_name, summary));
                 }
                 "user" => {
-                    // 用户指令完整保留
-                    user_intents.push(msg.content.as_text());
+                    // v1.0.617 FIX(连压死循环根因)：此前"用户指令完整保留"把**所有**
+                    // user 消息逐字塞进 <user_intents>，包括引擎注入的压缩续行提示
+                    // （user_injected，其自身内含上一轮完整压缩摘要）以及折叠进 user
+                    // 文本的 <retrieved_context> 持久记忆。下一次规则压缩又把这条
+                    // user 消息整段复述 → 摘要逐轮嵌套膨胀（实测 21 连压摘要从 33K
+                    // 滚到 112K 字符），压缩后水位不降反升，立刻触发下一轮压缩形成
+                    // 死循环（16:33–16:55 连压 21 次，用户看到多次"上下文已自动压缩"）。
+                    // 现与 serialize_conversation_to_text / effective_task_goal 同口径：
+                    // 跳过引擎注入与合成摘要，剥离 retrieved_context，真实输入有界保留。
+                    if msg.is_user_injected()
+                        || matches!(msg.name.as_deref(), Some("memory") | Some("fewshot"))
+                    {
+                        continue;
+                    }
+                    let raw = msg.content.as_text();
+                    let plain = crate::session_store::strip_retrieved_context_blocks(&raw);
+                    let plain = plain.trim();
+                    if plain.is_empty()
+                        || plain.starts_with(COLLAPSED_SUMMARY_MARKER)
+                        || plain.starts_with(META_SUMMARY_MARKER)
+                    {
+                        continue;
+                    }
+                    user_intents.push(truncate_str(plain, 600));
                 }
                 _ => {}
             }
@@ -3284,6 +3347,8 @@ impl ContextManager {
         self.builder.reset();
         self.compacted_summary = None;
         self.compaction_count = 0;
+        self.tokens_at_last_compaction = 0;
+        self.llm_compaction_disabled = false;
         self.compaction_records.clear();
         self.compacted_keep.clear();
         self.summary_hierarchy.clear();
@@ -3302,6 +3367,10 @@ impl ContextManager {
     pub fn clear_compaction_state(&mut self) {
         self.compacted_summary = None;
         self.compaction_count = 0;
+        // 冷却闸门与无效熔断是**任务级**状态，必须随新任务入口一起重置，
+        // 否则上一任务触发的熔断会误伤后续任务。
+        self.tokens_at_last_compaction = 0;
+        self.llm_compaction_disabled = false;
         self.compaction_records.clear();
         self.compacted_keep.clear();
         self.summary_hierarchy.clear();
