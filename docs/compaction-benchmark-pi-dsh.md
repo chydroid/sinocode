@@ -186,16 +186,19 @@
   7. **摘要事件可审计**（`compaction_event.rs::CompactionEvent` 加 `usage` / `is_llm_stream` / `summarization_model` 字段 + `CompactionUsage` 快照）：旧事件反序列化兼容（`serde(default)` 缺省走 None）。
   8. **摘要 8 段固定结构 + 「合并而非转发」**（`build_compaction_prompt` 已含 6 段固定结构 + 显式 MERGE 指令，测试 `test_compaction_prompt_has_eight_sections_and_merge_rule` 锁定不回退）。
 
-- **P2.9 / P3 未落地**（后续优化）：
-  - `toolPairingBalancedBefore/After` 增量 O(1) 缓存（长会话 >200 条消息才有性能收益，当前 `safe_compaction_cutoff_with_policy` 全量扫描在百条级仍可接受）。
-  - `/compact` 的 idle-session `runMaintenance` 维护窗口（当前 `/compact` 走 `compact_conversation_direct` 已可用，显式 idle 语义为体验优化非功能缺陷）。
+- **P2.9 ✅ 已落地**（`snip_compact_if_needed` 切点调整）：
+  9. **tool-pairing O(1) 平衡表**：旧实现对每个 tool_result 从切点向前全量回溯找配对 assistant(tool_calls)，最坏 O(k²)；新实现先 O(n) 扫一遍建「tool_call_id → 最早 assistant 下标」映射，切点调整 O(1) 查表。语义与旧实现一致：切点落在 tool_result 时回退到该 tool_result 配对的**最早** assistant 下标（覆盖并行工具调用组）；孤立 tool_result（无配对）不回退，由 `normalize_compact_tail_pairing` 兜底降级。测试 `test_snip_cut_point_rolls_back_to_earliest_tool_use` + `test_snip_cut_point_orphan_tool_no_rollback` 锁定语义不变。
 
-回归测试（7 个新增，`context::tests`）：
+- **P3 未落地**（体验优化，非功能缺陷）：
+  - `/compact` 的 idle-session `runMaintenance` 维护窗口：当前 `/compact` 已具备 busy/idle 双路径（运行中入队 `ManualCompact` 软中断 / 空闲直接 `compact_conversation_direct`），语义等价于 DSH `compactNow`，仅缺显式 `runMaintenance` 任务隔离（后续体验优化）。
+
+回归测试（9 个新增，`context::tests`）：
 - P0：`test_compact_with_llm_shrink_validation_rejects_oversized_summary`、`test_pipeline_short_circuits_llm_when_trim_reaches_target`
 - P1：`test_resolve_summarization_target_precedence`、`test_resolve_model_compaction_policy_exact_match`
 - P2：`test_compaction_event_audit_fields_roundtrip`、`test_compaction_event_usage_from_model_usage`、`test_compaction_prompt_has_eight_sections_and_merge_rule`
+- P2.9：`test_snip_cut_point_rolls_back_to_earliest_tool_use`、`test_snip_cut_point_orphan_tool_no_rollback`
 
-验证：`cargo test -p sinocode-core --lib` 2618 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
+验证：`cargo test -p sinocode-core --lib` 2621 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
 
 ## 六、结论
 

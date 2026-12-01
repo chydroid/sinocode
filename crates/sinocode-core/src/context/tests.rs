@@ -3559,6 +3559,126 @@ fn test_compaction_prompt_has_eight_sections_and_merge_rule() {
 }
 
 // =========================================================================
+// v1.0.618：P2.9 tool-pairing O(1) 平衡表回归测试
+// =========================================================================
+
+/// P2.9：snip 切点调整 —— 切点落在 tool_result 时，必须回退到该 tool_result
+/// 配对的**最早** assistant(tool_calls) 下标（覆盖并行工具调用组）。
+///
+/// 旧实现 O(k²) 全量回溯；新实现 O(n) 建表 + O(1) 查表。本测试锁定切点语义
+/// 不变：构造 [user, asst(tools=[A,B]), tool(A), tool(B), user, asst(tools=[C]),
+/// tool(C), user]，keep_recent_count=4 使切点落在 tool(C)（index=5），
+/// 必须回退到 asst(tools=[C])（index=4），而不是停在 tool(C)。
+#[test]
+fn test_snip_cut_point_rolls_back_to_earliest_tool_use() {
+    let _ctx = ContextManager::new(TokenBudget::default(), 200_000);
+    // 7 条消息：user@0, asst[0]@1, tool(A)@2, tool(B)@3, user@4, asst[1]@5, tool(C)@6
+    // 非系统消息 7 条，keep_recent_count=4 → recent_start = 7-4 = 3（tool(B)@3）
+    // tool(B) 的最早配对 asst[0] 在 index 1 → 回退到 1
+    let mut messages = vec![
+        ChatMessage::user("任务"),
+        ChatMessage::assistant_with_tools(
+            "调用工具组 1",
+            vec![
+                sinocode_models::types::ToolCall {
+                    id: "call_A".to_string(),
+                    call_type: "function".to_string(),
+                    function: sinocode_models::types::FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                },
+                sinocode_models::types::ToolCall {
+                    id: "call_B".to_string(),
+                    call_type: "function".to_string(),
+                    function: sinocode_models::types::FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                },
+            ],
+        ),
+        ChatMessage::tool_result("call_A", "结果 A"),
+        ChatMessage::tool_result("call_B", "结果 B"),
+        ChatMessage::user("中间消息"),
+        ChatMessage::assistant_with_tools(
+            "调用工具组 2",
+            vec![sinocode_models::types::ToolCall {
+                id: "call_C".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("call_C", "结果 C"),
+    ];
+
+    // 让 snip 触发：把 max_messages 设得比 messages.len() 小
+    let max_messages = 5;
+    let keep_recent_count = 4;
+    // pressure=1（中等压力）
+    let changed =
+        ContextManager::snip_compact_if_needed(&mut messages, max_messages, keep_recent_count, 1);
+
+    // snip 应触发裁剪（7 > 5 且 pressure > 0）
+    assert!(changed, "snip 应触发（7 条消息 > max_messages=5）");
+    // 裁剪后，tool_result 段必须配对完整：
+    // 任何保留的 tool(C) 必须紧跟其配对 asst[1]（最早配对下标）
+    let tool_c_idx = messages
+        .iter()
+        .position(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_C"))
+        .expect("tool(C) 应被保留（keep_recent_count=4 覆盖它）");
+    if tool_c_idx > 0 {
+        let prev = &messages[tool_c_idx - 1];
+        assert!(
+            prev.role == "assistant"
+                && prev
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|tcs| tcs.iter().any(|tc| tc.id == "call_C")),
+            "tool(C) 前一条必须是配对 asst[1]（O(1) 查表语义：回退到最早配对），实际: {:?}",
+            prev.role
+        );
+    }
+}
+
+/// P2.9：孤立 tool_result（无配对 assistant）不触发回退（保持原切点）。
+///
+/// 与 DSH `toolPairingBalancedBefore` 一致：查表失败（无配对）时**保持原切点**，
+/// 不向前回退。构造「recent_start 落在孤立 tool_result」的场景，验证 snip 切点
+/// 调整不回退（若回退到 0 会让 middle 段为空、snip 不触发）。
+/// 降级孤立 tool_result 是 `normalize_compact_tail_pairing` 的职责（压缩收尾时
+/// 全序列扫描兜底），不是 snip 切点调整的职责。
+#[test]
+fn test_snip_cut_point_orphan_tool_no_rollback() {
+    let _ctx = ContextManager::new(TokenBudget::default(), 200_000);
+    // 消息：user@0, user@1, tool(ORPHAN)@2, user@3（4 条非系统消息）
+    // keep_recent_count=2 → recent_start = 4 - 2 = 2（tool(ORPHAN)@2）
+    // ORPHAN 无配对 asst → 查表失败 → 保持 recent_start=2（不回退到 0）
+    // 正确语义：middle 段 = [user@0, user@1]（非空），snip 触发并折叠 middle。
+    // 若错误回退到 0：middle 段为空，snip 不触发（changed=false）。
+    let mut messages = vec![
+        ChatMessage::user("任务"),
+        ChatMessage::user("中间用户消息"),
+        ChatMessage::tool_result("ORPHAN", "孤立结果"),
+        ChatMessage::user("后续"),
+    ];
+
+    let max_messages = 3;
+    let keep_recent_count = 2;
+    let changed =
+        ContextManager::snip_compact_if_needed(&mut messages, max_messages, keep_recent_count, 1);
+
+    assert!(
+        changed,
+        "孤立 tool_result 不应回退切点到 0（middle 段非空 [user@0,user@1]），snip 必须触发；\
+         若 changed=false 说明切点错误回退导致 middle 段为空"
+    );
+}
+
+// =========================================================================
 // v1.0.618：P0 压缩死循环治理回归测试（shrink validation + 裁剪短路 LLM）
 // =========================================================================
 

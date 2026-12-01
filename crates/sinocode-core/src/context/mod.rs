@@ -2508,42 +2508,36 @@ impl ContextManager {
         // 基于非系统消息的数量计算分界点
         let mut recent_start = non_system.len().saturating_sub(keep_recent_count);
 
+        // P2.9（v1.0.618）：O(1) tool-pairing 平衡表（对标 DSH tool-pairing.ts 的
+        // `toolPairingBalancedBefore` 增量缓存）。旧实现对每个 tool_result 从
+        // recent_start 向前全量回溯找配对的 assistant(tool_calls)，最坏 O(k²)；
+        // 新实现先 O(n) 扫一遍建立「tool_call_id → 最早 assistant 下标」映射，
+        // 切点调整时 O(1) 查表，长会话（200+ 条消息）切点选择从 O(n²) 降到 O(n)。
+        let mut tool_use_earliest: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (i, m) in non_system.iter().enumerate() {
+            if let Some(tcs) = &m.tool_calls {
+                for tc in tcs {
+                    // 只记录**最早**的 assistant 下标（首次出现即停），
+                    // 与旧实现「向前回溯找配对」语义一致：切点移到最早配对处。
+                    tool_use_earliest.entry(tc.id.clone()).or_insert(i);
+                }
+            }
+        }
+
         // 向后调整分界点，确保不在 assistant(tool_calls) 和 tool_result 之间切开
         // 否则会导致 API 400 错误：tool_calls 后缺少 tool messages
-        while recent_start < non_system.len() {
-            let msg = &non_system[recent_start];
-            // 如果当前消息是 tool_result，向前查找是否有对应的 assistant(tool_calls)
-            if msg.role == "tool" {
-                // 向前看是否有 assistant 消息包含 tool_calls
-                let mut found_assistant = false;
-                for j in (0..recent_start).rev() {
-                    let prev = &non_system[j];
-                    if prev.role == "assistant" {
-                        if let Some(ref tcs) = prev.tool_calls {
-                            if tcs
-                                .iter()
-                                .any(|tc| msg.tool_call_id.as_deref() == Some(&tc.id))
-                            {
-                                // 找到了对应的 assistant，将分界点移到 assistant 之前
-                                recent_start = j;
-                                found_assistant = true;
-                                break;
-                            }
-                        }
-                        // 遇到不相关的 assistant，停止查找
-                        break;
-                    }
-                    // 跳过连续的 tool_result（它们属于同一个 assistant）
-                    // 遇到非 tool、非 assistant 的消息（如 user）时停止回溯
-                    if prev.role != "tool" {
-                        break;
+        // 语义与旧实现一致：切点落在 tool_result 时，回退到该 tool_result 配对的
+        // **最早** assistant(tool_calls) 下标（覆盖整个工具调用组，含并行 tool 结果）。
+        if recent_start < non_system.len() && non_system[recent_start].role == "tool" {
+            if let Some(ref tool_call_id) = non_system[recent_start].tool_call_id {
+                if let Some(&earliest) = tool_use_earliest.get(tool_call_id) {
+                    if earliest < recent_start {
+                        recent_start = earliest;
                     }
                 }
-                if !found_assistant {
-                    break;
-                }
-            } else {
-                break;
+                // 找不到配对（历史本身不完整）：保持原切点，由后续
+                // normalize_compact_tail_pairing 降级孤立 tool 结果兜底。
             }
         }
 
