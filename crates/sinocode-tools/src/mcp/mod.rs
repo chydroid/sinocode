@@ -1580,7 +1580,14 @@ impl McpHttpClient {
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ToolError::Internal(format!("读取 SSE 失败: {}", e)))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            // SSE 规范允许 CRLF / CR / LF 行尾。统一归一化为 LF，使
+            // `\r\n\r\n` 事件分隔也能被下方 `\n\n` 识别。跨 chunk 拆开的
+            // `\r` / `\n` 会被各自换成 `\n`，拼接后同样形成 `\n\n`。
+            buffer.push_str(
+                &String::from_utf8_lossy(&chunk)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+            );
 
             // 解析 SSE 事件（以双换行分隔）
             while let Some(event_end) = buffer.find("\n\n") {

@@ -398,7 +398,11 @@ pub(super) async fn execute_read_file(
     let result_content = finish_read_file(
         &full_path,
         &window,
-        if has_range { offset + 1 } else { 1 },
+        if has_range {
+            offset.min(all_lines.len()) + 1
+        } else {
+            1
+        },
         has_more,
         all_lines.len(),
         true, // 全量路径下总行数总是精确的

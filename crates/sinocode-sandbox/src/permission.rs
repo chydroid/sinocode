@@ -535,10 +535,17 @@ fn path_matches_protected(path: &Path, protected: &str) -> bool {
         return false;
     }
 
+    // Windows 文件系统大小写不敏感：`.SSH\id_rsa` 与 `.ssh/id_rsa` 指向同一文件，
+    // 受保护目录必须忽略大小写比较，否则大小写变体可绕过。非 Windows 保持精确比较。
+    #[cfg(windows)]
+    let name_eq = |a: &std::ffi::OsStr, b: &str| a.eq_ignore_ascii_case(std::ffi::OsStr::new(b));
+    #[cfg(not(windows))]
+    let name_eq = |a: &std::ffi::OsStr, b: &str| a == std::ffi::OsStr::new(b);
+
     // 策略 1：文件名精确匹配
     if path
         .file_name()
-        .map(|f| f == protected_normalized)
+        .map(|f| name_eq(f, protected_normalized))
         .unwrap_or(false)
     {
         return true;
@@ -546,10 +553,9 @@ fn path_matches_protected(path: &Path, protected: &str) -> bool {
 
     // 策略 2：路径组件精确匹配
     // 命中即表示路径经过该目录（如路径含 `.ssh` 组件 → 位于 .ssh/ 目录下）
-    let protected_os = std::ffi::OsStr::new(protected_normalized);
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
-            if name == protected_os {
+            if name_eq(name, protected_normalized) {
                 return true;
             }
         }
@@ -1205,13 +1211,32 @@ impl PermissionManager {
             };
         }
 
+        // 网络目标可能是完整 URL（build_operation_request 把 args["url"] 原样传入），
+        // 先提取 host 再与白名单比对；裸域名 / host:port 输入保持兼容。
+        let authority = target
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(target)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(target);
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split_once(']').map(|(h, _)| h).unwrap_or(authority)
+        } else {
+            authority
+                .split_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(authority)
+        };
+
         // 检查域名白名单（精确匹配或合法子域名后缀匹配，避免子串匹配被绕过）
         if !self.config.allowed_domains.is_empty() {
             let in_allowed = self
                 .config
                 .allowed_domains
                 .iter()
-                .any(|domain| target == domain || target.ends_with(&format!(".{}", domain)));
+                .any(|domain| host == domain || host.ends_with(&format!(".{}", domain)));
             if !in_allowed && self.config.strict_mode {
                 return ApprovalResult::Denied {
                     reason: format!("域名不在白名单中（严格模式）: {}", target),

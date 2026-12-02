@@ -22,6 +22,8 @@ use crate::headless::HeadlessEvent;
 #[derive(Default)]
 pub struct TurnStats {
     pub tokens_used: usize,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
     pub iterations: usize,
     pub success: bool,
     pub saw_error: bool,
@@ -68,6 +70,8 @@ async fn handle_event(
         } => {
             *last_content = content.clone();
             if let (Some(p), Some(c)) = (prompt_tokens, completion_tokens) {
+                stats.prompt_tokens += p as usize;
+                stats.completion_tokens += c as usize;
                 stats.tokens_used += (p as usize) + (c as usize);
             }
             sink_out.push(HeadlessEvent::InferenceComplete {
@@ -172,6 +176,10 @@ async fn handle_event(
             ..
         } => {
             // SessionStats 是累计权威值，覆盖逐轮累加的估算。
+            // 分项一并记录：总 token = prompt + completion，JSON/文件输出不能用
+            // 总和顶替 prompt 又把 completion 写死为 0。
+            stats.prompt_tokens = total_input_tokens as usize;
+            stats.completion_tokens = total_output_tokens as usize;
             stats.tokens_used = (total_input_tokens + total_output_tokens) as usize;
             stats.iterations = iteration_count;
         }

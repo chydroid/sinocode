@@ -403,8 +403,8 @@ pub async fn run_turn(
     }
 
     // token/迭代统计：core 的 SessionStats 是累计权威值（pump 已折算）。
-    state.total_prompt_tokens = stats.tokens_used;
-    state.total_completion_tokens = 0;
+    state.total_prompt_tokens = stats.prompt_tokens;
+    state.total_completion_tokens = stats.completion_tokens;
     state.iterations = stats.iterations.max(1);
 
     let duration_ms = start.elapsed().as_millis() as u64;
