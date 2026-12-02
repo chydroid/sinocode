@@ -871,13 +871,9 @@ impl AgentLoop {
         // 直接对 self.messages 做 LLM 摘要压缩（与 /compact 同路径）。
         // 失败仅 warn，不阻断模型切换——推理阶段 is_context_limit_error 仍会兜底。
         //
-        // 关键：compact_conversation_direct 内部经 prompt_message_to_chat 重建消息，
-        // 会丢掉 stable id / tool_calls / tool_call_id（与 step_compact_with 的
-        // compacted_messages() 同源问题）。此处必须用 carry_over_message_ids
-        // 按尾部逐字比对把未改动的尾部消息继承回原 id，否则同一条消息在
-        // 预压前后拿到不同 id，违反 P3 稳定 id 迁移约定（会话持久化里
-        // 同一 ChatMessage 的 id 必须稳定，否则 /rewind、导出、checkpoint
-        // 全部指向错误的历史条目）。
+        // P3（v1.0.619）：compact_conversation_direct 内部已用 carry_over_message_ids
+        // 按尾部逐字比对把未改动的尾部消息继承回原 id（stable id / tool_calls /
+        // tool_call_id 不再丢失），这里无需再单独调用。
         let mut msgs = self.messages.clone();
         let old_len = msgs.len();
         match ContextManager::compact_conversation_direct(&mut msgs, self.provider.as_ref(), "")
@@ -886,10 +882,8 @@ impl AgentLoop {
             Ok(Some(summary)) => {
                 let compacted_count = msgs.len();
                 let summary_chars = summary.chars().count();
-                // 替换 self.messages 为压缩后的版本，并把未改动的尾部消息继承回原 id
-                let mut new_msgs = msgs;
-                crate::session_store::carry_over_message_ids(&self.messages, &mut new_msgs);
-                self.messages = new_msgs;
+                // 替换 self.messages 为压缩后的版本（stable id 已由 compact_conversation_direct 内部继承）
+                self.messages = msgs;
                 self.invalidate_token_anchor();
                 info!(
                     "模型切换预压完成：{} → {} 条消息，摘要 {} 字符",

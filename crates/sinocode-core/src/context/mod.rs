@@ -3528,6 +3528,12 @@ impl ContextManager {
         let mut out = Vec::with_capacity(system_msgs.len() + compacted.len());
         out.extend(system_msgs);
         out.extend(compacted);
+        // P3（v1.0.619）：compact_conversation_direct 内部经 prompt_message_to_chat
+        // 重建消息，会丢 stable id / tool_calls / tool_call_id。这里按尾部逐字比对
+        // 把未改动的尾部消息继承回原 id，避免所有调用方（GUI /compact 空闲路径、
+        // CLI /compact、precompact_for_model_switch）在压缩后拿到 id 不稳定的消息。
+        // 不处理则 /rewind、导出、checkpoint 全部指向错误历史条目。
+        crate::session_store::carry_over_message_ids(messages, &mut out);
         *messages = out;
         Ok(ctx.compacted_summary.clone())
     }

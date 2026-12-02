@@ -189,8 +189,8 @@
 - **P2.9 ✅ 已落地**（`snip_compact_if_needed` 切点调整）：
   9. **tool-pairing O(1) 平衡表**：旧实现对每个 tool_result 从切点向前全量回溯找配对 assistant(tool_calls)，最坏 O(k²)；新实现先 O(n) 扫一遍建「tool_call_id → 最早 assistant 下标」映射，切点调整 O(1) 查表。语义与旧实现一致：切点落在 tool_result 时回退到该 tool_result 配对的**最早** assistant 下标（覆盖并行工具调用组）；孤立 tool_result（无配对）不回退，由 `normalize_compact_tail_pairing` 兜底降级。测试 `test_snip_cut_point_rolls_back_to_earliest_tool_use` + `test_snip_cut_point_orphan_tool_no_rollback` 锁定语义不变。
 
-- **P3 未落地**（体验优化，非功能缺陷）：
-  - `/compact` 的 idle-session `runMaintenance` 维护窗口：当前 `/compact` 已具备 busy/idle 双路径（运行中入队 `ManualCompact` 软中断 / 空闲直接 `compact_conversation_direct`），语义等价于 DSH `compactNow`，仅缺显式 `runMaintenance` 任务隔离（后续体验优化）。
+- **P3 ✅ 已落地**（idle-session stable-id 保留）：
+  - `/compact` 的 idle-session 路径此前已具备 busy/idle 双路径（运行中入队 `ManualCompact` 软中断 / 空闲直接 `compact_conversation_direct`），语义等价于 DSH `compactNow`。本轮将 `carry_over_message_ids` 下沉到 `compact_conversation_direct` 内部，使**所有调用方**（GUI `/compact` 空闲路径、CLI `/compact`、`precompact_for_model_switch`）自动继承未改动尾部消息的 stable id，消除 `/rewind`、导出、checkpoint 指向错误历史条目的隐患。`precompact_for_model_switch` 中原有单独调用已删除（避免重复）。
 
 回归测试（10 个新增，`context::tests`）：
 - P0：`test_compact_with_llm_shrink_validation_rejects_oversized_summary`、`test_pipeline_short_circuits_llm_when_trim_reaches_target`
@@ -204,7 +204,7 @@
 
 复查时发现两处实现缺陷并修复：
 
-- **P1.4 stable-id 丢失**：`precompact_for_model_switch` 调 `compact_conversation_direct` 后经 `prompt_message_to_chat` 重建消息，会丢 `id`/`tool_calls`/`tool_call_id`，违反 P3 稳定 id 迁移约定（`/rewind`、导出、checkpoint 全部会指向错误历史条目）。修复：调用 `crate::session_store::carry_over_message_ids(&self.messages, &mut new_msgs)` 把未改动的尾部消息继承回原 id。回归测试 `test_precompact_for_model_switch_preserves_stable_ids_via_carry_over`。
+- **P1.4 stable-id 丢失**：`precompact_for_model_switch` 调 `compact_conversation_direct` 后经 `prompt_message_to_chat` 重建消息，会丢 `id`/`tool_calls`/`tool_call_id`，违反 P3 稳定 id 迁移约定（`/rewind`、导出、checkpoint 全部会指向错误历史条目）。修复：v1.0.619 起 `carry_over_message_ids` 已下沉到 `compact_conversation_direct` 内部，所有调用方（GUI `/compact` 空闲路径、CLI `/compact`、`precompact_for_model_switch`）自动继承 stable id，无需各自单独处理。回归测试 `test_precompact_for_model_switch_preserves_stable_ids_via_carry_over`。
 - **P1.5 用量记账错模型**：摘要路由到 `summarization_model` 后，`account_aux_usage` 仍记到 `compact_model` 账上（路由到更小模型时用量被记到主模型，成本统计失真）。修复：按实际摘要模型 `summarization_model` 记账。
 
 ## 六、结论

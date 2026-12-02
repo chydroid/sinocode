@@ -3562,14 +3562,13 @@ fn test_compaction_prompt_has_eight_sections_and_merge_rule() {
 // v1.0.618：P1.4 模型切换预压回归测试（stable id 保留）
 // =========================================================================
 
-/// P1.4：compact_conversation_direct 会丢 stable id / tool_calls（经
-/// prompt_message_to_chat 重建）。precompact_for_model_switch 调用方
-/// 必须用 carry_over_message_ids 把未改动的尾部消息继承回原 id，否则
-/// 同一条消息在预压前后拿到不同 id，违反 P3 稳定 id 迁移约定。
-///
-/// 本测试直接验证 carry_over_message_ids 的「尾部继承」行为：
-/// 构造 4 条原始消息（含 stable id），模拟预压后只保留尾部 2 条
-/// （前 2 条被摘要替换），断言尾部 2 条继承回原 id。
+/// P1.4 / P3（v1.0.619）：compact_conversation_direct 经 prompt_message_to_chat
+/// 重建消息，会丢 stable id / tool_calls / tool_call_id。v1.0.619 起该修复已下沉
+/// 到 compact_conversation_direct 内部（自动调用 carry_over_message_ids），所有调用方
+/// （GUI /compact 空闲路径、CLI /compact、precompact_for_model_switch）均无需再单独
+/// 处理。本测试直接验证 carry_over_message_ids 的「尾部继承」行为，锁定该机制可用：
+/// 构造 4 条原始消息（含 stable id），模拟压缩后只保留尾部 2 条（前 2 条被摘要
+/// 替换），断言尾部 2 条继承回原 id。
 #[test]
 fn test_precompact_for_model_switch_preserves_stable_ids_via_carry_over() {
     use crate::session_store::carry_over_message_ids;
