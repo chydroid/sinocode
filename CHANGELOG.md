@@ -1,3 +1,16 @@
+## [1.0.621] — 2026-12-02
+
+### 文档修正：摘要 prompt 段数口径统一（6 段非 8 段）
+
+复查「上下文压缩对齐 DSH 全部核心机制」声明时发现文档与测试名有一处不准确：摘要 prompt 顶层是 **6 段**（Goal / Constraints & Preferences / Progress(Done/In Progress/Blocked) / Key Decisions / Next Steps / Critical Context），而非 DSH 的 8 段（Primary Request / Key Concepts / Files & Code / Errors & Fixes / Pending Jobs / Current Work / Next Step / Critical Context）。两者语义等价（SinoCode 的 Progress 段三子段覆盖 DSH 的 Pending Jobs + Current Work + Errors & Fixes），但命名不同。
+
+- 测试 `test_compaction_prompt_has_eight_sections_and_merge_rule` 重命名为 `test_compaction_prompt_has_fixed_structure_and_merge_rule`（实际只检查 6 段）。
+- `build_compaction_prompt_for_test` doc 注释由「8 段固定结构」改为「6 段固定结构」。
+- `docs/compaction-benchmark-pi-dsh.md` 三处「8 段」描述修正为「6 段（语义等价 DSH 8 段）」，结论段同步更新。
+- 逐条核实 DSH 全部核心机制均有 SinoCode 对应落地（shrink validation、模型切换预压、摘要路由、独立策略表、事件审计、固定结构、O(1) 配对、stable-id 保留），并确认 SinoCode 独有「冷却闸门 + 无效熔断 + 5 级天花板 + 裁剪短路 LLM」四重兜底。
+
+验证：`cargo test -p sinocode-core --lib` 2622 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过。
+
 ## [1.0.620] — 2026-12-02
 
 ### 修复：P3 idle-session /compact stable-id 保留（carry_over_message_ids 下沉到 compact_conversation_direct 内部）
