@@ -21,6 +21,14 @@ pub(crate) async fn set_effort_level(
     state: tauri::State<'_, Arc<AppState>>,
     level: String,
 ) -> Result<String, String> {
+    set_effort_level_impl(&state, level).await
+}
+
+/// `set_effort_level` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn set_effort_level_impl(
+    state: &Arc<AppState>,
+    level: String,
+) -> Result<String, String> {
     let lowered = level.to_lowercase();
 
     // `auto`：清除显式定档，恢复按任务难度自动定档。

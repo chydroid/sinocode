@@ -809,7 +809,7 @@ pub(crate) async fn clear_session_changes(
 pub(crate) async fn rewind_last_checkpoint(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<RewindRoundResultDto, String> {
-    rewind_checkpoint_opt(state, None).await
+    rewind_checkpoint_opt(&state, None).await
 }
 
 /// 回滚到指定检查点（`target` 为 None 时回滚最近一个）
@@ -818,7 +818,7 @@ pub(crate) async fn rewind_last_checkpoint(
 /// 检查点 ID（支持前缀）回滚。此前 GUI 端任何参数都被静默当成「回滚最近」，
 /// `/rewind 3` 实际回滚到最近检查点，与 CLI 行为、core 描述都不符。
 pub(crate) async fn rewind_checkpoint_opt(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: &Arc<AppState>,
     target: Option<&str>,
 ) -> Result<RewindRoundResultDto, String> {
     // 从当前会话状态读取 session_id（前端无需传递，避免按钮因缺参必崩）
@@ -929,7 +929,7 @@ pub(crate) async fn rewind_checkpoint_opt(
 
     // v1.0.410：回退成功 → PostRewind hook（Observer）
     spawn_lifecycle_hook(
-        &state,
+        state,
         sinocode_plugins::hooks::HookEvent::PostRewind,
         Some(session_id.clone()),
     );

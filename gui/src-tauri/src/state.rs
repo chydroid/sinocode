@@ -151,6 +151,23 @@ pub struct AppState {
     /// 工具经 AgentLoop::set_scheduler 注入同一份表。
     pub scheduler: sinocode_core::scheduler::SharedTaskScheduler,
 
+    /// 渠道输入队列：消息渠道长连接（钉钉/企微/ClawBot）收到的用户消息。
+    ///
+    /// 渠道侧 `ConnectorManager::forward` 优先 `try_send` 进**正在运行的** Agent
+    /// 的 ask_user 通道（agent 处于等待态时即时消费）；agent 不在等待态（idle /
+    /// 未启动 / 忙）时消息进此队列。`new_session` / `resume_session` 把队列里
+    /// 待发的消息自动发成新一轮对话（对标 DSH host.ts `onChannelMessage` 的
+    /// 「忙/空闲分流」：idle 时消息是**触发**新任务，而不是被丢弃）。
+    /// 无界队列：渠道消息低频（人工发消息），无丢弃风险；仅消费第一条
+    /// （`take_channel_input` 取 `first` 后把其余放回），保证同一时刻最多一条在途
+    /// （前端在途时新消息继续排队，不丢不重）。
+    ///
+    /// 实际渠道消息队列在 `channel_connectors::ConnectorManager::channel_input`
+    /// 中维护（与 `forward` / `take_channel_input` 同模块），此处保留字段作为
+    /// 备用入口（供外部直接访问），避免跨模块状态分裂。
+    #[allow(dead_code)]
+    pub channel_input: Arc<tokio::sync::Mutex<Vec<(String, std::time::SystemTime)>>>,
+
     /// 当前会话的插件按需 MCP 连接中枢（切换会话时旧 Hub 被 deactivate）
     pub on_demand_session: plugin_catalog::OnDemandSession,
     /// 最近一次调和得到的按需 MCP 表（包名 → 服务器）
@@ -329,6 +346,15 @@ impl AppState {
         // 创建工具执行器（注入 skill_loader，使 read_file 的 skill:// URI 与
         // Skill 元数据提示可用）
         let registry = Arc::new(ToolRegistry::default());
+
+        let media_config = sinocode_core::media_tools::MediaToolConfig::from_config(&config);
+        if let Err(e) = sinocode_core::media_tools::register_media_tools(
+            &registry,
+            media_config,
+            std::path::PathBuf::from(&working_dir),
+        ) {
+            tracing::warn!("生图/视频工具注册失败: {}", e);
+        }
 
         // 一等扩展（SDK / WASM）工具接线：与 CLI / server 同一入口，
         // 避免 GUI 里扩展只拦 hook、却拿不到自己声明的工具。
@@ -609,6 +635,7 @@ impl AppState {
             scheduler: Arc::new(std::sync::Mutex::new(
                 sinocode_core::scheduler::TaskScheduler::load_user(),
             )),
+            channel_input: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）

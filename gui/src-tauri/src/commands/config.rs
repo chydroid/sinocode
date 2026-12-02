@@ -209,6 +209,27 @@ pub(crate) async fn list_available_models(
     Ok(all_models)
 }
 
+/// `list_available_models` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn list_available_models_impl(
+    state: &Arc<AppState>,
+) -> Result<Vec<String>, String> {
+    let router = state.router.read().await;
+    let mut all_models: Vec<String> = Vec::new();
+    for provider_name in router.list_providers() {
+        if let Some(models) = router.list_models(provider_name) {
+            for model in models {
+                if model == AUTO_MODEL_SELECT {
+                    continue;
+                }
+                if !all_models.contains(model) {
+                    all_models.push(model.clone());
+                }
+            }
+        }
+    }
+    Ok(all_models)
+}
+
 /// P1-1：动态模型目录条目（刷新端点返回给前端的结构）
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct ModelCatalogEntry {
@@ -1107,6 +1128,15 @@ pub(crate) async fn set_config(
     key: String,
     value: String,
 ) -> Result<(), String> {
+    set_config_impl(&state, key, value).await
+}
+
+/// `set_config` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn set_config_impl(
+    state: &Arc<AppState>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
     // 落盘走「跨进程读-改-写」：先取磁盘最新基线 → 应用本次修改 → 只提交差异。
     // 这样前端并发 set_config（Promise.allSettled）与「另一个窗口刚保存过」都不会
     // 互相覆盖，实现见 `crate::config_store` 模块头。
@@ -1334,7 +1364,7 @@ pub(crate) async fn set_config(
                     // 项目切换后必须重新打开，否则记忆面板/检索/写入仍指向旧项目，
                     // 既看不到新项目记忆，也会把旧项目记忆注入新项目上下文。
                     if let Err(e) =
-                        crate::commands::memory::reopen_memory_store(state.inner(), &canonical_str)
+                        crate::commands::memory::reopen_memory_store(&*state, &canonical_str)
                             .await
                     {
                         tracing::warn!("项目根目录变更后切换记忆存储失败: {}", e);

@@ -43,7 +43,37 @@ pub(crate) async fn send_message(
     images: Option<Vec<ImageInput>>,
     model: Option<String>,
 ) -> Result<String, String> {
-    // 获取发送锁，防止并发 send_message 导致竞态条件
+    let state_arc = (*state).clone();
+    send_message_impl(state_arc, app_handle, message, images, model).await
+}
+
+/// 渠道消息 idle 触发的内部入口（绕过 `#[tauri::command]` 的 `State` 参数要求）。
+///
+/// `send_message` 是 Tauri 命令，签名要求 `State<'_, Arc<AppState>>`；渠道触发
+/// 路径（`new_session` / `resume_session` / agent 完成后的 idle 触发）没有
+/// Tauri 命令上下文，只能走这个内部入口。行为与 `send_message` 完全一致：
+/// 拿 `send_lock`、push 用户消息、构造 AgentLoop、spawn 运行。
+pub(crate) async fn send_message_internal(
+    state: Arc<AppState>,
+    app_handle: tauri::AppHandle,
+    message: String,
+    images: Option<Vec<ImageInput>>,
+    model: Option<String>,
+) -> Result<String, String> {
+    send_message_impl(state, app_handle, message, images, model).await
+}
+
+/// `send_message` / `send_message_internal` 共用的核心逻辑（避免行为漂移）。
+///
+/// 入参 `state: Arc<AppState>`：Tauri 命令侧解引用 `State` 后传入，
+/// 内部触发侧直接持有 `Arc`。所有对 `state.xxx` 的访问经 `Deref` 自动解包。
+async fn send_message_impl(
+    state: Arc<AppState>,
+    app_handle: tauri::AppHandle,
+    message: String,
+    images: Option<Vec<ImageInput>>,
+    model: Option<String>,
+) -> Result<String, String> {
     // （两个请求同时进入 setup 阶段会导致两个 Agent 并发运行）
     // E4: Queued Prompts — 推理期间发送的新消息入队等待，推理完成后自动处理
     let _send_guard = match state.send_lock.try_lock() {
@@ -824,7 +854,7 @@ pub(crate) async fn send_message(
                     crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
                     *state.context_snapshot.write().await = None;
                     state.current_events.write().await.clear();
-                    persist_messages_now(state.clone(), &session_id).await;
+                    persist_messages_now(&state, &session_id).await;
                     emit_system_event(
                         &app_handle,
                         &session_id,
@@ -835,12 +865,12 @@ pub(crate) async fn send_message(
                     return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Save => {
-                    persist_messages_now(state.clone(), &session_id).await;
+                    persist_messages_now(&state, &session_id).await;
                     emit_system_event(&app_handle, &session_id, "✅ 会话已保存。".to_string());
                     return Ok(slash_handled(&session_id));
                 }
                 SlashCommand::Export => {
-                    match export_session_to_file(state.clone(), &session_id, &args).await {
+                    match export_session_to_file(&state, &session_id, &args).await {
                         Ok(path) => emit_system_event(
                             &app_handle,
                             &session_id,
@@ -862,7 +892,7 @@ pub(crate) async fn send_message(
                         // 列出检查点（描述承诺的「无参列出」由 /rewind list 承担；
                         // 无参默认回滚到最近检查点，与 CLI 和界面回退按钮一致）
                         // 清单文本与 /checkpoints 共用同一份实现，两处说法不会分叉
-                        let text = crate::commands::slash::checkpoints_text(&state).await;
+                        let text = crate::commands::slash::checkpoints_text(state.clone()).await;
                         emit_system_event(&app_handle, &session_id, text);
                     } else {
                         // /rewind [n|id|last]：序号（与 list 编号一致）或 ID 前缀，
@@ -872,8 +902,7 @@ pub(crate) async fn send_message(
                         } else {
                             Some(arg.as_str())
                         };
-                        match crate::commands::changes::rewind_checkpoint_opt(state.clone(), target)
-                            .await
+                        match crate::commands::changes::rewind_checkpoint_opt(&state, target).await
                         {
                             Ok(r) => {
                                 emit_system_event(
@@ -910,7 +939,7 @@ pub(crate) async fn send_message(
                 }
                 SlashCommand::Compact => {
                     // 复用 compress_context 同一路径：运行中入队软中断，空闲直接压缩
-                    let text = match crate::commands::context::compress_context(
+                    let text = match crate::commands::context::compress_context_impl(
                         state.clone(),
                         app_handle.clone(),
                         Some(args.clone()),
@@ -995,7 +1024,7 @@ pub(crate) async fn send_message(
                     // 用户打的是 `/status`：目录里它是本地读取（TUI/REPL 也直接展示状态），
                     // 交给模型「转述」会多一轮推理，还可能把数字说错。
                     // `/progress` 仍走提示词那条路——它是 GUI 的进度仪表盘提示，不是同一个东西。
-                    let text = crate::commands::slash::status_text(&state).await;
+                    let text = crate::commands::slash::status_text(state.clone()).await;
                     emit_system_event(&app_handle, &session_id, text);
                     return Ok(slash_handled(&session_id));
                 }
@@ -1114,10 +1143,12 @@ pub(crate) async fn send_message(
 
     // 事件消费任务内需要在任务完成时向已启用的消息渠道推送通知。
     // 必须在 move 进 spawn 之前克隆，否则 state 被移走后无法再借用。
-    let ec_state = (*state).clone();
+    let ec_state = Arc::clone(&state);
+    // 渠道消息 idle 触发：单独克隆一份供 std::thread::spawn 内使用
+    let channel_trigger_state = Arc::clone(&state);
     // 首轮回复完成后 AI 概括会话名（长首条指令）：spawn 内不能借用 state，
     // 单独克隆一份 AppState（内部全是 Arc，克隆廉价）。
-    let title_state = (*state).clone();
+    let title_state = Arc::clone(&state);
     let title_app_handle = app_handle.clone();
 
     let handle = tauri::async_runtime::spawn(async move {
@@ -1378,6 +1409,12 @@ pub(crate) async fn send_message(
                                         {
                                             tracing::warn!("QQ 完成通知发送失败: {e}");
                                         }
+                                        // ClawBot iLink reply 兜底出站（webhook 未配置时仍能回发微信）：
+                                        // 走最近一次入站消息的 WechatContext，无上下文时静默跳过。
+                                        crate::channel_connectors::notify_clawbot_outbound(
+                                            "SinoCode 任务已完成",
+                                        )
+                                        .await;
                                     }
                                     // v1.0.202：事件数据构造提取为 build_agent_event_data，
                                     // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此
@@ -1723,7 +1760,54 @@ pub(crate) async fn send_message(
         *cancel_token_state.write().await = None;
 
         // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
-        emit_next_queued_message(&app_handle_for_queue, &pending_messages_clone).await;
+        let queue_processed =
+            emit_next_queued_message(&app_handle_for_queue, &pending_messages_clone).await;
+
+        // 渠道消息 idle 触发（对标 DSH host.ts idle 分流）：agent 空闲后
+        // 立即检查 `channel_input` 队列，若有待发渠道消息则自动开新一轮对话。
+        // 仅当 E4 排队队列为空（`queue_processed == false`）时才触发，避免与
+        // 排队消息竞争；`pending_channel` 标志保证同一时刻最多一条在途。
+        if !queue_processed && crate::channel_connectors::manager().is_channel_pending() {
+            let queued = crate::channel_connectors::manager()
+                .take_channel_input()
+                .await;
+            if let Some((text, _ts)) = queued.first() {
+                let rest = queued
+                    .iter()
+                    .skip(1)
+                    .map(|(t, s)| (t.clone(), *s))
+                    .collect::<Vec<_>>();
+                if !rest.is_empty() {
+                    let mut guard = crate::channel_connectors::manager()
+                        .channel_input
+                        .write()
+                        .await;
+                    guard.extend(rest);
+                }
+                let trigger_state = channel_trigger_state.clone();
+                let trigger_text = format!("[渠道消息] {text}");
+                let trigger_app = app_handle_for_queue.clone();
+                // send_message_internal 返回的 future 非 Send（内部持有
+                // RwLockReadGuard 跨 await），不能用 tokio::spawn / tauri::async_runtime::spawn。
+                // 用 std::thread 起一个独立线程跑 tokio 运行时上的任务。
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    runtime.block_on(async move {
+                        if let Err(e) = crate::commands::chat::send_message_internal(
+                            trigger_state,
+                            trigger_app,
+                            trigger_text,
+                            None,
+                            None,
+                        )
+                        .await
+                        {
+                            tracing::warn!("渠道消息 idle 触发新任务失败: {e}");
+                        }
+                    });
+                });
+            }
+        }
     });
 
     // 保存 Agent 句柄
@@ -1794,7 +1878,7 @@ async fn maybe_auto_title_session(
     const TITLE_BUDGET_SECS: u64 = 30;
     let response = match tokio::time::timeout(
         std::time::Duration::from_secs(TITLE_BUDGET_SECS),
-        gated_gui_chat(state, request),
+        gated_gui_chat(state.clone(), request),
     )
     .await
     {
@@ -2263,7 +2347,7 @@ pub(crate) struct HealthCheckResult {
 /// 但不跑工具循环、不落会话历史。连通性探测属于运维探针，仍由前端自行
 /// 直连（避免被策略钩子误拦导致「模型其实可用却显示未连接」），不调本函数。
 pub(crate) async fn gated_gui_chat(
-    state: &Arc<AppState>,
+    state: Arc<AppState>,
     request: ChatRequest,
 ) -> Result<sinocode_models::types::ChatResponse, String> {
     let router = state.router.read().await;
@@ -2291,6 +2375,15 @@ pub(crate) async fn gated_gui_chat(
 #[tauri::command]
 pub(crate) async fn health_check(
     state: tauri::State<'_, Arc<AppState>>,
+    model: Option<String>,
+) -> Result<HealthCheckResult, String> {
+    let state_arc = (*state).clone();
+    health_check_impl(state_arc, model).await
+}
+
+/// `health_check` 的内部实现（供非 Tauri 命令上下文调用，如 `/doctor` 斜杠命令）。
+pub(crate) async fn health_check_impl(
+    state: Arc<AppState>,
     model: Option<String>,
 ) -> Result<HealthCheckResult, String> {
     let config = state.config.read().await;
@@ -2494,7 +2587,7 @@ pub(crate) async fn optimize_prompt(
     );
 
     // 引擎归一 B1：走统一直连口，补 PrepareRequest Gate deny/modify + failover。
-    match gated_gui_chat(&state, request).await {
+    match gated_gui_chat((*state).clone(), request).await {
         Ok(response) => {
             let optimized = response
                 .choices
@@ -2531,7 +2624,7 @@ pub(crate) async fn chat(
     let chat_request = ChatRequest::new(&model, vec![ModelChatMessage::user(&request.message)]);
 
     // 引擎归一 B1：兼容旧前端接口也纳入 Gate 管控 + failover。
-    match gated_gui_chat(&state, chat_request).await {
+    match gated_gui_chat((*state).clone(), chat_request).await {
         Ok(response) => {
             let reply = response
                 .choices

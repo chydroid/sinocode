@@ -2,8 +2,16 @@
 // SinoCode GUI - 消息渠道真实连接器（钉钉 Stream / 企微 AIBot / 微信 ClawBot）
 // =============================================================================
 // 与 Webhook 只负责"发通知"不同，这里建立平台的长连接/扫码会话，把收到的
-// 用户消息转发给当前正在运行的 Agent（与飞书桥同一入口），实现真正的双向。
-// 出站通知仍复用 message_channels 的 Webhook 路径（任务完成群发）。
+// 用户消息注入 Agent（与飞书桥同一入口），实现真正的双向。
+// 出站通知复用 message_channels 的 Webhook 路径 + ClawBot iLink reply
+// （双通道：长连接负责接收，出站走 webhook；webhook 未配置时回退 reply）。
+//
+// 入站分流（对标 DSH host.ts onChannelMessage 的 busy/idle 分流）：
+//   - Agent 正在等待输入（ask_user / 审批）→ `forward` 直接 try_send 注入通道；
+//   - Agent 空闲 / 未启动 / 忙碌 → 消息进 `channel_input` 队列，由
+//     `new_session` / `resume_session` 取出发成新一轮对话（idle 时消息
+//     触发新任务，而不是被丢弃）。出站经 `notify_clawbot_outbound` 回发
+//     到微信，保证"发必有响应"。
 // =============================================================================
 
 use std::sync::OnceLock;
@@ -12,6 +20,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex, RwLock};
+
+/// 渠道输入队列条目（消息 + 入队时刻，供消费端做新鲜度/顺序判断）。
+pub type ChannelInputItem = (String, std::time::SystemTime);
 
 use dingtalk_stream::{
     AckMessage, CallbackHandler, ChatbotMessage, Credential, DingTalkStreamClient, MessageBody,
@@ -28,6 +39,19 @@ pub struct ConnectorStatus {
 
 pub struct ConnectorManager {
     user_input_tx: RwLock<Option<mpsc::Sender<String>>>,
+    /// 渠道输入队列（agent 不在等待态时入站消息暂存，由 new_session/resume_session 消费）。
+    pub channel_input: RwLock<Vec<ChannelInputItem>>,
+    /// 出站通知回发通道：agent 完成/回复时把消息发回渠道。
+    #[allow(dead_code)]
+    #[allow(clippy::type_complexity)]
+    outbound_notify: RwLock<Option<Box<dyn Fn(&str) + Send + Sync>>>,
+    /// 最近一次 ClawBot 入站消息的回复上下文（user_id + context_token + account_key），
+    /// 供 `notify_clawbot_outbound` 走 `WechatIlinkClient::send_text_with_context` 回发。
+    last_clawbot_context: RwLock<Option<wechat_ilink::WechatContext>>,
+    /// 渠道消息消费互斥标志（对标 DSH `pending_channel`）：`forward` 进队列后置 true，
+    /// `new_session` / `resume_session` 消费前校验并清零。保证同一时刻最多一条在途，
+    /// 避免并发触发 `send_message` 撞 send_lock。
+    pending_channel: std::sync::atomic::AtomicBool,
     dingtalk: Mutex<Option<tokio::task::JoinHandle<()>>>,
     wecom: Mutex<Option<(WSClient, tokio::task::JoinHandle<()>)>>,
     clawbot: Mutex<
@@ -43,6 +67,10 @@ impl Default for ConnectorManager {
     fn default() -> Self {
         Self {
             user_input_tx: RwLock::new(None),
+            channel_input: RwLock::new(Vec::new()),
+            outbound_notify: RwLock::new(None),
+            last_clawbot_context: RwLock::new(None),
+            pending_channel: std::sync::atomic::AtomicBool::new(false),
             dingtalk: Mutex::new(None),
             wecom: Mutex::new(None),
             clawbot: Mutex::new(None),
@@ -69,7 +97,14 @@ impl ConnectorManager {
         *self.user_input_tx.write().await = tx;
     }
 
-    /// 把渠道收到的消息转发给当前 Agent 的用户输入通道。
+    /// 渠道收到的用户消息入站分流（对标 DSH host.ts `onChannelMessage` 的忙/闲分流）。
+    ///
+    /// 分流规则：
+    /// 1. Agent 正在等待输入（`user_input_tx` 已注入且通道未满）→ `try_send` 即时消费；
+    /// 2. Agent 空闲 / 未启动 / 忙碌且通道满 → 进 `channel_input` 队列，
+    ///    由 `new_session` / `resume_session` 取出发成新一轮对话（idle 时消息
+    ///    **触发**新任务，而不是被丢弃）；出站经 `notify_clawbot_outbound` 回发到
+    ///    渠道侧（ClawBot 走 iLink reply，其他走 webhook），保证"发必有响应"。
     ///
     /// 【必须非阻塞】`user_input_tx` 是容量 4 的 `mpsc::Sender`，而接收端
     /// （`AgentLoop::run` 的 ask_user 分支）**只在等待用户输入时才 recv**。
@@ -79,26 +114,91 @@ impl ConnectorManager {
     /// - **ClawBot 那侧在事件轮询循环里直接 `mgr.forward(...).await`**，
     ///   一旦阻塞，整个 iLink 事件流停止消费（登录过期、二维码状态都不再更新）。
     ///
-    /// 这些是"用户临时在外部渠道说话"的低频消息，没有必须排队的语义：
-    /// 通道满说明 Agent 正忙且已有积压，直接丢弃并告警比卡死连接正确。
+    /// 这些是"用户临时在外部渠道说话"的低频消息，`channel_input` 队列无界
+    /// （人工发消息不会洪泛），排队而非丢弃。
     async fn forward(&self, text: &str, channel: &str) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         let tx = self.user_input_tx.read().await.clone();
-        match tx {
-            Some(tx) => match tx.try_send(text.to_string()) {
-                Ok(()) => {}
+        let injected = match tx {
+            Some(ref tx) => match tx.try_send(text.to_string()) {
+                Ok(()) => {
+                    tracing::info!("[{channel}] 渠道消息已注入 Agent 输入通道");
+                    true
+                }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!("[{channel}] 用户输入通道已满（Agent 忙碌），本条消息已丢弃");
+                    tracing::warn!("[{channel}] 用户输入通道已满（Agent 忙碌），转入渠道队列");
+                    false
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    tracing::warn!("[{channel}] 用户回答通道已关闭");
+                    tracing::warn!("[{channel}] 用户回答通道已关闭，转入渠道队列");
+                    false
                 }
             },
-            None => tracing::warn!("[{channel}] 无活动 Agent，消息未注入"),
+            None => {
+                tracing::warn!("[{channel}] 无活动 Agent，转入渠道队列（新会话触发时消费）");
+                false
+            }
+        };
+        if !injected {
+            // agent 不在等待态 → 进渠道输入队列，等待 new_session / resume_session 消费。
+            // 无界队列，渠道消息低频（人工发消息），不丢弃。
+            self.channel_input
+                .write()
+                .await
+                .push((text.to_string(), std::time::SystemTime::now()));
+            // 置 pending_channel 标志（对标 DSH）：同一时刻最多一条在途，
+            // 避免并发触发 send_message 撞 send_lock。
+            self.pending_channel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            // 出站回发：让用户在渠道侧看到"已收到"的即时反馈（不丢消息语义）。
+            // 对标 DSH host.ts：渠道消息进队列后渠道侧有响应路径。
+            notify_clawbot_outbound(&format!(
+                "[SinoCode] 已收到消息「{text}」，将在新会话触发时处理"
+            ))
+            .await;
         }
+    }
+
+    /// 取出渠道输入队列中所有待发消息（按入队顺序），清空队列。
+    /// `new_session` / `resume_session` 调用：agent 空闲时渠道消息**触发**新任务。
+    ///
+    /// 消费前校验 `pending_channel` 标志（对标 DSH）：若已有渠道消息在途
+    /// （`pending_channel == true`），返回空向量（不消费、不清零标志），
+    /// 避免并发触发 `send_message` 撞 send_lock。消费成功时清零标志。
+    pub async fn take_channel_input(&self) -> Vec<ChannelInputItem> {
+        // pending_channel == true 表示已有渠道消息在途，本轮不消费
+        if self
+            .pending_channel
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let items = self.channel_input.write().await.split_off(0);
+        if !items.is_empty() {
+            // 取走消息 → 清零标志（允许下一轮消费）
+            self.pending_channel
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        items
+    }
+
+    /// 查询是否有渠道消息在途（`pending_channel` 标志）。
+    /// 供 `new_session` / `resume_session` 判断是否需要立即消费。
+    pub fn is_channel_pending(&self) -> bool {
+        self.pending_channel
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 安装/注销出站通知回发钩子（由 `commands::chat::send_message` 在
+    /// agent 完成通知时调用；webhook 出站由 `message_channels::notify_targets`
+    /// 负责，ClawBot reply 兜底由 `notify_clawbot_outbound` 补充）。
+    #[allow(dead_code)]
+    #[allow(clippy::type_complexity)]
+    pub async fn set_outbound_notify(&self, f: Option<Box<dyn Fn(&str) + Send + Sync>>) {
+        *self.outbound_notify.write().await = f;
     }
 
     pub async fn status(&self) -> ConnectorStatus {
@@ -295,7 +395,45 @@ pub async fn start_wecom(bot_id: &str, secret: &str) -> Result<(), String> {
     Ok(())
 }
 
-// ── 微信 ClawBot（iLink 扫码）──
+// ── 出站回发（ClawBot iLink reply）──
+
+/// 把出站文本回发到 ClawBot 微信渠道（对标 DSH：agent 完成/回复时微信侧收到响应）。
+///
+/// 出站路径（双通道）：
+/// 1. **主路径**：`message_channels::notify_targets`（webhook，与钉钉/企微统一出站，
+///    由 `commands::chat` 在 agent `Done` 事件时调用）；
+/// 2. **回退路径**：本函数——ClawBot 最近一次入站消息的 `WechatContext`（user_id +
+///    context_token + account_key）经 `WechatIlinkClient::send_text_with_context`
+///    直接回发微信。webhook 未配置时仍能收到响应；队列即时反馈（"已收到"）也走这条路径。
+///
+/// 出站时机：`forward` 分流进队列时即时告知"已收到"；agent `Done` 时由
+/// `chat.rs` 同时调 `notify_targets`（webhook）和 `notify_clawbot_outbound`（兜底）。
+/// `last_clawbot_context` 由 `start_clawbot` 的 `WechatEvent::Message` 分支在每次入站时更新。
+pub async fn notify_clawbot_outbound(text: &str) {
+    let mgr = manager();
+    let ctx = mgr.last_clawbot_context.read().await.clone();
+    let client_opt = {
+        let guard = mgr.clawbot.lock().await;
+        guard.as_ref().map(|(c, _)| std::sync::Arc::clone(c))
+    };
+    let (Some(client), Some(ctx)) = (client_opt, ctx) else {
+        // 未连接 / 无最近入站上下文：静默跳过（webhook 路径仍负责主出站）。
+        tracing::debug!("[clawbot] 出站跳过：未连接或无最近入站上下文");
+        return;
+    };
+    let text_owned = text.to_string();
+    let ctx_owned = ctx;
+    let handle = tokio::spawn(async move {
+        match client.send_text_with_context(&ctx_owned, &text_owned).await {
+            Ok(r) => tracing::info!(
+                "[clawbot] 出站回发成功: last_message_id={}",
+                r.last_message_id().unwrap_or("(无)")
+            ),
+            Err(e) => tracing::warn!("[clawbot] 出站回发失败（webhook 路径仍负责）: {e}"),
+        }
+    });
+    let _ = handle.await;
+}
 
 /// 发起扫码登录：立即返回二维码内容供前端展示；确认后凭据通过事件回传。
 pub async fn clawbot_start_login(app: AppHandle) -> Result<String, String> {
@@ -358,21 +496,50 @@ pub async fn start_clawbot(credentials_json: &str) -> Result<(), String> {
     }
     let client = std::sync::Arc::new(WechatIlinkClient::builder().build());
     client.set_credentials(credentials).await;
-    let mut events = client.clone().events_from_cursor(None);
     let mgr = manager();
+    let client_for_task = std::sync::Arc::clone(&client);
     let handle = tokio::spawn(async move {
-        while let Some(event) = events.next().await {
-            match event {
-                Ok(WechatEvent::Message(msg)) if !msg.text.trim().is_empty() => {
-                    mgr.forward(&msg.text, "clawbot").await;
+        let mut backoff = std::time::Duration::from_secs(30);
+        'outer: loop {
+            let mut events = client_for_task.clone().events_from_cursor(None);
+            while let Some(event) = events.next().await {
+                match event {
+                    Ok(WechatEvent::Message(msg)) if !msg.text.trim().is_empty() => {
+                        // 记录出站回发上下文：最近入站消息的 WechatContext，
+                        // 供 `notify_clawbot_outbound` 走 iLink reply 回发到微信。
+                        if let Some(ref ctx) = msg.context {
+                            *mgr.last_clawbot_context.write().await = Some(ctx.clone());
+                        }
+                        mgr.forward(&msg.text, "clawbot").await;
+                        // 正常消费消息 → 重置退避
+                        backoff = std::time::Duration::from_secs(30);
+                    }
+                    Ok(WechatEvent::AuthSessionExpired { .. }) => {
+                        tracing::warn!("[clawbot] 登录已过期，请重新扫码");
+                        manager().status.write().await.clawbot = false;
+                        manager().emit_status_changed("clawbot", false).await;
+                        break 'outer;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        // 事件流异常（网络抖动 / 限流等）：退避重连，
+                        // 对标 DSH core/ws.ts:52-65「两段退避」：首连 30s 起步，
+                        // 指数翻倍至 300s 封顶，成功后重置。
+                        tracing::warn!("[clawbot] 事件流异常（{e}），{:?} 后退避重连", backoff);
+                        manager().status.write().await.clawbot = false;
+                        manager().emit_status_changed("clawbot", false).await;
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(std::time::Duration::from_secs(300));
+                        continue 'outer;
+                    }
                 }
-                Ok(WechatEvent::AuthSessionExpired { .. }) => {
-                    tracing::warn!("[clawbot] 登录已过期，请重新扫码");
-                    break;
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("[clawbot] 事件错误: {e}"),
             }
+            // 事件流正常结束（非 AuthSessionExpired）：同样退避重连
+            tracing::warn!("[clawbot] 事件流结束，{:?} 后退避重连", backoff);
+            manager().status.write().await.clawbot = false;
+            manager().emit_status_changed("clawbot", false).await;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(300));
         }
     });
     // 重复 connect 前先清理旧连接（abort 任务 + 停止 client），避免泄漏。
@@ -412,7 +579,8 @@ mod tests {
     ///
     /// 缺陷背景：`forward` 原先用 `tx.send(...).await`，而 `user_input_tx` 容量只有 4、
     /// 接收端只在 ask_user 等待时才 recv。ClawBot 在事件轮询循环里直接 await
-    /// `forward`，通道一满整个 iLink 事件流就停止消费。改为 `try_send` + 满即丢弃。
+    /// `forward`，通道一满整个 iLink 事件流就停止消费。改为 `try_send` + 满即转
+    /// `channel_input` 队列（对标 DSH host.ts 忙/闲分流），不再丢弃。
     #[tokio::test]
     async fn forward_does_not_block_when_user_input_channel_full() {
         let mgr = super::manager();
@@ -422,7 +590,7 @@ mod tests {
         for i in 0..4 {
             mgr.forward(&format!("msg-{i}"), "test").await;
         }
-        // 第 5 条会命中 Full：必须在有限时间内返回（不能挂起）。
+        // 第 5 条命中 Full → 转入 channel_input 队列，必须在有限时间内返回（不挂起）。
         let overflow = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             mgr.forward("msg-overflow", "test"),
@@ -432,7 +600,29 @@ mod tests {
             overflow.is_ok(),
             "通道满时 forward 阻塞了调用任务（ClawBot 事件循环会被卡死）"
         );
+        // 验证消息确实进了队列（不丢弃语义）。
+        // 直接读 channel_input（take_channel_input 会被 pending_channel 拦截）。
+        let queued = mgr.channel_input.read().await.clone();
+        assert!(
+            queued.iter().any(|(t, _)| t == "msg-overflow"),
+            "满队列的消息未进 channel_input 队列（回归：消息丢失）"
+        );
         mgr.set_user_input_tx(None).await;
+    }
+
+    /// 回归：agent 不在等待态（`user_input_tx` 为 None）时，渠道消息进
+    /// `channel_input` 队列而不是被丢弃（对标 DSH host.ts idle 分流）。
+    #[tokio::test]
+    async fn forward_when_no_active_agent_queues_into_channel_input() {
+        let mgr = super::manager();
+        mgr.set_user_input_tx(None).await;
+        mgr.forward("hello", "clawbot").await;
+        // 直接读 channel_input（take_channel_input 会被 pending_channel 拦截）。
+        let queued = mgr.channel_input.read().await.clone();
+        assert!(
+            queued.iter().any(|(t, _)| t == "hello"),
+            "无活动 agent 时消息未进 channel_input 队列（回归：消息丢失）"
+        );
     }
 
     /// 构造 client 之后，进程内必须已有 provider（证明 install_default 生效）。

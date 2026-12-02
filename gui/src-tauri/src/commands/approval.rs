@@ -20,6 +20,17 @@ pub(crate) async fn submit_approval(
     approve_all: Option<bool>,
     path_pattern: Option<String>,
 ) -> Result<(), String> {
+    submit_approval_impl(&state, approved, reason, approve_all, path_pattern).await
+}
+
+/// `submit_approval` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn submit_approval_impl(
+    state: &Arc<AppState>,
+    approved: bool,
+    reason: Option<String>,
+    approve_all: Option<bool>,
+    path_pattern: Option<String>,
+) -> Result<(), String> {
     // 用读锁 clone Sender，立即释放锁，避免持锁跨 await 阻塞 stop_inference/send_message
     // clone 而非 take：保留 Sender 在 state 中，使同一会话内的后续审批仍可使用
     let tx = {

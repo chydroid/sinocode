@@ -427,46 +427,52 @@ fn command_detail(name: &str) -> String {
 }
 
 /// 目录命令的 GUI 分发入口。调用方只在 `SlashCommand` 枚举不认识该名字时进入。
+///
+/// 入参 `state: &Arc<AppState>`：Tauri 命令侧解引用 `State` 后传入；
+/// 内部触发侧直接持有 `Arc`。行为与 `State` 版本完全一致（经 `Deref` 解包）。
 pub(crate) async fn dispatch(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     name: &str,
     args: &str,
 ) -> Outcome {
+    let state_arc = state.clone();
     let Some(target) = routed(name) else {
         // 未接入的名字交回调用方：项目自定义命令文件优先，都没有才说「去哪用」
         return Outcome::Continue;
     };
     let notice = match target {
         Route::Help => {
-            let project_root = crate::commands::util::get_project_root(&state).await;
+            let project_root = crate::commands::util::get_project_root(&state_arc).await;
             if args.trim().is_empty() {
                 gui_help_text(&project_root)
             } else {
                 command_detail(args.trim())
             }
         }
-        Route::Sessions => sessions_text(&state, args).await,
-        Route::Session => session_text(&state).await,
-        Route::Checkpoints => checkpoints_text(&state).await,
-        Route::Tree => tree_text(&state).await,
-        Route::Name => rename_text(&state, app, args).await,
-        Route::Resume => return resume(state, app, session_id, args).await,
-        Route::Fork => return fork_text(state, app, session_id).await,
+        Route::Sessions => sessions_text(state_arc.clone(), args).await,
+        Route::Session => session_text(state_arc.clone()).await,
+        Route::Checkpoints => checkpoints_text(state_arc.clone()).await,
+        Route::Tree => tree_text(state_arc.clone()).await,
+        Route::Name => rename_text(state_arc.clone(), app, args).await,
+        Route::Resume => return resume(&state_arc, app, session_id, args).await,
+        Route::Fork => return fork_text(state_arc.clone(), app, session_id).await,
         Route::New => {
             send_ui(app, "new-session", None, None);
             "🆕 已新建对话。原会话仍在磁盘上，用 /sessions 找回。".to_string()
         }
-        Route::Model => return model_action(state, app, session_id, args).await,
+        Route::Model => return model_action(state_arc.clone(), app, session_id, args).await,
         Route::Models => {
             send_ui(app, "open-model-menu", None, None);
             "🧭 已打开模型选择器；也可以直接 /model <模型名> 切换。".to_string()
         }
-        Route::Provider => provider_text(&state).await,
-        Route::Think => return think_action(state, app, session_id, args).await,
-        Route::Effort(level) => return apply_effort(state, app, session_id, level).await,
-        Route::Context => context_text(&state).await,
+        Route::Provider => provider_text(state_arc.clone()).await,
+        Route::Think => return think_action(state_arc.clone(), app, session_id, args).await,
+        Route::Effort(level) => {
+            return apply_effort(state_arc.clone(), app, session_id, level).await
+        }
+        Route::Context => context_text(&state_arc).await,
         Route::Find => {
             // 正文只在对话面板里有实例（滚动位置、渲染后的条目都在前端），
             // 后端翻事件流找不到用户此刻看到的那条消息，所以交给前端跳转。
@@ -478,20 +484,24 @@ pub(crate) async fn dispatch(
                 format!("🔎 已在当前对话中查找「{keyword}」。")
             }
         }
-        Route::Diff => diff_text(&state).await,
-        Route::ToolsAudit => tools_audit_text(&state),
-        Route::Doctor => doctor_text(&state).await,
-        Route::History => history_text(&state, args).await,
-        Route::Changelog => changelog_text(&state).await,
-        Route::Trust => return trust_action(state, app, session_id, args, false).await,
-        Route::Untrust => return trust_action(state, app, session_id, args, true).await,
-        Route::Permissions => return permissions_action(state, app, session_id, args).await,
-        Route::Sandbox => return sandbox_action(state, app, session_id, args).await,
-        Route::AddDir => add_dir_text(&state, args).await,
-        Route::Mcp => return mcp_action(state, app, session_id).await,
-        Route::Hooks => return hooks_action(state, app, session_id).await,
-        Route::Agents => agents_text(&state).await,
-        Route::Config => return config_action(state, app, session_id, args).await,
+        Route::Diff => diff_text(state_arc.clone()).await,
+        Route::ToolsAudit => tools_audit_text(state_arc.clone()),
+        Route::Doctor => doctor_text(state_arc.clone()).await,
+        Route::History => history_text(state_arc.clone(), args).await,
+        Route::Changelog => changelog_text(state_arc.clone()).await,
+        Route::Trust => return trust_action(state_arc.clone(), app, session_id, args, false).await,
+        Route::Untrust => {
+            return trust_action(state_arc.clone(), app, session_id, args, true).await
+        }
+        Route::Permissions => {
+            return permissions_action(state_arc.clone(), app, session_id, args).await
+        }
+        Route::Sandbox => return sandbox_action(state_arc.clone(), app, session_id, args).await,
+        Route::AddDir => add_dir_text(state_arc.clone(), args).await,
+        Route::Mcp => return mcp_action(state_arc.clone(), app, session_id).await,
+        Route::Hooks => return hooks_action(state_arc.clone(), app, session_id).await,
+        Route::Agents => agents_text(state_arc.clone()).await,
+        Route::Config => return config_action(state_arc.clone(), app, session_id, args).await,
         Route::Theme => {
             // 主题的真相在前端（ThemeContext 决定渲染并记进 localStorage），
             // 后端自己算一份"下一个主题"就会和状态栏按钮各切各的。
@@ -508,23 +518,25 @@ pub(crate) async fn dispatch(
             send_ui(app, "copy-last-reply", None, None);
             "📋 已请求复制最近一条助手回复（没有可复制内容时界面会提示）。".to_string()
         }
-        Route::Plan => return plan_action(state, app, session_id).await,
-        Route::ShowPlan => showplan_text(&state).await,
-        Route::Approve => return approval_action(state, app, session_id, true).await,
-        Route::Reject => return approval_action(state, app, session_id, false).await,
-        Route::Plugins => return plugins_action(state, app, session_id).await,
+        Route::Plan => return plan_action(state_arc.clone(), app, session_id).await,
+        Route::ShowPlan => showplan_text(state_arc.clone()).await,
+        Route::Approve => return approval_action(state_arc.clone(), app, session_id, true).await,
+        Route::Reject => return approval_action(state_arc.clone(), app, session_id, false).await,
+        Route::Plugins => return plugins_action(state_arc.clone(), app, session_id).await,
         Route::TaskGraph => {
             send_ui_value(app, "open-panel", "task-graph");
-            task_graph_text(&state, session_id).await
+            task_graph_text(state_arc.clone(), session_id).await
         }
         Route::Schedule => {
             send_ui_value(app, "open-panel", "schedule");
-            schedule_text(&state)
+            schedule_text(state_arc.clone())
         }
-        Route::Skills => skills_text(&state).await,
-        Route::Preview => preview_text(&state, args).await,
-        Route::Recap => return recap_action(state, app, session_id).await,
-        Route::OutputStyle => return output_style_action(state, app, session_id, args).await,
+        Route::Skills => skills_text(state_arc.clone()).await,
+        Route::Preview => preview_text(&state_arc, args).await,
+        Route::Recap => return recap_action(state_arc.clone(), app, session_id).await,
+        Route::OutputStyle => {
+            return output_style_action(state_arc.clone(), app, session_id, args).await
+        }
         Route::Guide => gui_guidance_text(canonical_name(name), args),
     };
     emit_system_event(app, session_id, notice);
@@ -532,10 +544,8 @@ pub(crate) async fn dispatch(
 }
 
 /// 会话按更新时间倒序（`/resume <序号>` 与列表必须同一套顺序，否则序号指向别的会话）
-async fn sorted_sessions(
-    state: &tauri::State<'_, Arc<AppState>>,
-) -> Vec<crate::dto::SessionMetadataFront> {
-    let mut items = crate::commands::session::list_sessions(state.clone())
+async fn sorted_sessions(state: &Arc<AppState>) -> Vec<crate::dto::SessionMetadataFront> {
+    let mut items = crate::commands::session::list_sessions_impl(state)
         .await
         .unwrap_or_default();
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -543,12 +553,12 @@ async fn sorted_sessions(
 }
 
 /// `/sessions [关键词]`：不带参数列本项目，带关键词跨项目按标题/ID 搜索
-async fn sessions_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> String {
+async fn sessions_text(state: Arc<AppState>, args: &str) -> String {
     let keyword = args.trim();
     let (items, scope) = if keyword.is_empty() {
-        (sorted_sessions(state).await, "本项目")
+        (sorted_sessions(&state).await, "本项目")
     } else {
-        match crate::commands::session::search_sessions(state.clone(), keyword.to_string()).await {
+        match crate::commands::session::search_sessions_impl(&state, keyword.to_string()).await {
             Ok(v) => (v, "匹配关键词"),
             Err(e) => return format!("❌ 搜索会话失败：{e}"),
         }
@@ -580,12 +590,12 @@ async fn sessions_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> S
 }
 
 /// `/session`：当前会话的状态卡
-async fn session_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn session_text(state: Arc<AppState>) -> String {
     let id = state.current_session_id.read().await.clone();
     let meta = state.current_session_meta.read().await.clone();
     let count = state.current_messages.read().await.len();
     let model = state.config.read().await.general.default_model.clone();
-    let root = crate::commands::util::get_project_root(state).await;
+    let root = crate::commands::util::get_project_root(&state).await;
     let compactions = state
         .context_snapshot
         .read()
@@ -615,7 +625,7 @@ async fn session_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// `/checkpoints`：与 `/rewind list` 共用同一份清单文本，两处说法不会分叉
-pub(crate) async fn checkpoints_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+pub(crate) async fn checkpoints_text(state: Arc<AppState>) -> String {
     let cb = state.checkpoint_callback.read().await.clone();
     let Some(cb) = cb else {
         return "检查点管理器未初始化。".to_string();
@@ -639,7 +649,7 @@ pub(crate) async fn checkpoints_text(state: &tauri::State<'_, Arc<AppState>>) ->
 }
 
 /// `/tree`：往上追父会话、往下列分支，看清这个会话是从哪条支线来的
-async fn tree_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn tree_text(state: Arc<AppState>) -> String {
     let Some(current) = state.current_session_id.read().await.clone() else {
         return "当前会话还没有落盘，没有分支关系可显示。用 /save 保存后再看。".to_string();
     };
@@ -691,7 +701,7 @@ async fn tree_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 
 /// `/resume [序号|ID 前缀|last]`：不带参数打开会话历史面板，由前端完成切换
 async fn resume(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: &Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -707,7 +717,7 @@ async fn resume(
         );
         return Outcome::Handled;
     }
-    let items = sorted_sessions(&state).await;
+    let items = sorted_sessions(state).await;
     let mut target = resolve_session(token, &items);
     if target.is_none() {
         // 本项目列表里没有 → 当成全局 ID 再试一次（跨项目恢复）
@@ -758,11 +768,7 @@ fn resolve_session(token: &str, items: &[crate::dto::SessionMetadataFront]) -> O
 }
 
 /// `/fork`：分支出新会话后交给前端打开新标签（后端自己切会让标签栏停在源会话）
-async fn fork_text(
-    state: tauri::State<'_, Arc<AppState>>,
-    app: &tauri::AppHandle,
-    session_id: &str,
-) -> Outcome {
+async fn fork_text(state: Arc<AppState>, app: &tauri::AppHandle, session_id: &str) -> Outcome {
     let Some(source) = state.current_session_id.read().await.clone() else {
         emit_system_event(
             app,
@@ -771,7 +777,7 @@ async fn fork_text(
         );
         return Outcome::Handled;
     };
-    match crate::commands::session::branch_session(state.clone(), source.clone()).await {
+    match crate::commands::session::branch_session_impl(&state, source.clone()).await {
         Ok(new_id) => {
             send_ui(app, "resume-session", Some(&new_id), None);
             emit_system_event(
@@ -786,11 +792,7 @@ async fn fork_text(
 }
 
 /// `/name <标题>`：改写会话文件里的标题，并让前端标签同步显示
-async fn rename_text(
-    state: &tauri::State<'_, Arc<AppState>>,
-    app: &tauri::AppHandle,
-    args: &str,
-) -> String {
+async fn rename_text(state: Arc<AppState>, app: &tauri::AppHandle, args: &str) -> String {
     let title = args.trim();
     if title.is_empty() {
         return "用法：/name <会话标题>".to_string();
@@ -824,7 +826,7 @@ async fn rename_text(
 /// 切换动作留在前端做：选中值的形态（`provider/model`）、持久化 default_model +
 /// default_provider、以及下拉高亮都由同一段逻辑负责，后端另写一份必然分叉。
 async fn model_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -839,7 +841,7 @@ async fn model_action(
         );
         return Outcome::Handled;
     }
-    let models = crate::commands::config::list_available_models(state)
+    let models = crate::commands::config::list_available_models_impl(&state)
         .await
         .unwrap_or_default();
     match resolve_model(raw, &models) {
@@ -907,7 +909,7 @@ fn resolve_model(raw: &str, models: &[String]) -> ModelMatch {
 
 /// `/think [级别]`：无参回显当前档位，带参写入（状态栏随后端重新读取）
 async fn think_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -933,12 +935,12 @@ async fn think_action(
 /// v1.0.597：状态栏的「思考」控件已移除，不再需要 `effort-changed` 回读通知；
 /// 事件仍保留（其它订阅方可能依赖），但前端不再有监听者。
 async fn apply_effort(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     level: &str,
 ) -> Outcome {
-    match crate::commands::effort::set_effort_level(state, level.to_string()).await {
+    match crate::commands::effort::set_effort_level_impl(&state, level.to_string()).await {
         Ok(display) => {
             // v1.0.596：不再发 `effort-changed` —— 状态栏的「思考」选择器已随
             // 「改为按任务难度自动定档」一并移除，前端没有任何监听分支。
@@ -962,7 +964,7 @@ async fn apply_effort(
 }
 
 /// `/provider`：当前提供商与能力
-async fn provider_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn provider_text(state: Arc<AppState>) -> String {
     let (model, provider_name) = {
         let config = state.config.read().await;
         (
@@ -994,7 +996,7 @@ async fn provider_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 
 /// 工具定义的序列化字符数（估算口径与 TUI 一致：约 3 字符 1 token）
 /// 工具定义（name/description/parameters）的 token 估算，与 `TokenCounter` 同口径
-fn tool_definition_tokens(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(String, usize)> {
+fn tool_definition_tokens(state: &Arc<AppState>) -> Vec<(String, usize)> {
     state
         .executor
         .registry()
@@ -1016,7 +1018,7 @@ fn tool_definition_tokens(state: &tauri::State<'_, Arc<AppState>>) -> Vec<(Strin
 }
 
 /// `/context`：估算上下文占用与剩余空间
-async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn context_text(state: &Arc<AppState>) -> String {
     let messages = state.current_messages.read().await.clone();
     let measurement = sinocode_core::token_counter::measure_context(&messages, None, 0);
     let tools = tool_definition_tokens(state);
@@ -1060,7 +1062,7 @@ async fn context_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 ///
 /// `chat.rs` 的 `SlashCommand::Progress` 臂也调它：`/status` 这个名字在 core 枚举里
 /// 是提示词类命令，分发器只会收到枚举不认识的名字，所以那条臂才是 GUI 的实际入口。
-pub(crate) async fn status_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+pub(crate) async fn status_text(state: Arc<AppState>) -> String {
     let (model, provider_name) = {
         let config = state.config.read().await;
         (
@@ -1088,7 +1090,7 @@ pub(crate) async fn status_text(state: &tauri::State<'_, Arc<AppState>>) -> Stri
         .await
         .clone()
         .unwrap_or_else(|| "(未保存)".to_string());
-    let root = crate::commands::util::get_project_root(state).await;
+    let root = crate::commands::util::get_project_root(&state).await;
     format!(
         "📡 状态\n  模型：{model}\n  提供商：{provider_name}\n  推理强度：{effort}\n  模式：{mode}\n  消息数：{messages}\n  工具数：{tool_count}\n  上下文窗口：{}\n  会话：{session}\n  项目：{root}\n提示：Token 与费用见 /cost，上下文占用见 /context。",
         if window == 0 { "未知".to_string() } else { window.to_string() }
@@ -1096,8 +1098,8 @@ pub(crate) async fn status_text(state: &tauri::State<'_, Arc<AppState>>) -> Stri
 }
 
 /// `/diff`：工作区变更摘要（完整 diff 在「变更」面板里看）
-async fn diff_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let dir = crate::commands::util::get_project_root(state).await;
+async fn diff_text(state: Arc<AppState>) -> String {
+    let dir = crate::commands::util::get_project_root(&state).await;
     let mut s = String::from("🗂 工作区变更\n");
     match git_text(&dir, &["status", "--short"]).await {
         Ok(text) if !text.trim().is_empty() => {
@@ -1145,8 +1147,8 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// `/tools-audit`：估算工具定义占用的上下文 Token
-fn tools_audit_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let mut rows: Vec<(String, usize)> = tool_definition_tokens(state);
+fn tools_audit_text(state: Arc<AppState>) -> String {
+    let mut rows: Vec<(String, usize)> = tool_definition_tokens(&state);
     rows.sort_by_key(|row| std::cmp::Reverse(row.1));
     let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
     let mut s = format!(
@@ -1165,9 +1167,9 @@ fn tools_audit_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// `/doctor`：复用与设置页同一个连接检查，不另起一套判定
-async fn doctor_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn doctor_text(state: Arc<AppState>) -> String {
     let version = crate::commands::config::get_version();
-    match crate::commands::chat::health_check(state.clone(), None).await {
+    match crate::commands::chat::health_check_impl(state.clone(), None).await {
         Ok(result) => {
             let head = if result.connected {
                 format!(
@@ -1194,7 +1196,7 @@ async fn doctor_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 ///
 /// TUI 的同名命令读的是 `tui_history.json`（行编辑历史），GUI 没有这份状态；
 /// 这里给的是当前会话里的输入历史，并在文案里说明差别，不让用户以为丢了记录。
-async fn history_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> String {
+async fn history_text(state: Arc<AppState>, args: &str) -> String {
     let limit = args.trim().parse::<usize>().unwrap_or(20).clamp(1, 100);
     let messages = state.current_messages.read().await;
     let inputs: Vec<String> = messages
@@ -1224,9 +1226,9 @@ async fn history_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> St
 }
 
 /// `/changelog`：读项目根的 CHANGELOG.md（与 TUI 同源，取前 20 行）
-async fn changelog_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn changelog_text(state: Arc<AppState>) -> String {
     let version = crate::commands::config::get_version();
-    let root = crate::commands::util::get_project_root(state).await;
+    let root = crate::commands::util::get_project_root(&state).await;
     let path = std::path::Path::new(&root).join("CHANGELOG.md");
     let mut s = format!("📜 SinoCode GUI {version}\n");
     match std::fs::read_to_string(&path) {
@@ -1268,7 +1270,7 @@ enum TrustOp {
 /// 授予/撤销复用设置页与信任门那两条命令（写完会热重载插件运行时），
 /// 不在这里另起一套信任存储，否则设置页读到的还是旧值。
 async fn trust_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -1293,7 +1295,7 @@ async fn trust_action(
             };
             format!("🛡 工作区：{root}\n信任状态：{status}\n{hint}")
         }
-        TrustOp::Grant => match crate::commands::plugins::trust_current_workspace(state.clone()).await
+        TrustOp::Grant => match crate::commands::plugins::trust_current_workspace_impl(&state).await
         {
             Ok(()) => format!(
                 "🛡 已信任工作区：{root}\n项目内 hooks / 扩展 / MCP 已热重载生效；项目级 config.toml 属启动期配置，需下次启动应用。"
@@ -1301,7 +1303,7 @@ async fn trust_action(
             Err(e) => format!("❌ 信任失败：{e}"),
         },
         TrustOp::Revoke => {
-            match crate::commands::plugins::untrust_current_workspace(state.clone()).await {
+            match crate::commands::plugins::untrust_current_workspace_impl(&state).await {
                 Ok(()) => format!(
                     "🛡 已撤销工作区信任：{root}\n项目内 hooks / 扩展 / MCP 已卸载，只保留全局资源。"
                 ),
@@ -1322,7 +1324,7 @@ const PERMISSIONS_USAGE: &str = "用法：\n  /permissions                      
 /// TUI/REPL 的 allow/deny/ask 列表在 `~/.sinocode/permissions.json`，GUI 的执行链
 /// 不读那一份，所以 `deny` / `ask` 在这里只说清去哪改，不谎称已经拦住了。
 async fn permissions_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -1338,9 +1340,9 @@ async fn permissions_action(
     let notice = match sub {
         "list" | "show" => {
             open_settings(app, SETTINGS_TAB_SECURITY);
-            permissions_text(&state).await
+            permissions_text(state.clone()).await
         }
-        "mode" => set_permission_mode(&state, second).await,
+        "mode" => set_permission_mode(state.clone(), second).await,
         "add" | "remove" => {
             if third.is_empty() {
                 format!(
@@ -1353,18 +1355,18 @@ async fn permissions_action(
                     "未知列表：{second}\nGUI 这侧写得动的是 allow（本项目的「始终允许」）；deny/ask 只存在于 CLI/TUI 的 permissions.json。\n{PERMISSIONS_USAGE}"
                 )
             } else {
-                edit_approval_rule(&state, sub == "add", third).await
+                edit_approval_rule(state.clone(), sub == "add", third).await
             }
         }
         "clear" => {
             if matches!(second, "deny" | "ask") {
                 cli_side_rules_notice(second, "*")
             } else {
-                clear_approval_rules(&state, second).await
+                clear_approval_rules(state.clone(), second).await
             }
         }
-        "tool" => edit_tool_permission(&state, second, third).await,
-        "whitelist" => edit_command_whitelist(&state, second, third).await,
+        "tool" => edit_tool_permission(state.clone(), second, third).await,
+        "whitelist" => edit_command_whitelist(state.clone(), second, third).await,
         other => format!("未知子命令：permissions {other}\n{PERMISSIONS_USAGE}"),
     };
     emit_system_event(app, session_id, notice);
@@ -1379,7 +1381,7 @@ fn cli_side_rules_notice(list_name: &str, rule: &str) -> String {
 }
 
 /// `/permissions` 现状：模式 + 「始终允许」+ per-tool 策略 + 白名单 + 沙箱开关
-async fn permissions_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn permissions_text(state: Arc<AppState>) -> String {
     let (mode, tools, allowed, strict, network) = {
         let config = state.config.read().await;
         (
@@ -1461,7 +1463,7 @@ fn on_off(value: bool) -> &'static str {
 }
 
 /// `/permissions mode <x>`：唯一写入口仍是 `config::set_config`（含执行器热同步）
-async fn set_permission_mode(state: &tauri::State<'_, Arc<AppState>>, target: &str) -> String {
+async fn set_permission_mode(state: Arc<AppState>, target: &str) -> String {
     if target.is_empty() {
         let current = state.config.read().await.agent.permission_mode.clone();
         return format!(
@@ -1471,8 +1473,8 @@ async fn set_permission_mode(state: &tauri::State<'_, Arc<AppState>>, target: &s
     if !matches!(target, "strict" | "recommended" | "relaxed" | "full") {
         return format!("无效权限模式：{target}（可选 strict/recommended/relaxed/full）");
     }
-    match crate::commands::config::set_config(
-        state.clone(),
+    match crate::commands::config::set_config_impl(
+        &state,
         "permission_mode".to_string(),
         target.to_string(),
     )
@@ -1484,12 +1486,8 @@ async fn set_permission_mode(state: &tauri::State<'_, Arc<AppState>>, target: &s
 }
 
 /// 增删「始终允许」：写沙箱持久规则（`add_persistent_rule` 内部即落盘）
-async fn edit_approval_rule(
-    state: &tauri::State<'_, Arc<AppState>>,
-    add: bool,
-    rule: &str,
-) -> String {
-    let root = crate::commands::util::get_project_root(state).await;
+async fn edit_approval_rule(state: Arc<AppState>, add: bool, rule: &str) -> String {
+    let root = crate::commands::util::get_project_root(&state).await;
     let mut guard = state.sandbox_guard.write().await;
     if add {
         if guard
@@ -1514,7 +1512,7 @@ async fn edit_approval_rule(
     }
 }
 
-async fn clear_approval_rules(state: &tauri::State<'_, Arc<AppState>>, list_name: &str) -> String {
+async fn clear_approval_rules(state: Arc<AppState>, list_name: &str) -> String {
     if !list_name.is_empty() && list_name != "allow" {
         return format!("用法：/permissions clear [allow|deny|ask]（未知列表：{list_name}）");
     }
@@ -1525,11 +1523,7 @@ async fn clear_approval_rules(state: &tauri::State<'_, Arc<AppState>>, list_name
 }
 
 /// `/permissions tool`：per-tool 策略整表读写（set_config 的 tool_permissions 是全量替换）
-async fn edit_tool_permission(
-    state: &tauri::State<'_, Arc<AppState>>,
-    name: &str,
-    policy: &str,
-) -> String {
+async fn edit_tool_permission(state: Arc<AppState>, name: &str, policy: &str) -> String {
     let current: Vec<(String, String)> = {
         let config = state.config.read().await;
         config
@@ -1566,8 +1560,8 @@ async fn edit_tool_permission(
         );
     }
     let json = serde_json::Value::Object(map).to_string();
-    match crate::commands::config::set_config(
-        state.clone(),
+    match crate::commands::config::set_config_impl(
+        &state,
         "tool_permissions".to_string(),
         json,
     )
@@ -1582,11 +1576,7 @@ async fn edit_tool_permission(
 }
 
 /// `/permissions whitelist`：可执行命令白名单（空列表 = 不限制），写下去热同步执行器
-async fn edit_command_whitelist(
-    state: &tauri::State<'_, Arc<AppState>>,
-    sub: &str,
-    rest: &str,
-) -> String {
+async fn edit_command_whitelist(state: Arc<AppState>, sub: &str, rest: &str) -> String {
     let current: Vec<String> = state.config.read().await.general.allowed_commands.clone();
     match sub {
         "" | "list" => {
@@ -1639,13 +1629,9 @@ async fn edit_command_whitelist(
 }
 
 /// 白名单整表写回 `set_config`（它同时热同步执行器，避免只有磁盘有新版）
-async fn apply_whitelist(
-    state: &tauri::State<'_, Arc<AppState>>,
-    list: Vec<String>,
-    message: String,
-) -> String {
+async fn apply_whitelist(state: Arc<AppState>, list: Vec<String>, message: String) -> String {
     let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
-    match crate::commands::config::set_config(state.clone(), "allowed_commands".to_string(), json)
+    match crate::commands::config::set_config_impl(&state, "allowed_commands".to_string(), json)
         .await
     {
         Ok(()) => {
@@ -1657,7 +1643,7 @@ async fn apply_whitelist(
 
 /// `/sandbox`：严格模式与网络访问（与设置页共用 config.toml，写下去即重建守卫）
 async fn sandbox_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -1666,7 +1652,7 @@ async fn sandbox_action(
     let notice = match parts.as_slice() {
         [] | ["status"] => {
             open_settings(app, SETTINGS_TAB_SECURITY);
-            sandbox_text(&state).await
+            sandbox_text(state.clone()).await
         }
         [field, value] => {
             let key = match field.to_ascii_lowercase().as_str() {
@@ -1685,8 +1671,8 @@ async fn sandbox_action(
                 ),
                 (Some(_), None) => format!("无效值：{value}（on/off）"),
                 (Some(key), Some(on)) => {
-                    match crate::commands::config::set_config(
-                        state.clone(),
+                    match crate::commands::config::set_config_impl(
+                        &state,
                         key.to_string(),
                         on.to_string(),
                     )
@@ -1708,12 +1694,12 @@ async fn sandbox_action(
     Outcome::Handled
 }
 
-async fn sandbox_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn sandbox_text(state: Arc<AppState>) -> String {
     let (strict, network) = {
         let config = state.config.read().await;
         (config.sandbox.strict_mode, config.sandbox.network_enabled)
     };
-    let root = crate::commands::util::get_project_root(state).await;
+    let root = crate::commands::util::get_project_root(&state).await;
     let patterns = sinocode_core::path_allowlist::load(std::path::Path::new(&root));
     format!(
         "🧱 沙箱\n  严格模式 (strict)：{}\n  网络访问 (network)：{}\n  路径白名单（{} 条，存 {}）\n\n切换：/sandbox strict on|off　/sandbox network on|off\n严格模式 = 白名单外命令需审批、越界路径硬拒；网络关 = web 工具硬拒。",
@@ -1725,13 +1711,13 @@ async fn sandbox_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// `/add-dir <路径>`：会话内放行 + 持久化到项目路径白名单（与 TUI 同一个文件）
-async fn add_dir_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> String {
+async fn add_dir_text(state: Arc<AppState>, args: &str) -> String {
     let raw = args.trim();
     if raw.is_empty() {
         return "用法：/add-dir <路径>\n把目录加入工具路径白名单：本会话立即生效，并持久化到项目 `.sinocode/path_allowlist.json`。"
             .to_string();
     }
-    let root = crate::commands::util::get_project_root(state).await;
+    let root = crate::commands::util::get_project_root(&state).await;
     let candidate = std::path::PathBuf::from(raw);
     let absolute = if candidate.is_absolute() {
         candidate
@@ -1763,13 +1749,9 @@ async fn add_dir_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> St
 }
 
 /// `/mcp`：列 GUI 的 MCP 存储并打开设置页对应标签
-async fn mcp_action(
-    state: tauri::State<'_, Arc<AppState>>,
-    app: &tauri::AppHandle,
-    session_id: &str,
-) -> Outcome {
+async fn mcp_action(state: Arc<AppState>, app: &tauri::AppHandle, session_id: &str) -> Outcome {
     open_settings(app, SETTINGS_TAB_MCP);
-    let text = mcp_text(&state).await;
+    let text = mcp_text(state.clone()).await;
     emit_system_event(app, session_id, text);
     Outcome::Handled
 }
@@ -1786,8 +1768,8 @@ fn json_entries_len(path: &std::path::Path, field: &str) -> Option<usize> {
     node.as_array().map(|items| items.len())
 }
 
-async fn mcp_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let root = crate::commands::util::get_project_root(state).await;
+async fn mcp_text(state: Arc<AppState>) -> String {
+    let root = crate::commands::util::get_project_root(&state).await;
     let servers = crate::commands::mcp::load_mcp_configs().await;
     let store = crate::commands::mcp::mcp_config_path()
         .map(|p| p.display().to_string())
@@ -1827,18 +1809,14 @@ async fn mcp_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// `/hooks`：运行时已注册的 hooks + 配置文件来源，并打开设置页对应标签
-async fn hooks_action(
-    state: tauri::State<'_, Arc<AppState>>,
-    app: &tauri::AppHandle,
-    session_id: &str,
-) -> Outcome {
+async fn hooks_action(state: Arc<AppState>, app: &tauri::AppHandle, session_id: &str) -> Outcome {
     open_settings(app, SETTINGS_TAB_HOOKS);
-    let text = hooks_text(&state).await;
+    let text = hooks_text(state.clone()).await;
     emit_system_event(app, session_id, text);
     Outcome::Handled
 }
 
-async fn hooks_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn hooks_text(state: Arc<AppState>) -> String {
     let registered: Vec<String> = {
         let runtime = state.plugin_runtime.read().await;
         let manager = runtime.hook_manager().read().await;
@@ -1861,7 +1839,7 @@ async fn hooks_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
     if registered.len() > 25 {
         s.push_str(&format!("    … 还有 {} 个\n", registered.len() - 25));
     }
-    let root = crate::commands::util::get_project_root(state).await;
+    let root = crate::commands::util::get_project_root(&state).await;
     let mut files: Vec<String> = Vec::new();
     for rel in [
         ".sinocode/settings.json",
@@ -1899,8 +1877,8 @@ async fn hooks_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// `/agents`：扫自定义 Agent 目录（与 TUI 同一套路径）
-async fn agents_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let root = crate::commands::util::get_project_root(state).await;
+async fn agents_text(state: Arc<AppState>) -> String {
+    let root = crate::commands::util::get_project_root(&state).await;
     let project = std::path::Path::new(&root);
     let mut dirs = vec![
         project.join(".sinocode").join("agents"),
@@ -1954,7 +1932,7 @@ async fn agents_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 
 /// `/config`：无参看现状并打开设置页；`set <键> <值>` 走 GUI 唯一的写入口 `set_config`
 async fn config_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -1962,7 +1940,7 @@ async fn config_action(
     let rest = args.trim();
     let notice = if rest.is_empty() || rest == "list" {
         open_settings(app, SETTINGS_TAB_MODEL);
-        config_text(&state).await
+        config_text(state.clone()).await
     } else {
         let mut parts = rest.split_whitespace();
         match parts.next() {
@@ -1977,8 +1955,8 @@ async fn config_action(
                 } else if !scope.is_empty() {
                     "⚠️ 未执行：GUI 的 /config set 不区分作用域（--scope 是 CLI 的参数，会写到项目文件里）。\n要改用户级配置就去掉 --scope 重试，或直接在设置页改。".to_string()
                 } else {
-                    match crate::commands::config::set_config(
-                        state.clone(),
+                    match crate::commands::config::set_config_impl(
+                        &state,
                         key.clone(),
                         value.clone(),
                     )
@@ -2014,7 +1992,7 @@ async fn config_action(
 
 const CONFIG_KEY_HINT: &str = "常用键：default_model、default_provider、context_window、permission_mode、strict_mode、network_enabled、allowed_commands、tool_permissions、max_iterations、compaction_threshold、extended_thinking_enabled、thinking_effort_level、theme、language、server_port";
 
-async fn config_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn config_text(state: Arc<AppState>) -> String {
     let config = state.config.read().await;
     let effort = format!("{:?}", *state.effort_level.read().await);
     let mut s = String::from("⚙️ 配置（GUI 运行时 = 设置页读写的那份）\n");
@@ -2079,11 +2057,7 @@ fn hotkeys_text() -> String {
 /// 并在装配点派生机制 C 的工具层风险拦截）是正交的两套开关：后者是设置页的
 /// 真相源，执行链确实读取它、不是空勾。这里刻意只切 A 不动 B/C——core 的 B 会
 /// 触发「写盘计划 → 等待批准」，而 GUI 没有计划批准出口，联动会把用户卡死。
-async fn plan_action(
-    state: tauri::State<'_, Arc<AppState>>,
-    app: &tauri::AppHandle,
-    session_id: &str,
-) -> Outcome {
+async fn plan_action(state: Arc<AppState>, app: &tauri::AppHandle, session_id: &str) -> Outcome {
     let mut machine = state.mode_state.write().await;
     let from = machine.current;
     let to = if matches!(from, AgentMode::Plan) {
@@ -2123,8 +2097,8 @@ fn plan_notice(from: AgentMode, to: AgentMode) -> String {
 ///
 /// 计划文件由核心在 Plan 模式分析后写盘；GUI 没有 REPL 那种「批准/拒绝计划」的
 /// 内存通道（agent 在跑着的那一轮里才持有 planned_steps），所以这里只做只读回显。
-async fn showplan_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let root = crate::commands::util::get_project_root(state).await;
+async fn showplan_text(state: Arc<AppState>) -> String {
+    let root = crate::commands::util::get_project_root(&state).await;
     let dir = std::path::Path::new(&root).join(".sinocode").join("plans");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .into_iter()
@@ -2169,13 +2143,13 @@ async fn showplan_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 /// 它只往 `state.approval_tx` 投一个决定；没有卡片在等时核心回「当前没有等待
 /// 审批的操作」，这里原样转达，不假装批准成功。
 async fn approval_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     approved: bool,
 ) -> Outcome {
-    let result = crate::commands::approval::submit_approval(
-        state.clone(),
+    let result = crate::commands::approval::submit_approval_impl(
+        &state,
         approved,
         if approved {
             None
@@ -2204,22 +2178,18 @@ fn approval_notice(result: Result<(), String>, approved: bool) -> String {
 }
 
 /// `/plugins`：打开插件管理面板并回显运行时已装的包与技能
-async fn plugins_action(
-    state: tauri::State<'_, Arc<AppState>>,
-    app: &tauri::AppHandle,
-    session_id: &str,
-) -> Outcome {
+async fn plugins_action(state: Arc<AppState>, app: &tauri::AppHandle, session_id: &str) -> Outcome {
     send_ui_value(app, "open-panel", "plugins");
     let text = plugins_text(&state).await;
     emit_system_event(app, session_id, text);
     Outcome::Handled
 }
 
-async fn plugins_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let packages = crate::commands::plugins::list_installed_packages(state.clone())
+async fn plugins_text(state: &Arc<AppState>) -> String {
+    let packages = crate::commands::plugins::list_installed_packages_impl(state)
         .await
         .unwrap_or_default();
-    let skills = crate::commands::plugins::list_installed_skills(state.clone())
+    let skills = crate::commands::plugins::list_installed_skills_impl(state)
         .await
         .unwrap_or_default();
     let mut s = String::from("🧩 插件与技能（已打开「插件管理」面板）\n");
@@ -2250,8 +2220,8 @@ async fn plugins_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 
 /// `/task-graph`：状态分布 + 前若干行。面板（TaskGraphPanel）里有子任务缩进、
 /// 等待依赖与重启次数，这里只给一屏能读完的摘要。
-async fn task_graph_text(state: &tauri::State<'_, Arc<AppState>>, session_id: &str) -> String {
-    match crate::commands::session::get_task_graph(state.clone(), session_id.to_string()).await {
+async fn task_graph_text(state: Arc<AppState>, session_id: &str) -> String {
+    match crate::commands::session::get_task_graph_impl(&state, session_id.to_string()).await {
         Ok(graph) => task_graph_summary(&graph, session_id),
         Err(e) => format!(
             "⚠️ 读取任务图失败：{e}\n会话还没保存过（本轮第一条消息之前没有落盘）时读不到任务图；先发一条消息，或在会话历史面板里选一个已保存的会话再看。"
@@ -2303,7 +2273,7 @@ fn task_graph_summary(graph: &crate::dto::TaskGraphDto, session_id: &str) -> Str
 /// `/schedule` `/loop`：定时任务摘要（已打开「定时任务」面板）。
 /// 任务表跨 GUI/TUI/REPL 共享，到点由宿主感知版常驻调度器统一触发；
 /// 这里给一屏能读完的摘要，面板里有完整列表 + 新建 / 启停 / 删除入口。
-fn schedule_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+fn schedule_text(state: Arc<AppState>) -> String {
     use crate::commands::scheduler::ScheduledTaskView;
     // 锁调度器读当前任务表（只读刷新，不写盘）
     let tasks: Vec<ScheduledTaskView> = {
@@ -2311,7 +2281,11 @@ fn schedule_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
             return "⚠️ 读取调度器锁失败（中毒），定时任务面板可能显示过期数据。".to_string();
         };
         guard.refresh_from_storage();
-        guard.list_tasks().iter().map(ScheduledTaskView::from).collect()
+        guard
+            .list_tasks()
+            .iter()
+            .map(ScheduledTaskView::from)
+            .collect()
     };
     if tasks.is_empty() {
         return "⏱ 定时任务（已打开面板）\n当前没有登记的定时任务。\n在面板里新建：cron（如 `*/5 * * * *` 每 5 分钟）、固定间隔（如 `5m`）或一次性延迟；载荷是斜杠命令（`/status`）或一段提示词，到点由常驻调度器自动执行。".to_string();
@@ -2335,8 +2309,8 @@ fn schedule_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
 }
 
 /// `/skills`：运行时已装技能清单（与 @ 菜单的「技能」类同一份来源）
-async fn skills_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
-    let skills = crate::commands::plugins::list_installed_skills(state.clone())
+async fn skills_text(state: Arc<AppState>) -> String {
+    let skills = crate::commands::plugins::list_installed_skills_impl(&state)
         .await
         .unwrap_or_default();
     skills_list_text(&skills)
@@ -2361,7 +2335,7 @@ fn skills_list_text(skills: &[crate::dto::SkillBrief]) -> String {
 }
 
 /// `/preview <会话ID前缀>`：只读预览别的会话，当前会话不受影响（对齐 REPL 的同名命令）
-async fn preview_text(state: &tauri::State<'_, Arc<AppState>>, args: &str) -> String {
+async fn preview_text(state: &Arc<AppState>, args: &str) -> String {
     let target = args.trim();
     if target.is_empty() {
         return "用法：/preview <会话ID 或 ID 前缀>\n/sessions 里能看到每个会话的 ID；预览只读，不会切换当前会话。"
@@ -2451,22 +2425,18 @@ fn preview_message_lines(messages: &[ModelChatMessage]) -> String {
 }
 
 /// `/recap`：另起一次模型调用总结本会话，和 REPL 一样不占用对话轮次
-async fn recap_action(
-    state: tauri::State<'_, Arc<AppState>>,
-    app: &tauri::AppHandle,
-    session_id: &str,
-) -> Outcome {
+async fn recap_action(state: Arc<AppState>, app: &tauri::AppHandle, session_id: &str) -> Outcome {
     emit_system_event(
         app,
         session_id,
         "📋 正在生成会话回顾（另起一次模型调用，不进对话轮次）…".to_string(),
     );
-    let text = recap_text(&state).await;
+    let text = recap_text(state.clone()).await;
     emit_system_event(app, session_id, text);
     Outcome::Handled
 }
 
-async fn recap_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+async fn recap_text(state: Arc<AppState>) -> String {
     let (turns, user_count, assistant_count) = {
         let messages = state.current_messages.read().await;
         let user_count = messages.iter().filter(|m| m.role == "user").count();
@@ -2519,7 +2489,7 @@ fn recap_stats(user_count: usize, assistant_count: usize) -> String {
 
 /// `/output-style`：写 `config.agent.output_style`（AgentLoop 每轮从配置克隆，下一句即生效）
 async fn output_style_action(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: Arc<AppState>,
     app: &tauri::AppHandle,
     session_id: &str,
     args: &str,
@@ -2534,8 +2504,8 @@ async fn output_style_action(
             "🎨 输出风格：{current}\n可选 default / explanatory / learning；其它文本会作为自定义指令整段注入。\n设置页「模型」里是同一个字段（下拉 + 自定义指令框）。用法：/output-style <风格>"
         )
     } else {
-        match crate::commands::config::set_config(
-            state.clone(),
+        match crate::commands::config::set_config_impl(
+            &state,
             "output_style".to_string(),
             value.to_string(),
         )

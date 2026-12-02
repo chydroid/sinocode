@@ -26,6 +26,16 @@ pub(crate) async fn compress_context(
     directives: Option<String>,
     session_id: Option<String>,
 ) -> Result<String, String> {
+    compress_context_impl((*state).clone(), app_handle, directives, session_id).await
+}
+
+/// `compress_context` 的内部实现（供渠道触发 / 非 Tauri 命令上下文调用）。
+pub(crate) async fn compress_context_impl(
+    state: Arc<AppState>,
+    app_handle: tauri::AppHandle,
+    directives: Option<String>,
+    session_id: Option<String>,
+) -> Result<String, String> {
     let directives = directives.unwrap_or_default().trim().to_string();
     let provided = session_id.unwrap_or_default();
     let current = state

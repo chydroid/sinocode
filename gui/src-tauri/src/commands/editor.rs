@@ -108,7 +108,7 @@ pub(crate) async fn inline_completion(
     // 回退到默认路由（使用主模型）——引擎归一 B1：纳入 Gate + failover。
     tracing::info!("内联补全回退到默认路由");
     drop(router);
-    match crate::commands::chat::gated_gui_chat(&state, chat_request).await {
+    match crate::commands::chat::gated_gui_chat((*state).clone(), chat_request).await {
         Ok(response) => {
             let completion = response
                 .choices
@@ -174,7 +174,7 @@ pub(crate) async fn inline_edit(
 
     // 引擎归一 B1：纳入 Gate + failover（仍是单次调用，不走 agent loop）。
     drop(router);
-    match crate::commands::chat::gated_gui_chat(&state, chat_request).await {
+    match crate::commands::chat::gated_gui_chat((*state).clone(), chat_request).await {
         Ok(response) => {
             let edited = response
                 .choices

@@ -167,11 +167,16 @@ pub(crate) async fn get_workspace_trust(
 pub(crate) async fn trust_current_workspace(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let root = get_project_root(&state).await;
+    trust_current_workspace_impl(&state).await
+}
+
+/// `trust_current_workspace` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn trust_current_workspace_impl(state: &Arc<AppState>) -> Result<(), String> {
+    let root = get_project_root(state).await;
     if !sinocode_core::trust_workspace(std::path::Path::new(&root), Some("GUI 用户确认")) {
         return Err("信任记录写入失败".to_string());
     }
-    reload_plugin_runtime(&state, &root).await
+    reload_plugin_runtime(state, &root).await
 }
 
 /// 撤销当前工作区信任，并重载插件运行时立即卸载项目资源
@@ -179,11 +184,16 @@ pub(crate) async fn trust_current_workspace(
 pub(crate) async fn untrust_current_workspace(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let root = get_project_root(&state).await;
+    untrust_current_workspace_impl(&state).await
+}
+
+/// `untrust_current_workspace` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn untrust_current_workspace_impl(state: &Arc<AppState>) -> Result<(), String> {
+    let root = get_project_root(state).await;
     if !sinocode_core::untrust_workspace(std::path::Path::new(&root)) {
         return Err("信任记录写入失败".to_string());
     }
-    reload_plugin_runtime(&state, &root).await
+    reload_plugin_runtime(state, &root).await
 }
 
 // =============================================================================
@@ -261,6 +271,13 @@ pub(crate) async fn list_plugins(
 #[tauri::command]
 pub(crate) async fn list_installed_packages(
     state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<PluginInfo>, String> {
+    list_installed_packages_impl(&state).await
+}
+
+/// `list_installed_packages` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn list_installed_packages_impl(
+    state: &Arc<AppState>,
 ) -> Result<Vec<PluginInfo>, String> {
     let runtime = state.plugin_runtime.read().await;
     let project_root = runtime.project_root().to_path_buf();
@@ -381,6 +398,13 @@ pub(crate) async fn rollback_plugin(
 #[tauri::command]
 pub(crate) async fn list_installed_skills(
     state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<SkillBrief>, String> {
+    list_installed_skills_impl(&state).await
+}
+
+/// `list_installed_skills` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn list_installed_skills_impl(
+    state: &Arc<AppState>,
 ) -> Result<Vec<SkillBrief>, String> {
     let runtime = state.plugin_runtime.read().await;
     Ok(runtime

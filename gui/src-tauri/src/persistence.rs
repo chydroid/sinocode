@@ -498,7 +498,7 @@ pub(crate) fn emit_system_event(app_handle: &tauri::AppHandle, session_id: &str,
 /// 把当前 current_messages 全量持久化到会话存储（load-merge-save，保留元数据）
 ///
 /// 与 send_message 开头的增量持久化同构；供 /clear /save 等系统命令强制落盘。
-pub(crate) async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>, session_id: &str) {
+pub(crate) async fn persist_messages_now(state: &Arc<AppState>, session_id: &str) {
     let messages_snapshot = state.current_messages.read().await.clone();
     let now = chrono::Utc::now();
     let existing_data = state.session_store.load(session_id).await.ok();
@@ -569,7 +569,7 @@ pub(crate) async fn persist_messages_now(state: tauri::State<'_, Arc<AppState>>,
 /// 此前 GUI 忽略任何文件名参数）。文件名只取最后一段（防路径穿越），
 /// 扩展名决定格式。
 pub(crate) async fn export_session_to_file(
-    state: tauri::State<'_, Arc<AppState>>,
+    state: &Arc<AppState>,
     session_id: &str,
     args: &str,
 ) -> Result<String, String> {

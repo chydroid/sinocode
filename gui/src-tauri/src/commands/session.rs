@@ -38,29 +38,20 @@ pub(crate) fn project_folder_of(
 pub(crate) async fn list_sessions(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<SessionMetadataFront>, String> {
-    // v1.0.438：**按项目隔离**的对话历史。
-    //
-    // 用户诉求：打开 A 项目时，右上角回放按钮下方的「对话历史」下拉
-    // 只应显示**在 A 项目内工作**时产生的会话；新窗口 / 未打开项目 /
-    // 该项目下从未产生过对话 → 列表为空。
-    //
-    // 此前用 `list()` 返回**全部**项目下的会话 —— 在 A 项目里能看到 B 项目的
-    // 对话，既违反直觉，也可能误开别的项目的会话。
-    //
-    // v1.0.520+：项目根一律走 `get_project_root`（项目切换的权威来源，占位值
-    // "."/ "./" 时回退到 config.general.project_root）。
-    // 旧实现直接读 `state.project_root` 再判 `is_empty()`，但该字段初始值是占位
-    // 值 "."（非空串），经 normalize_project_root 解析成 GUI 进程当前工作目录
-    // （安装目录），既非空也非真实项目 —— 于是"打开项目前/刚启动"时点历史
-    // 下拉，list_by_project 拿错的项目根去查，查不到任何本项目的会话，
-    // 表现为"看不到最近的同项目对话历史"。
-    let raw_root = get_project_root(&state).await;
+    list_sessions_impl(&state).await
+}
+
+/// `list_sessions` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn list_sessions_impl(
+    state: &Arc<AppState>,
+) -> Result<Vec<SessionMetadataFront>, String> {
+    let state_arc = state.clone();
+    let raw_root = get_project_root(&state_arc).await;
     let project_root = sinocode_core::session_store::normalize_project_root(&raw_root);
     let metadata_list = if project_root.is_empty() {
-        // 未打开项目（或项目根未确定）→ 不返回任何会话
         Vec::new()
     } else {
-        state
+        state_arc
             .session_store
             .list_by_project(&project_root)
             .await
@@ -323,6 +314,14 @@ pub(crate) async fn search_sessions(
     state: tauri::State<'_, Arc<AppState>>,
     query: String,
 ) -> Result<Vec<SessionMetadataFront>, String> {
+    search_sessions_impl(&state, query).await
+}
+
+/// `search_sessions` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn search_sessions_impl(
+    state: &Arc<AppState>,
+    query: String,
+) -> Result<Vec<SessionMetadataFront>, String> {
     let metadata_list = state
         .session_store
         .list()
@@ -439,6 +438,7 @@ pub(crate) async fn get_last_session_id() -> Result<Option<String>, String> {
 #[tauri::command]
 pub(crate) async fn resume_session(
     state: tauri::State<'_, Arc<AppState>>,
+    app_handle: tauri::AppHandle,
     session_id: String,
 ) -> Result<serde_json::Value, String> {
     // 获取发送锁，防止与 send_message 并发导致竞态
@@ -581,6 +581,51 @@ pub(crate) async fn resume_session(
         msg_count,
         token_count
     );
+
+    // 渠道输入队列消费（对标 DSH host.ts idle 分流）：agent 空闲时渠道消息
+    // 触发新任务——把 `channel_input` 里待发的渠道消息（微信/钉钉/企微）发成
+    // 新一轮对话。无排队消息或已有渠道消息在途（`pending_channel == true`）时静默跳过。
+    //
+    // 仅消费**第一条**（`take_channel_input` 内部校验 `pending_channel` 标志，
+    // 取 `first` 后把其余放回）：`send_message` 拿 `send_lock` 串行化（try_lock
+    // 失败会入 pending_messages 队列），并发触发会全部排队。其余消息保留在
+    // `channel_input`，等当前这轮 agent 处理完（`pending_channel` 清零）后再触发。
+    if crate::channel_connectors::manager().is_channel_pending() {
+        let queued = crate::channel_connectors::manager()
+            .take_channel_input()
+            .await;
+        if let Some((text, _ts)) = queued.first() {
+            let rest = queued
+                .iter()
+                .skip(1)
+                .map(|(t, s)| (t.clone(), *s))
+                .collect::<Vec<_>>();
+            if !rest.is_empty() {
+                let mut guard = crate::channel_connectors::manager()
+                    .channel_input
+                    .write()
+                    .await;
+                guard.extend(rest);
+            }
+            let state_clone = (*state).clone();
+            let text_clone = text.clone();
+            let app_handle_clone = app_handle.clone();
+            tokio::spawn(async move {
+                let msg_text = format!("[渠道消息] {text_clone}");
+                if let Err(e) = crate::commands::chat::send_message_internal(
+                    state_clone,
+                    app_handle_clone,
+                    msg_text,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    tracing::warn!("渠道消息触发新任务失败: {e}");
+                }
+            });
+        }
+    }
 
     // 返回完整的会话数据供前端更新 UI
     let messages = map_session_messages(&data);
@@ -784,9 +829,97 @@ pub(crate) async fn get_task_graph(
     })
 }
 
+/// `get_task_graph` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn get_task_graph_impl(
+    state: &Arc<AppState>,
+    session_id: String,
+) -> Result<TaskGraphDto, String> {
+    let view: sinocode_core::task::TaskConsumeView = if let Some(host) = state
+        .task_event_hosts
+        .read()
+        .await
+        .get(&session_id)
+        .cloned()
+    {
+        host.consumption()
+    } else {
+        let data = state
+            .session_store
+            .load(&session_id)
+            .await
+            .map_err(|e| format!("加载会话失败: {e}"))?;
+        let outcome = data.task_graph();
+        let watch = sinocode_core::task::TaskGraphWatch::observe(outcome);
+        sinocode_core::task::TaskConsumeView::from_watch(watch)
+    };
+
+    let summary = view.summary();
+    let lines = view.lines();
+    let snap = view.watch().snapshot();
+
+    let mut dto_lines = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let r = &line.record;
+        let waiting_on = match &r.state {
+            sinocode_core::task::TaskState::Waiting { on, .. } => {
+                on.iter().map(|t| t.to_string()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let sleeping_until_ms = match &r.state {
+            sinocode_core::task::TaskState::Sleeping { until_ms, .. } => Some(*until_ms),
+            _ => None,
+        };
+        let (outcome_status, outcome_message) = r.state.outcome().map_or((None, None), |o| {
+            (
+                Some(format!("{:?}", o.status).to_lowercase()),
+                o.message.clone(),
+            )
+        });
+        let blocked = line.blocked.map(|b| match b {
+            sinocode_core::task::BlockedReason::MissingTask => "missing_task".to_string(),
+            sinocode_core::task::BlockedReason::TaskTooOld => "task_too_old".to_string(),
+            sinocode_core::task::BlockedReason::MigrationFailed => "migration_failed".to_string(),
+            sinocode_core::task::BlockedReason::RestartLimit => "restart_limit".to_string(),
+        });
+        dto_lines.push(TaskGraphLineDto {
+            id: r.id.to_string(),
+            kind: r.kind.clone(),
+            state: r.state.label().to_string(),
+            phase: r.state.phase().map(String::from),
+            waiting_on,
+            sleeping_until_ms,
+            background: r.background,
+            abort_reason: r.abort_reason.clone(),
+            restarts: r.restarts,
+            outcome_status,
+            outcome_message,
+            blocked,
+            parent: r.ownership.parent_task().map(|p| p.to_string()),
+        });
+    }
+
+    Ok(TaskGraphDto {
+        total: summary.total,
+        pending: summary.pending,
+        running: summary.running,
+        waiting: summary.waiting,
+        sleeping: summary.sleeping,
+        completing: summary.completing,
+        terminal: summary.terminal,
+        blocked: summary.blocked,
+        last_seq: snap.last_seq,
+        skipped: snap.skipped,
+        lines: dto_lines,
+    })
+}
+
 /// 创建新会话
 #[tauri::command]
-pub(crate) async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Result<String, String> {
+pub(crate) async fn new_session(
+    state: tauri::State<'_, Arc<AppState>>,
+    app_handle: tauri::AppHandle,
+) -> Result<String, String> {
     tracing::debug!("创建新会话");
     // 获取发送锁，防止与 send_message 并发导致竞态
     // R10-F10: tokio::sync::Mutex 不会 poison，try_lock 失败仅表示锁被占用
@@ -870,6 +1003,52 @@ pub(crate) async fn new_session(state: tauri::State<'_, Arc<AppState>>) -> Resul
         Some(session_id.clone()),
     );
 
+    // 渠道输入队列消费（对标 DSH host.ts idle 分流）：agent 空闲时渠道消息
+    // 触发新任务——把 `channel_input` 里待发的渠道消息（微信/钉钉/企微）发成
+    // 新一轮对话。无排队消息或已有渠道消息在途（`pending_channel == true`）时静默跳过。
+    //
+    // 仅消费**第一条**（`take_channel_input` 内部校验 `pending_channel` 标志，
+    // 取 `first` 后把其余放回）：`send_message` 拿 `send_lock` 串行化（try_lock
+    // 失败会入 pending_messages 队列），并发触发会全部排队。其余消息保留在
+    // `channel_input`，等当前这轮 agent 处理完（`pending_channel` 清零）后再触发。
+    if crate::channel_connectors::manager().is_channel_pending() {
+        let queued = crate::channel_connectors::manager()
+            .take_channel_input()
+            .await;
+        if let Some((text, _ts)) = queued.first() {
+            // 把剩余消息放回队列（保持入队顺序）。
+            let rest = queued
+                .iter()
+                .skip(1)
+                .map(|(t, s)| (t.clone(), *s))
+                .collect::<Vec<_>>();
+            if !rest.is_empty() {
+                let mut guard = crate::channel_connectors::manager()
+                    .channel_input
+                    .write()
+                    .await;
+                guard.extend(rest);
+            }
+            let state_clone = (*state).clone();
+            let text_clone = text.clone();
+            let app_handle_clone = app_handle.clone();
+            tokio::spawn(async move {
+                let msg_text = format!("[渠道消息] {text_clone}");
+                if let Err(e) = crate::commands::chat::send_message_internal(
+                    state_clone,
+                    app_handle_clone,
+                    msg_text,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    tracing::warn!("渠道消息触发新任务失败: {e}");
+                }
+            });
+        }
+    }
+
     tracing::info!("创建新会话: {}", session_id);
     Ok(session_id)
 }
@@ -950,6 +1129,44 @@ pub(crate) async fn branch_session(
     let new_id = branched_data.id.clone();
 
     // 保存分支会话
+    state
+        .session_store
+        .save_data(&branched_data)
+        .await
+        .map_err(|e| format!("保存分支会话失败: {}", e))?;
+
+    tracing::info!("创建会话分支: {} -> {}", session_id, new_id);
+    Ok(new_id)
+}
+
+/// `branch_session` 的内部实现（供非 Tauri 命令上下文调用，如 slash 命令）。
+pub(crate) async fn branch_session_impl(
+    state: &Arc<AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    tracing::debug!("分支会话: {}", session_id);
+    let _send_guard = state
+        .send_lock
+        .try_lock()
+        .map_err(|_| "正在处理请求，请稍候".to_string())?;
+
+    {
+        let mut handle_guard = state.agent_handle.write().await;
+        if let Some(handle) = handle_guard.take() {
+            handle.abort();
+            tracing::info!("分支会话前取消正在运行的 Agent");
+        }
+    }
+
+    let source_data = state
+        .session_store
+        .load(&session_id)
+        .await
+        .map_err(|e| format!("加载源会话失败: {}", e))?;
+
+    let branched_data = branch_session_data(&source_data, &session_id);
+    let new_id = branched_data.id.clone();
+
     state
         .session_store
         .save_data(&branched_data)
