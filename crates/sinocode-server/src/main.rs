@@ -35,11 +35,15 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 /// 常量时间字符串比较，防止时序侧信道攻击
 ///
-/// 使用 `subtle` crate 的 `ConstantTimeEq` trait，避免在长度不匹配时提前返回，
-/// 从而不泄露密钥长度或逐字节差异的时序信息。
+/// `subtle` 的切片 `ct_eq` 在长度不等时会提前返回（subtle-2.6.1/src/lib.rs:294-320），
+/// 直接比较原文会泄露长度。这里先对两侧做 SHA-256 定长摘要，再对 32 字节摘要
+/// 做常量时间比较：长度信息不再参与比较，等值语义由 SHA-256 抗碰撞性保证。
 fn constant_time_eq(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
-    a.as_bytes().ct_eq(b.as_bytes()).into()
+    let a_hash = Sha256::digest(a.as_bytes());
+    let b_hash = Sha256::digest(b.as_bytes());
+    a_hash.as_slice().ct_eq(b_hash.as_slice()).into()
 }
 
 /// 校验 Origin 是否为允许的本地源
@@ -701,6 +705,17 @@ mod tests {
         };
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 0);
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq("secret-token", "secret-token"));
+        assert!(constant_time_eq("", ""));
+        assert!(!constant_time_eq("secret-token", "secret-tokeN"));
+        // 长度不同（含相同前缀）也必须判不等，且不得因长度提前返回泄露信息。
+        assert!(!constant_time_eq("secret-token", "secret"));
+        assert!(!constant_time_eq("secret", "secret-token"));
+        assert!(!constant_time_eq("", "x"));
     }
 
     #[tokio::test]

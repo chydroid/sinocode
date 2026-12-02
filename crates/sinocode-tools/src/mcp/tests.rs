@@ -12,6 +12,20 @@ fn diag_client() -> StdioMcpClient {
     })
 }
 
+#[test]
+fn test_client_initialize_capabilities_only_logging() {
+    let params = client_initialize_params();
+    let caps = params
+        .get("capabilities")
+        .expect("initialize 必须携带 capabilities");
+    assert_eq!(
+        caps,
+        &serde_json::json!({"logging": {}}),
+        "客户端只实现了 logging 通知，不得声明 sampling/roots"
+    );
+    assert_eq!(params["protocolVersion"], CLIENT_PROTOCOL_VERSION);
+}
+
 #[tokio::test]
 async fn test_failure_diagnostic_without_start_reports_missing_child() {
     let mut client = diag_client();

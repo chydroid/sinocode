@@ -46,6 +46,8 @@ dirs = { workspace = true }
 
 # 常量时间比较（认证侧信道防护）
 subtle = { workspace = true }
+# 定长摘要（先哈希再比较，避免长度侧信道）
+sha2 = { workspace = true }
 
 # 内部依赖
 sinocode-core = { workspace = true }

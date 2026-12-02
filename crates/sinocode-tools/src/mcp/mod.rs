@@ -99,6 +99,24 @@ pub fn accept_server_protocol_version(result: &serde_json::Value) -> Option<&'st
         .find(|supported| *supported == returned)
 }
 
+/// 构造客户端 `initialize` 参数（stdio 与 HTTP 共用）。
+///
+/// 能力声明必须与真实实现一致：当前只实现了 `notifications/message`（logging），
+/// 未实现 `sampling` / `roots` 反向请求，因此不声明这两项。虚报会让服务端
+/// 发起反向请求后一直等待超时（评估见 docs/mcp-sampling-roots-assessment.md）。
+fn client_initialize_params() -> serde_json::Value {
+    serde_json::json!({
+        "protocolVersion": CLIENT_PROTOCOL_VERSION,
+        "capabilities": {
+            "logging": {}
+        },
+        "clientInfo": {
+            "name": "sinocode",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
 // =============================================================================
 // MCP 传输配置
 // =============================================================================
@@ -728,20 +746,7 @@ impl StdioMcpClient {
         tracing::info!("MCP 服务器 '{}' 已启动 (stdio)", self.config.name);
 
         // 2. 发送 initialize 请求
-        let init_params = serde_json::json!({
-            "protocolVersion": CLIENT_PROTOCOL_VERSION,
-            "capabilities": {
-                "sampling": {},
-                "roots": {
-                    "listChanged": true
-                },
-                "logging": {}
-            },
-            "clientInfo": {
-                "name": "sinocode",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        });
+        let init_params = client_initialize_params();
 
         let init_result = self.send_request("initialize", init_params).await?;
         // 不再丢弃握手响应：服务端可能降级到老版本，记录下来便于诊断。
@@ -1414,23 +1419,7 @@ impl McpHttpClient {
     /// 初始化连接
     pub async fn initialize(&mut self) -> ToolResult<()> {
         let result = self
-            .send_request(
-                "initialize",
-                serde_json::json!({
-                    "protocolVersion": CLIENT_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "sampling": {},
-                        "roots": {
-                            "listChanged": true
-                        },
-                        "logging": {}
-                    },
-                    "clientInfo": {
-                        "name": "sinocode",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            )
+            .send_request("initialize", client_initialize_params())
             .await?;
 
         tracing::debug!("MCP HTTP initialize 响应: {:?}", result);

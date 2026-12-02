@@ -31,7 +31,7 @@ artifact 上传。基线文件：`crates/sinocode-tools/tests/mcp_conformance_ba
 
 | scenario | 钉住的契约 |
 |---|---|
-| `initialize` | 请求受支持的 `protocolVersion`、发送 `notifications/initialized`、声明 `clientInfo` |
+| `initialize` | 请求受支持的 `protocolVersion`、发送 `notifications/initialized`、声明 `clientInfo`；能力表只含已实现的 `logging`（不声明未实现的 `sampling`/`roots`） |
 | `version-header` | 协商结果可被读取；握手请求不带版本头，后续请求与通知带 `MCP-Protocol-Version` |
 | `downgrade` | 服务端回 `2024-11-05` 时接受降级，并按降级后的版本发头 |
 | `unknown-version` / `missing-version` | 服务端回未知版本或不回版本时按兼容模式继续，不伪造版本头、不让服务器不可用 |
@@ -136,6 +136,15 @@ stdout**：服务端空闲推送要等下一次请求才被解析，并发响应
 补发 `notifications/tools/list_changed`（stdio 单流，不能插在在途响应中间），
 所以服务完全空闲时变更仍要等下一次请求由 server 下发。健康 watchdog
 （每 60s）与 `/mcp refresh` 继续作为兜底。
+
+### Client 侧能力声明（2026-12-02）
+
+客户端 `initialize` 的 `capabilities` 只声明 `logging`：`notifications/message`
+有真实处理入口（日志级别映射）。`sampling` / `roots` 反向请求未实现，故不声明——
+虚报会让服务端发起 `sampling/createMessage` / `roots/list` 后一直等待超时。
+stdio 与 HTTP 两条路径共用 `client_initialize_params()`
+（`crates/sinocode-tools/src/mcp/mod.rs`），回归由
+`test_client_initialize_capabilities_only_logging` 守住。
 
 ### Server 侧（2026-11-15 补齐）
 
