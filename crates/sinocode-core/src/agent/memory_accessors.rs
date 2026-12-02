@@ -558,6 +558,55 @@ impl AgentLoop {
         }
     }
 
+    /// 构建本轮请求的消息投影（context_edit → 图片卸载 → 空转推理瘦身）。
+    ///
+    /// 前两步的契约见 `entry_tree::project_for_request`；第三步只在尾部连续纯思考
+    /// 轮已被判定为停滞时生效，剥离较早的重复推理、保留最新一份方案，避免把同一份
+    /// 5 万字计划每轮原样喂回模型（见 `strip_stalled_reasoning` 注释）。
+    /// `self.messages` 本身不受影响，会话历史/回看/导出仍保留原始推理。
+    pub(crate) fn request_messages(&self) -> Vec<ChatMessage> {
+        let mut projected = self.project_for_request(self.messages.clone());
+        let (stalled_rounds, overthought) =
+            super::heuristics::think_only_progress_signal(&self.messages);
+        if stalled_rounds > 0 || overthought {
+            let stripped = super::heuristics::strip_stalled_reasoning(&mut projected);
+            if stripped > 0 {
+                debug!(
+                    "请求投影剥离 {} 轮重复纯思考推理（停滞 {} 轮），打断方案复述循环",
+                    stripped, stalled_rounds
+                );
+            }
+        }
+        projected
+    }
+
+    /// 本轮应写入的 `tool_choice`（调用方须先确认工具列表非空）。
+    ///
+    /// 三档：
+    /// - 触顶收尾轮（`max_iterations_nudge_injected`）→ `None`，与既有行为一致；
+    /// - 连续停滞达到 [`super::heuristics::THINK_ONLY_MAX_STALLED_ROUNDS`] 且
+    ///   provider 明确支持 → `Required`，把「只思考不落地」强行扭成一个工具调用；
+    /// - 其余 → `Auto`，保留正常推理/工具自由。
+    ///
+    /// `supports_forced` 由调用方按**实际路由**的 provider 传入；不支持时不得
+    /// 消费 Required（其他协议的强制工具语法尚未映射）。
+    pub(crate) fn tool_choice_for_request(
+        &self,
+        supports_forced: bool,
+    ) -> sinocode_models::types::ToolChoice {
+        use sinocode_models::types::ToolChoice;
+        if self.state.max_iterations_nudge_injected {
+            return ToolChoice::None;
+        }
+        if supports_forced {
+            let (stalled_rounds, _) = super::heuristics::think_only_progress_signal(&self.messages);
+            if stalled_rounds >= super::heuristics::THINK_ONLY_MAX_STALLED_ROUNDS {
+                return ToolChoice::Required;
+            }
+        }
+        ToolChoice::Auto
+    }
+
     /// 本轮请求应携带的推理强度（`reasoning_effort`），不支持时返回 `None`。
     ///
     /// 三重门槛，缺一不可：

@@ -1443,13 +1443,18 @@ pub fn repair_json_arguments(args: &str) -> String {
 // =============================================================================
 
 /// 工具选择策略
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolChoice {
     /// 不调用任何工具
     None,
     /// 自动选择（模型自行决定）
     Auto,
+    /// 必须调用至少一个工具（OpenAI 协议 `"required"`）
+    ///
+    /// 仅由声明 `supports_forced_tool_choice()` 的 provider 使用；其他协议
+    /// （Anthropic `"any"`、Gemini `ANY` 等）尚未映射，不得消费该值。
+    Required,
     /// 必须调用指定工具
     Specific {
         #[serde(rename = "type")]
@@ -1464,6 +1469,7 @@ impl ToolChoice {
         match self {
             ToolChoice::None => serde_json::json!("none"),
             ToolChoice::Auto => serde_json::json!("auto"),
+            ToolChoice::Required => serde_json::json!("required"),
             ToolChoice::Specific {
                 choice_type,
                 function,
@@ -1476,7 +1482,7 @@ impl ToolChoice {
 }
 
 /// 指定工具选择
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolChoiceFunction {
     pub name: String,
 }

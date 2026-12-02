@@ -45,9 +45,9 @@ impl AgentLoop {
             ));
 
             // 构建续写请求（clone messages，避免后续借用冲突）
-            // P4：context_edit 投影——续写请求与主推理同一投影语义
+            // P4：context_edit 投影——续写请求与主推理同一投影语义（含空转推理瘦身）
             let model = self.model_name().to_string();
-            let messages_snapshot = self.project_for_request(self.messages.clone());
+            let messages_snapshot = self.request_messages();
             let mut request = ChatRequest::new(model, messages_snapshot);
             // 续写请求同样是「同会话的下一段前缀」，必须携带会话稳定缓存路由键
             // （否则截断续写这一跳落在另一个缓存区，白付一次整段 prefill）。
@@ -56,7 +56,9 @@ impl AgentLoop {
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(tools_snapshot);
-                request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
+                let choice =
+                    self.tool_choice_for_request(self.provider.supports_forced_tool_choice());
+                request = request.with_tool_choice(choice);
             }
             request = request.with_max_tokens(self.effective_request_max_tokens());
             request = request.with_temperature(0.2);

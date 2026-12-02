@@ -258,7 +258,7 @@ impl SubagentManager {
         mut request: ChatRequest,
         id: &str,
         iteration: usize,
-    ) -> CoreResult<(ChatResponse, bool)> {
+    ) -> CoreResult<(ChatResponse, Option<String>)> {
         if let Some(router) = &self.router {
             // v1.0.556：`provider/` 前缀的解释统一放在路由层——chat_stream_for_model /
             // chat_for_model 复用 find_provider_for_model，与父会话 route() 同一套「模型→
@@ -301,7 +301,10 @@ impl SubagentManager {
                     return router
                         .chat_for_model(request)
                         .await
-                        .map(|resp| (resp, false))
+                        .map(|resp| {
+                            let reasoning = Self::response_reasoning_text(&resp);
+                            (resp, reasoning)
+                        })
                         .map_err(|e| CoreError::ModelError(format!("{}", e)));
                 }
                 Err(e) => {
@@ -312,17 +315,21 @@ impl SubagentManager {
         self.provider
             .chat(request)
             .await
-            .map(|resp| (resp, false))
+            .map(|resp| {
+                let reasoning = Self::response_reasoning_text(&resp);
+                (resp, reasoning)
+            })
             .map_err(|e| CoreError::ModelError(format!("{}", e)))
     }
 
     /// 轻量流式收集器：把 SSE 增量聚合为一个非流式形态的 ChatResponse
     /// （正文 + 按 index 合并的工具调用 + 末块 usage），供子代理主循环统一处理。
     ///
-    /// 同时返回 `had_thinking`：本轮是否只收到 reasoning/thinking 增量。
+    /// 同时返回本轮累积的推理文本（`thinking` / `reasoning_content`，无则 `None`）。
     /// reasoning 模型（如 union-alpha 类）经常出现"整轮只思考、不输出正文也不
     /// 调工具"的回合，主循环据此续写而非误判为任务完成（v1.0.327 真实事故：
-    /// 三个子代理首轮空响应即报"成功"，无任何发现/落盘）。
+    /// 三个子代理首轮空响应即报"成功"，无任何发现/落盘）；推理长度还用于判断
+    /// 子代理是否陷入「整段方案写进思考」的空转，从而收敛后续请求的输出预算。
     pub(super) async fn collect_subagent_stream(
         mut stream: Box<
             dyn futures::Stream<Item = sinocode_models::error::ModelResult<ChatStreamChunk>>
@@ -330,12 +337,12 @@ impl SubagentManager {
                 + Send,
         >,
         model: String,
-    ) -> sinocode_models::error::ModelResult<(ChatResponse, bool)> {
+    ) -> sinocode_models::error::ModelResult<(ChatResponse, Option<String>)> {
         use futures::StreamExt;
 
         let mut content = String::new();
         let mut finish_reason = String::new();
-        let mut had_thinking = false;
+        let mut reasoning = String::new();
         let mut usage = Usage::default();
         // index → (id, name, arguments 累积)
         let mut calls: std::collections::BTreeMap<u32, (String, String, String)> =
@@ -370,13 +377,15 @@ impl SubagentManager {
                 if let Some(text) = delta.content {
                     content.push_str(&text);
                 }
-                if delta.thinking.as_deref().is_some_and(|s| !s.is_empty())
-                    || delta
-                        .reasoning_content
-                        .as_deref()
-                        .is_some_and(|s| !s.is_empty())
+                // 与主循环 `extract_stream_thinking` 同口径：thinking 优先，
+                // 其次 reasoning_content（Ecloud 等聚合网关）。
+                if let Some(thinking) = delta
+                    .thinking
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| delta.reasoning_content.as_deref().filter(|s| !s.is_empty()))
                 {
-                    had_thinking = true;
+                    reasoning.push_str(thinking);
                 }
                 if let Some(tcs) = delta.tool_calls {
                     for tc in tcs {
@@ -435,7 +444,23 @@ impl SubagentManager {
             usage,
             thinking: None,
         };
-        Ok((response, had_thinking))
+        let reasoning = (!reasoning.trim().is_empty()).then_some(reasoning);
+        Ok((response, reasoning))
+    }
+
+    /// 从非流式响应里取推理文本（thinking 块优先，其次 reasoning_content）。
+    fn response_reasoning_text(response: &ChatResponse) -> Option<String> {
+        if let Some(block) = response.thinking.as_ref() {
+            if !block.thinking.trim().is_empty() {
+                return Some(block.thinking.clone());
+            }
+        }
+        response
+            .choices
+            .first()
+            .and_then(|c| c.message.reasoning_content.as_deref())
+            .filter(|r| !r.trim().is_empty())
+            .map(str::to_string)
     }
 
     /// 内联执行子代理的 Agent Loop
@@ -497,6 +522,10 @@ impl SubagentManager {
         // v1.0.345：从 3 放宽到 4，给 reasoning 模型更多"思考后再输出"的空间。
         let mut empty_rounds = 0u32;
         const MAX_EMPTY_ROUNDS: u32 = 4;
+        // 2026-12-02：子代理空转的请求侧止血。某轮「只思考、无正文/工具」且推理
+        // 超过过度分析阈值后，后续请求的 `max_tokens` 夹到主循环同一上限，
+        // 防止每轮再把完整输出预算烧在整段方案上。出现真实工具调用即解除。
+        let mut think_only_overthought = false;
 
         // ── 超时保护（Inline 模式此前无任何超时，模型无限思考会导致
         //    父代理阻塞在 manager.execute()，前端冻结、窗口控制失效）──
@@ -646,7 +675,12 @@ impl SubagentManager {
                 request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
             }
 
-            request = request.with_max_tokens(self.provider.max_output_tokens());
+            let mut max_output_tokens = self.provider.max_output_tokens();
+            if think_only_overthought {
+                max_output_tokens = max_output_tokens
+                    .min(crate::agent::heuristics::THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS);
+            }
+            request = request.with_max_tokens(max_output_tokens);
 
             // 编码任务使用低 temperature，确保确定性输出
             request = request.with_temperature(0.2);
@@ -659,7 +693,7 @@ impl SubagentManager {
             debug!("子代理 [{}] 第 {} 次推理", id, iterations + 1);
             // v1.0.345：瞬时错误重试——网络抖动、网关 5xx、限流等一次性错误重试一次；
             // 认证错误（401/403）不重试，直接失败，避免浪费迭代次数。
-            let response: (ChatResponse, bool) = tokio::select! {
+            let response: (ChatResponse, Option<String>) = tokio::select! {
                 biased;
                 _ = config.cancellation_token.cancelled() => {
                     return Err(CoreError::Internal(format!("子代理 [{}] 已被取消", id)));
@@ -748,7 +782,12 @@ impl SubagentManager {
                     }
                 }
             };
-            let (response, had_thinking) = response;
+            let (response, reasoning_text) = response;
+            let reasoning_chars = reasoning_text
+                .as_deref()
+                .map(|r| r.chars().count())
+                .unwrap_or(0);
+            let had_thinking = reasoning_chars > 0;
 
             // 统计 Token 使用（使用 saturating_add 防止溢出）
             // v1.0.392：按账单口径分别累计输入（Anthropic 含缓存三块）/输出
@@ -903,14 +942,33 @@ impl SubagentManager {
                      禁止以空消息结束。"
                 };
                 warn!(
-                    "子代理 [{}] 第 {} 轮空响应（thinking={}, truncated={}），注入续写提醒 {}/{}",
-                    id, iterations, had_thinking, truncated, empty_rounds, MAX_EMPTY_ROUNDS
+                    "子代理 [{}] 第 {} 轮空响应（thinking={}, reasoning_chars={}, truncated={}），注入续写提醒 {}/{}",
+                    id,
+                    iterations,
+                    had_thinking,
+                    reasoning_chars,
+                    truncated,
+                    empty_rounds,
+                    MAX_EMPTY_ROUNDS
                 );
+                if had_thinking
+                    && reasoning_chars >= crate::agent::heuristics::THINK_ONLY_OVERTHINK_CHARS
+                    && !think_only_overthought
+                {
+                    think_only_overthought = true;
+                    warn!(
+                        "子代理 [{}] 推理 {} 字符且无正文/工具，后续请求 max_tokens 收敛到 {}",
+                        id,
+                        reasoning_chars,
+                        crate::agent::heuristics::THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS
+                    );
+                }
                 messages.push(ChatMessage::user(nudge));
                 continue;
             }
-            // 收到有效工具调用，空响应计数归零
+            // 收到有效工具调用，空响应计数归零；真实推进后恢复完整输出预算
             empty_rounds = 0;
+            think_only_overthought = false;
 
             // 执行工具调用
             for tc in &tool_calls {

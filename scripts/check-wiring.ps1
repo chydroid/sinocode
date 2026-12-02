@@ -248,10 +248,11 @@ $contracts = @(
         note = '自动写前检查点与轮次检查点都必须走共用快照形状（含稳定 id）；各自 to_value(m) 会让 /rewind 恢复出的历史丢光 id'
     },
     @{
-        # P4：三个请求构造点（step_infer 路由/直连 + tool_execution 续写）都必须挂投影；
+        # P4：三个请求构造点（step_infer 路由/直连 + tool_execution 续写）都必须挂
+        # `request_messages()`（内部先走 project_for_request，再做空转推理瘦身）；
         # 缺任一路该路径上的请求就带着被用户移除的消息，与其它路径看到不同上下文
-        id = 'context-edit-projection'; needle = 'project_for_request('; minFiles = 3
-        note = 'agent/entry_tree.rs 定义（内部链 context_edit + 图片卸载）+ step_infer.rs 两路 + tool_execution.rs 续写；任意一路漏挂，编辑/卸载在该路径静默失效'
+        id = 'context-edit-projection'; needle = 'request_messages('; minFiles = 3
+        note = 'agent/memory_accessors.rs 定义（内部链 project_for_request → context_edit + 图片卸载 + 空转推理剥离）+ step_infer.rs 两路 + tool_execution.rs 续写；任意一路漏挂，编辑/卸载/瘦身在该路径静默失效'
     },
     @{
         id = 'entry-tree-branch-op'; needle = 'switch_branch('; minFiles = 3

@@ -110,7 +110,7 @@ pub(super) const THINK_ONLY_REPEAT_SIMILARITY: f32 = 0.70;
 /// 上述会话每轮推理约 5.5 万字符，其中很大比例是直接在思考区起草完整实现，
 /// 推理被输出上限截断后没有余量再产生正文或工具调用。达到该量级时，恢复提示
 /// 必须直接要求「落地最小实现」，而不是继续鼓励分析。
-pub(super) const THINK_ONLY_OVERTHINK_CHARS: usize = 20_000;
+pub(crate) const THINK_ONLY_OVERTHINK_CHARS: usize = 20_000;
 
 /// 触发「字符分布重合」判据的最小推理长度。
 ///
@@ -149,7 +149,7 @@ pub(super) const THINK_ONLY_RETRY_THINKING_BUDGET: u32 = 4_096;
 /// 推理。把 `max_tokens` 夹到该值后，单轮最多只能产出约 2.4 万 token，
 /// 2026-12-02 会话那种 5.5 万字符级的整段推理会被截断，单轮耗时从约 2 分钟
 /// 降到几十秒；同时仍留出足够空间写最小实现，不会把 `write_file` 参数截断。
-pub(super) const THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS: u32 = 24_576;
+pub(crate) const THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS: u32 = 24_576;
 
 /// 推理文本归一化：小写，非字母数字/CJK 一律折叠成单个空格。
 fn normalize_reasoning_text(text: &str) -> String {
@@ -368,6 +368,56 @@ pub(super) fn last_assistant_overthought(messages: &[ChatMessage]) -> bool {
         }
     }
     false
+}
+
+/// 请求投影：剥离尾部连续纯思考轮的历史 `reasoning_content`，只保留最新一轮。
+///
+/// **为什么**：推理模型的思考会被 provider 原样写回下一次请求（OpenAI 兼容
+/// 路径 `reasoning_content`、Anthropic thinking 块）。空转会话里这等于每轮都
+/// 把自己此前 5 万字的方案再喂回去，模型看到「上一轮已经想得这么完整」后继续
+/// 在同一份方案上复述——这是 2026-12-02 18:13 会话 14 分钟不落地的放大器。
+///
+/// **保留最新一轮**：最新推理仍可能是有效方案；全删会让模型从零重推，反而更慢。
+/// 只删更早的重复副本，既打断复述循环，又不丢掉当前计划。
+///
+/// 只在已判定停滞时调用（见 [`think_only_progress_signal`]）；带正文或工具调用的
+/// 助手消息一律保留，Anthropic 多轮工具调用所需的 thinking 块也因 `has_tools`
+/// 判断而不受影响。返回被剥离的轮数，供日志取证。
+pub(super) fn strip_stalled_reasoning(messages: &mut [ChatMessage]) -> usize {
+    let mut kept_latest = false;
+    let mut stripped = 0usize;
+    for m in messages.iter_mut().rev() {
+        // 用户消息是轮次边界，不得跨轮删除。
+        if m.role == "user" {
+            break;
+        }
+        if m.role != "assistant" {
+            continue;
+        }
+        let has_tools = m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+        let has_visible = !m.content.as_text_cow().trim().is_empty();
+        if has_tools || has_visible {
+            break;
+        }
+        let has_reasoning = m
+            .reasoning_content
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty());
+        if !has_reasoning {
+            break;
+        }
+        if !kept_latest {
+            kept_latest = true;
+            continue;
+        }
+        m.reasoning_content = None;
+        m.thinking_signature = None;
+        stripped += 1;
+        if stripped >= THINK_ONLY_STALLED_HISTORY {
+            break;
+        }
+    }
+    stripped
 }
 
 /// 过度分析/重复推理时的恢复提示：直接要求落地动作，而不是继续鼓励思考。

@@ -312,6 +312,12 @@ impl ModelProvider for MultiKeyProvider {
         self.members[0].supports_reasoning_effort()
     }
 
+    /// 强制工具选择能力跟着成员 provider 走：多 key 只是同一端点的轮换，
+    /// 不改变 wire 协议。默认实现 false 会让包装后的 DeepSeek 丢失该能力。
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.members[0].supports_forced_tool_choice()
+    }
+
     fn config(&self) -> &ProviderConfig {
         &self.display_config
     }

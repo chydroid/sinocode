@@ -52,6 +52,34 @@ impl MockProvider {
         }
     }
 
+    /// 创建「先思考、后正文」的 Mock（非流式回退路径的推理持久化回归用）
+    fn new_with_thinking_response(text: &str, thinking: &str) -> Self {
+        Self {
+            config: ProviderConfig::openai("mock-key"),
+            response: Some(ChatResponse {
+                capture: Default::default(),
+                id: "mock-id".to_string(),
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant(text),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                    total_tokens: 30,
+                    ..Default::default()
+                },
+                thinking: Some(sinocode_models::types::ThinkingBlock {
+                    thinking: thinking.to_string(),
+                    token_count: None,
+                    signature: Some("sig-test".to_string()),
+                }),
+            }),
+        }
+    }
+
     /// 创建返回工具调用的 Mock
     fn new_with_tool_call(tool_name: &str, args: &str) -> Self {
         Self {

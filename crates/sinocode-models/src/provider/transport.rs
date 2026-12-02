@@ -816,6 +816,15 @@ pub trait ModelProvider: Send + Sync {
         self.config().supports_tools
     }
 
+    /// 是否支持强制工具选择（`ToolChoice::Required`）。
+    ///
+    /// 默认 false。当前只有 OpenAI 协议请求体写出字面量 `"required"`；Anthropic
+    /// （`"any"`）、Gemini（`ANY`）、Bedrock/Wenxin 各有自己的强制工具语法，
+    /// 未做映射前一律不得消费 Required，否则调用方会误以为约束已上线。
+    fn supports_forced_tool_choice(&self) -> bool {
+        false
+    }
+
     /// 是否支持图像输入
     fn supports_images(&self) -> bool {
         self.config().supports_images

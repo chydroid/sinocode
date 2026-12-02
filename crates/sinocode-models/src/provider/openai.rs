@@ -674,6 +674,25 @@ impl ModelProvider for OpenAiProvider {
         )
     }
 
+    /// 强制工具选择只对明确支持 OpenAI `tool_choice: "required"` 的厂商放开。
+    ///
+    /// 官方 OpenAI 与 DeepSeek 的 Chat Completions 文档均列出 `required`；
+    /// OpenRouter/Groq/Qwen/Zhipu 等聚合或兼容端点是否透传取决于上游模型，
+    /// 一律按不支持处理（宁可不强制，也不能在空转兜底阶段引入 400）。
+    /// `compat_tool_choice=off` 供运维在网关实测拒绝时关闭。
+    fn supports_forced_tool_choice(&self) -> bool {
+        matches!(
+            self.config.provider_type,
+            ProviderType::OpenAI | ProviderType::DeepSeek
+        ) && !matches!(
+            self.config
+                .extra
+                .get("compat_tool_choice")
+                .map(String::as_str),
+            Some("off")
+        )
+    }
+
     /// 构造时声明的结构化输出档位：官方 OpenAI 支持严格 JSON Schema，
     /// 其余 OpenAI 兼容端点保守按 `json_object` 声明。
     fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
@@ -1438,6 +1457,10 @@ impl ModelProvider for DeepSeekProvider {
         ProviderType::DeepSeek
     }
 
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.inner.supports_forced_tool_choice()
+    }
+
     /// 结构化输出能力跟着内部 OpenAiProvider 走（DeepSeek 官方支持 json_object）
     fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
         self.inner.structured_output_support()
@@ -1496,6 +1519,10 @@ impl ModelProvider for QwenProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Qwen
+    }
+
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.inner.supports_forced_tool_choice()
     }
 
     /// 结构化输出能力跟着内部 OpenAiProvider 走
@@ -1558,6 +1585,10 @@ impl ModelProvider for ZhipuProvider {
         ProviderType::Zhipu
     }
 
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.inner.supports_forced_tool_choice()
+    }
+
     /// 结构化输出能力跟着内部 OpenAiProvider 走
     fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
         self.inner.structured_output_support()
@@ -1616,6 +1647,10 @@ impl ModelProvider for OpenRouterProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::OpenRouter
+    }
+
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.inner.supports_forced_tool_choice()
     }
 
     /// 结构化输出能力跟着内部 OpenAiProvider 走（OpenRouter 透传 response_format）
@@ -1684,6 +1719,10 @@ impl ModelProvider for GroqProvider {
         ProviderType::Groq
     }
 
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.inner.supports_forced_tool_choice()
+    }
+
     /// 结构化输出能力跟着内部 OpenAiProvider 走（Groq 只接受 json_object）
     fn structured_output_support(&self) -> crate::structured_output::StructuredOutputSupport {
         self.inner.structured_output_support()
@@ -1742,6 +1781,10 @@ impl ModelProvider for OllamaProvider {
 
     fn provider_type(&self) -> ProviderType {
         ProviderType::Ollama
+    }
+
+    fn supports_forced_tool_choice(&self) -> bool {
+        self.inner.supports_forced_tool_choice()
     }
 
     /// 结构化输出能力跟着内部 OpenAiProvider 走（Ollama 新版支持 json 格式）
@@ -2214,5 +2257,62 @@ mod tests {
         assert!(chunk
             .capture_warnings
             .contains(&"token_logprob_pairing_mismatch".to_string()));
+    }
+
+    fn test_tool(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: name.to_string(),
+                description: "test".to_string(),
+                parameters: serde_json::json!({"type":"object","properties":{}}),
+            },
+            cache_control: None,
+        }
+    }
+
+    /// 强制工具选择只在明确支持 `tool_choice: "required"` 的厂商放开。
+    #[test]
+    fn forced_tool_choice_capability_is_conservative() {
+        assert!(OpenAiProvider::new(ProviderConfig::openai("k"))
+            .unwrap()
+            .supports_forced_tool_choice());
+        assert!(OpenAiProvider::new(ProviderConfig::deepseek("k"))
+            .unwrap()
+            .supports_forced_tool_choice());
+        // 聚合/兼容端点不透传能力未知的 required，宁可退回 auto
+        assert!(!OpenAiProvider::new(ProviderConfig::qwen("k"))
+            .unwrap()
+            .supports_forced_tool_choice());
+        assert!(!OpenAiProvider::new(ProviderConfig::openrouter("k"))
+            .unwrap()
+            .supports_forced_tool_choice());
+        // 运维可显式关闭（网关实测拒绝时）
+        assert!(!OpenAiProvider::new(cfg(
+            "https://api.openai.com/v1",
+            &[("compat_tool_choice", "off")],
+        ))
+        .unwrap()
+        .supports_forced_tool_choice());
+        // DeepSeek 包装器必须把内部能力透出，否则生产路径拿不到 Required
+        let deepseek = DeepSeekProvider::new(ProviderConfig::deepseek("k")).unwrap();
+        assert!(deepseek.supports_forced_tool_choice());
+    }
+
+    /// Required 必须写成 OpenAI 字面量 `"required"`，且与 Auto/None 前缀保持兼容。
+    #[test]
+    fn build_request_body_serializes_required_tool_choice() {
+        let provider = OpenAiProvider::new(ProviderConfig::openai("k")).unwrap();
+        for (choice, expected) in [
+            (ToolChoice::Required, "required"),
+            (ToolChoice::Auto, "auto"),
+            (ToolChoice::None, "none"),
+        ] {
+            let request = ChatRequest::new("gpt-test", vec![ChatMessage::user("hi")])
+                .with_tools(vec![test_tool("read_file")])
+                .with_tool_choice(choice);
+            let body = provider.build_request_body(&request, false);
+            assert_eq!(body["tool_choice"], expected);
+        }
     }
 }

@@ -1408,6 +1408,121 @@ fn test_overthought_round_clamps_request_budget() {
     );
 }
 
+/// 请求投影只剥离较早的重复推理，保留最新方案；会话历史保持原样。
+#[test]
+fn test_strip_stalled_reasoning_keeps_latest_plan() {
+    let plan = "检查现有实现并修改文件。".repeat(1_000);
+    let messages = vec![
+        ChatMessage::user("实现功能"),
+        think_only_reasoning_msg(&plan),
+        think_only_reasoning_msg(&plan),
+        think_only_reasoning_msg(&plan),
+    ];
+
+    let mut projected = messages.clone();
+    let stripped = strip_stalled_reasoning(&mut projected);
+    assert_eq!(stripped, 2, "应剥离较早的两轮重复推理");
+    assert!(
+        projected[3].reasoning_content.is_some(),
+        "最新一轮方案必须保留，避免模型从零重推"
+    );
+    assert!(projected[1].reasoning_content.is_none());
+    assert!(projected[2].reasoning_content.is_none());
+    assert!(
+        messages[1].reasoning_content.is_some() && messages[2].reasoning_content.is_some(),
+        "请求投影不得改写 self.messages"
+    );
+
+    // 遇到带正文的推进消息即停止，不跨轮清理
+    let mut with_progress = vec![
+        think_only_reasoning_msg(&plan),
+        ChatMessage::assistant("已写入骨架"),
+        think_only_reasoning_msg(&plan),
+    ];
+    assert_eq!(strip_stalled_reasoning(&mut with_progress), 0);
+    assert!(with_progress[0].reasoning_content.is_some());
+
+    // 用户消息是轮次边界
+    let mut across_turn = vec![
+        ChatMessage::user("上一轮"),
+        think_only_reasoning_msg(&plan),
+        ChatMessage::user("这一轮"),
+        think_only_reasoning_msg(&plan),
+    ];
+    assert_eq!(strip_stalled_reasoning(&mut across_turn), 0);
+    assert!(across_turn[1].reasoning_content.is_some());
+}
+
+/// 强制工具选择只在连续停滞 ≥2 轮且 provider 明确支持时启用；触顶优先 None。
+#[test]
+fn test_tool_choice_for_request_requires_two_stalled_rounds() {
+    use sinocode_models::types::ToolChoice;
+
+    let provider = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+
+    let long = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
+    agent.messages.push(think_only_reasoning_msg(&long));
+    assert_eq!(
+        agent.tool_choice_for_request(true),
+        ToolChoice::Auto,
+        "单轮过度分析只收敛预算，不直接强制工具"
+    );
+
+    agent.messages.push(think_only_reasoning_msg(&long));
+    assert_eq!(
+        agent.tool_choice_for_request(true),
+        ToolChoice::Required,
+        "连续两轮停滞且 provider 支持时才强制调用工具"
+    );
+    assert_eq!(
+        agent.tool_choice_for_request(false),
+        ToolChoice::Auto,
+        "provider 未声明支持时不得消费 Required"
+    );
+
+    agent.state.max_iterations_nudge_injected = true;
+    assert_eq!(
+        agent.tool_choice_for_request(true),
+        ToolChoice::None,
+        "触顶收尾轮必须优先禁止工具调用"
+    );
+}
+
+/// 直连（非路由）路径此前丢弃推理：断流回退/非流式轮次的思考必须随助手消息落盘，
+/// 否则下一轮看不到自己的方案，纯思考停滞检测也因缺少 reasoning_content 失效。
+#[tokio::test]
+async fn test_direct_path_persists_reasoning_content() {
+    let provider = MockProvider::new_with_thinking_response(
+        "已读取配置。",
+        "先确认配置文件位置，再读取内容。",
+    );
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 10;
+
+    let _ = agent.run_turn("请读取配置".to_string()).await;
+
+    let persisted = agent
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.content.as_text().contains("已读取配置"))
+        .expect("助手正文应已进入历史");
+    assert_eq!(
+        persisted.reasoning_content.as_deref(),
+        Some("先确认配置文件位置，再读取内容。"),
+        "直连路径必须持久化推理文本"
+    );
+    assert_eq!(
+        persisted.thinking_signature.as_deref(),
+        Some("sig-test"),
+        "Anthropic 签名必须与推理一同落盘"
+    );
+}
+
 /// 回归测试（2026-11-19 12:32 GUI 会话）：进度检查提示必须如实显示第几次，
 /// 且明确告知「计数不会归零、将继续升级」——旧实现文案硬编码「第 1 次」，
 /// 同一会话 5 次注入全是「第 1 次」，掩盖了空转持续升级的事实。

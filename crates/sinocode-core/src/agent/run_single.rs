@@ -315,13 +315,10 @@ impl AgentLoop {
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
                 // v1.0.392：clone 一份给请求，保留原快照供无 usage 时的输入 token 估算兜底
                 request = request.with_tools(tools_snapshot.clone());
-                // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
-                if self.state.max_iterations_nudge_injected {
-                    request = request.with_tool_choice(sinocode_models::types::ToolChoice::None);
-                } else {
-                    // 让模型自动决定是否使用工具
-                    request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
-                }
+                // 触顶禁止工具调用；连续空转强制调用（能力不足时回落 auto）
+                let choice =
+                    self.tool_choice_for_request(self.provider.supports_forced_tool_choice());
+                request = request.with_tool_choice(choice);
             }
 
             let max_tokens = self.effective_request_max_tokens();

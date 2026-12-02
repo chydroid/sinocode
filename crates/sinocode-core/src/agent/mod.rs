@@ -3624,7 +3624,7 @@ mod failure_guard;
 mod git_snapshot;
 mod goal_gate;
 mod goal_tools;
-mod heuristics;
+pub(crate) mod heuristics;
 mod hooks_sandbox;
 mod image_offload;
 mod mcp_tools;

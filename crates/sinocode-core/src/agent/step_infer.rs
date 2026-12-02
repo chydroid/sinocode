@@ -286,6 +286,13 @@ impl AgentLoop {
                 .and_then(|name| router.get_provider(name))
                 .map(|p| p.supports_extended_thinking())
                 .unwrap_or_else(|| self.provider.supports_extended_thinking());
+            // 强制工具选择同样按**实际路由** provider 的能力判定：OpenAI/DeepSeek
+            // 支持 `tool_choice: "required"`，Anthropic/Gemini 等协议尚未映射。
+            let route_provider_supports_forced_choice = route_provider_name
+                .as_deref()
+                .and_then(|name| router.get_provider(name))
+                .map(|p| p.supports_forced_tool_choice())
+                .unwrap_or_else(|| self.provider.supports_forced_tool_choice());
 
             // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间。
             // v1.0.536：通知**不再在请求前发**——此处拿到的只是「选定模型」，而
@@ -300,8 +307,7 @@ impl AgentLoop {
             self.last_inference_model = Some(model.clone());
             // P4：context_edit 投影——请求侧按稳定 id 删除/替换目标消息，
             // self.messages 保持原始历史（压缩/rewind/导出不受影响）
-            let mut request =
-                ChatRequest::new(model, self.project_for_request(self.messages.clone()));
+            let mut request = ChatRequest::new(model, self.request_messages());
             request = request.with_prompt_cache_key(self.prompt_cache_key());
 
             // 如果有可用工具且默认 provider 支持工具调用，则附加工具定义
@@ -309,12 +315,10 @@ impl AgentLoop {
             let tools_snapshot = self.tool_definitions().await;
             if !tools_snapshot.is_empty() && self.provider.supports_tools() {
                 request = request.with_tools(tools_snapshot);
-                // 达到 max_iterations 时禁止工具调用（对标 MiMo-Code toolChoice: "none"）
-                if self.state.max_iterations_nudge_injected {
-                    request = request.with_tool_choice(sinocode_models::types::ToolChoice::None);
-                } else {
-                    request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
-                }
+                // 触顶禁止工具调用；连续空转则强制调用（仅在 provider 明确支持时），
+                // 其余保持 auto（决策见 `tool_choice_for_request`）。
+                let choice = self.tool_choice_for_request(route_provider_supports_forced_choice);
+                request = request.with_tool_choice(choice);
             }
 
             // 记录本次请求的线上前缀（工具指纹 + 消息前缀）。
@@ -766,7 +770,7 @@ impl AgentLoop {
         self.notify_model_switch(&model).await;
         self.last_inference_model = Some(model.clone());
         // P4：context_edit 投影（直连分支，语义与上方路由分支一致）
-        let mut request = ChatRequest::new(model, self.project_for_request(self.messages.clone()));
+        let mut request = ChatRequest::new(model, self.request_messages());
         // 缓存路由键与路由分支同口径：本分支（无 router / 无可用路由时的直连）
         // 此前漏设，OpenAI `prompt_cache_key` / Anthropic `metadata.user_id` 缺省，
         // 同一会话的请求可能散列到不同缓存区。
@@ -785,7 +789,9 @@ impl AgentLoop {
             // clone：tools_snapshot 仍被 tools_for_tracker（缓存指纹对比）借用，
             // with_tools 按值消费，故克隆一份交给请求（工具列表更新频率低，开销可忽略）
             request = request.with_tools(tools_snapshot.clone());
-            request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
+            // 连续空转时强制工具调用（能力按直连 provider 判定）
+            let choice = self.tool_choice_for_request(self.provider.supports_forced_tool_choice());
+            request = request.with_tool_choice(choice);
         }
 
         // 记录线上前缀哈希以检测 cache 违背。
@@ -1139,7 +1145,7 @@ impl AgentLoop {
                     Self::strip_degenerate_tool_call_text(&Self::strip_empty_link_refs(&content));
 
                 // 将助手响应添加到对话历史
-                let assistant_msg = if tool_calls.is_empty() {
+                let mut assistant_msg = if tool_calls.is_empty() {
                     ChatMessage::assistant(&history_content)
                 } else {
                     // 清洗工具调用参数：防止截断的无效 JSON 写入会话历史
@@ -1153,6 +1159,17 @@ impl AgentLoop {
                     }
                     ChatMessage::assistant_with_tools(&history_content, tool_calls.clone())
                 };
+                // 直连分支此前只把思考发成事件、没有随助手消息落盘：流式回退/非流式
+                // 轮次的推理在历史里丢失，下一轮既看不到自己的方案，纯思考停滞检测
+                // 也因拿不到 reasoning_content 而失效。与路由分支同口径补齐。
+                let reasoning = self.last_inference_reasoning.take();
+                let reasoning_signature = self.last_inference_reasoning_signature.take();
+                if let Some(reasoning) = reasoning {
+                    if !reasoning.trim().is_empty() {
+                        assistant_msg.reasoning_content = Some(reasoning);
+                        assistant_msg.thinking_signature = reasoning_signature;
+                    }
+                }
                 self.messages.push(assistant_msg);
 
                 // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
