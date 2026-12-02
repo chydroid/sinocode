@@ -144,6 +144,12 @@ pub struct AppState {
     pub goal_condition: Arc<RwLock<Option<sinocode_core::goal_evaluator::GoalCondition>>>,
     pub feishu_bridge: Arc<feishu::FeishuBridge>,
     pub qq_bridge: Arc<qq::QQBridge>,
+    /// 用户级定时任务表（对标 DSH host-owned tasks，持久化于
+    /// ~/.sinocode/scheduled_tasks.json，跨 GUI/TUI/REPL 共享）。
+    /// GUI 宿主在 setup 中 spawn 常驻 watcher（SchedulerRunner::start_dynamic_hosted），
+    /// 靠触发宿主锁保证同一时刻只有一个宿主 tick；模型侧的 schedule_*
+    /// 工具经 AgentLoop::set_scheduler 注入同一份表。
+    pub scheduler: sinocode_core::scheduler::SharedTaskScheduler,
 
     /// 当前会话的插件按需 MCP 连接中枢（切换会话时旧 Hub 被 deactivate）
     pub on_demand_session: plugin_catalog::OnDemandSession,
@@ -600,6 +606,9 @@ impl AppState {
             on_demand_table: Arc::new(RwLock::new(HashMap::new())),
             dashboard_session_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             task_event_hosts: Arc::new(RwLock::new(HashMap::new())),
+            scheduler: Arc::new(std::sync::Mutex::new(
+                sinocode_core::scheduler::TaskScheduler::load_user(),
+            )),
         };
 
         // 启动时重建路由器，注册所有已配置的提供商（支持全量提供商类型）

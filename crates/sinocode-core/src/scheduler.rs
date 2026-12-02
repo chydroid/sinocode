@@ -193,7 +193,7 @@ impl TriggerHost {
     /// 校验负责降级，避免重建抢占新持有者的锁造成双触发。
     fn heartbeat(path: &Path) {
         if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
-            let _ = Self::write_owner_info(&mut file);
+            Self::write_owner_info(&mut file);
         }
     }
 
@@ -1088,7 +1088,7 @@ impl SchedulerRunner {
                     .next_due_at();
                 let wake_secs = Self::next_wake_secs(due);
                 tokio::select! {
-                    () = tokio::time::sleep(std::time::Duration::from_secs(wake_secs.max(0))) => {}
+                    () = tokio::time::sleep(std::time::Duration::from_secs(wake_secs)) => {}
                     _ = &mut stop_rx => {
                         tracing::info!("调度器动态后台循环已停止");
                         return;
@@ -1112,8 +1112,8 @@ impl SchedulerRunner {
     /// 与 [`Self::start_dynamic`] 的差别：本循环把「谁来 `tick`（触发）」这件事
     /// 交给 [`TriggerHost`] 独占——同一时刻只有一个宿主进程负责触发到点任务，
     /// 其余宿主只做 [`TaskScheduler::refresh_from_storage`] 只读刷新（把别的宿主
-    /// 登记 / 推进的任务同步进内存表，供模型 `list_scheduled_tasks` 与前端面板读）
-    /// + 周期性重抢触发锁。这样 GUI（Tauri 多进程）与 TUI / REPL 共享同一份
+    /// 登记 / 推进的任务同步进内存表，供模型 `list_scheduled_tasks` 与前端面板读），
+    /// 并周期性重抢触发锁。这样 GUI（Tauri 多进程）与 TUI / REPL 共享同一份
     /// `~/.sinocode/scheduled_tasks.json` 时，同一到期任务不会被多个宿主各触发一次。
     ///
     /// 每段（≤ [`DYNAMIC_WAKE_SEGMENT_SECS`]）：
@@ -1173,7 +1173,7 @@ impl SchedulerRunner {
                     .next_due_at();
                 let wake_secs = Self::next_wake_secs(due);
                 tokio::select! {
-                    () = tokio::time::sleep(std::time::Duration::from_secs(wake_secs.max(0))) => {}
+                    () = tokio::time::sleep(std::time::Duration::from_secs(wake_secs)) => {}
                     _ = &mut stop_rx => {
                         tracing::info!("调度器宿主感知后台循环已停止");
                         return;

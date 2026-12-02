@@ -666,6 +666,10 @@ $contracts = @(
         note = '调度器注入：AgentLoop setter + REPL 初始创建 + 重建回灌；缺一路则 /model 切换后任务失效'
     },
     @{
+        id = 'schedule-hosted-runner'; needle = 'start_dynamic_hosted'; minFiles = 3
+        note = '宿主感知常驻调度器：core 定义 + TUI watcher + GUI watcher；缺任一端则该宿主不再触发到点任务（此前被误删过一次，见 CHANGELOG 1.0.622）'
+    },
+    @{
         id = 'worktree-tool-dispatch'; needle = 'execute_worktree_tool('; minHits = 2
         note = 'worktree 工具：worktree_tools 实现 + impl_step 拦截；缺拦截会当普通工具报未实现'
     },
