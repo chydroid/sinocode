@@ -1232,6 +1232,31 @@ fn test_adaptive_stall_nudge_should_fire() {
     assert_eq!(adaptive_stall_nudge_should_fire(true, 4, 8, false), Some(4));
 }
 
+#[test]
+fn test_think_only_recovery_escalates_to_action_and_has_a_finite_budget() {
+    let second_round = think_only_recovery_prompt(1, true).expect("第 2 轮应有轻提醒");
+    assert!(second_round.contains("轻提醒"));
+    assert!(second_round.contains("复杂任务可以继续必要推理"));
+
+    let third_round = think_only_recovery_prompt(2, true).expect("第 3 轮应提示避免重复");
+    assert!(third_round.contains("已完成的分析"));
+    assert!(third_round.contains("阶段性结论"));
+
+    let escalation = think_only_recovery_prompt(4, true).expect("四轮后应明确重评估");
+    assert!(escalation.contains("具体未决问题"));
+    assert!(escalation.contains("阶段性结论"));
+
+    let final_attempt = think_only_recovery_prompt(6, true).expect("应保留六次恢复机会");
+    assert!(final_attempt.contains("最后一次自动恢复机会"));
+    assert!(think_only_recovery_prompt(6, false)
+        .expect("不完整正文也应允许续写")
+        .contains("从上一轮未完成处继续"));
+    assert!(
+        think_only_recovery_prompt(7, true).is_none(),
+        "六次恢复机会用尽后应停止继续空转"
+    );
+}
+
 /// 回归测试（2026-11-19 12:32 GUI 会话）：进度检查提示必须如实显示第几次，
 /// 且明确告知「计数不会归零、将继续升级」——旧实现文案硬编码「第 1 次」，
 /// 同一会话 5 次注入全是「第 1 次」，掩盖了空转持续升级的事实。

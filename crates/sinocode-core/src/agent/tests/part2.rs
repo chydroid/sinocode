@@ -2535,6 +2535,99 @@ async fn test_length_truncated_batch_all_failed_not_executed() {
     assert_eq!(agent.state.consecutive_tool_failures, 0);
 }
 
+#[tokio::test]
+async fn think_only_retry_streak_resets_when_model_requests_a_tool() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.state.state = AgentState::Deciding;
+    agent.state.think_only_retries = 2;
+
+    let tool_calls = vec![ToolCall {
+        id: "call_progress".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_file".to_string(),
+            arguments: r#"{"file_path":"Cargo.toml"}"#.to_string(),
+        },
+    }];
+    agent
+        .messages
+        .push(ChatMessage::assistant_with_tools("", tool_calls.clone()));
+    agent.last_inference_tool_calls = Some(tool_calls);
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("tool_calls".to_string());
+
+    agent
+        .step_decide()
+        .await
+        .expect("有效工具调用应正常进入执行阶段");
+
+    assert_eq!(agent.state.state, AgentState::Executing);
+    assert_eq!(agent.state.think_only_retries, 0);
+}
+
+#[tokio::test]
+async fn think_only_responses_allow_six_retries_before_stopping() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    let mut events = agent.subscribe().expect("应可订阅 agent 事件");
+
+    for expected_retry in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        agent.state.state = AgentState::Deciding;
+        agent.last_inference_tool_calls = Some(Vec::new());
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("stop".to_string());
+        agent.last_inference_had_thinking = true;
+        agent.messages.push(ChatMessage::assistant(""));
+
+        agent.step_decide().await.expect("行动提示应回到下一轮推理");
+
+        assert_eq!(agent.state.think_only_retries, expected_retry);
+        assert_eq!(agent.state.state, AgentState::BuildingPrompt);
+        let prompt = agent
+            .messages
+            .last()
+            .expect("应注入恢复提示")
+            .content
+            .as_text();
+        if expected_retry == 1 {
+            assert!(prompt.contains("轻提醒"));
+        } else if expected_retry == 2 {
+            assert!(prompt.contains("已完成的分析"));
+        } else if expected_retry == 4 {
+            assert!(prompt.contains("具体未决问题"));
+        } else if expected_retry == THINK_ONLY_MAX_RECOVERY_RETRIES {
+            assert!(prompt.contains("最后一次自动恢复机会"));
+        }
+    }
+
+    agent.state.state = AgentState::Deciding;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("stop".to_string());
+    agent.last_inference_had_thinking = true;
+    agent.messages.push(ChatMessage::assistant(""));
+
+    agent.step_decide().await.expect("恢复耗尽应以明确错误收尾");
+    assert_eq!(
+        agent.state.think_only_retries,
+        THINK_ONLY_MAX_RECOVERY_RETRIES
+    );
+    assert_eq!(agent.state.state, AgentState::Error);
+
+    let warnings: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AgentStreamEvent::Warning(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("连续 5 轮"));
+    assert!(warnings[0].contains("第 5 次升级恢复提示"));
+    assert!(warnings[1].contains("连续 6 轮"));
+    assert!(warnings[1].contains("第 6 次也是最后一次恢复提示"));
+}
+
 /// `tool_arguments_invalid` 是独立的参数哨兵，不属于截断集合；step_decide
 /// 必须显式放行它进入同一整批失败分支，否则 collect_stream 标记为无效后，
 /// 同批里的好参数调用仍会被执行。

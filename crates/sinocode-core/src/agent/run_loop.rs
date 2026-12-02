@@ -1352,15 +1352,8 @@ impl AgentLoop {
                             // 回溯成「继续」包装器的目标——实测 2026-11-16 01:08 会话，
                             // nudge 以 user 入史后目标回溯被污染。
                             self.messages.push(ChatMessage::system(&nudge));
-                            let _ = self
-                                .event_tx
-                                .send(AgentStreamEvent::Warning(format!(
-                                    "识别到模型可能陷入无实质进展循环，已注入第 {} 次进度检查提示请其重评估并继续（连续 {} 轮无实质产出；若仍无进展将自动切换模型或停止）。",
-                                    adaptive_nudge_count, rounds
-                                )))
-                                .await;
                             info!(
-                                "Turn 存活式自适应守护：连续无正文迭代达 {}，已注入第 {} 次进度检查 nudge（不清空计数，硬停阈值 {}）",
+                                "Turn 存活式自适应守护：连续无正文迭代达 {}，已静默注入第 {} 次进度检查 nudge（不清空计数，硬停阈值 {}）",
                                 rounds, adaptive_nudge_count, max_no_content_iterations
                             );
                         }

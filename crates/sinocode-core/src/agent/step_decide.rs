@@ -760,6 +760,12 @@ impl AgentLoop {
         // 根据 finish_reason 和内容判断下一步行为，避免 think-only/empty
         // 响应被误判为最终回复导致任务过早终止。
         let classification = self.classify_assistant_step(&tool_calls, &content, &finish_reason);
+        if matches!(
+            &classification,
+            StepClassification::Continue | StepClassification::Final
+        ) {
+            self.state.think_only_retries = 0;
+        }
 
         // 持久化步骤分类决策，支持事后回溯
         if let Some(sid) = &self.session_id {
@@ -807,41 +813,43 @@ impl AgentLoop {
         if self.config.max_iterations > 1 {
             match &classification {
                 StepClassification::ThinkOnly => {
-                    // 自愈阶段预算：前 3 次普通续跑 → 第 4 次"转变思路"一次性机会
-                    // → 后续至多 2 次普通续跑；全部用尽仍卡住则诚实报错（带具体原因）。
-                    const THINK_ONLY_NORMAL: u32 = 3;
-                    const THINK_ONLY_REFRAME_AT: u32 = THINK_ONLY_NORMAL + 1;
-                    const THINK_ONLY_TOTAL: u32 = THINK_ONLY_NORMAL + 1 + 2;
-                    if self.state.think_only_retries < THINK_ONLY_TOTAL {
-                        self.state.think_only_retries += 1;
-                        if self.state.think_only_retries == THINK_ONLY_REFRAME_AT {
-                            // 第 4 次：给模型一次"转变解决办法思路"的机会
+                    let retry_number = self.state.think_only_retries.saturating_add(1);
+                    let reasoning_only =
+                        content.trim().is_empty() && self.last_inference_had_thinking;
+                    if let Some(prompt) = think_only_recovery_prompt(retry_number, reasoning_only) {
+                        self.state.think_only_retries = retry_number;
+                        if retry_number >= 5 {
+                            let is_last_attempt = retry_number == THINK_ONLY_MAX_RECOVERY_RETRIES;
                             warn!(
-                                "模型连续 {} 次仅思考，第 {} 次尝试转变思路",
-                                THINK_ONLY_NORMAL, self.state.think_only_retries
+                                "模型连续未完成响应已达第 {} 轮，注入{}恢复提示",
+                                retry_number,
+                                if is_last_attempt {
+                                    "最后一次"
+                                } else {
+                                    "升级"
+                                }
                             );
-                            self.messages.push(ChatMessage::user(
-                                "你前几次只进行了思考、没有实际推进任务。请转变思路：\n1. 不要停留在分析上，优先调用一个具体工具开始行动；\n2. 若刚才的思路行不通，换一种方法——把任务拆小、或改用其它工具/路径；\n3. 立即调用工具执行，而不是只描述要做什么。",
-                            ));
-                        } else {
-                            // 普通自愈续跑：仅记日志，不向用户弹黄字
-                            warn!(
-                                "模型返回仅思考内容（第 {}/{} 次），注入续写提示（自愈合，不打扰用户）",
-                                self.state.think_only_retries, THINK_ONLY_TOTAL
-                            );
-                            self.messages.push(ChatMessage::user(
-                                "请基于思考继续执行任务，用可用工具完成具体操作。不要只描述想法，请直接调用工具。",
-                            ));
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::Warning(format!(
+                                    "模型已连续 {retry_number} 轮未完成响应，现注入第 {retry_number} 次{}恢复提示；若仍无实质输出将自动停止。",
+                                    if is_last_attempt {
+                                        "也是最后一次"
+                                    } else {
+                                        "升级"
+                                    }
+                                )))
+                                .await;
                         }
+                        self.messages.push(ChatMessage::system(prompt));
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    // 全部预算用尽（含一次思路转变尝试仍失败）：诚实报错并给出具体原因
-                    warn!("Think-only 重试已耗尽（含一次思路转变尝试），终止任务并如实报错");
+                    warn!("Think-only 恢复已耗尽，终止任务并如实报错");
                     self.handle_event(AgentEvent::ErrorOccurred(
                         format!(
-                            "模型连续 {} 次仅返回思考内容、未执行任何操作（其中第 {} 次已尝试转变思路仍失败），任务无法继续。\n常见原因：模型未能将思考转化为工具调用，或上下文已偏离任务目标导致无法推进。",
-                            THINK_ONLY_TOTAL, THINK_ONLY_REFRAME_AT
+                            "模型连续 {} 次未完成响应（已给出 {} 次恢复提示），任务无法继续。\n常见原因：模型未能将推理转化为可交付答复或工具操作，或上下文已偏离任务目标导致无法推进。",
+                            retry_number, THINK_ONLY_MAX_RECOVERY_RETRIES
                         ),
                     ))
                     .await?;

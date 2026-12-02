@@ -42,6 +42,58 @@ pub(super) fn default_max_consecutive_no_content_iterations() -> u64 {
     8
 }
 
+/// Think-only recovery allowance. Pure reasoning can be useful on complex
+/// tasks, so retain the existing six retry opportunities and escalate the
+/// prompt rather than treating a short streak as proof of no progress.
+pub(super) const THINK_ONLY_MAX_RECOVERY_RETRIES: u32 = 6;
+
+/// Recovery prompt for a non-final assistant step.
+///
+/// Pure reasoning-only responses are handled differently from incomplete
+/// user-facing text: the former may need more thought, while the latter should
+/// continue from the partial answer without being pushed prematurely to tools.
+pub(super) fn think_only_recovery_prompt(
+    retry_number: u32,
+    reasoning_only: bool,
+) -> Option<&'static str> {
+    if retry_number == 0 || retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
+        return None;
+    }
+
+    if reasoning_only {
+        match retry_number {
+            1 => Some(
+                "轻提醒：复杂任务可以继续必要推理；请记住已完成的分析，尽量聚焦尚未解决的关键问题。",
+            ),
+            2 => Some(
+                "请对照已完成的分析和仍未解决的问题继续推理，避免重复已有内容；如果关键判断已经足够，就给出阶段性结论或执行下一项必要操作。",
+            ),
+            3 => Some(
+                "请明确区分已解决与未解决的问题，只围绕具体未决点继续；若没有实质性未决点，就停止重复分析，给出阶段性结论或执行下一项必要操作。",
+            ),
+            4 => Some(
+                "你已连续多轮只有思考、没有面向用户的答复或工具操作。请先判断是否仍有具体未决问题：若有，简要指出并只围绕它继续；若已有足够把握，立即执行下一项必要操作或给出阶段性结论。不要重复之前的推导。",
+            ),
+            5 => Some(
+                "请检查是否在重复相同的推理路径。若任务确实复杂，继续解决尚未回答的具体问题；若关键判断已形成，就立即采取下一项必要操作或向用户汇报，不要重新开始分析。",
+            ),
+            _ => Some(
+                "这是最后一次自动恢复机会。若仍需推理，请只解决一个明确的剩余问题并给出结果；若已具备足够信息，立即采取下一项必要操作或汇报。若存在真实阻碍，请简洁说明。",
+            ),
+        }
+    } else {
+        match retry_number {
+            1..=3 | 5..=THINK_ONLY_MAX_RECOVERY_RETRIES => {
+                Some("请从上一轮未完成处继续，保留已经完成的推导；补全答复或执行尚未完成的动作，不要从头重复。")
+            }
+            4 => Some(
+                "你的上一轮答复尚未完成。请从已有内容继续，补全缺失部分；如果只是描述了待执行动作，请现在调用对应工具，不要重做已完成的分析。",
+            ),
+            _ => None,
+        }
+    }
+}
+
 /// `max_low_output_iterations` 的默认值（供 serde 属性使用）。
 ///
 /// v1.0.352：从 16 提至 64，想给复杂任务足够探索时间。
