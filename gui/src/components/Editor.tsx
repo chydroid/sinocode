@@ -11,8 +11,12 @@ import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useInlineCompletion } from "../hooks/useInlineCompletion";
 import { useTheme, type Theme } from "../hooks/useTheme";
-import { useEditorTheme } from "../hooks/useEditorTheme";
-import { resolveMonacoTheme, registerEditorThemes } from "../utils/editorThemes";
+import { useCustomEditorTheme, useEditorTheme } from "../hooks/useEditorTheme";
+import {
+  resolveMonacoTheme,
+  registerCustomTheme,
+  registerEditorThemes,
+} from "../utils/editorThemes";
 import { accessibleClick } from "../utils/a11y";
 import { InlineEditInput, InlineEditDiff } from "./InlineEditInput";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -28,6 +32,7 @@ import MemoryPanel from "./MemoryPanel";
 import GitPanel from "./GitPanel";
 import AgentViewPanel from "./AgentViewPanel";
 import TaskGraphPanel from "./TaskGraphPanel";
+import SchedulePanel from "./SchedulePanel";
 import ToastHistory from "./ToastHistory";
 const ToolBrowser = lazy(() => import("./ToolBrowser"));
 const Settings = lazy(() => import("./Settings"));
@@ -267,6 +272,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
     useInlineCompletion();
   const { isDark, isHighContrast } = useTheme();
   const [editorTheme] = useEditorTheme();
+  const [customTheme] = useCustomEditorTheme();
   // 编辑器字号状态（支持 Ctrl+= / Ctrl+- / Ctrl+0 缩放）
   const [fontSize, setFontSize] = useState(14);
   // Diff 视图模式：split（分屏对比）或 inline（内联 +/- 标记）
@@ -1326,8 +1332,9 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
       editorRef.current = editor;
       monacoRef.current = monacoInstance;
 
-      // 固定编辑器主题在启动时已注册；这里再注册一次，兜住热更新/多实例场景。
+      // 内置编辑器主题在启动时已注册；这里再注册一次，兜住热更新/多实例场景。
       registerEditorThemes(monacoInstance);
+      registerCustomTheme(monacoInstance, customTheme);
 
       // 定义深色主题。颜色从 CSS 变量派生（而非硬编码十六进制），
       // 使编辑器与周边面板在深色 / 高对比度两套主题下保持同一套配色。
@@ -1483,8 +1490,11 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
         },
       });
     }
+    if (monacoTheme === "sinocode-custom") {
+      registerCustomTheme(monacoInstance, customTheme);
+    }
     monacoInstance.editor.setTheme(monacoTheme);
-  }, [monacoTheme, isDark, isHighContrast]);
+  }, [monacoTheme, isDark, isHighContrast, customTheme]);
 
   return (
     <div className="flex flex-col h-full">
@@ -1743,6 +1753,9 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
                     onClose={() => requestCloseTabs([currentTab.path])}
                     sessionId={activeSessionId}
                   />
+                )}
+                {currentTab.toolComponent === "SchedulePanel" && (
+                  <SchedulePanel onClose={() => requestCloseTabs([currentTab.path])} />
                 )}
                 {currentTab.toolComponent === "ToolBrowser" && (
                   <ToolBrowser onClose={() => requestCloseTabs([currentTab.path])} />

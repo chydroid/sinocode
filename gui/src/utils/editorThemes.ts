@@ -3,8 +3,7 @@
  *
  * 与应用主题（dark / light / high-contrast，决定整个 UI 的 CSS 变量）解耦：
  * 默认 `follow` 跟随应用主题（沿用 `vs-dark-black` / `vs`）；用户也可以固定选
- * One Dark / GitHub Dark / Dracula / Monokai / Solarized Light / GitHub Light 中的一款，
- * 只改变 Monaco 编辑器 / Diff 编辑器的配色。
+ * 一款内置主题，或使用 `custom` 主题——以任意内置主题为基底，只覆盖自己想改的颜色。
  *
  * 选择存在 localStorage，由 useEditorTheme 的模块级 store 广播给所有订阅者，
  * 因此设置页切换后编辑器无需刷新即可生效。
@@ -19,25 +18,54 @@ export const EDITOR_THEME_IDS = [
   "github-dark",
   "dracula",
   "monokai",
+  "night-owl",
+  "tokyo-night",
   "solarized-light",
   "github-light",
+  "quiet-light",
+  "custom",
 ] as const;
 export type EditorThemeId = (typeof EDITOR_THEME_IDS)[number];
 
-/** 固定主题对应的 Monaco 主题名（须先经 registerEditorThemes 注册）。 */
-export const EDITOR_THEME_MONACO_NAMES: Record<Exclude<EditorThemeId, "follow">, string> = {
+/** 可作为自定义主题基底的内置主题（不含 follow / custom）。 */
+export const CUSTOM_THEME_BASE_IDS = [
+  "one-dark",
+  "github-dark",
+  "dracula",
+  "monokai",
+  "night-owl",
+  "tokyo-night",
+  "solarized-light",
+  "github-light",
+  "quiet-light",
+] as const;
+export type CustomThemeBaseId = (typeof CUSTOM_THEME_BASE_IDS)[number];
+
+/** 内置主题对应的 Monaco 主题名（须先经 registerEditorThemes 注册）。 */
+export const EDITOR_THEME_MONACO_NAMES: Record<
+  Exclude<EditorThemeId, "follow" | "custom">,
+  string
+> = {
   "one-dark": "sinocode-one-dark",
   "github-dark": "sinocode-github-dark",
   dracula: "sinocode-dracula",
   monokai: "sinocode-monokai",
+  "night-owl": "sinocode-night-owl",
+  "tokyo-night": "sinocode-tokyo-night",
   "solarized-light": "sinocode-solarized-light",
   "github-light": "sinocode-github-light",
+  "quiet-light": "sinocode-quiet-light",
 };
+
+export const CUSTOM_THEME_MONACO_NAME = "sinocode-custom";
 
 /** 把「应用主题 + 编辑器主题选择」解析为最终传给 Monaco 的主题名。 */
 export function resolveMonacoTheme(appTheme: Theme, editorTheme: EditorThemeId): string {
   if (editorTheme === "follow") {
     return appTheme === "light" ? "vs" : "vs-dark-black";
+  }
+  if (editorTheme === "custom") {
+    return CUSTOM_THEME_MONACO_NAME;
   }
   return EDITOR_THEME_MONACO_NAMES[editorTheme];
 }
@@ -131,6 +159,92 @@ const GITHUB_DARK: editor.IStandaloneThemeData = {
     "editorHoverWidget.background": "#161b22",
     "scrollbarSlider.background": "#484f5880",
     "scrollbarSlider.hoverBackground": "#484f58aa",
+  },
+};
+
+/** Night Owl：冷蓝黑底 + 青绿/紫高亮，低刺激长时间阅读友好。 */
+const NIGHT_OWL: editor.IStandaloneThemeData = {
+  base: "vs-dark",
+  inherit: true,
+  rules: [
+    tokenRule("comment", "637777", "italic"),
+    tokenRule("keyword", "c792ea"),
+    tokenRule("string", "ecc48d"),
+    tokenRule("number", "f78c6c"),
+    tokenRule("constant", "f78c6c"),
+    tokenRule("type", "82aaff"),
+    tokenRule("type.identifier", "7fdbca"),
+    tokenRule("identifier", "d6deeb"),
+    tokenRule("variable", "d6deeb"),
+    tokenRule("delimiter", "d6deeb"),
+    tokenRule("delimiter.bracket", "d6deeb"),
+    tokenRule("operator", "89ddff"),
+    tokenRule("tag", "7fdbca"),
+    tokenRule("attribute.name", "82aaff"),
+    tokenRule("attribute.value", "ecc48d"),
+    tokenRule("metatag", "addb67"),
+  ],
+  colors: {
+    "editor.background": "#011627",
+    "editor.foreground": "#d6deeb",
+    "editorLineNumber.foreground": "#4b6479",
+    "editorLineNumber.activeForeground": "#d6deeb",
+    "editor.lineHighlightBackground": "#12283b",
+    "editor.selectionBackground": "#1d3b53",
+    "editor.inactiveSelectionBackground": "#1d3b5399",
+    "editorCursor.foreground": "#80cbc4",
+    "editorIndentGuide.background": "#1d3b53",
+    "editorGutter.background": "#011627",
+    "editorWidget.background": "#0b2942",
+    "editorWidget.border": "#1d3b53",
+    "editorSuggestWidget.background": "#0b2942",
+    "editorSuggestWidget.border": "#1d3b53",
+    "editorHoverWidget.background": "#0b2942",
+    "scrollbarSlider.background": "#4b647980",
+    "scrollbarSlider.hoverBackground": "#4b6479aa",
+  },
+};
+
+/** Tokyo Night：更明亮的蓝紫深色主题，层次分明。 */
+const TOKYO_NIGHT: editor.IStandaloneThemeData = {
+  base: "vs-dark",
+  inherit: true,
+  rules: [
+    tokenRule("comment", "565f89", "italic"),
+    tokenRule("keyword", "bb9af7"),
+    tokenRule("string", "9ece6a"),
+    tokenRule("number", "ff9e64"),
+    tokenRule("constant", "ff9e64"),
+    tokenRule("type", "2ac3de"),
+    tokenRule("type.identifier", "7dcfff"),
+    tokenRule("identifier", "c0caf5"),
+    tokenRule("variable", "c0caf5"),
+    tokenRule("delimiter", "a9b1d6"),
+    tokenRule("delimiter.bracket", "a9b1d6"),
+    tokenRule("operator", "89ddff"),
+    tokenRule("tag", "f7768e"),
+    tokenRule("attribute.name", "7dcfff"),
+    tokenRule("attribute.value", "9ece6a"),
+    tokenRule("metatag", "bb9af7"),
+  ],
+  colors: {
+    "editor.background": "#1a1b26",
+    "editor.foreground": "#c0caf5",
+    "editorLineNumber.foreground": "#565f89",
+    "editorLineNumber.activeForeground": "#c0caf5",
+    "editor.lineHighlightBackground": "#24283b",
+    "editor.selectionBackground": "#364a82",
+    "editor.inactiveSelectionBackground": "#364a8299",
+    "editorCursor.foreground": "#ff9e64",
+    "editorIndentGuide.background": "#292e42",
+    "editorGutter.background": "#1a1b26",
+    "editorWidget.background": "#1f2335",
+    "editorWidget.border": "#414868",
+    "editorSuggestWidget.background": "#1f2335",
+    "editorSuggestWidget.border": "#414868",
+    "editorHoverWidget.background": "#1f2335",
+    "scrollbarSlider.background": "#41486880",
+    "scrollbarSlider.hoverBackground": "#414868aa",
   },
 };
 
@@ -306,12 +420,149 @@ const GITHUB_LIGHT: editor.IStandaloneThemeData = {
   },
 };
 
-/** 注册六款固定编辑器主题。重复调用安全（defineTheme 幂等覆盖）。 */
+/** Quiet Light：温暖纸白底 + 低饱和墨色高亮，长时间阅读不刺眼。 */
+const QUIET_LIGHT: editor.IStandaloneThemeData = {
+  base: "vs",
+  inherit: true,
+  rules: [
+    tokenRule("comment", "8b949e", "italic"),
+    tokenRule("keyword", "a626a4"),
+    tokenRule("string", "407a52"),
+    tokenRule("number", "b76b01"),
+    tokenRule("constant", "b76b01"),
+    tokenRule("type", "3b6ea5"),
+    tokenRule("type.identifier", "3b6ea5"),
+    tokenRule("identifier", "383a42"),
+    tokenRule("variable", "383a42"),
+    tokenRule("delimiter", "383a42"),
+    tokenRule("delimiter.bracket", "383a42"),
+    tokenRule("operator", "a626a4"),
+    tokenRule("tag", "c18401"),
+    tokenRule("attribute.name", "3b6ea5"),
+    tokenRule("attribute.value", "407a52"),
+    tokenRule("metatag", "a626a4"),
+  ],
+  colors: {
+    "editor.background": "#faf9f5",
+    "editor.foreground": "#383a42",
+    "editorLineNumber.foreground": "#a8a8a8",
+    "editorLineNumber.activeForeground": "#383a42",
+    "editor.lineHighlightBackground": "#f0eee6",
+    "editor.selectionBackground": "#dce6f0",
+    "editor.inactiveSelectionBackground": "#e8edf2",
+    "editorCursor.foreground": "#3b6ea5",
+    "editorIndentGuide.background": "#dedbd2",
+    "editorGutter.background": "#faf9f5",
+    "editorWidget.background": "#ffffff",
+    "editorWidget.border": "#dedbd2",
+    "editorSuggestWidget.background": "#ffffff",
+    "editorSuggestWidget.border": "#dedbd2",
+    "editorHoverWidget.background": "#ffffff",
+    "scrollbarSlider.background": "#a8a8a880",
+    "scrollbarSlider.hoverBackground": "#a8a8a8aa",
+  },
+};
+
+const BUILTIN_THEMES: Record<CustomThemeBaseId, editor.IStandaloneThemeData> = {
+  "one-dark": ONE_DARK,
+  "github-dark": GITHUB_DARK,
+  dracula: DRACULA,
+  monokai: MONOKAI,
+  "night-owl": NIGHT_OWL,
+  "tokyo-night": TOKYO_NIGHT,
+  "solarized-light": SOLARIZED_LIGHT,
+  "github-light": GITHUB_LIGHT,
+  "quiet-light": QUIET_LIGHT,
+};
+
+/** 自定义主题可编辑的 Monaco 颜色项。 */
+export const CUSTOM_THEME_COLOR_KEYS = [
+  "editor.background",
+  "editor.foreground",
+  "editorLineNumber.foreground",
+  "editorLineNumber.activeForeground",
+  "editor.lineHighlightBackground",
+  "editor.selectionBackground",
+  "editor.inactiveSelectionBackground",
+  "editorCursor.foreground",
+  "editorIndentGuide.background",
+  "editorGutter.background",
+  "editorWidget.background",
+  "editorWidget.border",
+  "editorSuggestWidget.background",
+  "editorSuggestWidget.border",
+  "editorHoverWidget.background",
+  "scrollbarSlider.background",
+  "scrollbarSlider.hoverBackground",
+  "minimap.background",
+] as const;
+export type CustomThemeColorKey = (typeof CUSTOM_THEME_COLOR_KEYS)[number];
+
+const HEX_COLOR = /^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/;
+
+export interface CustomThemeConfig {
+  base: CustomThemeBaseId;
+  overrides: Partial<Record<CustomThemeColorKey, string>>;
+}
+
+function normalizeOverrides(
+  overrides: Partial<Record<CustomThemeColorKey, string>>
+): Partial<Record<CustomThemeColorKey, string>> {
+  const result: Partial<Record<CustomThemeColorKey, string>> = {};
+  for (const key of CUSTOM_THEME_COLOR_KEYS) {
+    const value = overrides[key];
+    if (typeof value === "string" && HEX_COLOR.test(value)) {
+      result[key] = value.toLowerCase();
+    }
+  }
+  return result;
+}
+
+export function normalizeCustomThemeConfig(value: unknown): CustomThemeConfig {
+  if (!value || typeof value !== "object") {
+    return { base: "one-dark", overrides: {} };
+  }
+  const raw = value as Partial<CustomThemeConfig>;
+  const base =
+    raw.base && (CUSTOM_THEME_BASE_IDS as readonly string[]).includes(raw.base)
+      ? (raw.base as CustomThemeBaseId)
+      : "one-dark";
+  return {
+    base,
+    overrides: normalizeOverrides(raw.overrides ?? {}),
+  };
+}
+
+/** 以内置主题为基底叠加用户覆盖，生成可传给 Monaco 的完整主题数据。 */
+export function buildCustomTheme(config: CustomThemeConfig): editor.IStandaloneThemeData {
+  const normalized = normalizeCustomThemeConfig(config);
+  const baseTheme = BUILTIN_THEMES[normalized.base];
+  return {
+    base: baseTheme.base,
+    inherit: true,
+    rules: baseTheme.rules.map((rule) => ({ ...rule })),
+    colors: {
+      ...baseTheme.colors,
+      "minimap.background": baseTheme.colors["editor.background"] ?? "#00000000",
+      ...normalized.overrides,
+    },
+  };
+}
+
+/** 注册全部内置编辑器主题。重复调用安全（defineTheme 幂等覆盖）。 */
 export function registerEditorThemes(monaco: Monaco): void {
   monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES["one-dark"], ONE_DARK);
   monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES["github-dark"], GITHUB_DARK);
   monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES.dracula, DRACULA);
   monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES.monokai, MONOKAI);
+  monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES["night-owl"], NIGHT_OWL);
+  monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES["tokyo-night"], TOKYO_NIGHT);
   monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES["solarized-light"], SOLARIZED_LIGHT);
   monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES["github-light"], GITHUB_LIGHT);
+  monaco.editor.defineTheme(EDITOR_THEME_MONACO_NAMES["quiet-light"], QUIET_LIGHT);
+}
+
+/** 注册/重定义自定义主题，供设置页编辑后即时预览。 */
+export function registerCustomTheme(monaco: Monaco, config: CustomThemeConfig): void {
+  monaco.editor.defineTheme(CUSTOM_THEME_MONACO_NAME, buildCustomTheme(config));
 }

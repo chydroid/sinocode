@@ -39,8 +39,15 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ToolInfo } from "../types";
 import { SETTINGS_TAB_STORAGE_KEY } from "../types";
 import { useTheme } from "../hooks/useTheme";
-import { useEditorTheme } from "../hooks/useEditorTheme";
-import { EDITOR_THEME_IDS, type EditorThemeId } from "../utils/editorThemes";
+import { useCustomEditorTheme, useEditorTheme } from "../hooks/useEditorTheme";
+import {
+  CUSTOM_THEME_BASE_IDS,
+  CUSTOM_THEME_COLOR_KEYS,
+  EDITOR_THEME_IDS,
+  type CustomThemeBaseId,
+  type CustomThemeColorKey,
+  type EditorThemeId,
+} from "../utils/editorThemes";
 import { parseOutputStyle } from "../utils/settingsParsers";
 import { buildSelectModelGroups } from "../utils/modelGroups";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
@@ -270,8 +277,45 @@ const EDITOR_THEME_LABEL_KEYS: Record<EditorThemeId, TranslationKey> = {
   "github-dark": "editor_theme.github-dark",
   dracula: "editor_theme.dracula",
   monokai: "editor_theme.monokai",
+  "night-owl": "editor_theme.night_owl",
+  "tokyo-night": "editor_theme.tokyo_night",
   "solarized-light": "editor_theme.solarized-light",
   "github-light": "editor_theme.github-light",
+  "quiet-light": "editor_theme.quiet_light",
+  custom: "editor_theme.custom",
+};
+
+const CUSTOM_THEME_BASE_LABEL_KEYS: Record<CustomThemeBaseId, TranslationKey> = {
+  "one-dark": "editor_theme.one-dark",
+  "github-dark": "editor_theme.github-dark",
+  dracula: "editor_theme.dracula",
+  monokai: "editor_theme.monokai",
+  "night-owl": "editor_theme.night_owl",
+  "tokyo-night": "editor_theme.tokyo_night",
+  "solarized-light": "editor_theme.solarized-light",
+  "github-light": "editor_theme.github-light",
+  "quiet-light": "editor_theme.quiet_light",
+};
+
+const CUSTOM_THEME_COLOR_LABELS: Record<CustomThemeColorKey, string> = {
+  "editor.background": "编辑器背景",
+  "editor.foreground": "编辑器文字",
+  "editorLineNumber.foreground": "行号",
+  "editorLineNumber.activeForeground": "当前行号",
+  "editor.lineHighlightBackground": "当前行背景",
+  "editor.selectionBackground": "选中区域",
+  "editor.inactiveSelectionBackground": "非活动选中区域",
+  "editorCursor.foreground": "光标",
+  "editorIndentGuide.background": "缩进参考线",
+  "editorGutter.background": "行号栏背景",
+  "editorWidget.background": "浮动组件背景",
+  "editorWidget.border": "浮动组件边框",
+  "editorSuggestWidget.background": "补全面板背景",
+  "editorSuggestWidget.border": "补全面板边框",
+  "editorHoverWidget.background": "悬浮提示背景",
+  "scrollbarSlider.background": "滚动条",
+  "scrollbarSlider.hoverBackground": "滚动条悬停",
+  "minimap.background": "缩略图背景",
 };
 
 const LANGUAGES = [
@@ -340,6 +384,7 @@ const HOOK_EVENTS = [
 export default function Settings({ onClose }: SettingsProps) {
   const { setTheme: applyTheme } = useTheme();
   const [editorTheme, setEditorTheme] = useEditorTheme();
+  const [customTheme, setCustomTheme] = useCustomEditorTheme();
   const { t, language, setLanguage } = useI18n();
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -3565,6 +3610,101 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 ))}
               </select>
             </SettingField>
+
+            {editorTheme === "custom" && (
+              <div className="space-y-4 rounded-lg border border-border bg-surface-secondary/50 p-4">
+                <SettingField
+                  label={t("settings.appearance.custom_theme_base")}
+                  description={t("settings.appearance.custom_theme_base_desc")}
+                >
+                  <select
+                    value={customTheme.base}
+                    onChange={(e) =>
+                      setCustomTheme({
+                        ...customTheme,
+                        base: e.target.value as CustomThemeBaseId,
+                      })
+                    }
+                    className="input w-full"
+                    aria-label={t("settings.appearance.custom_theme_base")}
+                  >
+                    {CUSTOM_THEME_BASE_IDS.map((id) => (
+                      <option key={id} value={id}>
+                        {t(CUSTOM_THEME_BASE_LABEL_KEYS[id])}
+                      </option>
+                    ))}
+                  </select>
+                </SettingField>
+
+                <div>
+                  <div className="mb-2 flex items-center justify-between gap-3">
+                    <p className="text-sm font-medium text-text">
+                      {t("settings.appearance.custom_theme_colors")}
+                    </p>
+                    <button
+                      type="button"
+                      className="px-2 py-1 text-xs rounded border border-border text-text-secondary hover:text-text hover:bg-surface-hover transition-colors"
+                      onClick={() => setCustomTheme({ ...customTheme, overrides: {} })}
+                    >
+                      {t("settings.appearance.custom_theme_reset")}
+                    </button>
+                  </div>
+                  <p className="mb-3 text-xs text-text-tertiary">
+                    {t("settings.appearance.custom_theme_colors_desc")}
+                  </p>
+                  <div className="grid gap-2 md:grid-cols-2">
+                    {CUSTOM_THEME_COLOR_KEYS.map((key) => {
+                      const overridden = customTheme.overrides[key];
+                      return (
+                        <div
+                          key={key}
+                          className="flex items-center gap-2 rounded border border-border bg-surface px-2 py-1.5"
+                        >
+                          <input
+                            type="color"
+                            aria-label={`${CUSTOM_THEME_COLOR_LABELS[key]} (${key})`}
+                            value={overridden?.slice(0, 7) ?? "#000000"}
+                            onChange={(e) =>
+                              setCustomTheme({
+                                ...customTheme,
+                                overrides: {
+                                  ...customTheme.overrides,
+                                  [key]: e.target.value,
+                                },
+                              })
+                            }
+                            className="h-7 w-9 shrink-0 cursor-pointer rounded border border-border bg-transparent p-0.5"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs text-text">
+                              {CUSTOM_THEME_COLOR_LABELS[key]}
+                            </div>
+                            <code className="block truncate text-[10px] text-text-tertiary">
+                              {key}
+                            </code>
+                          </div>
+                          {overridden && (
+                            <button
+                              type="button"
+                              aria-label={`${t("settings.appearance.custom_theme_clear")} ${key}`}
+                              title={t("settings.appearance.custom_theme_clear")}
+                              className="shrink-0 rounded px-1.5 py-0.5 text-xs text-text-tertiary hover:text-error hover:bg-surface-hover"
+                              onClick={() => {
+                                const overrides = { ...customTheme.overrides };
+                                delete overrides[key];
+                                setCustomTheme({ ...customTheme, overrides });
+                              }}
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
 
             <SettingField
               label={t("settings.appearance.accent")}
