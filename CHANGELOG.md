@@ -1,3 +1,14 @@
+## [1.0.620] — 2026-12-02
+
+### 修复：P3 idle-session /compact stable-id 保留（carry_over_message_ids 下沉到 compact_conversation_direct 内部）
+
+P1.4 的 stable-id 修复此前只在 `precompact_for_model_switch` 调用点单独处理，但 `compact_conversation_direct` 的另外两个调用方——GUI 空闲态 `/compact`（`compress_context`）与 CLI `/compact`——同样经 `prompt_message_to_chat` 重建消息，会丢 `id` / `tool_calls` / `tool_call_id`，压缩后持久化、`/rewind`、导出、checkpoint 全部指向错误历史条目。
+
+- **修复**：`carry_over_message_ids` 下沉到 `compact_conversation_direct` 内部（`context/mod.rs`），所有调用方自动继承未改动尾部消息的 stable id；`precompact_for_model_switch` 中原有单独调用已删除（避免重复）。
+- **对标文档**：`docs/compaction-benchmark-pi-dsh.md` P3 标记为已落地，P1.4 段落同步更新。
+
+验证：`cargo test -p sinocode-core --lib` 2622 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
+
 ## [1.0.619] — 2026-12-02
 
 ### 优化：上下文压缩全链路加固（P0/P1/P2/P2.9 + 复查修复）
