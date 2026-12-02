@@ -816,8 +816,44 @@ impl AgentLoop {
                     let retry_number = self.state.think_only_retries.saturating_add(1);
                     let reasoning_only =
                         content.trim().is_empty() && self.last_inference_had_thinking;
-                    if let Some(prompt) = think_only_recovery_prompt(retry_number, reasoning_only) {
+                    // 纯思考轮先判「有没有推进」：推理过长或只是复述前几轮，都属于
+                    // 空转。有推进（推理短且含新增内容）时保留原有 6 轮宽限；已空转
+                    // 时切换为强制落地提示，避免 2026-12-02 18:13 会话那样连续 6 轮
+                    // × 2 分钟反复重写同一方案。提示按用户要求仅在 5/6 轮以黄字提示，
+                    // 前几轮静默注入 system 消息（只写内部日志）。
+                    let (stalled_rounds, overthought) = if reasoning_only {
+                        think_only_progress_signal(&self.messages)
+                    } else {
+                        (0, false)
+                    };
+                    let stalled = reasoning_only && stalled_rounds > 0;
+                    let prompt = if stalled {
+                        // 连续空转达到阈值时直接使用最后阶段文案（最强），
+                        // 否则随恢复轮次逐步升级。
+                        let action_retry = if stalled_rounds >= THINK_ONLY_MAX_STALLED_ROUNDS {
+                            THINK_ONLY_MAX_RECOVERY_RETRIES
+                        } else {
+                            retry_number
+                        };
+                        think_only_action_prompt(action_retry)
+                    } else {
+                        think_only_recovery_prompt(retry_number, reasoning_only)
+                    };
+                    if let Some(prompt) = prompt {
                         self.state.think_only_retries = retry_number;
+                        if stalled {
+                            warn!(
+                                "识别到纯思考连续 {} 轮无推进（{}），注入强制落地提示（恢复轮次 {}）",
+                                stalled_rounds,
+                                if overthought {
+                                    "推理过长"
+                                } else {
+                                    "内容重复"
+                                },
+                                retry_number
+                            );
+                        }
+                        // 用户可见的黄色提示只在第 5/6 轮出现；前几轮静默恢复。
                         if retry_number >= 5 {
                             let is_last_attempt = retry_number == THINK_ONLY_MAX_RECOVERY_RETRIES;
                             warn!(
@@ -829,10 +865,18 @@ impl AgentLoop {
                                     "升级"
                                 }
                             );
+                            let stall_detail = if stalled {
+                                format!(
+                                    "（已识别到推理{}，要求立即调用工具写出最小实现）",
+                                    if overthought { "过长" } else { "重复" }
+                                )
+                            } else {
+                                String::new()
+                            };
                             let _ = self
                                 .event_tx
                                 .send(AgentStreamEvent::Warning(format!(
-                                    "模型已连续 {retry_number} 轮未完成响应，现注入第 {retry_number} 次{}恢复提示；若仍无实质输出将自动停止。",
+                                    "模型已连续 {retry_number} 轮未完成响应{stall_detail}，现注入第 {retry_number} 次{}恢复提示；若仍无实质输出将自动停止。",
                                     if is_last_attempt {
                                         "也是最后一次"
                                     } else {
@@ -846,9 +890,21 @@ impl AgentLoop {
                         return Ok(());
                     }
                     warn!("Think-only 恢复已耗尽，终止任务并如实报错");
+                    let stall_detail = if stalled {
+                        format!(
+                            "（其中连续 {stalled_rounds} 轮推理{}）",
+                            if overthought {
+                                "过长、把方案整段写进了思考区"
+                            } else {
+                                "内容重复"
+                            }
+                        )
+                    } else {
+                        String::new()
+                    };
                     self.handle_event(AgentEvent::ErrorOccurred(
                         format!(
-                            "模型连续 {} 次未完成响应（已给出 {} 次恢复提示），任务无法继续。\n常见原因：模型未能将推理转化为可交付答复或工具操作，或上下文已偏离任务目标导致无法推进。",
+                            "模型连续 {} 次未完成响应{stall_detail}（已给出 {} 次恢复提示），任务无法继续。\n常见原因：模型未能将推理转化为可交付答复或工具操作，或上下文已偏离任务目标导致无法推进。\n建议：把任务拆成更小的步骤重试，或更换模型 / 降低思考档位后继续。",
                             retry_number, THINK_ONLY_MAX_RECOVERY_RETRIES
                         ),
                     ))

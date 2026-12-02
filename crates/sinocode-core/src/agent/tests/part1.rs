@@ -1257,6 +1257,157 @@ fn test_think_only_recovery_escalates_to_action_and_has_a_finite_budget() {
     );
 }
 
+/// 回归测试（2026-12-02 18:13 GUI 会话）：纯思考空转必须切换到「强制落地」提示。
+///
+/// 该会话模型连续 6 轮、每轮约 2 分钟各输出 5 万余字符推理，反复重写同一份
+/// 实现方案，15 分钟内没有工具调用。普通「继续思考」提示只会再烧一轮预算，
+/// 因此停滞轮必须给出明确要求调用工具的文案。
+#[test]
+fn test_think_only_action_prompt_forces_tool_use() {
+    for n in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        let prompt = think_only_action_prompt(n).expect("恢复预算内应有强制落地提示");
+        assert!(prompt.contains("系统提示"));
+        assert!(prompt.contains("工具"));
+        assert!(
+            !prompt.contains("继续思考"),
+            "停滞轮不应再鼓励继续思考: {prompt}"
+        );
+    }
+    assert!(think_only_action_prompt(0).is_none());
+    assert!(think_only_action_prompt(THINK_ONLY_MAX_RECOVERY_RETRIES + 1).is_none());
+    assert!(think_only_action_prompt(1)
+        .unwrap()
+        .contains("不要再把方案继续写在思考里"));
+    assert!(think_only_action_prompt(2)
+        .unwrap()
+        .contains("没有推进任务"));
+}
+
+fn think_only_reasoning_msg(reasoning: &str) -> ChatMessage {
+    let mut msg = ChatMessage::assistant("");
+    msg.reasoning_content = Some(reasoning.to_string());
+    msg
+}
+
+/// 过度分析的纯思考轮（单轮超长）必须被识别，并触发预算收敛。
+#[test]
+fn test_think_only_progress_signal_flags_overthought_round() {
+    let long = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
+    assert!(long.chars().count() >= THINK_ONLY_OVERTHINK_CHARS);
+    let messages = vec![
+        ChatMessage::user("实现功能"),
+        think_only_reasoning_msg(&long),
+    ];
+
+    let (stalled, overthought) = think_only_progress_signal(&messages);
+    assert_eq!(stalled, 1, "单轮超长推理应计为 1 轮无推进");
+    assert!(overthought);
+    assert!(
+        last_assistant_overthought(&messages),
+        "超长推理应触发后续请求的思考预算收敛"
+    );
+}
+
+/// 双重要求的核心回归：重复推理判空转，有新增内容的推理不算空转。
+#[test]
+fn test_think_only_progress_signal_distinguishes_repeat_from_progress() {
+    let long = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
+    let novel = "运行 cargo test 确认失败复现，然后只改一个函数并重新验证。";
+
+    let repeated = vec![
+        think_only_reasoning_msg(&long),
+        think_only_reasoning_msg(&long),
+    ];
+    assert_eq!(
+        think_only_progress_signal(&repeated),
+        (2, true),
+        "两轮重复的超长推理应连续计为无推进（达到止损阈值）"
+    );
+
+    let progressing = vec![
+        think_only_reasoning_msg(&long),
+        think_only_reasoning_msg(novel),
+    ];
+    let (stalled, overthought) = think_only_progress_signal(&progressing);
+    assert_eq!(stalled, 0, "有新增内容的推理不应被当作空转");
+    assert!(!overthought);
+    // 但预算收敛仍然粘滞：尾部纯思考轮里出现过超长推理就继续压缩，
+    // 避免刚压短的下一轮立刻恢复全量预算、再次烧掉两分钟。
+    assert!(last_assistant_overthought(&progressing));
+
+    // 出现带正文的推进消息后，重复计数与预算收敛都必须解除。
+    let mut advanced = progressing;
+    advanced.push(ChatMessage::assistant("已写入最小实现"));
+    advanced.push(think_only_reasoning_msg("继续分析下一步"));
+    assert_eq!(think_only_progress_signal(&advanced), (0, false));
+    assert!(!last_assistant_overthought(&advanced));
+}
+
+/// 长推理改写了语序/措辞但字符分布几乎相同，仍必须识别为「同一方案复述」。
+///
+/// 真实会话里 6 轮长推理的精确 8-gram 覆盖率只有 0.19–0.42，但字符分布重合度
+/// 达 0.95+；只靠 8-gram 会漏判。这里用「字符多重集相同、顺序反转」构造极端
+/// 样本，确保第二判据真正生效。
+#[test]
+fn test_think_only_progress_signal_detects_reworded_long_repetition() {
+    let base = "检查现有实现并修改文件，读取配置后再写最小骨架。";
+    let forward: String = base.repeat(400);
+    let reversed: String = forward.chars().rev().collect();
+    assert!(forward.chars().count() >= THINK_ONLY_LONG_REASONING_CHARS);
+
+    let messages = vec![
+        think_only_reasoning_msg(&forward),
+        think_only_reasoning_msg(&reversed),
+    ];
+    let (stalled, overthought) = think_only_progress_signal(&messages);
+    assert_eq!(stalled, 1, "改写语序的长推理仍应计为无推进");
+    assert!(!overthought, "样本长度未达到过度分析阈值");
+}
+
+/// 过度分析后的恢复轮必须同时收敛请求侧 `max_tokens` 与思考预算。
+///
+/// 这是供应商无关的兜底：即使网关不认 `reasoning_effort` 或 `thinking` 字段，
+/// 单轮输出上限也会被夹住，避免再次把两分钟耗在整段推理上。
+#[test]
+fn test_overthought_round_clamps_request_budget() {
+    let provider = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+    agent.override_model = Some("deepseek-v4-pro".to_string());
+    agent.extended_thinking.enabled = true;
+    agent.extended_thinking.effort_level = EffortLevel::High;
+    agent.extended_thinking.budget_tokens = Some(32_000);
+
+    let normal_max = agent.effective_request_max_tokens();
+    assert!(normal_max > THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS);
+    let normal_budget = agent
+        .effective_thinking_config(true)
+        .and_then(|c| c.budget_tokens)
+        .expect("应携带思考预算");
+    assert!(normal_budget > THINK_ONLY_RETRY_THINKING_BUDGET);
+
+    let long = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
+    let mut overthought = ChatMessage::assistant("");
+    overthought.reasoning_content = Some(long);
+    agent.messages.push(overthought);
+
+    assert_eq!(
+        agent.effective_request_max_tokens(),
+        THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS,
+        "空转后请求 max_tokens 必须收敛"
+    );
+    assert_eq!(
+        agent
+            .effective_thinking_config(true)
+            .and_then(|c| c.budget_tokens),
+        Some(THINK_ONLY_RETRY_THINKING_BUDGET),
+        "空转后思考预算必须收敛"
+    );
+}
+
 /// 回归测试（2026-11-19 12:32 GUI 会话）：进度检查提示必须如实显示第几次，
 /// 且明确告知「计数不会归零、将继续升级」——旧实现文案硬编码「第 1 次」，
 /// 同一会话 5 次注入全是「第 1 次」，掩盖了空转持续升级的事实。

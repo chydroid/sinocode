@@ -326,7 +326,7 @@ impl AgentLoop {
             );
 
             // 设置最大输出 Token
-            request = request.with_max_tokens(self.effective_max_output_tokens());
+            request = request.with_max_tokens(self.effective_request_max_tokens());
 
             // 编码任务使用低 temperature，确保确定性输出
             request = request.with_temperature(0.2);
@@ -794,7 +794,7 @@ impl AgentLoop {
         self.track_prompt_cache_prefix(&request.messages, tools_for_tracker);
 
         // 设置最大输出 Token
-        request = request.with_max_tokens(self.effective_max_output_tokens());
+        request = request.with_max_tokens(self.effective_request_max_tokens());
 
         // 编码任务使用低 temperature，确保确定性输出
         request = request.with_temperature(0.2);

@@ -58,7 +58,7 @@ impl AgentLoop {
                 request = request.with_tools(tools_snapshot);
                 request = request.with_tool_choice(sinocode_models::types::ToolChoice::Auto);
             }
-            request = request.with_max_tokens(self.effective_max_output_tokens());
+            request = request.with_max_tokens(self.effective_request_max_tokens());
             request = request.with_temperature(0.2);
             if let Some(effort) = self.effective_reasoning_effort() {
                 request = request.with_reasoning_effort(effort);

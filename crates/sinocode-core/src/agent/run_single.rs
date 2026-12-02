@@ -324,7 +324,7 @@ impl AgentLoop {
                 }
             }
 
-            let max_tokens = self.effective_max_output_tokens();
+            let max_tokens = self.effective_request_max_tokens();
             request = request.with_max_tokens(max_tokens);
 
             // 编码任务使用低 temperature，确保确定性输出

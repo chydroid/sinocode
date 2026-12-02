@@ -544,6 +544,20 @@ impl AgentLoop {
             .unwrap_or_else(|| self.provider.max_output_tokens())
     }
 
+    /// 本轮请求实际写入的 `max_tokens`。
+    ///
+    /// 正常路径等于模型上限；尾部纯思考轮出现过度分析后收敛到
+    /// [`crate::agent::heuristics::THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS`]，
+    /// 防止恢复轮次再一次把整个输出预算耗在推理上（见该常量注释）。
+    pub(crate) fn effective_request_max_tokens(&self) -> u32 {
+        let max = self.effective_max_output_tokens();
+        if super::heuristics::last_assistant_overthought(&self.messages) {
+            max.min(super::heuristics::THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS)
+        } else {
+            max
+        }
+    }
+
     /// 本轮请求应携带的推理强度（`reasoning_effort`），不支持时返回 `None`。
     ///
     /// 三重门槛，缺一不可：
@@ -604,7 +618,7 @@ impl AgentLoop {
         // 2. 会话注册表（`session_effort`）：其它宿主按会话粒度做的用户覆盖。
         // 3. `agent_effort_level` 的四档映射（Fast→Low / Normal→Medium /
         //    High→High / Ultra→Xhigh），保持历史默认行为。
-        let desired = self
+        let mut desired = self
             .config
             .reasoning_effort_override
             .or_else(|| {
@@ -614,6 +628,16 @@ impl AgentLoop {
                     .map(|e| e.reasoning)
             })
             .unwrap_or_else(|| ReasoningEffort::from_effort_level(&self.config.agent_effort_level));
+
+        // 纯思考空转（推理过长/重复）时本轮降为 Low：推理模型在 High/Xhigh 下
+        // 可能整段方案写进思考区、耗尽输出预算后仍不产生工具调用。降档只作用于
+        // 空转后的下一轮，出现工具调用/正文即自动恢复；用户显式关闭推理（None）
+        // 不强行改回。
+        if desired != ReasoningEffort::None
+            && super::heuristics::last_assistant_overthought(&self.messages)
+        {
+            desired = ReasoningEffort::Low;
+        }
 
         ladder
             .iter()
@@ -742,14 +766,22 @@ impl AgentLoop {
             ExtendedThinkingConfig::default_budget_for_level(&level)
         };
         let upper = self.effective_max_output_tokens().saturating_sub(1);
-        let budget = desired.min(upper).max(1024);
+        let mut budget = desired.min(upper).max(1024);
+        // 空转收敛：尾部纯思考轮已出现过度分析时，把思考预算压到 4096 token，
+        // 保证输出窗口里一定有余量产生工具调用/正文；出现推进消息后自动解除。
+        // 只降不升，用户显式配置的更小预算不会被放大。
+        let stalled = super::heuristics::last_assistant_overthought(&self.messages);
+        if stalled {
+            budget = budget.min(super::heuristics::THINK_ONLY_RETRY_THINKING_BUDGET);
+        }
         if budget != desired {
             warn!(
-                "思考预算按模型上限夹取: 模型={} 期望={} 实际={}（上限 max_tokens={}）",
+                "思考预算已收敛: 模型={} 期望={} 实际={}（上限 max_tokens={}，纯思考空转收敛={}）",
                 model,
                 desired,
                 budget,
-                self.effective_max_output_tokens()
+                self.effective_max_output_tokens(),
+                stalled
             );
         }
 

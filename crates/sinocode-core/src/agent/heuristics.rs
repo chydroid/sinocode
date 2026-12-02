@@ -94,6 +94,304 @@ pub(super) fn think_only_recovery_prompt(
     }
 }
 
+/// 精确重复的覆盖率阈值：本轮 8-gram 有多大比例在此前推理中出现过。
+///
+/// 用覆盖率而不是 Jaccard：模型被压缩思考预算后，本轮推理往往是上一轮的截断
+/// 子集，Jaccard 会因为并集变大而偏低，覆盖率则能稳定识别「几乎逐句复述」。
+///
+/// 注意它**只抓近似逐字重复**。2026-12-02 18:13 GUI 会话实测：连续 6 轮各约
+/// 5.5 万字符、都在重写同一份方案（difflib 字符重合度 0.93–0.96），但精确
+/// 8-gram 覆盖率只有 0.19–0.42——模型会改写措辞和语序。因此长推理还需要下面的
+/// 字符分布重合度作为第二判据，不能只靠本阈值。
+pub(super) const THINK_ONLY_REPEAT_SIMILARITY: f32 = 0.70;
+
+/// 单轮纯思考推理达到该字符数，视为已把方案整段写进推理预算（过度分析）。
+///
+/// 上述会话每轮推理约 5.5 万字符，其中很大比例是直接在思考区起草完整实现，
+/// 推理被输出上限截断后没有余量再产生正文或工具调用。达到该量级时，恢复提示
+/// 必须直接要求「落地最小实现」，而不是继续鼓励分析。
+pub(super) const THINK_ONLY_OVERTHINK_CHARS: usize = 20_000;
+
+/// 触发「字符分布重合」判据的最小推理长度。
+///
+/// 短推理的字符分布天然受话题词汇影响（实测不同工具轮的 1–3k 字符推理互相
+/// 也能到 0.8+），只有长推理上的字符分布重合才足以说明「还在复述同一方案」。
+pub(super) const THINK_ONLY_LONG_REASONING_CHARS: usize = 8_000;
+
+/// 长推理的字符分布重合度阈值（difflib quick_ratio 口径）。
+///
+/// 上述会话相邻长推理为 0.95–0.97；同一任务但已进入不同阶段的 2.5 万字符推理
+/// 只有 0.62。取 0.90 可以区分「重写同一份方案」与「进入下一步」。
+pub(super) const THINK_ONLY_CHAR_DISTRIBUTION_SIMILARITY: f32 = 0.90;
+
+/// 连续出现多少轮「无推进」的纯思考后升级到最强恢复文案。
+///
+/// 「无推进」= 本轮推理过度分析（超过 [`THINK_ONLY_OVERTHINK_CHARS`]）或大部分
+/// 内容在此前轮次已出现过。达到 2 轮时说明普通强制落地提示没有奏效，直接使用
+/// 最后阶段的恢复文案（明确小步骤 + 要求调用工具）；真正的终止仍由
+/// [`THINK_ONLY_MAX_RECOVERY_RETRIES`] 兜底，以保持用户要求的「前几轮静默、
+/// 第 5/6 轮才黄字」节奏。
+pub(super) const THINK_ONLY_MAX_STALLED_ROUNDS: u32 = 2;
+
+/// 回溯纯思考轮次的上限（用于判断重复/过度分析）。
+pub(super) const THINK_ONLY_STALLED_HISTORY: usize = 8;
+
+/// 进入强制落地模式后，扩展思考预算的上限（token）。
+///
+/// 重复/过度分析时把单轮思考压到该预算，保证输出窗口里一定有余量产生工具
+/// 调用或可见正文；任务正常推进（出现工具调用/正文）后自动恢复原预算。
+pub(super) const THINK_ONLY_RETRY_THINKING_BUDGET: u32 = 4_096;
+
+/// 进入强制落地模式后，单轮请求的最大输出 token 上限。
+///
+/// 这是供应商无关的最后一道保险：部分 OpenAI 兼容网关既不消费
+/// `thinking.budget_tokens`，也不支持 `reasoning_effort`，无法从请求参数上压缩
+/// 推理。把 `max_tokens` 夹到该值后，单轮最多只能产出约 2.4 万 token，
+/// 2026-12-02 会话那种 5.5 万字符级的整段推理会被截断，单轮耗时从约 2 分钟
+/// 降到几十秒；同时仍留出足够空间写最小实现，不会把 `write_file` 参数截断。
+pub(super) const THINK_ONLY_RETRY_MAX_OUTPUT_TOKENS: u32 = 24_576;
+
+/// 推理文本归一化：小写，非字母数字/CJK 一律折叠成单个空格。
+fn normalize_reasoning_text(text: &str) -> String {
+    // 按字符数而不是字节数封顶：中文推理一个字符占 3 字节，按字节封顶会让
+    // 5 万余字符的推理只比较到前 2 万字符，容易漏掉后半段的新增内容。
+    const MAX_CHARS: usize = 64_000;
+    let mut out = String::with_capacity(text.len().min(MAX_CHARS * 2));
+    let mut count = 0usize;
+    let mut last_space = true;
+    for ch in text.chars() {
+        let c = ch.to_ascii_lowercase();
+        let keep = c.is_ascii_alphanumeric() || c == '_' || is_cjk_char(c);
+        if keep {
+            out.push(c);
+            last_space = false;
+            count += 1;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+            count += 1;
+        }
+        if count >= MAX_CHARS {
+            break;
+        }
+    }
+    out
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+/// FNV-1a 64 位哈希（不依赖随机种子，跨进程稳定）。
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 单轮推理的字符 8-gram 集合（有界，避免超长推理拖垮比较开销）。
+fn reasoning_shingle_set(text: &str) -> std::collections::HashSet<u64> {
+    const MAX_CHARS: usize = 48_000;
+    const SHINGLE: usize = 8;
+    let normalized = normalize_reasoning_text(text);
+    let chars: Vec<char> = normalized.chars().take(MAX_CHARS).collect();
+    let mut set = std::collections::HashSet::new();
+    if chars.len() < SHINGLE {
+        if !normalized.is_empty() {
+            set.insert(fnv1a_64(normalized.as_bytes()));
+        }
+        return set;
+    }
+    let mut buf = [0u8; SHINGLE * 4];
+    for window in chars.windows(SHINGLE) {
+        let mut n = 0;
+        for &c in window {
+            let len = c.len_utf8();
+            c.encode_utf8(&mut buf[n..n + len]);
+            n += len;
+        }
+        set.insert(fnv1a_64(&buf[..n]));
+    }
+    set
+}
+
+/// 本轮推理相对「更早轮次」的覆盖率：本轮 shingle 中已在此前出现过的比例。
+fn reasoning_overlap_with_prior(
+    prior_sets: &[&std::collections::HashSet<u64>],
+    current: &std::collections::HashSet<u64>,
+) -> f32 {
+    if current.is_empty() {
+        return 0.0;
+    }
+    let mut prior = std::collections::HashSet::new();
+    for set in prior_sets {
+        prior.extend(set.iter().copied());
+    }
+    if prior.is_empty() {
+        return 0.0;
+    }
+    current.intersection(&prior).count() as f32 / current.len() as f32
+}
+
+/// 两段文本的字符分布重合度（difflib `quick_ratio` 同口径）。
+///
+/// 排序后双指针求字符多重集交集：`2 * 交集 / 总字符数`。对长文本，它衡量的是
+/// 「用词/字符分布是否几乎相同」，能抓住改写语序后的同方案复述；精确 8-gram
+/// 覆盖率对这种改写不敏感。
+fn char_distribution_similarity(a: &str, b: &str) -> f32 {
+    let na = normalize_reasoning_text(a);
+    let nb = normalize_reasoning_text(b);
+    let total = na.chars().count() + nb.chars().count();
+    if total == 0 {
+        return 0.0;
+    }
+    let mut ca: Vec<char> = na.chars().collect();
+    let mut cb: Vec<char> = nb.chars().collect();
+    ca.sort_unstable();
+    cb.sort_unstable();
+    let (mut i, mut j, mut matched) = (0usize, 0usize, 0usize);
+    while i < ca.len() && j < cb.len() {
+        match ca[i].cmp(&cb[j]) {
+            std::cmp::Ordering::Equal => {
+                matched += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    2.0 * matched as f32 / total as f32
+}
+
+/// 从消息尾部回看纯思考轮，返回 `(连续无推进轮数, 本轮是否过度分析)`。
+///
+/// 只看「无正文、无工具调用」的连续 assistant 轮；遇到任何带工具调用或正文的
+/// assistant 即停止（那是真实推进点）。判断「无推进」有两条独立依据：
+/// 1. 本轮推理过长（超过 [`THINK_ONLY_OVERTHINK_CHARS`]）——方案被整段写进
+///    推理预算，输出窗口可能已无余量产生工具调用；
+/// 2. 本轮推理大部分内容在此前几轮已出现过（近似逐字，或长推理的字符分布
+///    与上一轮高度重合）——只是在复述同一份方案。
+///
+/// 只有**连续**满足（从最新一轮往回数）才计入 `stalled_rounds`；中途出现一轮
+/// 有新增内容的推理即停止计数。这样复杂任务里多轮**有推进**的思考不会被误判。
+pub(super) fn think_only_progress_signal(messages: &[ChatMessage]) -> (u32, bool) {
+    let mut texts: Vec<&str> = Vec::new();
+    for m in messages.iter().rev() {
+        // 用户消息是轮次边界：不能把上一轮尾巴上的推理算进本轮停滞计数。
+        // 恢复提示以 system 注入，会自然跳过。
+        if m.role == "user" {
+            break;
+        }
+        if m.role != "assistant" {
+            continue;
+        }
+        let has_tools = m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+        let has_visible = !m.content.as_text_cow().trim().is_empty();
+        if has_tools || has_visible {
+            break;
+        }
+        let Some(reasoning) = m
+            .reasoning_content
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        else {
+            // 最新一条纯思考轮没有推理文本 → 无从判断，保守地视为有推进。
+            if texts.is_empty() {
+                return (0, false);
+            }
+            break;
+        };
+        texts.push(reasoning);
+        if texts.len() >= THINK_ONLY_STALLED_HISTORY {
+            break;
+        }
+    }
+    let Some(current) = texts.first().copied() else {
+        return (0, false);
+    };
+    let sets: Vec<std::collections::HashSet<u64>> =
+        texts.iter().map(|t| reasoning_shingle_set(t)).collect();
+    let mut stalled_rounds = 0u32;
+    for i in 0..texts.len() {
+        let overthink = texts[i].chars().count() >= THINK_ONLY_OVERTHINK_CHARS;
+        let prior: Vec<&std::collections::HashSet<u64>> = sets[i + 1..].iter().collect();
+        // 两条重复判据：
+        // 1. 精确 8-gram 覆盖率——近乎逐字复述；
+        // 2. 长推理的字符分布重合——改写措辞/语序后仍在复述同一方案
+        //    （与上一轮比较；实测相邻轮 0.95+，跨阶段 0.62）。
+        let repeated = if prior.is_empty() {
+            false
+        } else {
+            reasoning_overlap_with_prior(&prior, &sets[i]) >= THINK_ONLY_REPEAT_SIMILARITY
+                || (texts[i].chars().count() >= THINK_ONLY_LONG_REASONING_CHARS
+                    && char_distribution_similarity(texts[i], texts[i + 1])
+                        >= THINK_ONLY_CHAR_DISTRIBUTION_SIMILARITY)
+        };
+        if overthink || repeated {
+            stalled_rounds += 1;
+        } else {
+            break;
+        }
+    }
+    let overthink = current.chars().count() >= THINK_ONLY_OVERTHINK_CHARS;
+    (stalled_rounds, overthink)
+}
+
+/// 尾部纯思考轮中是否已出现「过度分析」轮（供请求侧压缩思考预算）。
+///
+/// 与 [`think_only_progress_signal`] 不同，本函数一旦在尾部连续纯思考轮里发现
+/// 过长推理就返回 true，**直到出现带正文或工具调用的推进消息才解除**。这样压缩
+/// 后的下一轮即使变短，也不会立刻恢复全量思考预算、再次烧掉两分钟。
+pub(super) fn last_assistant_overthought(messages: &[ChatMessage]) -> bool {
+    for m in messages.iter().rev() {
+        // 轮次边界：上一轮的过度分析不应影响本轮请求预算。
+        if m.role == "user" {
+            return false;
+        }
+        if m.role != "assistant" {
+            continue;
+        }
+        let has_tools = m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+        let has_visible = !m.content.as_text_cow().trim().is_empty();
+        if has_tools || has_visible {
+            return false;
+        }
+        if m.reasoning_content
+            .as_deref()
+            .is_some_and(|r| r.chars().count() >= THINK_ONLY_OVERTHINK_CHARS)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 过度分析/重复推理时的恢复提示：直接要求落地动作，而不是继续鼓励思考。
+///
+/// 与 [`think_only_recovery_prompt`] 的分工：后者用于「推理仍可能是有效推进」
+/// 的普通纯思考轮（轻提醒、逐步升级）；本函数用于已判定停滞的轮次，文案禁止
+/// 继续分析并要求立即调用工具，把「想清楚」转成「写下来再迭代」。
+pub(super) fn think_only_action_prompt(retry_number: u32) -> Option<&'static str> {
+    if retry_number == 0 || retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
+        return None;
+    }
+    match retry_number {
+        1 => Some(
+            "（系统提示）上一轮只产生了思考，没有可见答复或工具调用。请不要再把方案继续写在思考里：立即调用一个具体工具推进任务；若还需要落方案，先用 write_file 写出最小可运行骨架，再用 edit_file 迭代完善。",
+        ),
+        2 => Some(
+            "（系统提示）上一轮推理没有推进任务（内容与此前重复，或整段方案写进了思考区）。现在禁止继续分析：立即调用工具（write_file / edit_file），把已经确定的部分落成最小实现，只做下一步最小改动，之后再增量推进。",
+        ),
+        _ => Some(
+            "（系统提示）连续多轮纯思考没有推进任务。现在进入强制落地阶段：立即调用工具（write_file / edit_file / read_file）执行一个明确的小步骤；不要再输出纯分析，也不要重复既有方案。若确实存在外部阻碍，请用一句话说明。",
+        ),
+    }
+}
+
 /// `max_low_output_iterations` 的默认值（供 serde 属性使用）。
 ///
 /// v1.0.352：从 16 提至 64，想给复杂任务足够探索时间。
