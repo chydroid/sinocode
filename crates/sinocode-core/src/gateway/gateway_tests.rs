@@ -431,6 +431,60 @@ fn test_share_session() {
     assert_eq!(session.status, GatewaySessionStatus::Shared);
 }
 
+/// 回归：重复 share 同一 client 不得在路由表里产生重复项，
+/// 否则 route_message 会把同一条消息投递给同一接收者多次。
+#[test]
+fn test_share_session_duplicate_does_not_duplicate_route() {
+    let mut manager = create_test_manager();
+    let owner = create_test_client("Owner");
+    let owner_id = owner.client_id.clone();
+    manager.register_client(owner).unwrap();
+
+    let participant = create_test_client("Participant");
+    let participant_id = participant.client_id.clone();
+    manager.register_client(participant).unwrap();
+
+    let session = create_test_session(&owner_id);
+    let session_id = session.session_id.clone();
+    manager.create_session(session).unwrap();
+
+    manager.share_session(&session_id, &participant_id).unwrap();
+    manager.share_session(&session_id, &participant_id).unwrap();
+
+    let msg = GatewayMessage::new(
+        owner_id.clone(),
+        GatewayMessageType::NewMessage,
+        serde_json::json!({}),
+    )
+    .with_session(session_id);
+    let recipients = manager.route_message(msg).unwrap();
+    assert_eq!(
+        recipients
+            .iter()
+            .filter(|id| *id == &participant_id)
+            .count(),
+        1,
+        "重复 share 不应导致重复投递"
+    );
+}
+
+/// 回归：owner 不能被 share（add_participant 会静默拒绝），否则消息会投递给源自己。
+#[test]
+fn test_share_session_owner_rejected() {
+    let mut manager = create_test_manager();
+    let owner = create_test_client("Owner");
+    let owner_id = owner.client_id.clone();
+    manager.register_client(owner).unwrap();
+
+    let session = create_test_session(&owner_id);
+    let session_id = session.session_id.clone();
+    manager.create_session(session).unwrap();
+
+    let result = manager.share_session(&session_id, &owner_id);
+    assert!(result.is_err());
+    assert!(result.unwrap_err().to_string().contains("拥有者"));
+}
+
 #[test]
 fn test_share_session_disabled() {
     let mut manager = GatewayManager::new(GatewayConfig {
@@ -609,6 +663,30 @@ fn test_route_message_point_to_point() {
     let result = manager.route_message(msg);
     assert!(result.is_ok());
     assert!(result.unwrap().contains(&c2_id));
+}
+
+/// 回归：点对点自目标消息（source==target）不得入队，否则永久滞留污染有界队列。
+#[test]
+fn test_route_message_to_self_not_queued() {
+    let mut manager = create_test_manager();
+    let c1 = create_test_client("C1");
+    let c1_id = c1.client_id.clone();
+    manager.register_client(c1).unwrap();
+
+    let msg = GatewayMessage::new(
+        c1_id.clone(),
+        GatewayMessageType::NewMessage,
+        serde_json::json!({}),
+    )
+    .with_target(c1_id.clone());
+
+    let result = manager.route_message(msg);
+    assert!(result.is_ok());
+    assert!(result.unwrap().is_empty(), "自目标消息不应产生接收者");
+    assert!(
+        manager.poll_messages(&c1_id).is_empty(),
+        "自目标消息不应入队"
+    );
 }
 
 #[test]

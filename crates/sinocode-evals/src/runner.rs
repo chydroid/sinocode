@@ -454,8 +454,9 @@ pub async fn run_case_isolated(case: &EvalCase) -> CaseOutcome {
 /// 隔离运行单个用例：超时、错误与 panic 都收敛为该用例的失败结果。
 pub async fn run_case_isolated_with_timeout(case: &EvalCase, timeout: Duration) -> CaseOutcome {
     let owned = case.clone();
-    let task = tokio::spawn(async move { run_case(&owned).await });
-    match tokio::time::timeout(timeout, task).await {
+    let mut task = tokio::spawn(async move { run_case(&owned).await });
+    // 传 &mut task（JoinHandle: Unpin）而非按值移动，超时分支才能重取句柄 abort。
+    match tokio::time::timeout(timeout, &mut task).await {
         Ok(Ok(Ok(outcome))) => outcome,
         Ok(Ok(Err(error))) => isolation_failure(case, format!("运行器错误: {error:#}")),
         Ok(Err(join_error)) => {
@@ -466,7 +467,14 @@ pub async fn run_case_isolated_with_timeout(case: &EvalCase, timeout: Duration) 
             };
             isolation_failure(case, detail)
         }
-        Err(_) => isolation_failure(case, format!("用例超时（{} 秒）", timeout.as_secs())),
+        Err(_) => {
+            // 超时分支：tokio::time::timeout 在 Err 时按值 drop 传入的 JoinHandle，
+            // 而 drop JoinHandle 是 detach（任务继续后台运行）而非 cancel。被 spawn 的
+            // run_case 仍持 TempDir、驱动 AgentLoop、写训练侧车 trace，会在超时后继续
+            // 产生副作用（甚至报告生成后才落盘）。这里已重取句柄并 abort，确保收敛。
+            task.abort();
+            isolation_failure(case, format!("用例超时（{} 秒）", timeout.as_secs()))
+        }
     }
 }
 

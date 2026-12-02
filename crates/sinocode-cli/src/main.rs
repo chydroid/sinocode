@@ -420,13 +420,16 @@ async fn main_inner() -> anyhow::Result<()> {
         None
     };
     if let Some(ref sid) = crash_recovery_session {
-        println!("⚠️  检测到上次进程异常退出（崩溃恢复模式）");
-        println!("    可恢复的会话 ID: {}", sid);
-        println!(
+        // 崩溃恢复提示走 stderr：stdout 在 --mode rpc / -p -o json 等机器协议下
+        // 只允许结构化输出（docs/json.md §1、docs/rpc.md），交互模式下 stderr 同样
+        // 显示在终端，不影响人类可读性。
+        eprintln!("⚠️  检测到上次进程异常退出（崩溃恢复模式）");
+        eprintln!("    可恢复的会话 ID: {}", sid);
+        eprintln!(
             "    使用 /resume {} 或重新启动时加 --resume {} 恢复该会话",
             sid, sid
         );
-        println!();
+        eprintln!();
     }
 
     // ── 加载配置（支持 --config 自定义路径） ──
@@ -744,6 +747,10 @@ async fn main_inner() -> anyhow::Result<()> {
             .unwrap_or(headless::PermissionMode::AutoEdit);
         let output_format = headless::OutputFormat::from_str(&cli.output_format)
             .unwrap_or(headless::OutputFormat::Text);
+        // 仅 text 模式由 main.rs 经 markdown 渲染器输出最终结果；json/json-stream/quiet
+        // 的 stdout 已由 run_headless 写入结构化输出（或静默），不得再追加渲染文本，
+        // 否则污染机器协议（docs/json.md §1）。output_format 会 move 进 config，先取值。
+        let render_text_output = output_format == headless::OutputFormat::Text;
 
         let config = headless::HeadlessConfig {
             prompt,
@@ -781,7 +788,7 @@ async fn main_inner() -> anyhow::Result<()> {
             } else {
                 println!("[输出已写入] {}", output_path);
             }
-        } else {
+        } else if render_text_output {
             // 正常显示结果（经 markdown 渲染，终端彩色 / 管道纯净文本）
             if !result.output.is_empty() {
                 print!("{}", MarkdownFormatter::render_once(&result.output));

@@ -671,13 +671,20 @@ impl GatewayManager {
             )));
         }
 
+        // owner 不是参与者（add_participant 会静默拒绝），不得写入路由表，
+        // 否则会话消息会被投递给源客户端自己。
+        if client_id == session.owner_client_id {
+            return Err(CoreError::SessionError("不能共享会话给拥有者".to_string()));
+        }
+
         session.add_participant(client_id);
 
-        // 更新路由表
-        self.routes
-            .entry(session_id.to_string())
-            .or_default()
-            .push(client_id.to_string());
+        // 更新路由表（去重）：重复 share 同一 client 不得重复入表，否则
+        // route_message 会把同一条消息投递给同一接收者多次。
+        let routes = self.routes.entry(session_id.to_string()).or_default();
+        if !routes.iter().any(|id| id == client_id) {
+            routes.push(client_id.to_string());
+        }
 
         // 更新客户端关联
         if let Some(client) = self.clients.get_mut(client_id) {
@@ -794,9 +801,13 @@ impl GatewayManager {
 
         // 确定接收者
         if let Some(ref target_id) = msg.target_client_id {
-            // 点对点消息
+            // 点对点消息：目标存在才投递；目标即源时该消息永远无法被
+            // poll_messages 消费（is_for_client 要求 source != client），
+            // 入队只会造成永久滞留，与 R13-GW-001 口径一致——无有效接收者则不入队。
             if self.clients.contains_key(target_id) {
-                recipients.push(target_id.clone());
+                if target_id != &msg.source_client_id {
+                    recipients.push(target_id.clone());
+                }
             } else {
                 return Err(CoreError::SessionError(format!(
                     "目标客户端不存在: {}",

@@ -61,6 +61,13 @@ export function useSessions(scope: SessionScope = "current") {
   // 搜索会话（带防抖）
   const searchSessions = useCallback(async (query: string) => {
     if (!query.trim()) {
+      // 作废在途请求并清除待触发的防抖定时器：否则清空后旧请求 resolve 时
+      // seq 仍等于当前值，会把已清空的结果覆盖回上一次查询的旧结果。
+      searchSeqRef.current += 1;
+      if (searchTimerRef.current) {
+        clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
       setSearchResults([]);
       setIsSearching(false);
       return;

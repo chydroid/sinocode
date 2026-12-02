@@ -161,6 +161,37 @@ describe("useSessions", () => {
     });
   });
 
+  // 回归：清空搜索关键词后，先前在途的搜索请求即使晚到也不得回填旧结果。
+  it("清空搜索关键词后在途请求返回旧结果不覆盖已清空状态", async () => {
+    let resolveSearch: ((v: SessionMetadata[]) => void) | null = null;
+    mockInvoke((cmd: string) => {
+      if (cmd === "search_sessions") {
+        return new Promise<SessionMetadata[]>((resolve) => {
+          resolveSearch = resolve;
+        });
+      }
+      return Promise.resolve([]);
+    });
+    const { result } = renderHook(() => useSessions());
+    act(() => {
+      result.current.setSearchQuery("第一");
+    });
+    // 等待防抖触发、请求进入在途（resolveSearch 被赋值）
+    await waitFor(() => {
+      expect(resolveSearch).not.toBeNull();
+    }, { timeout: 2000 });
+    // 清空关键词，使在途请求作废
+    act(() => {
+      result.current.setSearchQuery("");
+    });
+    // 旧请求晚到并 resolve
+    await act(async () => {
+      resolveSearch!([mockSessions[0]]);
+    });
+    // 结果应保持清空，不被旧请求覆盖
+    expect(result.current.searchResults).toHaveLength(0);
+  });
+
   it("branchSession 调用 invoke(branch_session) 并返回新 ID", async () => {
     const { result } = renderHook(() => useSessions());
     await act(async () => {
