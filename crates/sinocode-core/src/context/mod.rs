@@ -3519,7 +3519,12 @@ impl ContextManager {
         let compacted: Vec<ChatMessage> = ctx
             .compacted_messages()
             .into_iter()
-            .filter(|m| m.role != "system")
+            // 摘要信封也是 role=system（finalize_llm_compaction 插入，含
+            // `[已压缩历史摘要]` 标记）。原始 system 提示由 system_msgs 单独保留，
+            // 这里只过滤掉它们；必须保留摘要信封，否则空闲 /compact 后历史只剩
+            // 原始 system + 尾部，被摘要的旧对话语义永久丢失。运行态 step_compact
+            // 走同一 compacted_messages() 但不过滤，行为一致。
+            .filter(|m| m.role != "system" || m.content.as_text().contains("[已压缩历史摘要]"))
             .collect();
         if compacted.is_empty() || compacted.len() >= conv.len() {
             return Ok(None);
@@ -4019,7 +4024,7 @@ Keep each section concise. Preserve exact file paths, function names, and error 
     }
 
     /// P2.8（v1.0.618）：测试暴露 build_compaction_prompt（生产路径走 compact_with_llm，
-    /// 不直接调用本方法；仅测试断言 8 段固定结构 + 「合并而非转发」指令不被回退移除）。
+    /// 不直接调用本方法；仅测试断言 6 段固定结构 + 「合并而非转发」指令不被回退移除）。
     #[cfg(test)]
     fn build_compaction_prompt_for_test(
         conversation_text: &str,

@@ -3530,12 +3530,17 @@ fn test_compaction_event_usage_from_model_usage() {
     );
 }
 
-/// P2.8：摘要 prompt 必须包含 8 段固定结构 + 「合并而非转发」显式指令。
+/// P2.8：摘要 prompt 必须包含固定段结构（6 段顶层：Goal / Constraints & Preferences /
+/// Progress / Key Decisions / Next Steps / Critical Context）+「合并而非转发」显式指令。
+/// 注：DSH 用 8 段（Primary Request / Key Concepts / Files & Code / Errors & Fixes /
+/// Pending Jobs / Current Work / Next Step / Critical Context）；SinoCode 的 6 段
+/// 结构语义等价但命名不同（Progress 段含 Done/In Progress/Blocked 三个子段，
+/// 覆盖了 DSH 的 Pending Jobs + Current Work + Errors & Fixes 语义）。
 #[test]
-fn test_compaction_prompt_has_eight_sections_and_merge_rule() {
+fn test_compaction_prompt_has_fixed_structure_and_merge_rule() {
     let prompt =
         ContextManager::build_compaction_prompt_for_test("对话内容", Some("旧摘要"), "用户指令");
-    // 8 段固定结构
+    // 6 段固定结构
     for section in [
         "## Goal",
         "## Constraints & Preferences",

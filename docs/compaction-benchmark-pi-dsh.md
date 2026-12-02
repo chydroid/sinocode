@@ -149,9 +149,9 @@
    - 方案：扩展 `CompactionEvent` 加 `usage: Option<Usage>`、`raw_summary_chars: usize`、`is_llm_stream: bool`。
    - 收益：事故复盘时能看摘要请求的真实输入输出。
 
-8. **摘要 8 段固定结构**（对标 Pi `SUMMARIZATION_PROMPT` / DSH `COMPACTION_INSTRUCTION`）
+8. **摘要固定结构 + 「(none)」占位**（对标 Pi `SUMMARIZATION_PROMPT` 6 段 / DSH `COMPACTION_INSTRUCTION` 8 段）
    - 现状：SinoCode 摘要 prompt 是自由 LLM 摘要（「请总结以上对话」），不强制结构。
-   - 方案：改成 8 段固定结构（Primary Request / Key Concepts / Files & Code / Errors & Fixes / Pending Jobs / Current Work / Next Step / Critical Context），每段写「(none)」不得省略。
+   - 方案：改成固定结构（SinoCode 采用 6 段顶层：Goal / Constraints & Preferences / Progress(Done/In Progress/Blocked) / Key Decisions / Next Steps / Critical Context，语义覆盖 DSH 8 段；Pi 6 段同构）。
    - 收益：摘要质量稳定，模型不会丢段；与「合并而非转发」指令配合更好。
 
 9. **`toolPairingBalancedBefore/After` 增量 O(1)**（对标 DSH `tool-pairing.ts`）
@@ -184,7 +184,7 @@
 
 - **PR3（P2）✅ 已落地**：
   7. **摘要事件可审计**（`compaction_event.rs::CompactionEvent` 加 `usage` / `is_llm_stream` / `summarization_model` 字段 + `CompactionUsage` 快照）：旧事件反序列化兼容（`serde(default)` 缺省走 None）。
-  8. **摘要 8 段固定结构 + 「合并而非转发」**（`build_compaction_prompt` 已含 6 段固定结构 + 显式 MERGE 指令，测试 `test_compaction_prompt_has_eight_sections_and_merge_rule` 锁定不回退）。
+  8. **摘要 6 段固定结构 + 「合并而非转发」**（`build_compaction_prompt` 已含 6 段顶层结构：Goal / Constraints & Preferences / Progress(Done/In Progress/Blocked) / Key Decisions / Next Steps / Critical Context + 显式 MERGE 指令，测试 `test_compaction_prompt_has_fixed_structure_and_merge_rule` 锁定不回退。注：DSH 用 8 段不同命名（Primary Request / Key Concepts / Files & Code / Errors & Fixes / Pending Jobs / Current Work / Next Step / Critical Context）；SinoCode 的 6 段结构语义等价（Progress 段三子段覆盖 DSH 的 Pending Jobs + Current Work + Errors & Fixes）。）
 
 - **P2.9 ✅ 已落地**（`snip_compact_if_needed` 切点调整）：
   9. **tool-pairing O(1) 平衡表**：旧实现对每个 tool_result 从切点向前全量回溯找配对 assistant(tool_calls)，最坏 O(k²)；新实现先 O(n) 扫一遍建「tool_call_id → 最早 assistant 下标」映射，切点调整 O(1) 查表。语义与旧实现一致：切点落在 tool_result 时回退到该 tool_result 配对的**最早** assistant 下标（覆盖并行工具调用组）；孤立 tool_result（无配对）不回退，由 `normalize_compact_tail_pairing` 兜底降级。测试 `test_snip_cut_point_rolls_back_to_earliest_tool_use` + `test_snip_cut_point_orphan_tool_no_rollback` 锁定语义不变。
@@ -195,7 +195,7 @@
 回归测试（10 个新增，`context::tests`）：
 - P0：`test_compact_with_llm_shrink_validation_rejects_oversized_summary`、`test_pipeline_short_circuits_llm_when_trim_reaches_target`
 - P1：`test_resolve_summarization_target_precedence`、`test_resolve_model_compaction_policy_exact_match`、`test_precompact_for_model_switch_preserves_stable_ids_via_carry_over`
-- P2：`test_compaction_event_audit_fields_roundtrip`、`test_compaction_event_usage_from_model_usage`、`test_compaction_prompt_has_eight_sections_and_merge_rule`
+- P2：`test_compaction_event_audit_fields_roundtrip`、`test_compaction_event_usage_from_model_usage`、`test_compaction_prompt_has_fixed_structure_and_merge_rule`
 - P2.9：`test_snip_cut_point_rolls_back_to_earliest_tool_use`、`test_snip_cut_point_orphan_tool_no_rollback`
 
 验证：`cargo test -p sinocode-core --lib` 2622 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
@@ -209,9 +209,9 @@
 
 ## 六、结论
 
-SinoCode 已有「锚点估算 + 4 层管线 + 确定性天花板 + 冷却闸门 + 无效熔断 + 上下文超限重试 + 防递归摘要」，**事故类问题（16:33-16:55 连压）已修复**。剩余差距集中在：
-- **结构性保证**（shrink validation、裁剪短路 LLM）——消除「压了反而更大」的最后一类；
-- **能力补齐**（模型切换预压、摘要路由、独立策略表）——多模型场景下的鲁棒性；
-- **工程加固**（事件审计、固定结构、O(1) 配对）——长期可维护性。
+SinoCode 已有「锚点估算 + 4 层管线 + 确定性天花板 + 冷却闸门 + 无效熔断 + 上下文超限重试 + 防递归摘要 + shrink validation + 模型切换预压 + 摘要路由 + 独立策略表 + 事件审计 + 固定结构 + O(1) 配对 + stable-id 保留」，**事故类问题（16:33-16:55 连压）已修复，DSH 全部核心机制已对齐**。
 
-按 P0 优先级落地后，SinoCode 的上下文压缩能力将达到「比 Pi 多一层冷却/熔断兜底、比 DSH 少一层模型路由/策略表」的均衡状态；补齐 P1 后可与 DSH 对齐甚至超越（SinoCode 的 `enforce_context_ceiling` 5 级兜底比 DSH 的 shrink validation 更激进，适合弱模型场景）。
+剩余结构性差异（非缺失，是设计取舍）：
+- SinoCode 摘要 prompt 是 **6 段固定结构**（Goal / Constraints & Preferences / Progress(Done/In Progress/Blocked) / Key Decisions / Next Steps / Critical Context），DSH 是 **8 段不同命名**（Primary Request / Key Concepts / Files & Code / Errors & Fixes / Pending Jobs / Current Work / Next Step / Critical Context）。两者语义等价，SinoCode 的 Progress 段三子段覆盖了 DSH 的 Pending Jobs + Current Work + Errors & Fixes。
+- SinoCode 的 `enforce_context_ceiling` 5 级兜底比 DSH 的 shrink validation 更激进，适合弱模型场景；DSH 的 shrink validation 是单一阈值检查，SinoCode 两者都有。
+- SinoCode 有「冷却闸门 + 无效熔断」双兜底（Pi 和 DSH 都没有），弱模型反复失败时不再烧 LLM。
