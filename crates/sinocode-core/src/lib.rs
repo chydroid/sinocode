@@ -272,9 +272,8 @@ pub use scaffold::{
     TemplateFile, TemplateType, TemplateVars,
 };
 pub use scheduler::{
-    parse_cron, parse_interval, CronSchedule, ScheduleMode, ScheduledTask, SchedulerEvent,
-    SchedulerHandle, SchedulerRunner, TaskScheduler,
-    user_storage_path,
+    parse_cron, parse_interval, user_storage_path, CronSchedule, ScheduleMode, ScheduledTask,
+    SchedulerEvent, SchedulerHandle, SchedulerRunner, TaskScheduler,
 };
 pub use scheduler::{
     trigger_host_is_owner, TriggerHost, TRIGGER_HOST_RETRY_SECS, TRIGGER_HOST_STALE_SECS,

@@ -292,7 +292,7 @@ impl AgentLoop {
                 .as_deref()
                 .and_then(|name| router.get_provider(name))
                 .map(|p| p.supports_forced_tool_choice())
-                .unwrap_or_else(|| self.provider.supports_forced_tool_choice());
+                .unwrap_or(false);
 
             // v1.0.325：任务执行中途模型发生变化时，明确告知用户 from→to + 当前时间。
             // v1.0.536：通知**不再在请求前发**——此处拿到的只是「选定模型」，而

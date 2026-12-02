@@ -99,6 +99,13 @@ export async function mockTauriAPI(page: Page) {
       update_scheduled_task: true,
       toggle_scheduled_task: true,
       remove_scheduled_task: true,
+      // 媒体模型连通性探测：返回真实形状，避免前端对 null 访问 success 时崩溃
+      test_media_model: {
+        success: false,
+        message: "e2e mock: 未启用真实生成端点",
+        latency_ms: 0,
+        sample_path: null,
+      },
       get_version: "1.0.573-e2e",
       get_workspace_trust: true,
       mode_get: "normal",

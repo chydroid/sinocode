@@ -180,6 +180,10 @@ $contracts = @(
         note = '生图/视频配置快照必须从同一份 SinoCodeConfig 构造，避免配置页与工具执行体读取不同配置'
     },
     @{
+        id = 'media-tool-refresh'; needle = 'refresh_media_tools('; minHits = 2
+        note = '媒体工具执行体持有配置快照；配置热重载必须重注册（实现 + GUI 热重载接线），避免保存新模型后仍调用旧端点'
+    },
+    @{
         id = 'tool-result-chain'; needle = 'dispatch_tool_result_folded'; minFiles = 2
         note = 'ToolResult 必须有定义 (sdk.rs) 与链式折叠调用 (hooks/mod.rs)；退回批处理 execute_hooks 会让后一个 handler 看不到前一个的改写'
     },

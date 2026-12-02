@@ -2035,7 +2035,6 @@ pub struct AgentLoopConfig {
     pub max_inline_image_bytes: usize,
 
     // ── P1（v1.0.618）：压缩能力增强 ──
-
     /// 摘要路由模型（provider/model，可选）。
     ///
     /// 对标 DSH `compaction-basic` 的 `summarizationProvider` + `summarizationModel`：

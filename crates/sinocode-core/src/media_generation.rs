@@ -76,8 +76,17 @@ fn resolve_api_key(request: &GenerateRequest<'_>) -> Result<String, MediaGenerat
 fn resolve_output_path(working_dir: &Path, requested: Option<&str>, extension: &str) -> PathBuf {
     if let Some(value) = requested {
         let path = Path::new(value);
-        if path.is_absolute() {
-            return path.to_path_buf();
+        let escapes_project = path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        });
+        if escapes_project {
+            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
+            return working_dir.join(format!("generated-{}.{}", stamp, extension));
         }
         return working_dir.join(path);
     }
@@ -101,8 +110,8 @@ fn decode_data_url(value: &str) -> Option<(String, Vec<u8>)> {
     let rest = value.strip_prefix("data:")?;
     let (mime, payload) = rest.split_once(',')?;
     let payload = payload.trim();
-    let encoded = if payload.starts_with("base64,") {
-        &payload["base64,".len()..]
+    let encoded = if let Some(stripped) = payload.strip_prefix("base64,") {
+        stripped
     } else if payload.starts_with("base64;") {
         payload.split_once(',')?.1
     } else {
@@ -391,5 +400,23 @@ mod tests {
         }
         assert_eq!(body["model"], "seedream-4");
         assert_eq!(body["response_format"], "b64_json");
+    }
+
+    #[test]
+    fn output_path_stays_within_working_dir() {
+        let working_dir = Path::new("D:/project");
+        let output = resolve_output_path(working_dir, Some("/etc/passwd"), "png");
+        assert_eq!(output.parent(), Some(working_dir));
+        assert!(output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("generated-") && name.ends_with(".png")));
+
+        let traversal = resolve_output_path(working_dir, Some("../../outside.png"), "png");
+        assert_eq!(traversal.parent(), Some(working_dir));
+        assert!(traversal
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("generated-") && name.ends_with(".png")));
     }
 }

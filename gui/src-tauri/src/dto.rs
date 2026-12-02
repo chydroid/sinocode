@@ -28,6 +28,16 @@ pub struct ImageInput {
     pub data: String,
 }
 
+/// 生图 / 视频模型连通性测试结果（GUI 设置页）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaModelTestResult {
+    pub success: bool,
+    pub message: String,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_path: Option<String>,
+}
+
 // =============================================================================
 // 任务图（M5 消费侧：GUI 前端 TaskGraphPanel）
 // =============================================================================

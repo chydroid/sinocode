@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 生图或视频模型的连接配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaModelConfig {
     /// 供应商实例名（对应 `general.providers[].name`）
     #[serde(default)]
@@ -28,19 +28,6 @@ pub struct MediaModelConfig {
     /// 额外请求体字段（例如 `response_format`、`size`、`quality`）。
     #[serde(default)]
     pub extra_body: Option<serde_json::Value>,
-}
-
-impl Default for MediaModelConfig {
-    fn default() -> Self {
-        Self {
-            provider: String::new(),
-            base_url: String::new(),
-            model: String::new(),
-            endpoint: String::new(),
-            timeout_secs: 0,
-            extra_body: None,
-        }
-    }
 }
 
 impl MediaModelConfig {

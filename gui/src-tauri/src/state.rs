@@ -695,6 +695,24 @@ impl AppState {
                 app_state.rebuild_router().await;
                 tracing::info!("GUI 配置热重载：router 已重建");
 
+                // 2.1 生图/视频工具执行体持有配置快照，配置变更后必须重注册，
+                // 否则设置页保存了媒体模型但运行中的工具仍调用旧端点/旧密钥。
+                let media_config =
+                    sinocode_core::media_tools::MediaToolConfig::from_config(&new_config);
+                let root = app_state.project_root.read().await.clone();
+                let working_dir = if root.is_empty() || root == "." || root == "./" {
+                    std::env::current_dir().unwrap_or_default()
+                } else {
+                    std::path::PathBuf::from(root)
+                };
+                if let Err(e) = sinocode_core::media_tools::refresh_media_tools(
+                    app_state.executor.registry(),
+                    media_config,
+                    working_dir,
+                ) {
+                    tracing::warn!("GUI 配置热重载：媒体工具重注册失败: {}", e);
+                }
+
                 // 3. M14 加固：重建 sandbox_guard
                 // 此前遗漏此步骤，导致用户修改 sandbox.network_enabled / sandbox.strict_mode
                 // 后 GUI 的 sandbox_guard 仍是旧配置，热重载对沙箱行为无效。

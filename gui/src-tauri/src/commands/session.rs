@@ -584,13 +584,15 @@ pub(crate) async fn resume_session(
 
     // 渠道输入队列消费（对标 DSH host.ts idle 分流）：agent 空闲时渠道消息
     // 触发新任务——把 `channel_input` 里待发的渠道消息（微信/钉钉/企微）发成
-    // 新一轮对话。无排队消息或已有渠道消息在途（`pending_channel == true`）时静默跳过。
+    // 新一轮对话。无排队消息时静默跳过。
     //
-    // 仅消费**第一条**（`take_channel_input` 内部校验 `pending_channel` 标志，
-    // 取 `first` 后把其余放回）：`send_message` 拿 `send_lock` 串行化（try_lock
-    // 失败会入 pending_messages 队列），并发触发会全部排队。其余消息保留在
-    // `channel_input`，等当前这轮 agent 处理完（`pending_channel` 清零）后再触发。
-    if crate::channel_connectors::manager().is_channel_pending() {
+    // 非破坏性检查队列后只消费**第一条**：`take_channel_input` 一次切出全部，
+    // 这里取 `first` 并把其余放回。`send_message` 用 `send_lock` 串行化，避免
+    // 同一时刻启动多条并发 send_message。
+    if crate::channel_connectors::manager()
+        .has_channel_input()
+        .await
+    {
         let queued = crate::channel_connectors::manager()
             .take_channel_input()
             .await;
@@ -1005,13 +1007,15 @@ pub(crate) async fn new_session(
 
     // 渠道输入队列消费（对标 DSH host.ts idle 分流）：agent 空闲时渠道消息
     // 触发新任务——把 `channel_input` 里待发的渠道消息（微信/钉钉/企微）发成
-    // 新一轮对话。无排队消息或已有渠道消息在途（`pending_channel == true`）时静默跳过。
+    // 新一轮对话。无排队消息时静默跳过。
     //
-    // 仅消费**第一条**（`take_channel_input` 内部校验 `pending_channel` 标志，
-    // 取 `first` 后把其余放回）：`send_message` 拿 `send_lock` 串行化（try_lock
-    // 失败会入 pending_messages 队列），并发触发会全部排队。其余消息保留在
-    // `channel_input`，等当前这轮 agent 处理完（`pending_channel` 清零）后再触发。
-    if crate::channel_connectors::manager().is_channel_pending() {
+    // 非破坏性检查队列后只消费**第一条**：`take_channel_input` 一次切出全部，
+    // 这里取 `first` 并把其余放回。`send_message` 用 `send_lock` 串行化，避免
+    // 同一时刻启动多条并发 send_message。
+    if crate::channel_connectors::manager()
+        .has_channel_input()
+        .await
+    {
         let queued = crate::channel_connectors::manager()
             .take_channel_input()
             .await;

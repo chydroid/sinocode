@@ -2570,6 +2570,7 @@ async fn think_only_retry_streak_resets_when_model_requests_a_tool() {
 async fn think_only_responses_allow_six_retries_before_stopping() {
     let provider = MockProvider::new_with_text_response("unused");
     let mut agent = create_test_agent(provider);
+    agent.last_inference_model = Some("test-model".to_string());
     let mut events = agent.subscribe().expect("应可订阅 agent 事件");
 
     for expected_retry in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {

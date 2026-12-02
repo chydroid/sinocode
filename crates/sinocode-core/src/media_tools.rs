@@ -148,7 +148,7 @@ fn image_tool_definition() -> Tool {
         IMAGE_TOOL,
         "调用已配置的生图模型生成图片素材，返回本地路径；网页/PPT 交付物需要配图时使用。",
         sinocode_tools::types::ToolCategory::Network,
-        RiskLevel::Low,
+        RiskLevel::Medium,
     )
     .with_parallelizable(true)
     .with_timeout(300)
@@ -162,7 +162,8 @@ fn image_tool_definition() -> Tool {
         },
         "required": ["prompt"]
     }))
-    .with_permission_policy(PermissionPolicy::Auto)
+    .with_permission_policy(PermissionPolicy::Confirm)
+    .with_approval(true)
     .with_system_prompt_snippet(
         "需要生成图片素材时调用 spawn_image；生成后用 read_file 查看并继续交付",
     )
@@ -174,7 +175,7 @@ fn video_tool_definition() -> Tool {
         VIDEO_TOOL,
         "调用已配置的视频模型生成短视频素材，返回本地路径；小短剧/演示动画需要片段时使用。",
         sinocode_tools::types::ToolCategory::Network,
-        RiskLevel::Low,
+        RiskLevel::Medium,
     )
     .with_parallelizable(true)
     .with_timeout(900)
@@ -188,7 +189,8 @@ fn video_tool_definition() -> Tool {
         },
         "required": ["prompt"]
     }))
-    .with_permission_policy(PermissionPolicy::Auto)
+    .with_permission_policy(PermissionPolicy::Confirm)
+    .with_approval(true)
     .with_system_prompt_snippet("需要生成视频片段时调用 spawn_video；返回路径后再剪辑或嵌入交付物")
     .with_deferred()
 }
@@ -210,6 +212,17 @@ pub fn register_media_tools(
     })
 }
 
+/// 配置热重载后刷新已注册媒体工具：先移除旧定义/执行体，再用新配置注册。
+pub fn refresh_media_tools(
+    registry: &sinocode_tools::registry::ToolRegistry,
+    config: MediaToolConfig,
+    working_dir: PathBuf,
+) -> Result<(), sinocode_tools::error::ToolError> {
+    registry.unregister_handler_tool(IMAGE_TOOL);
+    registry.unregister_handler_tool(VIDEO_TOOL);
+    register_media_tools(registry, config, working_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +242,13 @@ mod tests {
         assert!(names.iter().any(|name| name == VIDEO_TOOL));
         assert!(registry.handler_for(IMAGE_TOOL).is_some());
         assert!(registry.handler_for(VIDEO_TOOL).is_some());
+        let image = image_tool_definition();
+        let video = video_tool_definition();
+        assert_eq!(image.risk_level, RiskLevel::Medium);
+        assert_eq!(image.permission_policy, PermissionPolicy::Confirm);
+        assert!(image.requires_approval);
+        assert_eq!(video.risk_level, RiskLevel::Medium);
+        assert_eq!(video.permission_policy, PermissionPolicy::Confirm);
+        assert!(video.requires_approval);
     }
 }

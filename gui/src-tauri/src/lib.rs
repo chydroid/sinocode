@@ -976,7 +976,7 @@ Start-Sleep -Milliseconds 300
                                     return;
                                 };
                                 let app_handle = shared_handle.clone();
-                                let _ = tauri::async_runtime::spawn(async move {
+                                drop(tauri::async_runtime::spawn(async move {
                                     tracing::info!(
                                         "定时任务 {task_id} 触发：{command}（emit 给前端派发）"
                                     );
@@ -1000,7 +1000,7 @@ Start-Sleep -Milliseconds 300
                                             "queue_remaining": 0,
                                         }),
                                     );
-                                });
+                                }));
                             })
                             .await;
                         // 常驻：setup 闭包无自然「退出」点，handle 必须活到进程退出。
@@ -1307,6 +1307,8 @@ Start-Sleep -Milliseconds 300
             commands::config::test_connection,
             commands::config::fetch_provider_models,
             commands::config::get_env_var,
+            // 生图 / 视频模型配置测试
+            commands::media::test_media_model,
             // Hooks
             commands::config::list_hooks,
             commands::config::save_hooks,

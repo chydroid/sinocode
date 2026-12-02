@@ -6263,8 +6263,7 @@ pub async fn run_tui(
         // + 节流重抢，同一到期任务不会被多个宿主各触发一次（模型不会跑 N 遍）。
         let handle = runner
             .start_dynamic_hosted(move |event| {
-                let sinocode_core::SchedulerEvent::TaskTriggered { task_id, command } =
-                    event
+                let sinocode_core::SchedulerEvent::TaskTriggered { task_id, command } = event
                 else {
                     return;
                 };

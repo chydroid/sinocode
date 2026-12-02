@@ -30,6 +30,7 @@ pub(crate) fn mask_secret(s: &str) -> String {
 }
 
 /// 创建工具执行器
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_executor(
     plan_mode: bool,
     project_dir: &str,

@@ -163,19 +163,10 @@ impl ConnectorManager {
     }
 
     /// 取出渠道输入队列中所有待发消息（按入队顺序），清空队列。
-    /// `new_session` / `resume_session` 调用：agent 空闲时渠道消息**触发**新任务。
-    ///
-    /// 消费前校验 `pending_channel` 标志（对标 DSH）：若已有渠道消息在途
-    /// （`pending_channel == true`），返回空向量（不消费、不清零标志），
-    /// 避免并发触发 `send_message` 撞 send_lock。消费成功时清零标志。
+    /// `new_session` / `resume_session` / agent 完成入口调用：agent 空闲时
+    /// 渠道消息**触发**新任务。并发互斥由 `send_lock` 承担；本函数只负责
+    /// 原子切出队列，不在 `pending_channel` 为 true 时自锁拒取。
     pub async fn take_channel_input(&self) -> Vec<ChannelInputItem> {
-        // pending_channel == true 表示已有渠道消息在途，本轮不消费
-        if self
-            .pending_channel
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Vec::new();
-        }
         let items = self.channel_input.write().await.split_off(0);
         if !items.is_empty() {
             // 取走消息 → 清零标志（允许下一轮消费）
@@ -185,11 +176,9 @@ impl ConnectorManager {
         items
     }
 
-    /// 查询是否有渠道消息在途（`pending_channel` 标志）。
-    /// 供 `new_session` / `resume_session` 判断是否需要立即消费。
-    pub fn is_channel_pending(&self) -> bool {
-        self.pending_channel
-            .load(std::sync::atomic::Ordering::Relaxed)
+    /// 非破坏性查询队列是否有待消费消息。
+    pub async fn has_channel_input(&self) -> bool {
+        !self.channel_input.read().await.is_empty()
     }
 
     /// 安装/注销出站通知回发钩子（由 `commands::chat::send_message` 在
@@ -583,7 +572,10 @@ mod tests {
     /// `channel_input` 队列（对标 DSH host.ts 忙/闲分流），不再丢弃。
     #[tokio::test]
     async fn forward_does_not_block_when_user_input_channel_full() {
-        let mgr = super::manager();
+        let mgr = super::ConnectorManager::default();
+        mgr.channel_input.write().await.clear();
+        mgr.pending_channel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // 容量 4 的通道；不消费 receiver，制造"满"。
         let (tx, _rx) = tokio::sync::mpsc::channel::<String>(4);
         mgr.set_user_input_tx(Some(tx)).await;
@@ -601,7 +593,7 @@ mod tests {
             "通道满时 forward 阻塞了调用任务（ClawBot 事件循环会被卡死）"
         );
         // 验证消息确实进了队列（不丢弃语义）。
-        // 直接读 channel_input（take_channel_input 会被 pending_channel 拦截）。
+        // 直接读 channel_input，确认 forward 确实把消息排进了空闲队列。
         let queued = mgr.channel_input.read().await.clone();
         assert!(
             queued.iter().any(|(t, _)| t == "msg-overflow"),
@@ -614,8 +606,11 @@ mod tests {
     /// `channel_input` 队列而不是被丢弃（对标 DSH host.ts idle 分流）。
     #[tokio::test]
     async fn forward_when_no_active_agent_queues_into_channel_input() {
-        let mgr = super::manager();
+        let mgr = super::ConnectorManager::default();
         mgr.set_user_input_tx(None).await;
+        mgr.channel_input.write().await.clear();
+        mgr.pending_channel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         mgr.forward("hello", "clawbot").await;
         // 直接读 channel_input（take_channel_input 会被 pending_channel 拦截）。
         let queued = mgr.channel_input.read().await.clone();
@@ -623,6 +618,15 @@ mod tests {
             queued.iter().any(|(t, _)| t == "hello"),
             "无活动 agent 时消息未进 channel_input 队列（回归：消息丢失）"
         );
+        assert!(mgr.has_channel_input().await);
+        // 生产入口先以 has_channel_input() 判定再取队列；pending 标志由 forward
+        // 置位，不能让第一次消费自锁。这里直接复现真实时序。
+        let taken = mgr.take_channel_input().await;
+        assert!(
+            taken.iter().any(|(text, _)| text == "hello"),
+            "消费入口清 pending 后应能取到队列消息"
+        );
+        assert!(!mgr.has_channel_input().await);
     }
 
     /// 构造 client 之后，进程内必须已有 provider（证明 install_default 生效）。

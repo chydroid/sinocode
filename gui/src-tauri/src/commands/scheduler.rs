@@ -53,10 +53,17 @@ impl From<&sinocode_core::ScheduledTask> for ScheduledTaskView {
 pub(crate) async fn list_scheduled_tasks(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<ScheduledTaskView>, String> {
-    let mut guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let mut guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     // 非触发宿主也保持内存表最新（只读刷新，不写盘）
     guard.refresh_from_storage();
-    Ok(guard.list_tasks().iter().map(ScheduledTaskView::from).collect())
+    Ok(guard
+        .list_tasks()
+        .iter()
+        .map(ScheduledTaskView::from)
+        .collect())
 }
 
 /// 新建 cron 任务（表达式：分 时 日 月 周，简化版）。
@@ -68,7 +75,10 @@ pub(crate) async fn create_cron_task(
     command: String,
     args: Option<String>,
 ) -> Result<String, String> {
-    let mut guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let mut guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     guard.add_cron_task(name, &expression, command, args)
 }
 
@@ -81,7 +91,10 @@ pub(crate) async fn create_interval_task(
     command: String,
     args: Option<String>,
 ) -> Result<String, String> {
-    let mut guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let mut guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     guard.add_interval_task(name, &interval, command, args)
 }
 
@@ -94,7 +107,10 @@ pub(crate) async fn create_once_task(
     command: String,
     args: Option<String>,
 ) -> Result<String, String> {
-    let mut guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let mut guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     guard.add_once_task(name, delay_seconds, command, args)
 }
 
@@ -108,7 +124,10 @@ pub(crate) async fn update_scheduled_task(
     command: Option<String>,
     enabled: Option<bool>,
 ) -> Result<bool, String> {
-    let mut guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let mut guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     Ok(guard.update_task(&task_id, name, command, enabled))
 }
 
@@ -118,7 +137,10 @@ pub(crate) async fn toggle_scheduled_task(
     state: tauri::State<'_, Arc<AppState>>,
     task_id: String,
 ) -> Result<bool, String> {
-    let mut guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let mut guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     Ok(guard.toggle_task(&task_id))
 }
 
@@ -128,7 +150,10 @@ pub(crate) async fn remove_scheduled_task(
     state: tauri::State<'_, Arc<AppState>>,
     task_id: String,
 ) -> Result<bool, String> {
-    let mut guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let mut guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     Ok(guard.remove_task(&task_id))
 }
 
@@ -148,7 +173,10 @@ pub struct SchedulerStatusView {
 pub(crate) async fn get_scheduler_status(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SchedulerStatusView, String> {
-    let guard = state.scheduler.lock().map_err(|e| format!("调度器锁中毒: {e}"))?;
+    let guard = state
+        .scheduler
+        .lock()
+        .map_err(|e| format!("调度器锁中毒: {e}"))?;
     // 探测性 acquire 会真的去创建 / 刷新触发锁文件，不能放进只读面板查询路径——
     // 这里只报告「表是否落盘 + 本进程是否持有触发锁（非破坏性探测）」。
     let is_trigger_host = sinocode_core::trigger_host_is_owner();

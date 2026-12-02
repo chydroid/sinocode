@@ -1493,6 +1493,36 @@ fn test_tool_choice_for_request_requires_two_stalled_rounds() {
     );
 }
 
+/// 路由兜底不能拿默认 provider 的能力替实际路由背书：默认支持 OpenAI 的
+/// `required`，但实际路由到不支持强制工具选择的 provider 时必须回落 `Auto`，
+/// 否则停滞兜底会直接把请求打成 400。
+#[test]
+fn test_tool_choice_for_request_does_not_inherit_default_provider_capability() {
+    use sinocode_models::types::ToolChoice;
+
+    let provider = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
+
+    let long = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
+    agent.messages.push(think_only_reasoning_msg(&long));
+    agent.messages.push(think_only_reasoning_msg(&long));
+
+    assert_eq!(
+        agent.tool_choice_for_request(true),
+        ToolChoice::Required,
+        "明确支持时应启用强制工具选择"
+    );
+    assert_eq!(
+        agent.tool_choice_for_request(false),
+        ToolChoice::Auto,
+        "路由能力未知/不支持时不得继承默认 provider 能力"
+    );
+}
+
 /// 直连（非路由）路径此前丢弃推理：断流回退/非流式轮次的思考必须随助手消息落盘，
 /// 否则下一轮看不到自己的方案，纯思考停滞检测也因缺少 reasoning_content 失效。
 #[tokio::test]

@@ -1767,7 +1767,11 @@ async fn send_message_impl(
         // 立即检查 `channel_input` 队列，若有待发渠道消息则自动开新一轮对话。
         // 仅当 E4 排队队列为空（`queue_processed == false`）时才触发，避免与
         // 排队消息竞争；`pending_channel` 标志保证同一时刻最多一条在途。
-        if !queue_processed && crate::channel_connectors::manager().is_channel_pending() {
+        if !queue_processed
+            && crate::channel_connectors::manager()
+                .has_channel_input()
+                .await
+        {
             let queued = crate::channel_connectors::manager()
                 .take_channel_input()
                 .await;

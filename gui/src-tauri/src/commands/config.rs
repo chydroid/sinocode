@@ -1364,8 +1364,7 @@ pub(crate) async fn set_config_impl(
                     // 项目切换后必须重新打开，否则记忆面板/检索/写入仍指向旧项目，
                     // 既看不到新项目记忆，也会把旧项目记忆注入新项目上下文。
                     if let Err(e) =
-                        crate::commands::memory::reopen_memory_store(&*state, &canonical_str)
-                            .await
+                        crate::commands::memory::reopen_memory_store(state, &canonical_str).await
                     {
                         tracing::warn!("项目根目录变更后切换记忆存储失败: {}", e);
                     }
@@ -1377,7 +1376,7 @@ pub(crate) async fn set_config_impl(
                     // 显式传新根目录，而不是让 reload 去读配置/状态：此刻本次修改还只存在于
                     // 局部副本里（尚未 commit_config），任何「按 state 现读」的路径都会拿到
                     // 旧项目根，重建出来的运行时又指回上一个项目。
-                    if let Err(e) = reload_plugin_runtime(&state, &canonical_str).await {
+                    if let Err(e) = reload_plugin_runtime(state, &canonical_str).await {
                         tracing::warn!("项目根目录变更后重建 PluginRuntime 失败: {}", e);
                     }
 
@@ -1812,6 +1811,19 @@ pub(crate) async fn set_config_impl(
             "wecom_bot_id" => config.general.wecom_bot_id = value,
             "wecom_bot_secret" => config.general.wecom_bot_secret = value,
             "clawbot_credentials" => config.general.clawbot_credentials = value,
+            // ── [image_model] / [video_model] 任务型模型槽位 ──
+            "image_model" | "video_model" => {
+                let media: sinocode_core::media::MediaModelConfig = serde_json::from_str(&value)
+                    .map_err(|e| format!("无效的 {} 配置: {}", key, e))?;
+                if !media.base_url.trim().is_empty() {
+                    validate_webhook_url(&media.base_url)?;
+                }
+                if key == "image_model" {
+                    config.image_model = media;
+                } else {
+                    config.video_model = media;
+                }
+            }
             // ── [memory] 持久记忆配置 ──
             "memory.auto_capture" => {
                 let v: bool = value.parse().map_err(|e| format!("无效的布尔值: {}", e))?;

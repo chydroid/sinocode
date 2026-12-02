@@ -176,7 +176,7 @@ impl AgentCore {
         let hook_manager = plugin_runtime.read().await.hook_manager().clone();
 
         let media_tool_config =
-            sinocode_core::media_tools::MediaToolConfig::from_config(&app_config);
+            sinocode_core::media_tools::MediaToolConfig::from_config(app_config);
         let executor = create_headless_executor(
             plan_mode,
             skip_approval,

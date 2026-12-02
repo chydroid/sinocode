@@ -1,3 +1,34 @@
+## [1.0.623] — 2026-12-03
+
+### 修复：纯思考空转止损、媒体能力接线与渠道队列自锁
+
+本版汇总 2026-12-02 至 12-03 之间四组同事提交，并补上复核时确认的接线与协议边界问题。
+
+- **纯思考空转止损**：新增过度分析/重复推理双判据（8-gram 覆盖率 + 长文本字符分布重合），
+  空转轮直接注入「立即调用工具落地最小实现」提示，前 4 轮静默、第 5/6 轮才给用户黄字；
+  恢复轮收敛思考预算（4096 token）和请求输出上限（24576 token），连续 2 轮停滞时对明确支持的
+  provider 使用 `tool_choice: "required"`，请求投影只剥离较早的重复 `reasoning_content`、
+  保留最新方案且不影响 `self.messages`。
+- **协议边界修正**：`Required` 只对 OpenAI/DeepSeek 开放并可由 `compat_tool_choice=off` 关闭；
+  路由分支按**实际路由 provider** 判断能力，未知能力回落 `Auto`，避免把 `"required"` 发给
+  Anthropic/Gemini 等未映射协议导致 400。直连/流式回退轮次补写 `reasoning_content` 与
+  `thinking_signature`，子代理过度思考后收敛 `max_tokens`，真实工具调用后恢复。
+- **媒体生成接线**：补齐图片/视频模型配置的后端解析、URL 校验与热重载，注册
+  `test_media_model` Tauri 命令与 DTO，e2e mock 返回真实形状；媒体工具改为 `Confirm` +
+  Medium 风险并强制审批，输出路径解析拒绝绝对/根/父目录逃逸并回退到项目内生成路径。
+- **渠道队列与定时任务**：ClawBot 入站消息在无活动 agent 时进入 `channel_input` 队列，
+  空闲入口用 `has_channel_input()` 非破坏性判定后消费，避免 `pending_channel` 自锁；
+  定时任务 REPL 测试改用纯内存调度器，不再读写用户真实任务表。
+- **接线门禁**：`context-edit-projection` 契约改锚 `request_messages()`，三条请求构造路径
+  统一经过 context_edit → 图片卸载 → 空转推理瘦身；`run_single` 此前绕过投影的问题一并修复。
+
+验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、
+`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace -- --test-threads=1`、`cargo test -p sinocode-tools --test mcp_conformance`、
+`pwsh scripts/check-wiring.ps1`（149 条契约 0 失败 / 零引用 28，基线 29）、
+`cargo metadata --locked --format-version 1`、GUI `npm run typecheck` /
+`npm run test`（60 文件、653 用例）/ `npm run test:e2e`（8 用例）均通过。
+
 ## [1.0.622] — 2026-12-02
 
 ### 定时任务（GUI + TUI）：用户级持久化 + 跨宿主触发锁

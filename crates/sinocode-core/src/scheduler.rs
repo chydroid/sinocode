@@ -207,8 +207,8 @@ impl TriggerHost {
             .unwrap_or(0);
         let _ = file.seek(SeekFrom::Start(0));
         let _ = file.set_len(0);
-        let _ = file
-            .write_all(format!("pid={} acquired_ms={now_ms}\n", std::process::id()).as_bytes());
+        let _ =
+            file.write_all(format!("pid={} acquired_ms={now_ms}\n", std::process::id()).as_bytes());
     }
 
     fn is_stale(path: &Path) -> bool {
@@ -228,8 +228,7 @@ pub fn trigger_host_is_owner() -> bool {
     let Some(path) = trigger_host_lock_path() else {
         return false;
     };
-    read_lock_owner_pid(path.as_path())
-        .is_some_and(|pid| pid == std::process::id())
+    read_lock_owner_pid(path.as_path()).is_some_and(|pid| pid == std::process::id())
 }
 
 /// 读锁文件里的 owner pid（`pid=<n>` 行）；读不出返回 None。
@@ -568,25 +567,22 @@ impl TaskScheduler {
         }
 
         let (tasks, next_task_seq) = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                match serde_json::from_str::<Envelope>(&text) {
-                    Ok(env) => (env.tasks, env.next_task_seq),
-                    Err(e) => {
-                        tracing::warn!(
-                            "调度器：任务表 {path:?} 解析失败（{e}），退回空表并备份坏文件"
-                        );
-                        if let Err(be) =
-                            std::fs::rename(path, path.with_file_name(format!(
-                                "scheduled_tasks.json.corrupt-{}",
-                                chrono::Utc::now().format("%Y%m%d%H%M%S")
-                            )))
-                        {
-                            tracing::warn!("调度器：坏文件备份失败: {be}");
-                        }
-                        (Vec::new(), 0)
+            Ok(text) => match serde_json::from_str::<Envelope>(&text) {
+                Ok(env) => (env.tasks, env.next_task_seq),
+                Err(e) => {
+                    tracing::warn!("调度器：任务表 {path:?} 解析失败（{e}），退回空表并备份坏文件");
+                    if let Err(be) = std::fs::rename(
+                        path,
+                        path.with_file_name(format!(
+                            "scheduled_tasks.json.corrupt-{}",
+                            chrono::Utc::now().format("%Y%m%d%H%M%S")
+                        )),
+                    ) {
+                        tracing::warn!("调度器：坏文件备份失败: {be}");
                     }
+                    (Vec::new(), 0)
                 }
-            }
+            },
             Err(_) => (Vec::new(), 0),
         };
 
@@ -667,10 +663,7 @@ impl TaskScheduler {
         };
         let _ = std::fs::create_dir_all(parent);
         let mut tmp = path.clone();
-        tmp.set_file_name(format!(
-            "scheduled_tasks.json.tmp-{}",
-            std::process::id()
-        ));
+        tmp.set_file_name(format!("scheduled_tasks.json.tmp-{}", std::process::id()));
         if let Err(e) = std::fs::write(&tmp, text) {
             tracing::warn!("调度器：任务表写盘失败: {e}");
             return;
@@ -1195,10 +1188,7 @@ impl SchedulerRunner {
         match due {
             Some(at) => {
                 let now = Utc::now();
-                let lead = at
-                    .signed_duration_since(now)
-                    .num_seconds()
-                    .max(0) as u64;
+                let lead = at.signed_duration_since(now).num_seconds().max(0) as u64;
                 lead.min(DYNAMIC_WAKE_SEGMENT_SECS)
             }
             None => DYNAMIC_WAKE_SEGMENT_SECS,
@@ -1602,10 +1592,7 @@ mod tests {
     /// 变更方法自动落盘、from_path 回读（round-trip：任务表 + id 序号不回归）。
     #[test]
     fn test_persist_round_trip_tasks_and_seq() {
-        let dir = std::env::temp_dir().join(format!(
-            "sinocode-sched-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("sinocode-sched-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scheduled_tasks.json");
 
@@ -1614,7 +1601,12 @@ mod tests {
         assert!(scheduler.list_tasks().is_empty());
 
         let id1 = scheduler
-            .add_cron_task("每日审查".to_string(), "0 9 * * *", "/review".to_string(), None)
+            .add_cron_task(
+                "每日审查".to_string(),
+                "0 9 * * *",
+                "/review".to_string(),
+                None,
+            )
             .unwrap();
         let id2 = scheduler
             .add_interval_task("循环".to_string(), "5m", "/status".to_string(), None)
@@ -1642,10 +1634,8 @@ mod tests {
     /// 坏文件：解析失败时备份坏文件并退回空表，不 fail 启动。
     #[test]
     fn test_from_path_corrupt_file_falls_back_to_empty() {
-        let dir = std::env::temp_dir().join(format!(
-            "sinocode-sched-corrupt-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-sched-corrupt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scheduled_tasks.json");
         std::fs::write(&path, "{ 不是合法 json ").unwrap();
@@ -1654,13 +1644,11 @@ mod tests {
         assert!(scheduler.has_storage());
         assert!(scheduler.list_tasks().is_empty(), "坏文件应退回空表");
         // 坏文件被备份成 .corrupt-<ts>
-        let backed_up = std::fs::read_dir(&dir)
-            .unwrap()
-            .any(|e| {
-                e.as_ref()
-                    .ok()
-                    .is_some_and(|e| e.file_name().to_string_lossy().contains("corrupt"))
-            });
+        let backed_up = std::fs::read_dir(&dir).unwrap().any(|e| {
+            e.as_ref()
+                .ok()
+                .is_some_and(|e| e.file_name().to_string_lossy().contains("corrupt"))
+        });
         assert!(backed_up, "坏文件应被备份而非直接删");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1668,10 +1656,8 @@ mod tests {
     /// 不存在的文件 = 空表（首次启动），persist 才真正创建文件。
     #[test]
     fn test_from_path_missing_file_starts_empty_then_persists() {
-        let dir = std::env::temp_dir().join(format!(
-            "sinocode-sched-missing-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-sched-missing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scheduled_tasks.json");
         assert!(!path.exists());

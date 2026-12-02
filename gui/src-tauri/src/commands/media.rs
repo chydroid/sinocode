@@ -91,7 +91,7 @@ pub(crate) async fn test_media_model(
         "prompt": "tiny solid color test image, 1x1",
     });
     let body = effective.merged_body(body);
-    let mut api_key = api_key_envs
+    let api_key = api_key_envs
         .iter()
         .map(|env_name| env_name.trim())
         .filter(|env_name| !env_name.is_empty())

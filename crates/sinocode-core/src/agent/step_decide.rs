@@ -760,10 +760,7 @@ impl AgentLoop {
         // 根据 finish_reason 和内容判断下一步行为，避免 think-only/empty
         // 响应被误判为最终回复导致任务过早终止。
         let classification = self.classify_assistant_step(&tool_calls, &content, &finish_reason);
-        if matches!(
-            &classification,
-            StepClassification::Continue | StepClassification::Final
-        ) {
+        if matches!(&classification, StepClassification::Continue) {
             self.state.think_only_retries = 0;
         }
 

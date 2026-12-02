@@ -389,6 +389,11 @@ mod tests {
     #[tokio::test]
     async fn due_scheduled_payload_is_executed_and_rescheduled() {
         let mut session = offline_session("sched").await;
+        // `ReplSession::new` 装配的是 `TaskScheduler::load_user()`（真实用户任务表），
+        // 测试绝不能读写它：换成本用例专属的纯内存调度器，避免污染用户数据。
+        session.scheduler = Arc::new(std::sync::Mutex::new(
+            sinocode_core::scheduler::TaskScheduler::new(),
+        ));
         let id = session
             .scheduler
             .lock()

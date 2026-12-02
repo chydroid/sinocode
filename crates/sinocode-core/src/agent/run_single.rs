@@ -307,7 +307,7 @@ impl AgentLoop {
 
             // 构建推理请求
             let model = self.model_name().to_string();
-            let mut request = ChatRequest::new(&model, self.messages.clone());
+            let mut request = ChatRequest::new(&model, self.request_messages());
             request = request.with_prompt_cache_key(self.prompt_cache_key());
 
             // 使用锁定的工具快照以保持 prompt cache 命中率
