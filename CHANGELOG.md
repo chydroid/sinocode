@@ -1,3 +1,37 @@
+## [1.0.619] — 2026-12-02
+
+### 优化：上下文压缩全链路加固（P0/P1/P2/P2.9 + 复查修复）
+
+对标 Pi（`D:\develop\pi`）与 DSH（`deepseek-harness`）的上下文压缩实现，逐项移植其核心机制并保留本项目独有的「冷却闸门 + 无效熔断 + 5 级确定性天花板 + 裁剪短路 LLM」四重兜底。完整分析与落地状态见 `docs/compaction-benchmark-pi-dsh.md`。
+
+- **P0 压缩死循环治理**（根因修复）：
+  1. **shrink validation**（`context/mod.rs::compact_with_llm` step 7a）：摘要 token ≥ 被替换段 token 时拒绝 LLM 摘要、回退规则式压缩，结构性消除「压了反而更大」的递归膨胀死循环。
+  2. **「合并而非转发」显式指令**（`build_compaction_prompt`）：增量摘要 prompt 加 `MERGE, DO NOT FORWARD VERBATIM` 规则 + 显式禁止 `<compaction count>` 嵌套，防 12 层递归膨胀。
+  3. **裁剪短路 LLM**（`compact_pipeline_with_estimate`）：前 3 层裁剪已把水位压到 `POST_COMPACTION_TARGET_RATIO × threshold`（60%）以下时，跳过第 4 层 LLM 摘要，省 LLM 调用。
+
+- **P1 多模型鲁棒性**：
+  4. **模型切换预压**（`construct.rs::notify_model_switch` → `precompact_for_model_switch`）：模型切到窗口更小的目标时，先用当前 provider 做 `compact_conversation_direct`，避免直接 400；失败降级为推理阶段 `is_context_limit_error` 兜底。
+  5. **摘要路由**（`context/mod.rs::resolve_summarization_target` + `agent/mod.rs::compaction_summarization_model` 配置）：摘要可路由到更小更便宜的模型，优先级「显式配置 > 最近 assistant 来源 > 当前模型」。
+  6. **按 provider/model 独立策略表**（`agent/mod.rs::ModelCompactionPolicy` + `compaction_model_policies` + `resolve_model_compaction_policy`）：命中时覆盖全局 `compaction_threshold`，未命中沿用全局默认。
+
+- **P2 工程加固**：
+  7. **CompactionEvent 审计字段**（`compaction_event.rs::CompactionUsage` + `usage` / `is_llm_stream` / `summarization_model` + `usage_from_model_usage`）：摘要事件可审计，LLM 摘要时填 usage / is_llm_stream / summarization_model。
+  8. **摘要 8 段固定结构 prompt**（`build_compaction_prompt`）：Goal / Constraints / Progress(Done/InProgress/Blocked) / Keys / 待办 / 已改文件 / 未改文件 / 用户偏好，结构固定防模型自由发挥。
+
+- **P2.9 snip 切点调整改 O(1) tool-pairing 查表**（`context/mod.rs::snip_compact_if_needed`）：旧实现对每个 tool_result 从切点向前全量回溯找配对 assistant(tool_calls)，最坏 O(k²)；新实现先 O(n) 扫一遍建「tool_call_id → 最早 assistant 下标」HashMap，切点调整 O(1) 查表。长会话（200+ 条消息）切点选择从 O(n²) 降到 O(n)。
+
+- **复查修复**（本轮新增，非 P0-P2.9 原有）：
+  - **P1.4 stable-id 丢失**：`precompact_for_model_switch` 调 `compact_conversation_direct` 后经 `prompt_message_to_chat` 重建消息，会丢 `id` / `tool_calls` / `tool_call_id`，违反 P3 稳定 id 迁移约定（`/rewind`、导出、checkpoint 全部会指向错误历史条目）。修复：调用 `crate::session_store::carry_over_message_ids` 把未改动的尾部消息继承回原 id。回归测试 `test_precompact_for_model_switch_preserves_stable_ids_via_carry_over`。
+  - **P1.5 用量记账错模型**：摘要路由到 `summarization_model` 后，`account_aux_usage` 仍记到 `compact_model` 账上（路由到更小模型时用量被记到主模型，成本统计失真）。修复：按实际摘要模型 `summarization_model` 记账。
+
+回归测试（10 个新增，`context::tests`）：
+- P0：`test_compact_with_llm_shrink_validation_rejects_oversized_summary`、`test_pipeline_short_circuits_llm_when_trim_reaches_target`
+- P1：`test_resolve_summarization_target_precedence`、`test_resolve_model_compaction_policy_exact_match`、`test_precompact_for_model_switch_preserves_stable_ids_via_carry_over`
+- P2：`test_compaction_event_audit_fields_roundtrip`、`test_compaction_event_usage_from_model_usage`、`test_compaction_prompt_has_eight_sections_and_merge_rule`
+- P2.9：`test_snip_cut_point_rolls_back_to_earliest_tool_use`、`test_snip_cut_point_orphan_tool_no_rollback`
+
+验证：`cargo test -p sinocode-core --lib` 2622 项全绿、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、`rustfmt --check` 通过、`check-wiring.ps1` 145 条契约 0 失败 / 0 新增零引用模块。
+
 ## [1.0.618] — 2026-12-01
 
 ### 修复：消息渠道「连不上」根因逐行对标 the agent harness 加固；飞书/QQ 连接状态前端可见

@@ -36,6 +36,28 @@ pub(super) fn system_mutation_readback(kind: &str, target: &str) -> String {
     }
 }
 
+/// 后台看护的输出进展判定。
+///
+/// `baseline` 为 `None` 表示尚未观测到输出：首次检查必须用**真实** stdout/stderr
+/// 缓冲长度建立基线。旧实现用启动回执文本长度（`exec_result.content.len()`，
+/// 中文回执 UTF-8 常达数百字节）当基线，而真实输出从 0 缓慢增长，导致
+/// `current_len > last_output_len` 长期不成立——正常心跳的监控脚本被误判卡死并 kill。
+///
+/// 返回 `true` 表示本轮有进展（调用方应重置静默计数），`false` 表示无增长。
+pub(super) fn judge_output_progress(baseline: &mut Option<usize>, current_len: usize) -> bool {
+    match *baseline {
+        None => {
+            *baseline = Some(current_len);
+            true
+        }
+        Some(prev) if current_len > prev => {
+            *baseline = Some(current_len);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
 impl AgentLoop {
     /// 系统变更回读门禁。
     ///
@@ -1508,9 +1530,9 @@ impl AgentLoop {
             .find(|l| l.starts_with("命令:"))
             .map(|l| l.trim_start_matches("命令:").trim().to_string())
             .unwrap_or_else(|| format!("后台命令 #{}", bg_id));
-        // 初始输出长度以返回内容为准（ToolExecutionResult 不保留 stdout/stderr，
-        // 后台看护以"返回内容长度"为基线，后续步进看后台缓冲增长）。
-        let initial_len = exec_result.content.as_ref().map(|s| s.len()).unwrap_or(0);
+        // 回归修复：不再用启动回执文本长度当输出基线——那是另一路度量，
+        // 会让心跳型长任务的输出永远追不上虚高基线而被误杀。首次检查以真实
+        // stdout/stderr 缓冲长度建立基线（见 judge_output_progress）。
         let label = format!("后台命令 #{}", bg_id);
         self.register_async_tool(
             crate::async_tool::AsyncTaskMeta {
@@ -1521,14 +1543,7 @@ impl AgentLoop {
                 total: 0,
                 blocking: false,
             },
-            Self::watch_background_process(
-                executor,
-                event_tx,
-                session_id,
-                bg_id,
-                command,
-                initial_len,
-            ),
+            Self::watch_background_process(executor, event_tx, session_id, bg_id, command),
         );
         // 标记本次调用为异步：占位结果先落地，真实结果由看护完成时回填。
         exec_result.async_pending = Some(sinocode_tools::types::AsyncPending {
@@ -1542,6 +1557,8 @@ impl AgentLoop {
     ///
     /// - 进程自然完成（`running=false`）→ 发事件告知 GUI 结束与退出码，不再看护。
     /// - 输出有增长（`len > last_output_len`）→ 有进展，重置静默计数，继续轮询。
+    ///   首次检查以**真实** stdout/stderr 缓冲长度建立基线（见 `judge_output_progress`），
+    ///   而不是启动回执文本长度——两者度量对象不同，用后者会造成虚高基线误杀。
     /// - 连续 10 次检查（10×60s = 10 分钟）无任何输出增长且进程仍存活 → `kill_background_process`
     ///   终止进程树，向 GUI 发布"长时间无进展已终止"的可见错误，退出。
     /// - 后台 id 已不存在 / executor 释放 → 退出。
@@ -1554,7 +1571,6 @@ impl AgentLoop {
         session_id: Option<String>,
         bg_id: u64,
         command: String,
-        initial_output_len: usize,
     ) -> crate::async_tool::AsyncToolOutcome {
         /// 轮询间隔（秒）：与用户约定的 60s 对齐。
         const POLL_INTERVAL_SECS: u64 = 60;
@@ -1566,7 +1582,9 @@ impl AgentLoop {
             tokio::time::interval(std::time::Duration::from_secs(POLL_INTERVAL_SECS));
         // 首次 tick 立即触发一次初始检查
         interval.tick().await;
-        let mut last_output_len = initial_output_len;
+        // None = 尚未建立基线。首次检查必须用真实输出长度建立基线，
+        // 不用启动回执文本长度（那是另一个度量，虚高基线会误杀心跳任务）。
+        let mut last_output_len: Option<usize> = None;
         let mut silent_checks = 0u32;
 
         loop {
@@ -1642,11 +1660,10 @@ impl AgentLoop {
             }
 
             let current_len = info.stdout.len() + info.stderr.len();
-            if current_len > last_output_len {
+            if judge_output_progress(&mut last_output_len, current_len) {
                 silent_checks = 0;
-                last_output_len = current_len;
                 tracing::info!(
-                    "后台看护：进程 {} 有新增输出，重置静默计数（len={}）",
+                    "后台看护：进程 {} 输出有进展，重置静默计数（len={}）",
                     bg_id,
                     current_len
                 );

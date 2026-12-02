@@ -5623,6 +5623,46 @@ async fn test_async_progress_updates_tool_result_before_batch_done() {
     );
 }
 
+/// 回归（2026-12-01 会话）：后台看护用启动回执文本长度当 stdout 基线，
+/// 导致心跳型长任务（每 50s 约 35B）的输出永远追不上虚高基线（回执数百字节），
+/// 连续 10 次检查被误判卡死——正在正常心跳的 colleague-watch2.ps1 被 kill。
+/// 判定必须：首次观测以**真实输出长度**建立基线，后续任何正增长都算进展。
+#[test]
+fn test_background_watch_baseline_uses_real_output() {
+    use crate::agent::goal_gate::judge_output_progress;
+
+    // 首次检查：真实 stdout 为 0（启动回执有数百字节，但那不是 stdout）
+    let mut baseline = None;
+    assert!(
+        judge_output_progress(&mut baseline, 0),
+        "首次检查必须算有进展（建立真实基线），不能消耗静默额度"
+    );
+    assert_eq!(
+        baseline,
+        Some(0),
+        "基线必须取自真实输出长度 0，而非回执长度"
+    );
+
+    // 心跳型增长：每轮约 35B，远小于旧实现的虚高基线（~500B）
+    let mut stdout_len = 0usize;
+    for _ in 0..24 {
+        stdout_len += 35;
+        assert!(
+            judge_output_progress(&mut baseline, stdout_len),
+            "心跳输出增长（{}B）必须判为有进展，否则会被误判卡死",
+            stdout_len
+        );
+    }
+    assert_eq!(baseline, Some(stdout_len));
+
+    // 真正静默：输出长度不再变化，必须判为无进展
+    assert!(
+        !judge_output_progress(&mut baseline, stdout_len),
+        "输出无增长必须判为无进展"
+    );
+    assert_eq!(baseline, Some(stdout_len), "无进展时基线不应变化");
+}
+
 /// 后台命令（`background_id` 非空）必须登记为异步工具，
 /// 且**不阻塞**本轮收尾（长期服务不该把整轮任务卡死）。
 #[tokio::test]
