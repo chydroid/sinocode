@@ -27,6 +27,12 @@
 ```rust
 // 1) 工具层：建 registry，装配插件与扩展工具
 let registry = Arc::new(ToolRegistry::default());
+let media = sinocode_core::media_tools::MediaToolConfig::from_config(&config);
+sinocode_core::media_tools::register_media_tools(
+    &registry,
+    media,
+    PathBuf::from(project_root),
+)?;
 let plugin_runtime = PluginRuntime::new(project_root, true).await?;
 let _ = plugin_runtime.register_sdk_extension_tools(&registry);
 let executor = Arc::new(ToolExecutor::new(registry, tool_context));

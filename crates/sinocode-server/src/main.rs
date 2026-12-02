@@ -172,6 +172,15 @@ async fn main() -> anyhow::Result<()> {
     // ── 初始化工具执行器（注入 skill_loader 使 load_skill 工具和 skill:// URI 可用） ──
     let registry = Arc::new(ToolRegistry::default());
 
+    let media_tool_config = sinocode_core::media_tools::MediaToolConfig::from_config(&config);
+    if let Err(error) = sinocode_core::media_tools::register_media_tools(
+        &registry,
+        media_tool_config,
+        std::path::PathBuf::from(&project_root),
+    ) {
+        tracing::warn!("生图/视频工具注册失败: {}", error);
+    }
+
     // 一等扩展（SDK / WASM）工具接线：Extension::tools() 的生产入口。
     // 此前声明式 HostExtension 工具有接线，而一等扩展的 tools() 全仓零调用点。
     let _ = plugin_runtime

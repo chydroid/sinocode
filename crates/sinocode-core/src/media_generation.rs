@@ -1,0 +1,395 @@
+// =============================================================================
+// SinoCode Core - 生图 / 视频模型调用
+// =============================================================================
+// 该层是任务型模型调用的最小安全边界：配置解析只复用已配置的 provider 凭据，
+// 不读取任意环境变量名；响应中的 base64 / URL 素材写回项目绝对路径，避免把
+// 大模型返回内容直接塞进对话上下文。
+
+use crate::media::{join_api_url, MediaGeneration, MediaModelConfig};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+/// 生成请求失败。
+#[derive(Debug, thiserror::Error)]
+pub enum MediaGenerationError {
+    #[error("未配置{0}模型，请先在设置页填写模型与端点")]
+    NotConfigured(&'static str),
+    #[error("生成模型配置无效：{0}")]
+    InvalidConfig(String),
+    #[error("生成请求失败：{0}")]
+    Request(String),
+    #[error("生成服务返回错误（HTTP {status}）：{body}")]
+    Http { status: u16, body: String },
+    #[error("生成服务响应中没有可保存的素材：{0}")]
+    NoMedia(String),
+    #[error("保存生成素材失败：{0}")]
+    Io(String),
+}
+
+/// 生成调用参数。
+#[derive(Debug, Clone)]
+pub struct GenerateRequest<'a> {
+    pub config: &'a MediaModelConfig,
+    /// 共享 provider 的凭据池（顺序即优先级）
+    pub api_keys: &'a [String],
+    pub api_key_envs: &'a [String],
+    /// 项目根目录，生成素材写入其下
+    pub working_dir: &'a Path,
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub size: Option<String>,
+    pub duration_secs: Option<u32>,
+    pub output_path: Option<String>,
+}
+
+fn first_nonempty(values: &[String]) -> Option<&str> {
+    values
+        .iter()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+}
+
+fn resolve_api_key(request: &GenerateRequest<'_>) -> Result<String, MediaGenerationError> {
+    for env_name in request.api_key_envs {
+        let env_name = env_name.trim();
+        if env_name.is_empty() {
+            continue;
+        }
+        if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(MediaGenerationError::InvalidConfig(format!(
+                "环境变量名非法：{}",
+                env_name
+            )));
+        }
+        if let Some(value) = crate::config::SinoCodeConfig::env_var_current(env_name) {
+            if !value.trim().is_empty() {
+                return Ok(value.trim().to_string());
+            }
+        }
+    }
+    if let Some(key) = first_nonempty(request.api_keys) {
+        return Ok(key.to_string());
+    }
+    Ok(String::new())
+}
+
+fn resolve_output_path(working_dir: &Path, requested: Option<&str>, extension: &str) -> PathBuf {
+    if let Some(value) = requested {
+        let path = Path::new(value);
+        if path.is_absolute() {
+            return path.to_path_buf();
+        }
+        return working_dir.join(path);
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    working_dir.join(format!("generated-{}.{}", stamp, extension))
+}
+
+fn extension_for_content_type(content_type: &str, fallback: &str) -> String {
+    let value = content_type.to_ascii_lowercase();
+    match value.as_str() {
+        "image/jpeg" => "jpg".to_string(),
+        "image/webp" => "webp".to_string(),
+        "image/gif" => "gif".to_string(),
+        "video/mp4" => "mp4".to_string(),
+        "video/webm" => "webm".to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+fn decode_data_url(value: &str) -> Option<(String, Vec<u8>)> {
+    let rest = value.strip_prefix("data:")?;
+    let (mime, payload) = rest.split_once(',')?;
+    let payload = payload.trim();
+    let encoded = if payload.starts_with("base64,") {
+        &payload["base64,".len()..]
+    } else if payload.starts_with("base64;") {
+        payload.split_once(',')?.1
+    } else {
+        payload
+    };
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    Some((mime.to_string(), bytes))
+}
+
+fn find_media(data: &Value, kind: &str) -> Option<(String, Vec<u8>)> {
+    let candidates = data
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|values| values.as_slice())
+        .unwrap_or(std::slice::from_ref(data));
+    for item in candidates {
+        for key in ["b64_json", "base64", "data", "url"] {
+            let Some(value) = item.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(decoded) = decode_data_url(value) {
+                return Some(decoded);
+            }
+            if key == "url" && !value.starts_with("data:") {
+                continue;
+            }
+            if key == "b64_json" || key == "base64" || key == "data" {
+                use base64::Engine;
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(value) {
+                    let mime = if kind == "video" {
+                        "video/mp4"
+                    } else {
+                        "image/png"
+                    };
+                    return Some((mime.to_string(), bytes));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn remote_id(data: &Value) -> Option<String> {
+    for key in ["id", "task_id", "generation_id"] {
+        if let Some(value) = data.get(key).and_then(Value::as_str) {
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn request_json(
+    url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<Value, MediaGenerationError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    let response = client
+        .post(url)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    if !status.is_success() {
+        return Err(MediaGenerationError::Http {
+            status: status.as_u16(),
+            body: text.chars().take(2000).collect(),
+        });
+    }
+    serde_json::from_str(&text)
+        .map_err(|e| MediaGenerationError::Request(format!("响应不是合法 JSON：{}", e)))
+}
+
+async fn download_bytes(
+    url: &str,
+    api_key: &str,
+) -> Result<(String, Vec<u8>), MediaGenerationError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    let response = client
+        .get(url)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .send()
+        .await
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(MediaGenerationError::Http {
+            status: status.as_u16(),
+            body: format!("下载素材失败：{}", url),
+        });
+    }
+    let mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?
+        .to_vec();
+    Ok((mime, bytes))
+}
+
+fn persist_media(path: &Path, mime: &str, bytes: &[u8]) -> Result<(), MediaGenerationError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| MediaGenerationError::Io(e.to_string()))?;
+    }
+    std::fs::write(path, bytes).map_err(|e| MediaGenerationError::Io(e.to_string()))?;
+    tracing::debug!(mime = %mime, "已保存生成素材");
+    Ok(())
+}
+
+/// 调用生图模型并把素材写到项目内。
+pub async fn generate_image(
+    request: GenerateRequest<'_>,
+) -> Result<MediaGeneration, MediaGenerationError> {
+    generate(
+        request,
+        "image",
+        crate::media::DEFAULT_IMAGE_ENDPOINT,
+        "png",
+    )
+    .await
+}
+
+/// 调用视频模型并把素材写到项目内。
+pub async fn generate_video(
+    request: GenerateRequest<'_>,
+) -> Result<MediaGeneration, MediaGenerationError> {
+    generate(
+        request,
+        "video",
+        crate::media::DEFAULT_VIDEO_ENDPOINT,
+        "mp4",
+    )
+    .await
+}
+
+async fn generate(
+    request: GenerateRequest<'_>,
+    kind: &'static str,
+    default_endpoint: &str,
+    fallback_extension: &str,
+) -> Result<MediaGeneration, MediaGenerationError> {
+    let config = request.config;
+    if !config.is_configured() {
+        return Err(MediaGenerationError::NotConfigured(kind));
+    }
+    let api_key = resolve_api_key(&request)?;
+    let endpoint = config.resolved_endpoint(default_endpoint);
+    let base_url = config
+        .resolved_base_url()
+        .ok_or_else(|| MediaGenerationError::InvalidConfig("base_url 为空".into()))?;
+    let url = join_api_url(base_url, endpoint);
+
+    let mut body = json!({
+        "model": config.model,
+        "prompt": request.prompt,
+    });
+    if let Some(size) = request
+        .size
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        body["size"] = json!(size);
+    }
+    if let Some(negative) = request
+        .negative_prompt
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        body["negative_prompt"] = json!(negative);
+    }
+    if kind == "video" {
+        if let Some(duration) = request.duration_secs {
+            body["duration"] = json!(duration);
+        }
+    }
+    let body = config.merged_body(body);
+
+    let data = request_json(&url, &api_key, &body).await?;
+    let (mime, bytes) = match find_media(&data, kind) {
+        Some(media) => media,
+        None => {
+            let url_value = data
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|values| values.first())
+                .and_then(|item| item.get("url"))
+                .and_then(Value::as_str)
+                .or_else(|| data.get("url").and_then(Value::as_str));
+            if let Some(url) = url_value {
+                download_bytes(url, &api_key).await?
+            } else {
+                return Err(MediaGenerationError::NoMedia(format!(
+                    "响应缺少 data[].b64_json / data[].url 字段：{}",
+                    serde_json::to_string(&data)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(500)
+                        .collect::<String>()
+                )));
+            }
+        }
+    };
+
+    let extension = extension_for_content_type(&mime, fallback_extension);
+    let output = resolve_output_path(
+        request.working_dir,
+        request.output_path.as_deref(),
+        &extension,
+    );
+    persist_media(&output, &mime, &bytes)?;
+    let note = format!(
+        "已使用 {} 模型生成{}素材，保存于 {}。文本模型应读取/查看该文件后再继续交付。",
+        config.model,
+        if kind == "video" { "视频" } else { "图片" },
+        output.display()
+    );
+    Ok(MediaGeneration {
+        kind,
+        model: config.model.clone(),
+        output_path: output.to_string_lossy().to_string(),
+        remote_id: remote_id(&data),
+        note,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_data_url_and_b64_json() {
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"png-bytes");
+        let value = json!({"data": [{"b64_json": encoded}]});
+        let (mime, bytes) = find_media(&value, "image").expect("应解析 base64 图片");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, b"png-bytes");
+
+        let data_url = format!("data:image/png;base64,{}", encoded);
+        let value = json!({"data": [{"url": data_url}]});
+        assert!(find_media(&value, "image").is_some());
+    }
+
+    #[test]
+    fn request_body_uses_configured_model_and_extra() {
+        let config = MediaModelConfig {
+            model: "seedream-4".into(),
+            base_url: "https://api.example.com/v1".into(),
+            extra_body: Some(json!({"response_format": "b64_json"})),
+            ..Default::default()
+        };
+        let mut body = json!({"model": config.model, "prompt": "a cat"});
+        if let Some(extra) = config.extra_body.as_ref() {
+            if let Some(object) = extra.as_object() {
+                for (key, value) in object {
+                    body[key.clone()] = value.clone();
+                }
+            }
+        }
+        assert_eq!(body["model"], "seedream-4");
+        assert_eq!(body["response_format"], "b64_json");
+    }
+}

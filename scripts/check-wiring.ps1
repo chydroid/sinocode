@@ -172,6 +172,14 @@ $contracts = @(
         note = 'trajectory 必须有真实读取入口（CLI session trajectory）；只写不读等于审计流不可消费'
     },
     @{
+        id = 'media-tool-registration'; needle = 'register_media_tools('; minFiles = 5
+        note = 'spawn_image / spawn_video 必须在 GUI / CLI 主入口 / provider_factory / headless / server 五个生产装配点注册；缺一路则该前端的文本模型无法协调生图/视频'
+    },
+    @{
+        id = 'media-model-config'; needle = 'MediaToolConfig::from_config('; minFiles = 5
+        note = '生图/视频配置快照必须从同一份 SinoCodeConfig 构造，避免配置页与工具执行体读取不同配置'
+    },
+    @{
         id = 'tool-result-chain'; needle = 'dispatch_tool_result_folded'; minFiles = 2
         note = 'ToolResult 必须有定义 (sdk.rs) 与链式折叠调用 (hooks/mod.rs)；退回批处理 execute_hooks 会让后一个 handler 看不到前一个的改写'
     },

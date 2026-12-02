@@ -848,6 +848,7 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 创建工具执行器 ──
     // 在 async 上下文中经 read().await 取出扩展工具，再同步传入 create_executor
     let extension_tools = plugin_runtime.read().await.extension_tools();
+    let media_tool_config = sinocode_core::media_tools::MediaToolConfig::from_config(&config);
     let executor = create_executor(
         cli.plan,
         &project_dir,
@@ -856,6 +857,7 @@ async fn main_inner() -> anyhow::Result<()> {
         extension_tools,
         &config.agent,
         config.general.allowed_commands.clone(),
+        Some(&media_tool_config),
     );
 
     // 一等扩展（SDK / WASM）工具接线：create_executor 内已建好 registry，

@@ -60,6 +60,7 @@ pub async fn build_provider_and_executor(
 
     // 在 async 上下文中经 read().await 取出扩展工具，避免在运行时内 blocking_read() panic
     let extension_tools = plugin_runtime.read().await.extension_tools();
+    let media_tool_config = sinocode_core::media_tools::MediaToolConfig::from_config(config);
     let executor = create_executor(
         plan_mode,
         project_dir,
@@ -67,6 +68,7 @@ pub async fn build_provider_and_executor(
         plugin_runtime.clone(),
         extension_tools,
         config.agent.strict_tool_param_validation,
+        Some(&media_tool_config),
     );
 
     // 与主入口一致：一等扩展（SDK / WASM）工具接线
@@ -86,8 +88,19 @@ fn create_executor(
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
     extension_tools: Vec<CustomToolConfig>,
     strict_param_validation: bool,
+    media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
+
+    if let Some(config) = media_config {
+        if let Err(error) = sinocode_core::media_tools::register_media_tools(
+            &registry,
+            config.clone(),
+            std::path::PathBuf::from(project_dir),
+        ) {
+            tracing::warn!("生图/视频工具注册失败: {}", error);
+        }
+    }
 
     // v1.0.440：与主入口一致，接线会话历史检索器（list_sessions /
     // read_session_history 现已改为延迟工具，不占每轮上下文，故可无条件接线）

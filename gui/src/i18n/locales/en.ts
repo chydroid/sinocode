@@ -311,6 +311,8 @@ const en: TranslationDict = {
 
   // Settings - Tabs
   "settings.tab.model": "Model",
+  "settings.tab.image_model": "Image Model",
+  "settings.tab.video_model": "Video Model",
   "settings.tab.agent": "Agent Behavior",
   "settings.tab.security": "Security & Sandbox",
   "settings.tab.tools": "Tool Browser",

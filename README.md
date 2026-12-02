@@ -177,9 +177,9 @@ User data from the previous product name is migrated automatically on first laun
 
 - [Changelog](CHANGELOG.md) — release notes for every version
 - [Brand assets](resources/brand/brand-mark.svg) — vector source of the robot icon; [gen_brand.py](resources/brand/gen_brand.py) is the single geometric source. To change the icon, edit it and regenerate the full set (terminal grid / PNG / SVG / desktop icons)
-- [JSON output contract](docs/json.md) — JSON / JSONL event shapes for `--output-format`
-- [RPC protocol](docs/rpc.md) — `--mode rpc` bidirectional protocol, request/response and event conventions
-- [SDK and embedding boundary](docs/sdk.md) — HTTP/SSE interfaces, current library-embedding state and the absence of a stable SDK
+- [JSON output contract](docs/json.md) — JSON / JSONL event shapes for `--output-format`, including `spawn_image` / `spawn_video` results
+- [RPC protocol](docs/rpc.md) — `--mode rpc` bidirectional protocol, event conventions, and media model config/tools
+- [SDK and embedding boundary](docs/sdk.md) — HTTP/SSE interfaces, current library-embedding state, and media tool registration
 - [MCP conformance gate](docs/mcp-conformance.md) — offline conformance suite, baseline decisions and conditions for adopting the official suite
 - [Model failover analysis](docs/model-failover-2026-11-30.md) — why a provider cooldown used to look like "model not found" and how routing now resolves it
 - [Security policy](SECURITY.md) — vulnerability reporting, data/permission boundaries and reproducible-dependency constraints

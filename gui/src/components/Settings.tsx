@@ -52,6 +52,7 @@ import { parseOutputStyle } from "../utils/settingsParsers";
 import { buildSelectModelGroups } from "../utils/modelGroups";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
 import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
+import MediaModelSettings from "./MediaModelSettings";
 import ToolBrowserTab from "./ToolBrowserTab";
 import { applyAccentColor, DEFAULT_ACCENT, normalizeAccent } from "../services/accentColor";
 import { ProviderKeyPool, AddKeyButton, keyPoolOf, withFirstKey } from "./ProviderKeyPool";
@@ -102,7 +103,7 @@ type SettingKey =
   | "send_enter_mode"
   | "gui_hotkeys";
 
-type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "plugins" | "hooks" | "update" | "channels" | "shortcuts" | "environment";
+type TabId = "model" | "image_model" | "video_model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "plugins" | "hooks" | "update" | "channels" | "shortcuts" | "environment";
 
 interface TabDef {
   id: TabId;
@@ -112,6 +113,8 @@ interface TabDef {
 
 const TABS: TabDef[] = [
   { id: "model", labelKey: "settings.tab.model", icon: <FiCpu className="w-4 h-4" /> },
+  { id: "image_model", labelKey: "settings.tab.image_model", icon: <FiEye className="w-4 h-4" /> },
+  { id: "video_model", labelKey: "settings.tab.video_model", icon: <FiPackage className="w-4 h-4" /> },
   { id: "agent", labelKey: "settings.tab.agent", icon: <FiZap className="w-4 h-4" /> },
   { id: "security", labelKey: "settings.tab.security", icon: <FiShield className="w-4 h-4" /> },
   { id: "tools", labelKey: "settings.tab.tools", icon: <FiTool className="w-4 h-4" /> },
@@ -393,7 +396,6 @@ export default function Settings({ onClose }: SettingsProps) {
   const [savingKey, setSavingKey] = useState<SettingKey | null>(null);
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
-
   // 斜杠命令要求停在某个标签：挂载时消费 Layout 记下的待切标签，面板已经开着时走
   // 事件当场切。名单外的标签 id 一律忽略——后端拼错常量最多是「停在当前标签」，
   // 不会跳到一个不存在的标签上。
@@ -2104,6 +2106,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     if (!config) return null;
 
     switch (activeTab) {
+      case "image_model":
+      case "video_model":
+        return (
+          <MediaModelSettings
+            config={config}
+            kind={activeTab === "image_model" ? "image" : "video"}
+            providers={configuredProviders}
+            onSaved={setConfig}
+          />
+        );
       case "model":
         return (
           <div className="space-y-5">

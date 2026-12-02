@@ -38,8 +38,19 @@ pub(crate) fn create_executor(
     extension_tools: Vec<CustomToolConfig>,
     agent_cfg: &AgentLoopConfig,
     allowed_commands: Vec<String>,
+    media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
+
+    if let Some(config) = media_config {
+        if let Err(error) = sinocode_core::media_tools::register_media_tools(
+            &registry,
+            config.clone(),
+            std::path::PathBuf::from(project_dir),
+        ) {
+            tracing::warn!("生图/视频工具注册失败: {}", error);
+        }
+    }
 
     // 注册配置文件中的自定义工具 + 运行时宿主扩展工具（差距 F）
     // 注：ext_tools 由调用方在 async 上下文中经 read().await 取出后传入，

@@ -175,6 +175,8 @@ impl AgentCore {
         // PluginRuntime 取（与 GUI/REPL/TUI/Server 同一份加载入口）。
         let hook_manager = plugin_runtime.read().await.hook_manager().clone();
 
+        let media_tool_config =
+            sinocode_core::media_tools::MediaToolConfig::from_config(&app_config);
         let executor = create_headless_executor(
             plan_mode,
             skip_approval,
@@ -182,6 +184,7 @@ impl AgentCore {
             checkpoint_callback,
             plugin_runtime.clone(),
             app_config.agent.strict_tool_param_validation,
+            Some(&media_tool_config),
         );
 
         // 与其他入口一致：一等扩展（SDK / WASM）工具接线
@@ -567,8 +570,18 @@ fn create_headless_executor(
     checkpoint_callback: Option<Arc<dyn sinocode_tools::types::CheckpointCallback>>,
     plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>>,
     strict_param_validation: bool,
+    media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
+    if let Some(config) = media_config {
+        if let Err(error) = sinocode_core::media_tools::register_media_tools(
+            &registry,
+            config.clone(),
+            std::path::PathBuf::from(working_dir),
+        ) {
+            tracing::warn!("生图/视频工具注册失败: {}", error);
+        }
+    }
     let context = ToolContext {
         working_dir: working_dir.to_string(),
         plan_mode: Arc::new(RwLock::new(plan_mode)),

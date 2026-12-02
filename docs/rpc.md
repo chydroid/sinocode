@@ -72,6 +72,18 @@ sinocode --mode rpc
 | 协议 | `POST /api/protocol/hello` |
 | 附件 | `DELETE /api/sessions/{id}/attachments/{attachment_id}` |
 
+### 媒体生成配置与工具
+
+`SinoCodeConfig` 新增 `[image_model]` / `[video_model]` 两个 TOML 段，字段为
+`provider / base_url / model / endpoint / timeout_secs / extra_body`；其中 `extra_body`
+始终是 JSON 对象。两个槽位复用 `general.providers[]` 的凭据与环境变量配置，不进入
+聊天路由。文本推理模型通过延迟工具 `spawn_image` / `spawn_video` 调用媒体模型，素材
+写入当前项目目录，工具结果包含本地路径；生图结果还附带图片内容供模型验收。
+
+GUI Tauri 命令 `test_media_model({ kind, config })` 返回
+`{ success, message, latency_ms, sample_path }`，使用真实生成端点做最小请求探测；
+`set_config` 接受 `image_model` / `video_model` 键，值为 `MediaModelConfig` 的 JSON 对象。
+
 **协议版本**：`protocol.rs` 的 `CURRENT = MIN = 1`；客户端用 `X-Protocol-Version`
 头协商，`POST /api/protocol/hello` 返回协商结果，版本越界返回 426。
 

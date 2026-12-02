@@ -147,6 +147,14 @@ pub struct SinoCodeConfig {
     #[serde(default)]
     pub general: GeneralConfig,
 
+    /// 生图模型配置（`[image_model]`）
+    #[serde(default)]
+    pub image_model: crate::media::MediaModelConfig,
+
+    /// 视频模型配置（`[video_model]`）
+    #[serde(default)]
+    pub video_model: crate::media::MediaModelConfig,
+
     /// API Keys（提供商名称 → 一把或多把 Key）
     #[serde(default)]
     pub api_keys: HashMap<String, ApiKeyValues>,

@@ -310,6 +310,8 @@ const zhCN = {
 
   // Settings - 标签页
   "settings.tab.model": "模型设置",
+  "settings.tab.image_model": "生图模型",
+  "settings.tab.video_model": "视频模型",
   "settings.tab.agent": "Agent 行为",
   "settings.tab.security": "安全与沙箱",
   "settings.tab.tools": "工具浏览器",

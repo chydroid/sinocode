@@ -42,6 +42,10 @@ LF 结尾、字段全为 snake_case。**不要**按行尾逗号或数组括号�
 | `tool_call_complete` | `iteration: usize`, `tool: string`, `success: bool`, `duration_ms: u64`, `output: string` | 工具结束 |
 | `done` | `output: string`, `tokens_used: usize`, `iterations: usize`, `success: bool`, `duration_ms: u64` | 本轮最终状态，**必为最后一行** |
 
+媒体生成工具沿用上表的工具事件契约：`tool` 为 `spawn_image` 或 `spawn_video`；
+成功时 `tool_call_complete.output` 是包含 `kind / model / output_path / remote_id`
+的 JSON 文本，图片工具另附图片内容供文本模型查看；素材本体写入项目目录，不进入事件载荷。
+
 `--mode rpc` 的 `event` 出站行复用同一套 `HeadlessEvent` 序列化，故字段表通用。
 
 ## 3. 最终结果（`json`）

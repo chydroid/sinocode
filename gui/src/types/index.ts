@@ -30,6 +30,26 @@ export interface ToolCall {
 
 // "让AI自行选择" 模型哨兵值
 export const AUTO_MODEL_SELECT = "__sinocode_auto__";
+
+/** 生图 / 视频模型槽位配置（与后端 MediaModelConfig 对齐） */
+export interface AppMediaModelConfig {
+  provider: string;
+  base_url: string;
+  model: string;
+  endpoint: string;
+  timeout_secs: number;
+  /** 额外请求体字段（与后端 MediaModelConfig 对齐） */
+  extra_body?: Record<string, unknown>;
+}
+
+export const emptyMediaModelConfig = (): AppMediaModelConfig => ({
+  provider: "",
+  base_url: "",
+  model: "",
+  endpoint: "",
+  timeout_secs: 0,
+  extra_body: undefined,
+});
 export const AUTO_MODEL_SELECT_LABEL = "让AI自行选择";
 
 // 斜杠命令（/permissions、/mcp、/hooks、/config…）要求设置页停在某个标签。
@@ -124,6 +144,10 @@ export interface AppConfig {
   qq_enabled?: boolean;
   qq_app_id?: string;
   qq_app_secret?: string;
+  /** 生图模型配置 */
+  image_model?: AppMediaModelConfig;
+  /** 视频模型配置 */
+  video_model?: AppMediaModelConfig;
 }
 
 // 工具信息
