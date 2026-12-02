@@ -177,6 +177,8 @@ impl App {
             "agents" => self.push_notice(&self.agents_text()),
             "config" => self.cmd_config(args),
             "doctor" => self.push_notice(&self.doctor_text()),
+            "schedule" => self.cmd_schedule(args),
+            "loop" => self.cmd_loop(args),
             "reload" => self.cmd_reload(),
             "theme" => self.cmd_theme(),
             "hotkeys" => self.push_notice(&format!(
@@ -980,6 +982,99 @@ impl App {
             "推理强度已设为 {label}（{}），{note}",
             effort.as_str()
         ));
+    }
+
+    // =========================================================================
+    // 定时任务（用户级持久化 + 常驻 watcher 触发，与模型 schedule_* 工具共享任务表）
+    // =========================================================================
+
+    /// `/schedule`：登记 cron 定时任务。
+    ///
+    /// 与 REPL 同源解析（带引号 cron 表达式 或 裸首个 token）；到点由本 TUI 的常驻
+    /// watcher 触发——载荷是斜杠命令就走命令分派、否则当一条用户消息发给模型，
+    /// 忙时排队、闲时执行。任务表持久化在 `~/.sinocode/scheduled_tasks.json`，
+    /// 跨进程/重启保留，与模型 `schedule_*` 工具、REPL、GUI 共享同一份。
+    fn cmd_schedule(&mut self, args: &str) {
+        let rest = args.trim();
+        if rest.is_empty() {
+            self.push_notice(
+                "用法: /schedule <cron表达式> <命令或提示词>\n示例: /schedule \"0 9 * * 1-5\" /review\n      /schedule \"*/5 * * * *\" 汇总昨天的提交并列出风险点\ncron 按本地时间解释；到点由本 TUI 触发（忙时排队、闲时执行）。",
+            );
+            return;
+        }
+        // 解析带引号的 cron 表达式；不带引号则首个空格前是表达式。
+        let (expression, command) = if let Some(stripped) = rest.strip_prefix('"') {
+            match stripped.find('"') {
+                Some(end) => {
+                    let expr = &stripped[..end];
+                    let cmd = stripped[end + 1..].trim();
+                    (expr.to_string(), cmd.to_string())
+                }
+                None => {
+                    self.push_notice("[错误] cron 表达式缺少闭合引号");
+                    return;
+                }
+            }
+        } else {
+            let tokens: Vec<&str> = rest.splitn(2, ' ').collect();
+            if tokens.len() < 2 {
+                self.push_notice("用法: /schedule <cron表达式> <命令或提示词>");
+                return;
+            }
+            (tokens[0].to_string(), tokens[1].to_string())
+        };
+        if command.is_empty() {
+            self.push_notice("[错误] 必须指定要执行的命令");
+            return;
+        }
+        // 先 clone 出 Arc 再锁：借用不跨 push_notice（mutable self）存活。
+        let result = match self.scheduler.clone() {
+            Some(scheduler) => scheduler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .add_cron_task(command.clone(), &expression, command, None),
+            None => Err("当前 TUI 未装配调度器".to_string()),
+        };
+        match result {
+            Ok(id) => self.push_notice(&format!(
+                "已添加定时任务 (ID: {}, cron: {})\ncron 按本地时间解释；到点后载荷是斜杠命令就按命令执行，否则当作一条用户消息发给模型。\n任务持久化到 ~/.sinocode/scheduled_tasks.json，跨进程/重启保留；到点由本宿主触发（忙时排队、闲时执行）。",
+                id, expression
+            )),
+            Err(e) => self.push_notice(&format!("添加定时任务失败: {e}")),
+        }
+    }
+
+    /// `/loop`：登记固定间隔循环任务（用户级持久化，到点由常驻 watcher 触发）。
+    fn cmd_loop(&mut self, args: &str) {
+        let rest = args.trim();
+        if rest.is_empty() {
+            self.push_notice(
+                "用法: /loop <间隔> <命令或提示词>\n示例: /loop 5m /review\n      /loop 1h 检查 CI 状态，失败就定位第一个报错\n间隔单位: s(秒) m(分) h(时) d(天)，最小 1 秒",
+            );
+            return;
+        }
+        let tokens: Vec<&str> = rest.splitn(2, ' ').collect();
+        if tokens.len() < 2 {
+            self.push_notice("用法: /loop <间隔> <命令或提示词>");
+            return;
+        }
+        let interval = tokens[0];
+        let command = tokens[1].to_string();
+        // 先 clone 出 Arc 再锁：借用不跨 push_notice（mutable self）存活。
+        let result = match self.scheduler.clone() {
+            Some(scheduler) => scheduler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .add_interval_task(command.clone(), interval, command, None),
+            None => Err("当前 TUI 未装配调度器".to_string()),
+        };
+        match result {
+            Ok(id) => self.push_notice(&format!(
+                "已添加循环任务 (ID: {}, 间隔: {})\n到点后载荷是斜杠命令就按命令执行，否则当作一条用户消息发给模型；一轮推理进行中会排队等它结束。\n任务持久化到 ~/.sinocode/scheduled_tasks.json，跨进程/重启保留；到点由本宿主触发。",
+                id, interval
+            )),
+            Err(e) => self.push_notice(&format!("添加循环任务失败: {e}")),
+        }
     }
 
     fn provider_text(&self) -> String {
@@ -2512,8 +2607,6 @@ fn guidance_text(name: &str, args: &str) -> String {
         "recap" => "TUI 没有 /recap（它要另起一次模型调用做总结）。\n  REPL：sinocode --repl，提示符里 /recap\n  GUI：对话里 /recap，结果作为系统消息回到时间线\nTUI 里的等价做法：直接发「请回顾本会话：主要话题 / 已完成 / 未完成任务 / 重要结论」。".to_string(),
         "simplify" => "TUI 没有 /simplify（REPL 用只读子代理跑核心 AgentLoop::execute_simplify）。\n  本端可用：/review <文件> 做多维度审查，结果已含可维护性维度\n  要专门的简化建议：sinocode --repl，在提示符里 /simplify <文件路径>".to_string(),
         "agent" => "TUI 没有 /agent。调用自定义 Agent 要按定义切模型与工具集，这条链只在 REPL 里跑：\n  sinocode --repl，然后 /agent <名称> [参数]\n本端可先用 /agents 查看已加载的 Agent 与定义目录（项目 .sinocode/agents、.claude/agents、~/.sinocode/agents）；一次性任务也能用 sinocode -p \"<提示词>\"。".to_string(),
-        "schedule" => "TUI 没有 /schedule，也没有常驻调度器，TUI 里不会触发。REPL（sinocode --repl）里到点的任务会真跑：载荷是斜杠命令就按命令执行、否则当作一条用户消息发给模型；默认在你这一轮结束回到提示符时触发，--yes 会话按墙钟即时触发；任务只活在当次进程，退出即失效。\n要跨进程定时执行：用系统计划任务（Windows 任务计划程序 / crontab）按点调用 sinocode -p \"<提示词>\"。\n注意 TUI 的 /tasks 是任务树拆解（发给模型），不是定时器。".to_string(),
-        "loop" => "TUI 没有 /loop，TUI 里不会触发。它与 /schedule 共用 REPL 进程内的 TaskScheduler：到点按间隔重复执行载荷，一轮推理进行中会排队等它结束；任务只活在当次进程，退出即失效。\n固定间隔重复执行若要跨进程，交给系统计划任务（Windows 任务计划程序 / crontab），里面写 sinocode -p \"<提示词>\"；想立刻跑一次，直接把内容发进对话即可。".to_string(),
         "ambient" => "TUI 没有 /ambient，TUI 里不会触发。REPL 的那条启动后台自主循环：到点的一轮把目标注入会话让模型推进一步，受轮次/时长/成本/连续错误四类上限约束，状态只活在当次进程。\n要「等条件成立再继续」：把判定条件写进消息，让模型用工具去查；要跨进程周期性巡检：用系统计划任务按点调用 sinocode -p \"<提示词>\"。".to_string(),
         "vim" => "TUI 已内置两种模式：Normal（滚动/聚焦卡片）与 Editing（输入）。\nEsc 在两种模式间切换；键位可用 ~/.sinocode/keybindings.json 覆盖，/hotkeys 查看。".to_string(),
         "statusline" => "TUI 状态栏由渲染器固定生成（模型 / 模式 / Token / 会话），当前没有自定义配置项。\n如需改动布局，请修改 crates/sinocode-cli/src/tui/render.rs 的底部状态栏。".to_string(),

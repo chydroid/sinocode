@@ -6,12 +6,15 @@
 // 2. 固定间隔循环执行任务（如每5分钟循环审查）
 //
 // 本模块只做到期判定与状态推进（`TaskScheduler::tick` / `next_due_at`），执行由
-// 宿主负责：目前的消费者是 `sinocode-cli` 的 REPL 泵（`repl/pump.rs`，到点把任务
-// 载荷按命令或提示词在本会话执行）。任务只活在进程内，不落盘、不跨会话补跑。
+// 宿主负责：REPL 空闲泵（`repl/pump.rs`）与 TUI/GUI 的常驻 watcher 把到点任务
+// 载荷按命令或提示词投递到会话。任务持久化在用户级 `~/.sinocode/scheduled_tasks.json`
+// （`TaskScheduler::load_user` 装配），REPL/TUI/GUI 与模型 `schedule_*` 工具共享
+// 同一份任务表；重启后错过的周期只补射一次（`tick` 的既有重排语义），不打满欠账。
 // =============================================================================
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +23,231 @@ use std::time::Duration;
 /// REPL 的空闲泵负责到期执行，AgentLoop 的 `schedule_*` 工具负责登记/管理；
 /// 两者必须指向**同一个** TaskScheduler，否则模型登记的任务永远不会触发。
 pub type SharedTaskScheduler = Arc<std::sync::Mutex<TaskScheduler>>;
+
+/// 用户级持久化存储路径：`~/.sinocode/scheduled_tasks.json`。
+///
+/// 所有宿主（REPL/TUI/GUI）与模型 `schedule_*` 工具共享这一份任务表，
+/// 任务跨进程、跨重启存活；home 目录不可用时返回 None（宿主退回纯内存模式）。
+pub fn user_storage_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".sinocode").join("scheduled_tasks.json"))
+}
+
+/// 触发宿主锁文件路径：`~/.sinocode/scheduled_tasks.trigger`。
+///
+/// TUI / GUI 是**不同进程**，共享同一份用户级任务表。若每个进程都常驻
+/// `tick`，同一到期任务会在每个宿主里各触发一次（模型跑两遍、成本翻倍）。
+/// 因此只有一个「触发宿主」负责推进任务：本锁文件由触发宿主持有，
+/// 其余宿主只做 `refresh_from_storage` 读刷新 + 周期性重新争抢。
+pub fn trigger_host_lock_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".sinocode").join("scheduled_tasks.trigger"))
+}
+
+/// 触发宿主锁文件的判 stale 阈值（秒）。
+///
+/// 触发宿主每次唤醒（动态循环最多 60s 一段）都会把 mtime 刷到当前，
+/// 因此「mtime 落后超过 3 分钟」才判定持有者已死（崩溃/被杀/宿主切换）。
+pub const TRIGGER_HOST_STALE_SECS: u64 = 180;
+
+/// 非持有宿主重新争抢触发锁的间隔（秒）。
+///
+/// 持有者崩溃后 mtime 停滞，须满 [`TRIGGER_HOST_STALE_SECS`] 才判 stale；
+/// 未持有宿主每分钟试一次即可（stale 后下一段内接管），不必每段都试。
+pub const TRIGGER_HOST_RETRY_SECS: u64 = 60;
+
+/// 跨进程「触发宿主」选举锁（对标 DSH「One Host timer drives active tasks」）。
+///
+/// GUI（Tauri 多进程）/ TUI / REPL 是不同进程却共享同一份用户级任务表；
+/// 若每个宿主都常驻 `tick`，同一到期任务会在每个宿主里各触发一次。
+/// 本锁保证同一时刻只有一个宿主负责 `tick`，其余宿主只做
+/// `refresh_from_storage` 读刷新 + 周期性重抢。持有者崩溃后 mtime 停滞，
+/// 超过 [`TRIGGER_HOST_STALE_SECS`] 由下一位接管。
+///
+/// 锁文件复用 `usage_accounting` 的 lock + stale 检测模式（`create_new` 独占
+/// 创建；失败读 mtime 判 stale、删掉重建），Drop 时移除——内核在正常退出
+/// 时自动释放句柄，stale 只兜「崩溃/被杀」残留这一种情形。
+pub struct TriggerHost {
+    path: PathBuf,
+    /// 独占 File 句柄（stale 接管后重建）；None = 尚未持有
+    _file: Option<std::fs::File>,
+    /// 上次争抢时刻（宿主循环据此节流重抢）
+    last_attempt: std::time::Instant,
+}
+
+impl TriggerHost {
+    /// 尝试成为触发宿主；锁不存在即独占创建，锁已存在且 mtime 新鲜则让位
+    /// （返回非持有者，由 [`Self::beat_or_retry`] 节流重抢），锁 stale 则接管。
+    pub fn acquire() -> Option<Self> {
+        let path = trigger_host_lock_path()?;
+        let _ = std::fs::create_dir_all(path.parent()?);
+        match Self::try_create(&path) {
+            Some(file) => Some(Self {
+                path,
+                _file: Some(file),
+                last_attempt: std::time::Instant::now(),
+            }),
+            None => {
+                if Self::is_stale(&path) {
+                    tracing::warn!(
+                        "触发宿主锁 {} 已 stale（>{TRIGGER_HOST_STALE_SECS}s），接管",
+                        path.display()
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    match Self::try_create(&path) {
+                        Some(file) => Some(Self {
+                            path,
+                            _file: Some(file),
+                            last_attempt: std::time::Instant::now(),
+                        }),
+                        // 别的宿主在 stale 判定后抢先重建 → 本轮让位，下段重抢
+                        None => Some(Self {
+                            path,
+                            _file: None,
+                            last_attempt: std::time::Instant::now(),
+                        }),
+                    }
+                } else {
+                    Some(Self {
+                        path,
+                        _file: None,
+                        last_attempt: std::time::Instant::now(),
+                    })
+                }
+            }
+        }
+    }
+
+    /// 是否持有触发锁（宿主 = 负责 `tick` 的进程）。
+    pub fn is_owner(&self) -> bool {
+        self._file.is_some()
+    }
+
+    /// 持有者刷新 mtime 心跳；非持有者按 [`TRIGGER_HOST_RETRY_SECS`] 节流重抢。
+    /// 宿主循环每段唤醒调一次，返回值即本轮是否应执行 `tick`。
+    ///
+    /// 持有者每次心跳回读锁文件里的 owner pid：读到**别的** pid（stale 接管
+    /// 方已重建）则降级为非持有者，避免「两任都以为自己在跑 `tick`」导致同一
+    /// 任务在两个宿主各触发一次；读不到 pid（transient 竞态 / 空文件）则视为
+    /// 自己的锁，自修复重写 pid 行，不做无谓降级。
+    pub fn beat_or_retry(&mut self) -> bool {
+        if self.is_owner() {
+            match read_lock_owner_pid(&self.path) {
+                Some(pid) if pid == std::process::id() => {
+                    // 仍是自己的锁：刷新 mtime 心跳
+                    Self::heartbeat(&self.path);
+                    return true;
+                }
+                Some(_) => {
+                    // 别的 pid 持锁（stale 接管方已重建）→ 降级让位
+                    tracing::warn!(
+                        "触发宿主锁已被其他进程接管，本宿主降级为只读刷新（{}）",
+                        self.path.display()
+                    );
+                    self._file = None;
+                    self.last_attempt = std::time::Instant::now();
+                    // 降级后按下方非持有者路径（已把 last_attempt 置 now → 本轮直接让位）
+                }
+                None => {
+                    // 读不出 pid（文件空 / 竞态）：视为自己的锁，自修复重写 pid 行
+                    Self::heartbeat(&self.path);
+                    return true;
+                }
+            }
+        }
+
+        // 非持有者：按节流间隔重抢
+        if self.last_attempt.elapsed() < std::time::Duration::from_secs(TRIGGER_HOST_RETRY_SECS) {
+            return false;
+        }
+        self.last_attempt = std::time::Instant::now();
+        if let Some(file) = Self::try_create(&self.path) {
+            tracing::info!("接管为触发宿主（{}）", self.path.display());
+            self._file = Some(file);
+            return true;
+        }
+        if Self::is_stale(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+            if let Some(file) = Self::try_create(&self.path) {
+                tracing::info!("接管 stale 触发宿主锁（{}）", self.path.display());
+                self._file = Some(file);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 独占创建锁文件（`create_new` + 写 owner 信息）；已存在返回 None。
+    fn try_create(path: &Path) -> Option<std::fs::File> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .ok()?;
+        Self::write_owner_info(&mut file);
+        Some(file)
+    }
+
+    /// 持有者心跳：重写 pid + mtime，让 stale 窗口从本次起算。
+    ///
+    /// 不 truncate：把 pid 行留在文件里，供下一段心跳回读校验归属；文件被
+    /// stale 接管方删掉（不存在）时不重建——由 [`read_lock_owner_pid`] 的 pid
+    /// 校验负责降级，避免重建抢占新持有者的锁造成双触发。
+    fn heartbeat(path: &Path) {
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = Self::write_owner_info(&mut file);
+        }
+    }
+
+    /// 把 owner 信息（pid + 获取时刻）写入锁文件，刷新 mtime。
+    /// 写失败不影响持有语义（独占由 `create_new` 保证）。
+    fn write_owner_info(file: &mut std::fs::File) {
+        use std::io::{Seek, SeekFrom, Write};
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.set_len(0);
+        let _ = file
+            .write_all(format!("pid={} acquired_ms={now_ms}\n", std::process::id()).as_bytes());
+    }
+
+    fn is_stale(path: &Path) -> bool {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed.as_secs() > TRIGGER_HOST_STALE_SECS)
+    }
+}
+
+/// 非破坏性地探测「本进程是否触发宿主」：只读锁文件里的 owner pid 与当前
+/// 进程 pid 比对，**不**创建 / 刷新 / 接管锁文件（`acquire` / `beat_or_retry`
+/// 才会动锁）。供只读状态查询（前端面板顶栏）使用，避免面板一打开就抢占
+/// 触发权改变宿主归属。锁文件不存在或 pid 不是本进程 → false。
+pub fn trigger_host_is_owner() -> bool {
+    let Some(path) = trigger_host_lock_path() else {
+        return false;
+    };
+    read_lock_owner_pid(path.as_path())
+        .is_some_and(|pid| pid == std::process::id())
+}
+
+/// 读锁文件里的 owner pid（`pid=<n>` 行）；读不出返回 None。
+fn read_lock_owner_pid(path: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("pid="))
+        .and_then(|pid| pid.trim().parse::<u32>().ok())
+}
+
+impl Drop for TriggerHost {
+    fn drop(&mut self) {
+        // 只移除自己持有的锁文件；非持有不动，避免误删他人锁
+        if self._file.is_some() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// 定时任务
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +529,9 @@ pub struct TaskScheduler {
     tasks: Vec<ScheduledTask>,
     /// 自增计数器，用于生成唯一任务 ID（不随删除回退）
     next_task_seq: u64,
+    /// 用户级持久化路径（`TaskScheduler::new` 为纯内存模式；
+    /// `load_user` / `from_path` 装配后，变更与 `tick` 推进自动落盘）
+    storage_path: Option<PathBuf>,
 }
 
 impl TaskScheduler {
@@ -309,6 +540,143 @@ impl TaskScheduler {
         Self {
             tasks: Vec::new(),
             next_task_seq: 0,
+            storage_path: None,
+        }
+    }
+
+    /// 用户级装配：从 `~/.sinocode/scheduled_tasks.json` 加载既有任务表。
+    ///
+    /// REPL/TUI/GUI 与模型 `schedule_*` 工具共享这一份任务：任一宿主登记的任务，
+    /// 其它宿主启动时同样可见（对标 DSH 的 Host-owned tasks）。home 目录不可用
+    /// 或文件损坏时退回纯内存空表（不 fail 启动），后续变更不再落盘。
+    pub fn load_user() -> Self {
+        let Some(path) = user_storage_path() else {
+            tracing::warn!("调度器：home 目录不可用，任务表退回纯内存模式（不落盘）");
+            return Self::new();
+        };
+        Self::from_path(&path)
+    }
+
+    /// 从指定路径装配（测试与未来多 profile 用；路径不存在 = 空表）。
+    pub fn from_path(path: &Path) -> Self {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            tasks: Vec<ScheduledTask>,
+            #[serde(default)]
+            next_task_seq: u64,
+        }
+
+        let (tasks, next_task_seq) = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                match serde_json::from_str::<Envelope>(&text) {
+                    Ok(env) => (env.tasks, env.next_task_seq),
+                    Err(e) => {
+                        tracing::warn!(
+                            "调度器：任务表 {path:?} 解析失败（{e}），退回空表并备份坏文件"
+                        );
+                        if let Err(be) =
+                            std::fs::rename(path, path.with_file_name(format!(
+                                "scheduled_tasks.json.corrupt-{}",
+                                chrono::Utc::now().format("%Y%m%d%H%M%S")
+                            )))
+                        {
+                            tracing::warn!("调度器：坏文件备份失败: {be}");
+                        }
+                        (Vec::new(), 0)
+                    }
+                }
+            }
+            Err(_) => (Vec::new(), 0),
+        };
+
+        // id 形如 `cron_3` / `interval_5` / `once_9`：加载侧兜底把 seq 抬到
+        // 既有任务最大序号，防止与已存在 id 冲突（文件被手工编辑过时也不撞）。
+        let max_id_seq = tasks
+            .iter()
+            .filter_map(|t| {
+                let name = t.id.rsplit('_').next().unwrap_or("");
+                name.parse::<u64>().ok()
+            })
+            .max()
+            .unwrap_or(0);
+        Self {
+            tasks,
+            next_task_seq: next_task_seq.max(max_id_seq),
+            storage_path: Some(path.to_path_buf()),
+        }
+    }
+
+    /// 当前任务表是否已装配持久化（`/scheduled` 帮助文案与诊断用）。
+    pub fn has_storage(&self) -> bool {
+        self.storage_path.is_some()
+    }
+
+    /// 持久化路径的字符串形式（前端状态视图展示用；纯内存模式返回 None）。
+    pub fn storage_path_display(&self) -> Option<String> {
+        self.storage_path.as_ref().map(|p| p.display().to_string())
+    }
+
+    /// 从持久化路径重读任务表灌回内存（非触发宿主的只读刷新用）。
+    ///
+    /// 触发宿主独占负责 `tick`，但「看到」任务表这件事每个宿主都要做（前端
+    /// 面板、`/schedule` 列表、模型 `list_scheduled_tasks` 工具都读内存表）。其它宿主
+    /// 不调 `persist`（避免并发全表原子写互相覆盖），只在每段唤醒重读本文件把
+    /// 别的宿主登记 / 推进的任务同步进来。文件损坏时与 `from_path` 同口径
+    /// （备份坏文件 + 退回空表），不因一条脏数据卡死刷新。
+    pub fn refresh_from_storage(&mut self) {
+        let Some(path) = &self.storage_path else {
+            return;
+        };
+        // 复用 `from_path` 的解析逻辑：读入新表 + seq 兜底，替换当前 tasks；
+        // 保留本实例的 storage_path 不变（from_path 会重置它，这里手动回填）。
+        let reloaded = Self::from_path(path);
+        // from_path 的 seq 兜底只会抬到文件内既有最大序号，可能与本进程内存里
+        // 已分配但尚未落盘的 seq 冲突；取两者较大值，防止新登记 id 撞旧 id。
+        self.next_task_seq = self.next_task_seq.max(reloaded.next_task_seq);
+        self.tasks = reloaded.tasks;
+    }
+
+    /// 把当前任务表原子写回持久化路径（变更方法与 `tick` 推进后自动调用，
+    /// 宿主通常不需要手动调）。纯内存模式（无路径）直接跳过。
+    pub fn persist(&self) {
+        let Some(path) = &self.storage_path else {
+            return;
+        };
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            version: u32,
+            tasks: &'a [ScheduledTask],
+            next_task_seq: u64,
+        }
+        let text = match serde_json::to_string_pretty(&Envelope {
+            version: 1,
+            tasks: &self.tasks,
+            next_task_seq: self.next_task_seq,
+        }) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!("调度器：任务表序列化失败（跳过本次落盘）: {e}");
+                return;
+            }
+        };
+        // 先写同目录临时文件再 rename：崩溃只会留下临时文件，不会写半个任务表
+        // （rename 在 NTFS/APFS 上对同卷文件是原子操作）。
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(parent);
+        let mut tmp = path.clone();
+        tmp.set_file_name(format!(
+            "scheduled_tasks.json.tmp-{}",
+            std::process::id()
+        ));
+        if let Err(e) = std::fs::write(&tmp, text) {
+            tracing::warn!("调度器：任务表写盘失败: {e}");
+            return;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            tracing::warn!("调度器：任务表原子替换失败: {e}");
         }
     }
 
@@ -341,6 +709,7 @@ impl TaskScheduler {
             run_count: 0,
             created_at: now.to_rfc3339(),
         });
+        self.persist();
 
         Ok(id)
     }
@@ -375,6 +744,7 @@ impl TaskScheduler {
             run_count: 0,
             created_at: now.to_rfc3339(),
         });
+        self.persist();
 
         Ok(id)
     }
@@ -406,6 +776,7 @@ impl TaskScheduler {
             run_count: 0,
             created_at: now.to_rfc3339(),
         });
+        self.persist();
         Ok(id)
     }
 
@@ -437,6 +808,7 @@ impl TaskScheduler {
         if let Some(enabled) = enabled {
             task.enabled = enabled;
         }
+        self.persist();
         true
     }
 
@@ -444,17 +816,22 @@ impl TaskScheduler {
     pub fn remove_task(&mut self, task_id: &str) -> bool {
         let len_before = self.tasks.len();
         self.tasks.retain(|t| t.id != task_id);
+        if self.tasks.len() != len_before {
+            self.persist();
+        }
         self.tasks.len() != len_before
     }
 
     /// 启用/禁用任务
     pub fn toggle_task(&mut self, task_id: &str) -> bool {
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+        let result = self.tasks.iter_mut().find(|t| t.id == task_id).map(|task| {
             task.enabled = !task.enabled;
             task.enabled
-        } else {
-            false
+        });
+        if result.is_some() {
+            self.persist();
         }
+        result.unwrap_or(false)
     }
 
     /// 推进所有到期任务并返回触发事件。
@@ -477,6 +854,10 @@ impl TaskScheduler {
             task.last_run = Some(now.to_rfc3339());
             task.run_count += 1;
             task.next_run = Self::compute_next_run(&task.schedule, &now);
+        }
+        if !events.is_empty() {
+            // 推进后落盘：重启后按「补射一次」语义继续（错过的周期不会打满）
+            self.persist();
         }
         events
     }
@@ -592,6 +973,13 @@ impl SchedulerHandle {
 /// 默认 tick 间隔（秒）
 const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
 
+/// 动态唤醒的单段最长睡眠（秒）：与 REPL 空闲泵同口径。
+///
+/// 单调钟在机器休眠期间不推进；若按「距到期还有多久」一次性睡过去，唤醒点
+/// 会整体延后一个休眠时长。每段最多睡 60s 即重查 `next_due_at`，换来 cron 的
+/// 墙钟语义（代价只是无任务时每分钟一次的空转检查）。
+const DYNAMIC_WAKE_SEGMENT_SECS: u64 = 60;
+
 impl SchedulerRunner {
     /// 创建调度器后台运行器
     pub fn new(scheduler: Arc<std::sync::Mutex<TaskScheduler>>) -> Self {
@@ -667,6 +1055,154 @@ impl SchedulerRunner {
     fn check_due_tasks(scheduler: &Arc<std::sync::Mutex<TaskScheduler>>) -> Vec<SchedulerEvent> {
         let mut scheduler = scheduler.lock().unwrap_or_else(|e| e.into_inner());
         scheduler.tick(Utc::now())
+    }
+
+    /// 动态唤醒后台调度循环（TUI/GUI 常驻 watcher 用）。
+    ///
+    /// 与 [`Self::start`]（固定间隔轮询）不同：本循环按「最早任务到期时刻」武装
+    /// 单个 `sleep`，每次醒来先重查 `next_due_at` 再决定下一次睡多久（最多
+    /// [`DYNAMIC_WAKE_SEGMENT_SECS`] 一段），因此：
+    /// - 无任务时只按 60s 分段空转重查（新增任务无需等满一个 tick 才被发现）；
+    /// - 远期任务不会按 30s 固定轮询白跑，机器休眠后唤醒点也不会整体延后
+    ///   （每段醒来都按墙钟重排，见 `wake_instant` 同语义的 `segment_wake`）；
+    /// - 到点任务照常走 [`TaskScheduler::tick`]（触发即重排，错过的周期只补射一次）。
+    ///
+    /// 回调 `callback` 同步接收每个触发事件；宿主侧据此把载荷投递到会话
+    /// （忙时排队 / 闲时执行由各宿主自己决定，本循环只负责「到点了」这件事）。
+    /// 返回 [`SchedulerHandle`]，`stop()` 优雅停止。
+    pub async fn start_dynamic<F>(&self, callback: F) -> SchedulerHandle
+    where
+        F: Fn(SchedulerEvent) + Send + Sync + 'static,
+    {
+        let scheduler = self.scheduler.clone();
+        let callback = Arc::new(callback);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let join_handle = tokio::spawn(async move {
+            tokio::pin!(stop_rx);
+            loop {
+                // 计算本次应睡多久：到最近任务的到期时刻，但最多睡一个分段
+                let due = scheduler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_due_at();
+                let wake_secs = Self::next_wake_secs(due);
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(wake_secs.max(0))) => {}
+                    _ = &mut stop_rx => {
+                        tracing::info!("调度器动态后台循环已停止");
+                        return;
+                    }
+                }
+                // 醒来后按墙钟重查到期任务（分段重查保 cron 墙钟语义）
+                for event in Self::check_due_tasks(&scheduler) {
+                    callback(event);
+                }
+            }
+        });
+
+        SchedulerHandle {
+            stop_tx,
+            join_handle: Some(join_handle),
+        }
+    }
+
+    /// 动态唤醒后台调度循环 + 跨进程「触发宿主」选举（GUI/TUI 常驻 watcher 用）。
+    ///
+    /// 与 [`Self::start_dynamic`] 的差别：本循环把「谁来 `tick`（触发）」这件事
+    /// 交给 [`TriggerHost`] 独占——同一时刻只有一个宿主进程负责触发到点任务，
+    /// 其余宿主只做 [`TaskScheduler::refresh_from_storage`] 只读刷新（把别的宿主
+    /// 登记 / 推进的任务同步进内存表，供模型 `list_scheduled_tasks` 与前端面板读）
+    /// + 周期性重抢触发锁。这样 GUI（Tauri 多进程）与 TUI / REPL 共享同一份
+    /// `~/.sinocode/scheduled_tasks.json` 时，同一到期任务不会被多个宿主各触发一次。
+    ///
+    /// 每段（≤ [`DYNAMIC_WAKE_SEGMENT_SECS`]）：
+    /// 1. `host.beat_or_retry()` 判定 / 争取触发权（持有者刷 mtime 心跳、非持有者节流重抢）；
+    /// 2. `refresh_from_storage()` 把文件里的最新任务表灌回内存（两个角色都做，
+    ///    让 owner 也能看到别的宿主刚登记的任务，非 owner 保持内存表最新）；
+    /// 3. 仅触发宿主 `tick` 并回调（非触发宿主不 `tick`，杜绝双触发）；
+    /// 4. 按 `next_due_at` 计算下一段睡眠（与 `start_dynamic` 同一套 [`Self::next_wake_secs`]）。
+    ///
+    /// 触发宿主锁不可用（home 目录缺失 / 锁文件被外部删成不存在）时退化为「本进程
+    /// 即唯一宿主」直接触发，不因选举失败而让整个调度停摆。
+    pub async fn start_dynamic_hosted<F>(&self, callback: F) -> SchedulerHandle
+    where
+        F: Fn(SchedulerEvent) + Send + Sync + 'static,
+    {
+        let scheduler = self.scheduler.clone();
+        let callback = Arc::new(callback);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let join_handle = tokio::spawn(async move {
+            tokio::pin!(stop_rx);
+            // 触发宿主锁不可用（home 目录缺失）时退化为「自认为唯一宿主」直接触发，
+            // 不因选举失败而让整个调度停摆。`host` 为 None 时下面恒按 owner 处理。
+            let mut host = TriggerHost::acquire();
+            if host.is_none() {
+                tracing::warn!(
+                    "触发宿主锁不可用，本进程退化为唯一触发宿主（多宿主时可能重复触发）"
+                );
+            }
+            loop {
+                // 1) 判定 / 争取触发权；owner 刷 mtime 心跳，非 owner 节流重抢。
+                //    锁不可用（host 为 None）时本进程恒为触发宿主。
+                let is_trigger_host = match host.as_mut() {
+                    Some(h) => h.beat_or_retry(),
+                    None => true,
+                };
+
+                // 2) 两个角色都刷新内存表（owner 也刷新，以便看到别的宿主刚登记的任务）
+                // 3) 仅触发宿主 tick 并回调
+                let events = {
+                    let mut guard = scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.refresh_from_storage();
+                    if is_trigger_host {
+                        guard.tick(Utc::now())
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for event in events {
+                    callback(event.clone());
+                }
+
+                // 4) 按最早到期计算下一段睡眠
+                let due = scheduler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_due_at();
+                let wake_secs = Self::next_wake_secs(due);
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(wake_secs.max(0))) => {}
+                    _ = &mut stop_rx => {
+                        tracing::info!("调度器宿主感知后台循环已停止");
+                        return;
+                    }
+                }
+            }
+        });
+
+        SchedulerHandle {
+            stop_tx,
+            join_handle: Some(join_handle),
+        }
+    }
+
+    /// 由「最早到期墙钟时刻」算出本段应睡多久（秒）：已到期 → 0（立即醒）；
+    /// 远期 → 夹到 [`DYNAMIC_WAKE_SEGMENT_SECS`]（机器休眠后按墙钟重排，不整体后移）。
+    /// `start_dynamic` 与 `start_dynamic_hosted` 共用，避免两处各写一份漂移。
+    fn next_wake_secs(due: Option<DateTime<Utc>>) -> u64 {
+        match due {
+            Some(at) => {
+                let now = Utc::now();
+                let lead = at
+                    .signed_duration_since(now)
+                    .num_seconds()
+                    .max(0) as u64;
+                lead.min(DYNAMIC_WAKE_SEGMENT_SECS)
+            }
+            None => DYNAMIC_WAKE_SEGMENT_SECS,
+        }
     }
 }
 
@@ -1049,5 +1585,140 @@ mod tests {
         let triggered = triggered.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!triggered.is_empty(), "应至少触发一次到期任务");
         assert_eq!(triggered[0], "/due");
+    }
+
+    // ── 用户级持久化（对标 DSH Host-owned tasks：任务跨进程、跨重启存活）──
+
+    /// 纯内存模式（`TaskScheduler::new`）不装配持久化路径。
+    #[test]
+    fn test_pure_memory_scheduler_has_no_storage() {
+        let mut scheduler = TaskScheduler::new();
+        assert!(!scheduler.has_storage());
+        let _ = scheduler.add_interval_task("内存".to_string(), "1m", "/a".to_string(), None);
+        // 纯内存模式的 persist() 是 no-op（无路径），不 panic
+        scheduler.persist();
+    }
+
+    /// 变更方法自动落盘、from_path 回读（round-trip：任务表 + id 序号不回归）。
+    #[test]
+    fn test_persist_round_trip_tasks_and_seq() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-sched-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled_tasks.json");
+
+        let mut scheduler = TaskScheduler::from_path(&path);
+        assert!(scheduler.has_storage(), "from_path 应装配持久化路径");
+        assert!(scheduler.list_tasks().is_empty());
+
+        let id1 = scheduler
+            .add_cron_task("每日审查".to_string(), "0 9 * * *", "/review".to_string(), None)
+            .unwrap();
+        let id2 = scheduler
+            .add_interval_task("循环".to_string(), "5m", "/status".to_string(), None)
+            .unwrap();
+
+        // 重新从盘上加载：两个任务与 id 序号都应保留
+        let mut reloaded = TaskScheduler::from_path(&path);
+        let reloaded_ids: Vec<&str> = reloaded
+            .list_tasks()
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert!(reloaded_ids.contains(&id1.as_str()));
+        assert!(reloaded_ids.contains(&id2.as_str()));
+
+        // 序号不回归：新任务 id 不会与已落盘的撞
+        let id3 = reloaded
+            .add_once_task("一次性".to_string(), 60, "/once".to_string(), None)
+            .unwrap();
+        assert_ne!(id3, id1);
+        assert_ne!(id3, id2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 坏文件：解析失败时备份坏文件并退回空表，不 fail 启动。
+    #[test]
+    fn test_from_path_corrupt_file_falls_back_to_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-sched-corrupt-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled_tasks.json");
+        std::fs::write(&path, "{ 不是合法 json ").unwrap();
+
+        let scheduler = TaskScheduler::from_path(&path);
+        assert!(scheduler.has_storage());
+        assert!(scheduler.list_tasks().is_empty(), "坏文件应退回空表");
+        // 坏文件被备份成 .corrupt-<ts>
+        let backed_up = std::fs::read_dir(&dir)
+            .unwrap()
+            .any(|e| {
+                e.as_ref()
+                    .ok()
+                    .is_some_and(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            });
+        assert!(backed_up, "坏文件应被备份而非直接删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 不存在的文件 = 空表（首次启动），persist 才真正创建文件。
+    #[test]
+    fn test_from_path_missing_file_starts_empty_then_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-sched-missing-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled_tasks.json");
+        assert!(!path.exists());
+
+        let mut scheduler = TaskScheduler::from_path(&path);
+        assert!(scheduler.list_tasks().is_empty());
+        let _ = scheduler
+            .add_interval_task("首任务".to_string(), "1m", "/x".to_string(), None)
+            .expect("add 应成功");
+        assert!(path.exists(), "首次变更应创建持久化文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// start_dynamic：到点任务被动态循环触发（1s 段睡眠 + 墙钟重查）。
+    #[tokio::test]
+    async fn test_start_dynamic_triggers_due_task() {
+        let mut scheduler = TaskScheduler::new();
+        scheduler
+            .add_interval_task("动态到期".to_string(), "1m", "/dyn".to_string(), None)
+            .unwrap();
+        {
+            let tasks = scheduler.list_tasks_mut();
+            tasks[0].next_run = Some((Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
+        }
+        let scheduler_arc = std::sync::Arc::new(std::sync::Mutex::new(scheduler));
+        let runner = SchedulerRunner::new(scheduler_arc.clone());
+
+        let triggered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let triggered_clone = triggered.clone();
+        let handle = runner
+            .start_dynamic(move |event| {
+                if let SchedulerEvent::TaskTriggered { command, .. } = event {
+                    triggered_clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(command);
+                }
+            })
+            .await;
+        // 已到期 → 第一个分段（最多 60s）醒来即触发，测试只需等一个短周期
+        tokio::time::sleep(tokio::time::Duration::from_millis(700)).await;
+        handle.stop().await;
+
+        let triggered = triggered.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            triggered.iter().any(|c| c == "/dyn"),
+            "动态循环应触发已到期任务: {triggered:?}"
+        );
     }
 }

@@ -22,6 +22,7 @@ pub(crate) mod plugins;
 pub(crate) mod qq;
 pub(crate) mod session;
 pub(crate) mod slash;
+pub(crate) mod scheduler;
 pub(crate) mod terminal;
 pub(crate) mod tools;
 pub(crate) mod util;

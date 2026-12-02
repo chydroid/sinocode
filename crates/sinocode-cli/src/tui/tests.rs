@@ -3682,22 +3682,24 @@ fn guidance_text_only_cites_cli_surface_that_exists() {
     assert!(text.contains("--check-update"), "应给出真实参数: {text}");
     assert!(text.contains("--auto-update"), "应给出真实参数: {text}");
 
-    // 这三条在 REPL 里到点真跑（任务载荷按命令或提示词执行、ambient 按目标推进一轮），
-    // 但 TUI 自己仍然没有执行端。把 REPL 的行为说成 TUI 的行为，用户就会在 TUI 里等
-    // 一个永远不会来的触发；反过来写「哪儿都不执行」也已经过时，会让人以为
-    // /schedule 是条废命令、不值得切回 REPL 用。
-    for cmd in ["/schedule", "/loop", "/ambient"] {
+    // /schedule 与 /loop 已在 TUI 接线为本地命令（catalog 标 Local）：登记进用户级
+    // 持久化任务表，由常驻 watcher 到点触发。test_app 未装配调度器（scheduler=None），
+    // 无参输入走用法提示、带参输入报「未装配调度器」，不再是「TUI 里不会触发」的引导。
+    for cmd in ["/schedule", "/loop"] {
         assert!(app.handle_tui_slash(cmd, &tx));
         let text = app.messages.last().unwrap().content.as_text().to_string();
         assert!(
-            text.contains("TUI 里不会触发"),
-            "{cmd} 的指引没交代 TUI 端不执行：{text}"
-        );
-        assert!(
-            !text.contains("登记了不会自动执行") && !text.contains("没有执行循环"),
-            "{cmd} 的指引还在用「哪儿都不执行」的过时说法：{text}"
+            !text.contains("TUI 里不会触发"),
+            "{cmd} 已接线为本地命令，不应再给「TUI 不触发」的过时引导：{text}"
         );
     }
+    // /ambient 仍是 Guidance（后台自主循环未接 TUI）：明确告知 TUI 端不触发。
+    assert!(app.handle_tui_slash("/ambient", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(
+        text.contains("TUI 里不会触发"),
+        "/ambient 的指引没交代 TUI 端不执行：{text}"
+    );
 }
 
 #[tokio::test]

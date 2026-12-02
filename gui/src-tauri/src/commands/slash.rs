@@ -93,6 +93,8 @@ enum Route {
     Plugins,
     /// `/task-graph`：打开任务图面板 + 状态分布
     TaskGraph,
+    /// `/schedule` `/loop`：打开「定时任务」面板（宿主感知版常驻调度器已接入）
+    Schedule,
     /// `/skills`：列出运行时已装技能
     Skills,
     /// `/preview <会话ID前缀>`：只读预览别的会话，不切换当前会话
@@ -169,8 +171,8 @@ const ROUTES: &[(&str, Route)] = &[
     ("privacy-settings", Route::Guide),
     ("simplify", Route::Guide),
     ("agent", Route::Guide),
-    ("schedule", Route::Guide),
-    ("loop", Route::Guide),
+    ("schedule", Route::Schedule),
+    ("loop", Route::Schedule),
     ("ambient", Route::Guide),
 ];
 
@@ -514,6 +516,10 @@ pub(crate) async fn dispatch(
         Route::TaskGraph => {
             send_ui_value(app, "open-panel", "task-graph");
             task_graph_text(&state, session_id).await
+        }
+        Route::Schedule => {
+            send_ui_value(app, "open-panel", "schedule");
+            schedule_text(&state)
         }
         Route::Skills => skills_text(&state).await,
         Route::Preview => preview_text(&state, args).await,
@@ -2294,6 +2300,40 @@ fn task_graph_summary(graph: &crate::dto::TaskGraphDto, session_id: &str) -> Str
     s
 }
 
+/// `/schedule` `/loop`：定时任务摘要（已打开「定时任务」面板）。
+/// 任务表跨 GUI/TUI/REPL 共享，到点由宿主感知版常驻调度器统一触发；
+/// 这里给一屏能读完的摘要，面板里有完整列表 + 新建 / 启停 / 删除入口。
+fn schedule_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
+    use crate::commands::scheduler::ScheduledTaskView;
+    // 锁调度器读当前任务表（只读刷新，不写盘）
+    let tasks: Vec<ScheduledTaskView> = {
+        let Ok(mut guard) = state.scheduler.lock() else {
+            return "⚠️ 读取调度器锁失败（中毒），定时任务面板可能显示过期数据。".to_string();
+        };
+        guard.refresh_from_storage();
+        guard.list_tasks().iter().map(ScheduledTaskView::from).collect()
+    };
+    if tasks.is_empty() {
+        return "⏱ 定时任务（已打开面板）\n当前没有登记的定时任务。\n在面板里新建：cron（如 `*/5 * * * *` 每 5 分钟）、固定间隔（如 `5m`）或一次性延迟；载荷是斜杠命令（`/status`）或一段提示词，到点由常驻调度器自动执行。".to_string();
+    }
+    let mut s = format!("⏱ 定时任务（已打开面板，共 {} 个）：\n", tasks.len());
+    for task in tasks.iter().take(15) {
+        let state_flag = if task.enabled { "启用" } else { "停用" };
+        s.push_str(&format!(
+            "  - {} [{}] · {state_flag} · 已跑 {} 次\n",
+            task.name, task.id, task.run_count
+        ));
+        if let Some(next) = task.next_run.as_deref() {
+            s.push_str(&format!("      下次：{}\n", short_time(next)));
+        }
+    }
+    if tasks.len() > 15 {
+        s.push_str(&format!("  … 还有 {} 个见面板\n", tasks.len() - 15));
+    }
+    s.push_str("新建 / 启停 / 删除在面板里做；到点触发由本宿主（抢到触发锁）统一投递。");
+    s
+}
+
 /// `/skills`：运行时已装技能清单（与 @ 菜单的「技能」类同一份来源）
 async fn skills_text(state: &tauri::State<'_, Arc<AppState>>) -> String {
     let skills = crate::commands::plugins::list_installed_skills(state.clone())
@@ -2549,8 +2589,8 @@ fn gui_guidance_text(name: &str, args: &str) -> String {
         "privacy-settings" => "🕵️ SinoCode 没有遥测，也没有 config.toml 的 `[privacy]` 段（这个键不存在，写了会报未知配置项）。\n留在本地的数据与清理方式：\n  - 会话记录 ~/.sinocode/sessions/（sinocode session delete <会话ID>）\n  - 运行日志与崩溃日志在应用数据目录的 logs 下\n  - 记忆库 ~/.sinocode/memory/（GUI 记忆面板 Ctrl+Shift+Y 可看可删）\nAPI Key 以环境变量名或明文写在用户级 config.toml，不会外发。".to_string(),
         "simplify" => "🧹 /simplify 由只读子代理执行（core 的 AgentLoop::execute_simplify），而 GUI 的斜杠分发跑在智能体轮次开始之前，起不了那个子代理。\nGUI 里的等效做法：/review <文件> 拿多维度审查（含可维护性），或直接发一句「分析 <文件> 的复杂度与冗余，按原始/简化两段代码给建议」。\n要原样行为：在终端运行 sinocode（不带 --tui），在提示符里 /simplify <文件>。".to_string(),
         "agent" => "🤖 /agent 会按 Agent 定义切模型与工具集，这条执行链只在 REPL 里有：运行 sinocode（不带 --tui）后 /agent <名称> [参数]。\nGUI 里 /agents 列出已加载的 Agent 及所在目录（项目 .sinocode/agents、.claude/agents 与 ~/.sinocode/agents）；把那份 .md 正文贴进对话，智能体会按同一个角色工作，但 GUI 不替它换模型、也不收工具权限。\n命令行一次性执行：sinocode -p \"<提示词>\"。".to_string(),
-        "schedule" => "⏱ GUI 没有常驻调度器，GUI 里不会触发这些任务。REPL（在终端运行 sinocode，不带 --tui）里到点的任务会真跑：载荷是斜杠命令就按命令执行、否则当作一条用户消息发给模型；默认在用户那一轮结束回到提示符时触发，--yes 会话按墙钟即时触发；任务只活在当次进程，退出即失效。\n要跨进程定时运行，用系统计划任务（Windows 任务计划程序 / crontab）按点调用命令行：sinocode -p \"<提示词>\"。\n本会话的任务进度看「任务图」面板（/task-graph），那是任务树，不是定时器。".to_string(),
-        "loop" => "🔁 /loop 与 /schedule 共用同一个调度器：REPL 里到点按间隔重复执行载荷，一轮推理进行中会排队等它结束；任务只登记在当次 REPL 进程里，GUI 里没有调度器，GUI 里不会触发。\n固定间隔重复执行请交给系统计划任务（Windows 任务计划程序 / crontab），里面写 sinocode -p \"<提示词>\"。\n只想在一次对话里连续推进多步：把步骤与验收条件写清发给智能体，中途可用 /status 看进展。".to_string(),
+        "schedule" => "⏱ GUI 已接入常驻调度器：到点任务会真跑（载荷是斜杠命令就按命令执行、否则当作一条用户消息发给模型），忙时排队、闲时执行。任务持久化在 ~/.sinocode/scheduled_tasks.json，跨 GUI/TUI/REPL 共享，同一时刻由抢到触发锁的那个宿主统一触发（不会多进程各跑一遍）。在「定时任务」面板里新建 / 启停 / 删除：cron（如 */5 * * * *）、固定间隔（如 5m）或一次性延迟。\nREPL（终端 sinocode，不带 --tui）与 TUI 也会触发同一张表。".to_string(),
+        "loop" => "🔁 /loop 与 /schedule 共用同一个调度器：到点按间隔重复执行载荷，一轮推理进行中会排队等它结束。GUI 已接入常驻调度器，到点任务会真跑（忙排闲跑），任务持久化在 ~/.sinocode/scheduled_tasks.json 跨 GUI/TUI/REPL 共享，由抢到触发锁的宿主统一触发。\n只想在一次对话里连续推进多步：把步骤与验收条件写清发给智能体，中途可用 /status 看进展。".to_string(),
         "ambient" => "🌗 /ambient 启动后台自主循环：REPL 里到点的一轮会把目标注入会话、让模型推进一步，受轮次/时长/成本/连续错误四类上限约束，状态只存在那个进程里。GUI 没有对应面板，GUI 里不会触发。\n想「等某个条件成立再继续」：把判定条件写进消息，智能体会用工具去查；真要跨进程周期性巡检，用系统计划任务按点跑 sinocode -p \"<提示词>\"。".to_string(),
         other => format!(
             "/{other} 需要 CLI 或外部基础设施，GUI 没有对应执行链；请在终端里运行 sinocode（TUI/REPL 都支持），/help 看 GUI 已接入的命令。"
@@ -2821,22 +2861,32 @@ mod tests {
         assert!(text.contains("/resume"), "要给出接着聊的入口：{text}");
     }
 
-    /// 任务载荷与 ambient 轮次现在由 REPL 的泵真执行，但 GUI 自己仍没有执行端。
-    /// 指引必须说清「GUI 里不会触发」，也不能再宣称「哪儿都不执行」——那会把一条
-    /// REPL 里可用的命令说成废命令，用户会白白切一次端。
+    /// schedule / loop 现在走 Route::Schedule（GUI 已接常驻调度器 + 定时任务面板），
+    /// 只有 ambient 仍是 Route::Guide（GUI 没有对应面板）。守卫分别断言两端文案。
     #[test]
-    fn scheduling_guidance_scopes_the_missing_pump_to_gui_only() {
-        for name in ["schedule", "loop", "ambient"] {
+    fn scheduling_guidance_marks_gui_wired_and_ambient_repl_only() {
+        // schedule / loop：GUI 已接入常驻调度器 + 面板，不能再写「GUI 里不会触发」
+        for name in ["schedule", "loop"] {
             let text = gui_guidance_text(name, "");
             assert!(
-                text.contains("GUI 里不会触发"),
-                "/{name} 的指引没交代 GUI 端不执行：{text}"
+                text.contains("已接入常驻调度器"),
+                "/{name} 的指引没说明 GUI 已接入调度器：{text}"
+            );
+            assert!(
+                !text.contains("GUI 里不会触发"),
+                "/{name} 仍写着「GUI 里不会触发」的过时说法：{text}"
             );
             assert!(
                 !text.contains("登记了不会自动执行") && !text.contains("没有执行循环"),
                 "/{name} 的指引还在用「哪儿都不执行」的过时说法：{text}"
             );
         }
+        // ambient：GUI 仍没有执行端，必须说清「GUI 里不会触发」
+        let text = gui_guidance_text("ambient", "");
+        assert!(
+            text.contains("GUI 里不会触发"),
+            "/ambient 的指引没交代 GUI 端不执行：{text}"
+        );
     }
 
     /// 指引类命令在 `/help <命令>` 里不能写「GUI 已接入，可直接使用」——它不替用户

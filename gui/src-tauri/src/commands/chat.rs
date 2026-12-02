@@ -415,6 +415,12 @@ pub(crate) async fn send_message(
     let fresh_executor = Arc::new(fresh_executor);
     let mut agent = AgentLoop::new(agent_config, provider, fresh_executor);
 
+    // 注入用户级定时任务表（对标 DSH host-owned tasks）：使 schedule_cron_task /
+    // schedule_interval_task / schedule_once_task / list_scheduled_tasks /
+    // cancel_scheduled_task 等模型工具在 GUI 会话里真实可用（表持久化于
+    // ~/.sinocode/scheduled_tasks.json，到点触发由 GUI 宿主的常驻 watcher 投递）。
+    agent.set_scheduler(state.scheduler.clone());
+
     // 应用用户通过 /goal set 注册的目标条件（跨轮持久于 AppState；
     // 注册目标本身会启用 Goal Gate 收尾仲裁，见 goal_gate::should_judge_stop）
     {

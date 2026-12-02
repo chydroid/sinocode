@@ -919,6 +919,12 @@ pub struct App {
     hook_manager: Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
     /// 子代理管理器（引擎归一 B4：run_subagents_parallel 由 core 派发）
     subagent_manager: Option<Arc<sinocode_core::subagent::SubagentManager>>,
+    /// 定时任务调度器（用户级持久化，`/schedule` `/loop` 与模型 schedule_* 工具共用）
+    ///
+    /// `run_tui` 装配 `TaskScheduler::load_user()`；后台 watcher（`SchedulerRunner::start_dynamic`）
+    /// 到点把任务载荷投递进 follow-up 队列（忙时排队、闲时执行），引擎注入让模型工具在 TUI 生效。
+    /// 测试构造（`test_app`）默认 None，行为与「未装配调度器」一致。
+    scheduler: Option<sinocode_core::scheduler::SharedTaskScheduler>,
     /// Skills 元数据（引擎归一 B4：交给 core 注入系统提示）
     skills_metadata: String,
     /// 当前轮次的取消令牌（替代 JoinHandle::abort()，见 stop_generation）
@@ -1307,6 +1313,9 @@ impl App {
                 sinocode_plugins::hooks::HookManager::new(),
             )),
             subagent_manager: None,
+            // 引擎归一 B4：默认未装配调度器，`run_tui` 用 `TaskScheduler::load_user()` 覆盖；
+            // 单元测试不依赖定时任务时保持零成本。
+            scheduler: None,
             skills_metadata: String::new(),
             engine_cancel: None,
             quit_requested: false,
@@ -1805,6 +1814,7 @@ impl App {
             task_sink,
             project_root: self.project_dir.clone(),
             subagent_manager: self.subagent_manager.clone(),
+            scheduler: self.scheduler.clone(),
             user_message: user_message.clone(),
             tx: tx.clone(),
             skills_metadata: self.skills_metadata.clone(),
@@ -6107,6 +6117,12 @@ pub async fn run_tui(
             sinocode_core::fork_router(&app.router, None),
         ),
     ));
+    // 定时任务调度器：用户级持久化（~/.sinocode/scheduled_tasks.json），/schedule、
+    // /loop 与模型 schedule_* 工具共享同一份任务表；home 不可用时 load_user
+    // 退回纯内存（启动不 fail），watcher 照常空转重查。
+    app.scheduler = Some(Arc::new(std::sync::Mutex::new(
+        sinocode_core::scheduler::TaskScheduler::load_user(),
+    )));
     // 绑定提供商的注册名：发请求前用来剥掉模型限定名前缀（见 api_model_name）
     app.provider_name = provider_name;
     // 工作目录：标题栏显示其文件夹名，与系统提示/路径白名单同源
@@ -6229,6 +6245,39 @@ pub async fn run_tui(
                 interval.tick().await;
             }
         });
+    }
+
+    // 定时任务常驻 watcher（对标 DSH host-owned tasks）：用户级持久化任务表
+    // 到点由本宿主触发——到点事件把载荷投递进 follow-up 队列（忙时排队、闲时
+    // 由 drain_follow_up 执行；载荷是斜杠命令走命令分派，否则当一条用户消息发给
+    // 模型），同时推一条系统通知让用户看见「到点了」。无任务时按 60s 分段空转
+    // 重查（start_dynamic 的墙钟语义），新增任务下一分段即被发现。
+    let mut scheduler_handle = None;
+    if let Some(scheduler) = app.scheduler.clone() {
+        let follow_ups = app.follow_ups.clone();
+        let trigger_tx = tx.clone();
+        let runner = sinocode_core::SchedulerRunner::new(scheduler);
+        // 宿主感知版（start_dynamic_hosted）：TUI 与 GUI / REPL 是不同进程却共享
+        // ~/.sinocode/scheduled_tasks.json，靠触发宿主锁保证「同一时刻只有一个宿主
+        // tick」——抢到锁的宿主负责触发，其余宿主只 refresh_from_storage 只读刷新
+        // + 节流重抢，同一到期任务不会被多个宿主各触发一次（模型不会跑 N 遍）。
+        let handle = runner
+            .start_dynamic_hosted(move |event| {
+                let sinocode_core::SchedulerEvent::TaskTriggered { task_id, command } =
+                    event
+                else {
+                    return;
+                };
+                let _ = trigger_tx.send(AppEvent::CommandNotice(format!(
+                    "⏰ 定时任务 {task_id} 触发：{command}"
+                )));
+                follow_ups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(command);
+            })
+            .await;
+        scheduler_handle = Some(handle);
     }
 
     // 引擎归一 B4：输出回调不再由 TUI 自己装。core `build_engine` 在构造
@@ -6365,6 +6414,11 @@ pub async fn run_tui(
     // 退出时中止未完成的后台推理任务，避免任务在 TUI 结束后继续运行
     // （任务可能正在 await 模型响应或工具执行，abort 会让其下次 await 时返回 Cancelled）
     app.abort_inference_task();
+    // 优雅停止定时任务 watcher：退出后任务表已随 tick 推进落盘，重启按「补射一次」
+    // 语义继续；错过的周期不会打满欠账。
+    if let Some(handle) = scheduler_handle.take() {
+        handle.stop().await;
+    }
 
     // 再落盘本轮对话：TUI 此前只有显式 /save 才写会话文件，退出即丢失，
     // 导致 /resume 里看不到 TUI 的聊天记录。空对话不写，避免产生空壳会话。

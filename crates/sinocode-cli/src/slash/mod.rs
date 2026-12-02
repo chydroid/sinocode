@@ -1672,7 +1672,8 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     Ok(id) => {
                         println!("已添加定时任务 (ID: {}, cron: {})", id, expression);
                         println!("cron 按本地时间解释；到点后载荷是斜杠命令就按命令执行，否则当作一条用户消息发给模型。");
-                        println!("默认在你这一轮结束回到提示符时执行，--yes 会话按墙钟即时执行；任务不落盘，进程退出即失效。");
+                        println!("默认在你这一轮结束回到提示符时执行，--yes 会话按墙钟即时执行。");
+                        println!("任务持久化到 ~/.sinocode/scheduled_tasks.json，跨进程/重启保留；到点才由本宿主触发执行。");
                     }
                     Err(e) => println!("添加定时任务失败: {}", e),
                 }
@@ -1708,7 +1709,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                             "到点后载荷是斜杠命令就按命令执行，否则当作一条用户消息发给模型。"
                         );
                         println!("默认在你这一轮结束回到提示符时触发，--yes 会话按墙钟即时；一轮推理进行中不会插队。");
-                        println!("任务不落盘，进程退出即失效。");
+                        println!("任务持久化到 ~/.sinocode/scheduled_tasks.json，跨进程/重启保留；到点才由本宿主触发执行。");
                     }
                     Err(e) => println!("添加循环任务失败: {}", e),
                 }

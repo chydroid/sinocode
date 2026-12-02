@@ -271,6 +271,10 @@ pub use scaffold::{
 pub use scheduler::{
     parse_cron, parse_interval, CronSchedule, ScheduleMode, ScheduledTask, SchedulerEvent,
     SchedulerHandle, SchedulerRunner, TaskScheduler,
+    user_storage_path,
+};
+pub use scheduler::{
+    trigger_host_is_owner, TriggerHost, TRIGGER_HOST_RETRY_SECS, TRIGGER_HOST_STALE_SECS,
 };
 pub use secrets_scan::{
     format_findings, format_tool_args_warning, scan_file, scan_text, scan_tool_arguments,

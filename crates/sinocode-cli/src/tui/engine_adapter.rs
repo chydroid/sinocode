@@ -58,6 +58,9 @@ pub(crate) struct EngineTurnConfig {
     pub task_sink: Option<Arc<dyn TaskEventSink>>,
     pub project_root: PathBuf,
     pub subagent_manager: Option<Arc<sinocode_core::subagent::SubagentManager>>,
+    /// 定时任务调度器（可选；装配后模型 schedule_* 工具在 TUI 生效，
+    /// 与 `/schedule` `/loop` 本地命令、后台 watcher 共享同一份用户级任务表）
+    pub scheduler: Option<sinocode_core::scheduler::SharedTaskScheduler>,
     pub user_message: String,
     pub tx: mpsc::UnboundedSender<AppEvent>,
     /// Skills 元数据（注入 core 系统提示，替代旧 build_tui_system_prompt）
@@ -515,6 +518,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         task_sink,
         project_root,
         subagent_manager,
+        scheduler,
         user_message,
         tx,
         skills_metadata,
@@ -566,6 +570,9 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
     }
     if let Some(mgr) = subagent_manager {
         spec = spec.with_subagent_manager(mgr);
+    }
+    if let Some(sch) = scheduler {
+        spec = spec.with_scheduler(sch);
     }
     let (mut agent, mirror) = sinocode_core::build_engine(spec);
 
@@ -812,6 +819,7 @@ pub(crate) async fn run_agent_loop(
         task_sink,
         project_root,
         subagent_manager: None,
+        scheduler: None,
         user_message,
         tx,
         skills_metadata: String::new(),

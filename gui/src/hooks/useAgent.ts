@@ -268,6 +268,9 @@ export function useAgent() {
           steps: agentEvent.data?.steps,
           input_tokens: agentEvent.data?.prompt_tokens ?? agentEvent.data?.input_tokens,
           output_tokens: agentEvent.data?.completion_tokens ?? agentEvent.data?.output_tokens,
+          // 实时透传本轮缓存命中 token：后端 inference_complete 已带 cache_read_tokens，
+          // 逐字段映射漏掉会使本会话缓存命中统计恒为 0。
+          cache_read_tokens: agentEvent.data?.cache_read_tokens,
           cost_usd: agentEvent.data?.cost_usd,
           context_usage_ratio: agentEvent.data?.context_usage_ratio,
           context_capacity: agentEvent.data?.context_capacity,

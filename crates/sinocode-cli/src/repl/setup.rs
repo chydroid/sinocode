@@ -66,7 +66,11 @@ impl ReplSession {
 
         // 定时任务调度器：/schedule、/loop 与模型 schedule_* 工具共享同一实例，
         // 模型登记的任务才能被 REPL 空闲泵到点执行。
-        let scheduler = Arc::new(std::sync::Mutex::new(TaskScheduler::new()));
+        //
+        // 用户级持久化（`~/.sinocode/scheduled_tasks.json`）：REPL/TUI/GUI 与
+        // 模型 schedule_* 工具共享同一份任务表，跨进程、跨重启存活（对标 DSH
+        // Host-owned tasks）；home 不可用时退回纯内存模式，启动不 fail。
+        let scheduler = Arc::new(std::sync::Mutex::new(TaskScheduler::load_user()));
 
         // 尝试从路由器的默认提供商创建 AgentLoop（引擎归一 B2：注入 hooks）
         let hook_manager = plugin_runtime

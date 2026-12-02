@@ -75,6 +75,8 @@ pub struct EngineSpec {
     pub task_event_sink: Option<Arc<dyn crate::task::TaskEventSink>>,
     /// 子代理管理器
     pub subagent_manager: Option<Arc<SubagentManager>>,
+    /// 定时任务调度器（用户级持久化；`/schedule` `/loop` 与模型 `schedule_*` 工具共享）
+    pub scheduler: Option<crate::scheduler::SharedTaskScheduler>,
     /// Skills 元数据（系统提示）
     pub skills_metadata: Option<String>,
     /// 目标条件（Goal Gate 收尾仲裁）
@@ -116,6 +118,7 @@ impl EngineSpec {
             sandbox_guard: None,
             task_event_sink: None,
             subagent_manager: None,
+            scheduler: None,
             skills_metadata: None,
             goal_condition: None,
             effort_level: None,
@@ -179,6 +182,10 @@ impl EngineSpec {
     }
     pub fn with_subagent_manager(mut self, manager: Arc<SubagentManager>) -> Self {
         self.subagent_manager = Some(manager);
+        self
+    }
+    pub fn with_scheduler(mut self, scheduler: crate::scheduler::SharedTaskScheduler) -> Self {
+        self.scheduler = Some(scheduler);
         self
     }
     pub fn with_skills_metadata(mut self, metadata: String) -> Self {
@@ -262,6 +269,9 @@ pub fn build_engine(
     }
     if let Some(manager) = spec.subagent_manager {
         agent.set_subagent_manager(manager);
+    }
+    if let Some(scheduler) = spec.scheduler {
+        agent.set_scheduler(scheduler);
     }
     if let Some(metadata) = spec.skills_metadata {
         agent.set_skills_metadata(metadata);
