@@ -1,3 +1,48 @@
+## [1.0.622] — 2026-12-02
+
+### 定时任务（GUI + TUI）：用户级持久化 + 跨宿主触发锁
+
+SinoCode 此前没有跨会话的定时执行能力，本次新增「用户级定时任务」并对标 DSH 的
+host-owned tasks / ZCode 的会话侧调度，GUI 与 TUI 两个宿主均可创建并触发。
+
+- **持久化**：任务表落 `~/.sinocode/scheduled_tasks.json`，跨 GUI/TUI/REPL 共享，
+  崩溃/重启后保留。损坏文件自动备份并降级为空表（seq 回填），不会阻塞启动。
+  `crates/sinocode-core/src/scheduler.rs`。
+- **三种触发**：cron 表达式 / 固定间隔 / 一次性（`add_cron_task` /
+  `add_interval_task` / `add_once_task`）。到点「补射一次」：触发后重排，漏掉的周期
+  不堆叠；`next_wake_secs` 按 60s 分段钳制保证休眠/挂钟正确性。
+- **跨宿主触发锁**（本功能最关键的难点）：GUI(Tauri 多进程)、TUI、REPL 是不同的
+  进程却共享同一份任务文件。引入触发宿主锁 `~/.sinocode/scheduled_tasks.trigger`
+  （复用 `usage_accounting.rs` 的 FileLock + 陈旧判定模式），同一时刻只有一个宿主
+  真正 `tick`；非持有宿主只 `refresh_from_storage()` 只读刷新 + 节流重抢
+  （`TRIGGER_HOST_RETRY_SECS=60`，陈旧 `TRIGGER_HOST_STALE_SECS=180`）。
+  `TriggerHost::{acquire,is_owner,beat_or_retry}` 自愈：owner 重写 pid 心跳，另一 pid
+  持有则降级，瞬态错误按自有处理。保证同一到期任务不会被 N 个宿主各触发一次。
+- **TUI 接线**：`crates/sinocode-cli/src/tui.rs` 的 `run_tui` 装配
+  `TaskScheduler::load_user()` 并 spawn `start_dynamic_hosted` 常驻 watcher，到点把
+  「⏰ 定时任务…触发」推入 `follow_ups` + `CommandNotice`；忙时排队、闲时执行。
+  斜杠命令 `/schedule "<cron>" <命令或提示词>` 与 `/loop <间隔> <命令或提示词>`
+  （`crates/sinocode-cli/src/tui/commands.rs`）登记任务。
+- **GUI 接线**：`gui/src-tauri/src/state.rs` 的 `AppState.scheduler`
+  （`TaskScheduler::load_user()`）+ `commands/chat.rs` 的
+  `agent.set_scheduler(...)` 注入 + `lib.rs` 的常驻 `start_dynamic_hosted` watcher
+  （到点 emit `scheduled-task-triggered` + 复用 E4 `process-queued-message` 通道：
+  忙时排队、闲时执行）。`commands/scheduler.rs` 提供 8 个 Tauri 命令（list / create
+  cron|interval|once / update / toggle / remove / status）。前端 `SchedulePanel.tsx`
+  挂载期 invoke 全部给真实形状（`gui/e2e/mock-tauri.ts`），`/schedule` 斜杠路由
+  （`gui/…/commands/slash.rs Route::Schedule`）。
+- **模型侧**：`agent/schedule_tools.rs` 的 `schedule_create` / `schedule_edit` /
+  `schedule_list` / `schedule_view` / `schedule_cancel` 与 TUI `/schedule`、GUI 面板
+  共享同一份任务表，模型可在对话里直接登记/管理定时任务。
+- **防再删接线**：`scripts/check-wiring.ps1` 新增 `schedule-hosted-runner`
+  （needle `start_dynamic_hosted`, minFiles=3：core 定义 + TUI watcher + GUI watcher），
+  防止任一宿主的常驻 watcher 被静默删除（此前 GUI 后端接线曾被一次误删过）。
+
+验证：`cargo check`/`clippy -D warnings` 通过；`cargo test -p sinocode-core --lib
+scheduler`（33 用例）全绿；`pwsh scripts/check-wiring.ps1` 门禁通过；GUI 前端
+`npm run typecheck` / `npm run test`（59 文件 / 651 用例，含 SchedulePanel）/
+`npm run test:e2e`（8 用例）全绿。`sinocode-cli`（TUI）独立编译通过。
+
 ## [1.0.621] — 2026-12-02
 
 ### 文档修正：摘要 prompt 段数口径统一（6 段非 8 段）
