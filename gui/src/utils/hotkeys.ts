@@ -66,6 +66,7 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
   { id: "tool.git", group: "tools", label: "Git 面板", default: "Ctrl+Shift+G" },
   { id: "tool.agents", group: "tools", label: "子智能体视图", default: "Ctrl+Shift+A" },
   { id: "tool.taskgraph", group: "tools", label: "任务图", default: "Ctrl+Shift+T" },
+  { id: "tool.schedule", group: "tools", label: "定时任务", default: null },
   { id: "tool.diff", group: "tools", label: "Diff 查看器", default: "Ctrl+Shift+K" },
   { id: "tool.toasts", group: "tools", label: "提示记录", default: "Ctrl+Shift+H" },
   // ── 搜索导航 ──

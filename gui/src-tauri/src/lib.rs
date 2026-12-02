@@ -947,71 +947,6 @@ Start-Sleep -Milliseconds 300
                     tracing::debug!("后台会话维护任务已启动（压缩超大文件 + 回填随机名）");
                 }
 
-                // 定时任务常驻 watcher（对标 DSH host-owned tasks）：用户级持久化任务表
-                // （~/.sinocode/scheduled_tasks.json，跨 GUI/TUI/REPL 共享）。宿主感知版
-                // start_dynamic_hosted 靠触发宿主锁保证「同一时刻只有一个宿主 tick」——
-                // 抢到锁的宿主负责触发，GUI 的其它 Tauri 进程只读刷新 + 节流重抢，
-                // 同一到期任务不会被多进程各触发一次。到点触发 emit scheduled-task-triggered
-                // （面板即时刷新 + 通知）并 emit process-queued-message（复用 E4 派发通道：
-                // 前端收到后调 sendMessage——空闲即跑、忙则「正在处理上一个请求」→ 前端
-                // 再 invoke send_message → 后端 try_lock 失败入队 → Agent 完成时 E4 弹出，
-                // 与用户手动插话同一套链路，天然「忙排闲跑」且不会重复发送）。
-                {
-                    let scheduler = app_state_for_setup.scheduler.clone();
-                    let app_handle = app.handle().clone();
-                    let runner = sinocode_core::SchedulerRunner::new(scheduler);
-                    // setup 闭包无 reactor，必须走 tauri::async_runtime::spawn 派发（见上方
-                    // G19 注释）；回调在 spawned 任务里同步执行，emit 需回到 async 上下文。
-                    // 回调是 `Fn`（会被循环反复调用）：把 AppHandle 用 `Arc` 包起来共享给
-                    // 每次 spawn 的子任务，避免「move 进 spawn」在第二次调用时报 E0507。
-                    let shared_handle = std::sync::Arc::new(app_handle);
-                    tauri::async_runtime::spawn(async move {
-                        let handle = runner
-                            .start_dynamic_hosted(move |event| {
-                                let sinocode_core::SchedulerEvent::TaskTriggered {
-                                    task_id,
-                                    command,
-                                } = event
-                                else {
-                                    return;
-                                };
-                                let app_handle = shared_handle.clone();
-                                let _ = tauri::async_runtime::spawn(async move {
-                                    tracing::info!(
-                                        "定时任务 {task_id} 触发：{command}（emit 给前端派发）"
-                                    );
-                                    let _ = app_handle.emit(
-                                        "scheduled-task-triggered",
-                                        serde_json::json!({
-                                            "task_id": task_id,
-                                            "command": command,
-                                        }),
-                                    );
-                                    // 复用 E4 的 process-queued-message 派发通道把载荷发给
-                                    // 前端（前端调 sendMessage：空闲即跑、忙则再入队）
-                                    let _ = app_handle.emit(
-                                        "process-queued-message",
-                                        serde_json::json!({
-                                            "message": format!(
-                                                "⏰ 定时任务 {task_id} 到点，请执行：{command}"
-                                            ),
-                                            "images": serde_json::json!(null),
-                                            "model": serde_json::json!(null),
-                                            "queue_remaining": 0,
-                                        }),
-                                    );
-                                });
-                            })
-                            .await;
-                        // 常驻：setup 闭包无自然「退出」点，handle 必须活到进程退出。
-                        // drop(handle) 会 drop stop_tx → 后台循环 stop_rx 收到 Canceled 而
-                        // 立即退出，故用 forget 保持存活；Tauri 进程退出时 runtime 关闭，
-                        // 任务随之终止。
-                        std::mem::forget(handle);
-                    });
-                    tracing::debug!("定时任务常驻 watcher 已启动（宿主感知版）");
-                }
-
                 // 窗口标题不再写「SinoCode - AI编码助手-v版本号」：任务栏窗口名
                 // 由上方基线（项目名/新会话）+ 会话名同步（window_title）接管，
                 // 这里再写品牌名会把基线覆盖掉（历史遗留的第二处写入）。
@@ -1250,15 +1185,6 @@ Start-Sleep -Milliseconds 300
             commands::chat::clear_pending_messages,
             // 聊天（兼容旧接口）
             commands::chat::chat,
-            // 定时任务管理（对标 DSH host-owned tasks；到点触发由宿主感知版 watcher 统一投递）
-            commands::scheduler::list_scheduled_tasks,
-            commands::scheduler::create_cron_task,
-            commands::scheduler::create_interval_task,
-            commands::scheduler::create_once_task,
-            commands::scheduler::update_scheduled_task,
-            commands::scheduler::toggle_scheduled_task,
-            commands::scheduler::remove_scheduled_task,
-            commands::scheduler::get_scheduler_status,
             commands::editor::inline_completion,
             // 内联 AI 编辑（Ctrl+K）
             commands::editor::inline_edit,

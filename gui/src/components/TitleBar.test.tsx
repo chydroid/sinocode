@@ -30,6 +30,7 @@ function renderTitleBar(overrides: Record<string, unknown> = {}) {
     onOpenGitPanel: vi.fn(),
     onOpenAgentView: vi.fn(),
     onOpenTaskGraph: vi.fn(),
+    onOpenSchedule: vi.fn(),
     onOpenToastHistory: vi.fn(),
     onToggleDiffViewer: vi.fn(),
     onToggleDashboard: vi.fn(),

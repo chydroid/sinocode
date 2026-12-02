@@ -478,6 +478,10 @@ export default function Layout() {
     () => handleOpenToolTab("__tool__taskGraph", "任务图", "TaskGraphPanel"),
     [handleOpenToolTab]
   );
+  const openSchedule = useCallback(
+    () => handleOpenToolTab("__tool__schedule", "定时任务", "SchedulePanel"),
+    [handleOpenToolTab]
+  );
   const openToastHistory = useCallback(
     () => handleOpenToolTab("__tool__toastHistory", "提示记录", "ToastHistory"),
     [handleOpenToolTab]
@@ -819,6 +823,7 @@ export default function Layout() {
             // 组件名只有一份定义），后端不另起一套开面板的方式。
             if (value === "plugins") openPluginManager();
             else if (value === "task-graph") openTaskGraph();
+            else if (value === "schedule") openSchedule();
           }
         });
       } catch {
@@ -834,7 +839,7 @@ export default function Layout() {
       mounted = false;
       unlisten?.();
     };
-  }, [openSettings, openPluginManager, openTaskGraph]);
+  }, [openSettings, openPluginManager, openTaskGraph, openSchedule]);
 
   // 命令面板命令列表
   const paletteCommands: PaletteCommand[] = useMemo(
@@ -961,6 +966,12 @@ export default function Layout() {
         action: openTaskGraph,
       },
       {
+        id: "schedule",
+        label: "打开定时任务面板",
+        group: t("cmd.palette.group.tool"),
+        action: openSchedule,
+      },
+      {
         id: "toast-history",
         label: t("cmd.palette.toast_history"),
         shortcut: "Ctrl+Shift+H",
@@ -986,6 +997,7 @@ export default function Layout() {
       openMemoryPanel,
       openAgentView,
       openTaskGraph,
+      openSchedule,
       openToastHistory,
       openSettings,
     ]
@@ -1050,6 +1062,7 @@ export default function Layout() {
         onOpenGitPanel={openGitPanel}
         onOpenAgentView={openAgentView}
         onOpenTaskGraph={openTaskGraph}
+        onOpenSchedule={openSchedule}
         onOpenToastHistory={openToastHistory}
         onToggleDiffViewer={toggleDiffViewer}
         onToggleDashboard={() => setDashboardVisible(!dashboardVisible)}

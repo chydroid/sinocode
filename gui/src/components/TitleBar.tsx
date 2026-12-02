@@ -34,6 +34,7 @@ interface TitleBarProps {
   onOpenGitPanel: () => void;
   onOpenAgentView: () => void;
   onOpenTaskGraph: () => void;
+  onOpenSchedule: () => void;
   onOpenToastHistory: () => void;
   onToggleDiffViewer: () => void;
   onToggleDashboard: () => void;
@@ -55,6 +56,7 @@ export default function TitleBar({
   onOpenGitPanel,
   onOpenAgentView,
   onOpenTaskGraph,
+  onOpenSchedule,
   onOpenToastHistory,
   onToggleDiffViewer,
   onToggleDashboard,
@@ -194,6 +196,11 @@ export default function TitleBar({
     closeMenus();
     onOpenTaskGraph();
   }, [closeMenus, onOpenTaskGraph]);
+
+  const handleOpenSchedule = useCallback(() => {
+    closeMenus();
+    onOpenSchedule();
+  }, [closeMenus, onOpenSchedule]);
 
   const handleToggleDiffViewer = useCallback(() => {
     closeMenus();
@@ -401,6 +408,11 @@ export default function TitleBar({
                   label="任务图"
                   shortcut="Ctrl+Shift+T"
                   onClick={handleOpenTaskGraph}
+                />
+                <MenuItem
+                  icon={<FiClock className="w-3.5 h-3.5" />}
+                  label="定时任务"
+                  onClick={handleOpenSchedule}
                 />
                 <div className="h-px bg-border my-1 mx-2" />
                 <MenuItem

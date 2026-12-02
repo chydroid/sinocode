@@ -24,7 +24,7 @@ import {
 interface ScheduledTask {
   id: string;
   name: string;
-  /** 调度模式序列化串，形如 {"type":"cron","expression":"*/5 * * * *"} */
+  /** 调度模式序列化串，形如 cron 表达式的 JSON 表示 */
   schedule: string;
   command: string;
   args: string | null;

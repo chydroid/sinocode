@@ -121,6 +121,7 @@ function runDefaultAction(id: string): void {
     case "tool.git":
     case "tool.agents":
     case "tool.taskgraph":
+    case "tool.schedule":
     case "tool.toasts": {
       const map: Record<string, { path: string; name: string; component: string }> = {
         "tool.sessions": { path: "__tool__sessionHistory", name: "会话历史", component: "SessionHistory" },
@@ -129,6 +130,7 @@ function runDefaultAction(id: string): void {
         "tool.git": { path: "__tool__gitPanel", name: "Git 面板", component: "GitPanel" },
         "tool.agents": { path: "__tool__agentView", name: "子智能体视图", component: "AgentViewPanel" },
         "tool.taskgraph": { path: "__tool__taskGraph", name: "任务图", component: "TaskGraphPanel" },
+        "tool.schedule": { path: "__tool__schedule", name: "定时任务", component: "SchedulePanel" },
         "tool.toasts": { path: "__tool__toastHistory", name: "提示记录", component: "ToastHistory" },
       };
       const detail = map[id];
