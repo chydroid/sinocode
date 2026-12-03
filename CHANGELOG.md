@@ -1,3 +1,36 @@
+## [1.0.625] — 2026-12-03
+
+### 变更：生图/视频模型并入「模型设置」，官方插件目录移除三个连接器
+
+**设置页合并**：左侧菜单的「生图模型」「视频模型」不再各占一项，统一收进「模型设置」，
+用页内顶部 TAB（文本模型 / 生图模型 / 视频模型）切换。
+
+- `TabId` 移除 `image_model` / `video_model`，新增 `ModelSubTabId` 与 `MODEL_SUB_TABS`；
+  `renderTabContent` 在 `activeTab === "model"` 且子标签非 `text` 时直接渲染
+  `MediaModelSettings`，`text` 分支在原模型页顶部插入同一 TAB 栏。
+- 旧深链（`sinocode:settings-tab` 事件 / `SETTINGS_TAB_STORAGE_KEY`）里的
+  `image_model` / `video_model` 由 `jump()` 重定向到 `model` + 对应子标签，后端
+  `open_settings(app, tab)` 与历史 sessionStorage 不需要同步改常量。
+- 新增 i18n 键 `settings.model_tab.text` / `settings.model_tab.aria`（中英同步）；
+  `settings.tab.image_model` / `settings.tab.video_model` 保留给子标签复用。
+
+**官方插件目录清空**：OpenViking 上下文数据库、Playwright 浏览器自动化、Tavily 联网搜索
+三个内置条目与用户自行配置的 MCP 服务器能力完全重复，官方目录不再分发它们。
+
+- `CATALOG_ENTRIES` 缩为空数组，删除三个条目的生成函数与 `SKILL_MD` 常量；
+  通用引擎（`install_builtin` / `preserve_secrets` / `normalize_mcp_base` /
+  `CatalogParamField` 密钥保留）保持不变，新增条目仍只需追加一个 `CatalogEntry`。
+- 测试改为用 `#[cfg(test)]` 专用 `TEST_ENTRY` 覆盖引擎：参数必填校验、render 生成
+  `x-sinocode-on-demand` 服务、重装保留密钥、GBK `servers.json` 读回；另加
+  `catalog_has_no_official_entries` 断言三个旧 id 不再出现。
+- 设置页插件区空态文案改为说明这些连接器已移除、请在「MCP 服务器」自行配置；
+  `plugin_catalog_test_connection` 的服务器名改为 `catalog-connection-test`。
+
+验证：`cargo check -p sinocode-plugins`、`cargo test -p sinocode-plugins --lib`（282 passed）、
+`cargo check -p sinocode-gui --all-targets`、`cargo clippy -p sinocode-plugins -p sinocode-gui
+--all-targets -- -D warnings`、`cd gui && npm run typecheck && npm run test`（687 passed）、
+`pwsh ./scripts/check-wiring.ps1`、`pwsh ./scripts/check-file-sizes.ps1`。
+
 ### 修复：自定义编辑器主题的未覆盖元素显示为黑色
 
 **根因**：`Settings.tsx` 的自定义颜色取色器把未覆盖项硬编码回退成黑色

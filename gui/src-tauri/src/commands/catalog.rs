@@ -63,7 +63,7 @@ pub(crate) async fn plugin_catalog_set_enabled(
     Ok(())
 }
 
-/// 测试 OpenViking 类 HTTP MCP 服务的连通性（10s 超时，错误不回显密钥）
+/// 测试 HTTP MCP 服务的连通性（10s 超时，错误不回显密钥）
 #[tauri::command]
 pub(crate) async fn plugin_catalog_test_connection(
     url: String,

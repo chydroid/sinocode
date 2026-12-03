@@ -107,7 +107,17 @@ type SettingKey =
   | "send_enter_mode"
   | "gui_hotkeys";
 
-type TabId = "model" | "image_model" | "video_model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "plugins" | "hooks" | "update" | "channels" | "shortcuts" | "environment";
+type TabId = "model" | "agent" | "security" | "tools" | "server" | "appearance" | "project" | "mcp" | "plugins" | "hooks" | "update" | "channels" | "shortcuts" | "environment";
+
+/// 模型设置页内的顶部子标签：文本模型 / 生图模型 / 视频模型。
+/// 生图与视频不再各占一个左侧菜单项，统一收进「模型设置」用 TAB 区分。
+type ModelSubTabId = "text" | "image" | "video";
+
+const MODEL_SUB_TABS: Array<{ id: ModelSubTabId; labelKey: TranslationKey }> = [
+  { id: "text", labelKey: "settings.model_tab.text" },
+  { id: "image", labelKey: "settings.tab.image_model" },
+  { id: "video", labelKey: "settings.tab.video_model" },
+];
 
 interface TabDef {
   id: TabId;
@@ -117,8 +127,6 @@ interface TabDef {
 
 const TABS: TabDef[] = [
   { id: "model", labelKey: "settings.tab.model", icon: <FiCpu className="w-4 h-4" /> },
-  { id: "image_model", labelKey: "settings.tab.image_model", icon: <FiEye className="w-4 h-4" /> },
-  { id: "video_model", labelKey: "settings.tab.video_model", icon: <FiPackage className="w-4 h-4" /> },
   { id: "agent", labelKey: "settings.tab.agent", icon: <FiZap className="w-4 h-4" /> },
   { id: "security", labelKey: "settings.tab.security", icon: <FiShield className="w-4 h-4" /> },
   { id: "tools", labelKey: "settings.tab.tools", icon: <FiTool className="w-4 h-4" /> },
@@ -405,11 +413,19 @@ export default function Settings({ onClose }: SettingsProps) {
   const [savingKey, setSavingKey] = useState<SettingKey | null>(null);
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("model");
+  const [modelSubTab, setModelSubTab] = useState<ModelSubTabId>("text");
   // 斜杠命令要求停在某个标签：挂载时消费 Layout 记下的待切标签，面板已经开着时走
   // 事件当场切。名单外的标签 id 一律忽略——后端拼错常量最多是「停在当前标签」，
   // 不会跳到一个不存在的标签上。
   useEffect(() => {
     const jump = (tab: string) => {
+      // 兼容旧深链：image_model / video_model 已并入「模型设置」的子标签，
+      // 后端或历史 sessionStorage 仍可能传这两个 id。
+      if (tab === "image_model" || tab === "video_model") {
+        setActiveTab("model");
+        setModelSubTab(tab === "image_model" ? "image" : "video");
+        return;
+      }
       if (TABS.some((def) => def.id === tab)) setActiveTab(tab as TabId);
     };
     try {
@@ -1785,7 +1801,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       setWizardStep(1);
       setWizardTestResult(null);
     }
-  }, [activeTab, loadConfiguredProviders]);
+  }, [activeTab, modelSubTab, loadConfiguredProviders]);
 
   // 向导步骤 3：当模型列表拉取完成且当前 default_model 不在列表中时，自动选中第一个
   useEffect(() => {
@@ -2111,23 +2127,59 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [onClose, deleteConfirm]);
 
+  // 模型设置页顶部子标签：文本 / 生图 / 视频共用一条 TAB 栏
+  const renderModelSubTabs = () => (
+    <div
+      className="flex items-center gap-1 border-b border-divider"
+      role="tablist"
+      aria-label={t("settings.model_tab.aria")}
+    >
+      {MODEL_SUB_TABS.map((tab) => {
+        const active = modelSubTab === tab.id;
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => setModelSubTab(tab.id)}
+            className={`px-3.5 py-2 text-xs transition-colors border-b-2 -mb-px ${
+              active
+                ? "border-b-accent text-accent font-medium"
+                : "border-b-transparent text-text-secondary hover:text-text"
+            }`}
+          >
+            {t(tab.labelKey)}
+          </button>
+        );
+      })}
+    </div>
+  );
+
   const renderTabContent = () => {
     if (!config) return null;
 
-    switch (activeTab) {
-      case "image_model":
-      case "video_model":
-        return (
+    // 生图/视频从左侧菜单并入「模型设置」，由顶部子标签切换
+    if (activeTab === "model" && modelSubTab !== "text") {
+      return (
+        <div className="space-y-5">
+          {renderModelSubTabs()}
           <MediaModelSettings
+            key={modelSubTab}
             config={config}
-            kind={activeTab === "image_model" ? "image" : "video"}
+            kind={modelSubTab}
             providers={configuredProviders}
             onSaved={setConfig}
           />
-        );
+        </div>
+      );
+    }
+
+    switch (activeTab) {
       case "model":
         return (
           <div className="space-y-5">
+            {renderModelSubTabs()}
             {/* 提示信息 */}
             <div className="flex items-start gap-2 p-3 bg-accent/10 border border-accent/20 rounded-lg">
               <FiAlertCircle className="w-4 h-4 text-accent flex-shrink-0 mt-0.5" />

@@ -642,7 +642,7 @@ export default function PluginSettingsSection() {
           </div>
         ) : items.length === 0 ? (
           <div className="text-xs text-text-tertiary py-6 text-center border border-dashed border-border rounded-lg">
-            插件目录为空
+            官方插件目录为空。OpenViking、Playwright、Tavily 等连接器已移除，请在「MCP 服务器」中按需自行配置。
           </div>
         ) : (
           items.map((item) => <PluginCard key={item.id} item={item} onChanged={load} />)

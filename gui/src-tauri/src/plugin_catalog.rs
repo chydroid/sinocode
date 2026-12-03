@@ -48,7 +48,7 @@ pub async fn test_connection(url: &str, api_key: &str) -> Result<(), String> {
     };
     let mut client = McpClient::from_transport_config_trusted(&transport)
         .map_err(|e| strip_secret(&e.to_string()))?;
-    client.set_server_name("openviking-test".to_string());
+    client.set_server_name("catalog-connection-test".to_string());
     match tokio::time::timeout(Duration::from_secs(10), client.start()).await {
         Ok(Ok(())) => {
             let _ = client.stop().await;
