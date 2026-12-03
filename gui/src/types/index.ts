@@ -101,6 +101,8 @@ export interface AppConfig {
   command_idle_timeout_secs?: number;
   thinking_only_timeout_secs?: number;
   no_content_wall_clock_timeout_secs?: number;
+  /** 渠道任务进度回发间隔（每 N 次迭代回发一条进度报告，0 = 关闭），默认 5 */
+  channel_progress_interval?: number;
   base_url?: string;
   /** v1.0.597：设置页开关已移除，仅作只读回显 */
   extended_thinking_enabled?: boolean;

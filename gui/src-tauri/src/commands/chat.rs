@@ -147,6 +147,24 @@ async fn send_message_impl(
         },
     };
 
+    // 渠道路径的「忙」判定不能只看 `send_lock`：锁只覆盖本函数的装配阶段，
+    // agent 真正推理期间它早已释放（本函数 spawn 完就返回）。只靠 try_lock 会把
+    // 「正在推理」误判为空闲，渠道消息便会走到下面的 abort 分支，打断用户正在
+    // 跑的一轮并造成历史错乱。这里按 `agent_handle` 是否仍在运行判定（与
+    // `compress_context` 同口径）；句柄在 spawn 后立即写入，任务结束即
+    // `is_finished()`，不依赖可能残留的 cancel_token。
+    if matches!(busy_policy, BusyPolicy::RejectWhenBusy) {
+        let running = {
+            let h = state.agent_handle.read().await;
+            h.as_ref()
+                .map(|h| !h.inner().is_finished())
+                .unwrap_or(false)
+        };
+        if running {
+            return Err("agent 忙，渠道消息留在队列等待下次触发".to_string());
+        }
+    }
+
     // 任务栏窗口名 = 当前会话名（window_title 模块）：不再把「最近一次用户
     // 输入」的任务摘要写进窗口标题（用户反馈这不是想要的效果）。会话名在下方
     // 增量落盘后经 sync_session_window_title 同步；新会话还没有名字时保持原名。
@@ -381,7 +399,12 @@ async fn send_message_impl(
                 .collect::<Vec<_>>(),
         }),
     };
-    let _ = app_handle.emit("agent-event", &user_event_data);
+    // 渠道回合是后台独立会话：不向 GUI 前端推送 agent-event，否则渠道对话
+    // 会串进用户当前打开的会话标签。事件仍照常收集并落盘到渠道会话。
+    let emit_agent_events = !state.channel_view;
+    if emit_agent_events {
+        let _ = app_handle.emit("agent-event", &user_event_data);
+    }
 
     // 获取提供商（支持前端指定模型/提供商）
     // 前端传入的 model 参数是模型名（如 "deepseek-chat"），不是提供商名
@@ -1162,8 +1185,6 @@ async fn send_message_impl(
     // E4: clone pending_messages 供 spawn 任务完成后检查队列
     let pending_messages_clone = state.pending_messages.clone();
     let app_handle_for_queue = app_handle.clone();
-    // 渠道消息重触发专用克隆（event_consume 内 std::thread::spawn 消费）
-    let app_handle_for_channel = app_handle.clone();
     // Bug M3 修复：clone cancel_token 的 Arc 供 spawn 任务完成后清理
     let cancel_token_state = state.cancel_token.clone();
     // 克隆 context_snapshot 的 Arc，供 spawn 内访问最新值
@@ -1194,6 +1215,12 @@ async fn send_message_impl(
     // 事件消费任务内需要在任务完成时向已启用的消息渠道推送通知。
     // 必须在 move 进 spawn 之前克隆，否则 state 被移走后无法再借用。
     let ec_state = Arc::clone(&state);
+    // 渠道队列重触发专用克隆：在本轮任务**真正收尾**（清理 cancel_token、排空
+    // E4、清空句柄之后）再消费下一条渠道消息。放在 Done 事件里触发时本轮句柄
+    // 仍在运行，独占入口会判定「agent 忙」把消息放回队列，且此时 abort 当前
+    // 句柄会打断同一轮的收尾保存。
+    let channel_retrigger_state = Arc::clone(&state);
+    let agent_handle_slot = state.agent_handle.clone();
     // 首轮回复完成后 AI 概括会话名（长首条指令）：spawn 内不能借用 state，
     // 单独克隆一份 AppState（内部全是 Arc，克隆廉价）。
     let title_state = Arc::clone(&state);
@@ -1329,8 +1356,10 @@ async fn send_message_impl(
                             content: std::mem::take(pending),
                         };
                         let data = build_agent_event_data(&session_id, &merged_event);
-                        if let Err(e) = event_app_handle.emit("agent-event", &data) {
-                            tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                        if emit_agent_events {
+                            if let Err(e) = event_app_handle.emit("agent-event", &data) {
+                                tracing::warn!("推送 Agent 事件到前端失败: {}", e);
+                            }
                         }
                         *last = Some(std::time::Instant::now());
                     };
@@ -1358,8 +1387,10 @@ async fn send_message_impl(
                                 },
                             };
                             let data = build_agent_event_data(&session_id, &merged_event);
-                            if let Err(e) = event_app_handle.emit("agent-event", &data) {
-                                tracing::warn!("推送工具参数增量失败: {}", e);
+                            if emit_agent_events {
+                                if let Err(e) = event_app_handle.emit("agent-event", &data) {
+                                    tracing::warn!("推送工具参数增量失败: {}", e);
+                                }
                             }
                         }
                         *last = Some(std::time::Instant::now());
@@ -1393,6 +1424,30 @@ async fn send_message_impl(
                 let mut last_tool_delta_emit: Option<std::time::Instant> = None;
                 const TOOL_CALL_DELTA_EMIT_MIN_INTERVAL: std::time::Duration =
                     std::time::Duration::from_millis(100);
+
+                // ── 渠道任务进度回发（channel_progress_interval）──
+                // 仅当本轮会话是渠道专用会话（current_session_id == channel_session_id）
+                // 且配置了正数间隔时，每跑满 N 次迭代向渠道回发一条进度报告。
+                // 追踪：已报告到的迭代水位、工具调用累计、最新 TODO 进度快照。
+                let channel_progress_ctx = {
+                    let interval = ec_state.config.read().await.agent.channel_progress_interval;
+                    let channel_sid = crate::channel_connectors::manager()
+                        .channel_session_id()
+                        .await;
+                    let is_channel =
+                        channel_sid.as_deref() == Some(session_id.as_str()) && interval > 0;
+                    (
+                        is_channel,
+                        interval,
+                        0usize,
+                        0usize,
+                        None::<(usize, usize, usize, usize)>,
+                    )
+                };
+                let mut ch_reported_iteration = channel_progress_ctx.2;
+                let ch_progress_interval = channel_progress_ctx.1;
+                let mut ch_tool_calls = 0usize;
+                let mut ch_todo_snapshot = channel_progress_ctx.4;
                 loop {
                     tokio::select! {
                         // 周期增量保存
@@ -1498,38 +1553,6 @@ async fn send_message_impl(
                                             &done_msg,
                                         )
                                         .await;
-
-                                        // 渠道消息重触发：本轮 agent 完成后，若渠道队列里
-                                        // 还有待处理消息（之前 agent 忙时被留在队列的），
-                                        // 重新驱动 process_channel_message 顺序处理下一条。
-                                        // 用 spawn 避免阻塞事件排空循环；process_channel_message
-                                        // 内部的 channel_processing 锁保证串行。
-                                        if crate::channel_connectors::manager()
-                                            .has_channel_input()
-                                            .await
-                                        {
-                                            let ch_state = ec_state.clone();
-                                            let ch_app = app_handle_for_channel.clone();
-                                            // process_channel_message 内部会调用
-                                            // send_message_impl（非 Send future），
-                                            // 不能用 tokio::spawn；用独立线程跑 block_on。
-                                            let runtime = tokio::runtime::Handle::current();
-                                            std::thread::spawn(move || {
-                                                runtime.block_on(async move {
-                                                    if let Err(e) =
-                                                        crate::commands::session::process_channel_message(
-                                                            ch_state,
-                                                            ch_app,
-                                                        )
-                                                        .await
-                                                    {
-                                                        tracing::warn!(
-                                                            "渠道消息重触发处理失败: {e}"
-                                                        );
-                                                    }
-                                                });
-                                            });
-                                        }
                                     }
                                     // v1.0.202：事件数据构造提取为 build_agent_event_data，
                                     // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此
@@ -1625,7 +1648,7 @@ async fn send_message_impl(
                                             // tool_call_finished 及其它事件永不限流
                                             false
                                         };
-                                        if !throttled {
+                                        if !throttled && emit_agent_events {
                                             if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
                                                 tracing::warn!("推送 Agent 事件到前端失败: {}", e);
                                             }
@@ -1651,8 +1674,39 @@ async fn send_message_impl(
                                     // R21-FIX-004: 实时更新当前迭代计数，用于保存到 session 恢复状态栏 Iter
                                     if let AgentStreamEvent::InferenceStart { iteration, .. } = &event {
                                         *ec_iteration_count.write().await = *iteration;
+                                        // 渠道进度回发：迭代推进时按间隔回发进度报告。
+                                        if channel_progress_ctx.0 {
+                                            if let Some(new_watermark) = maybe_send_channel_progress(
+                                                *iteration,
+                                                ch_reported_iteration,
+                                                ch_progress_interval,
+                                                ch_tool_calls,
+                                                ch_todo_snapshot,
+                                            )
+                                            .await
+                                            {
+                                                ch_reported_iteration = new_watermark;
+                                            }
+                                        }
                                     } else if let AgentStreamEvent::SessionStats { iteration_count, .. } = &event {
                                         *ec_iteration_count.write().await = *iteration_count;
+                                    }
+                                    // 渠道进度回发：累计工具调用次数（每个 ToolCallFinished 一次）。
+                                    if channel_progress_ctx.0
+                                        && matches!(event, AgentStreamEvent::ToolCallFinished { .. })
+                                    {
+                                        ch_tool_calls += 1;
+                                    }
+                                    // 渠道进度回发：捕获最新 TODO 快照（每次 TaskSteps 更新）。
+                                    // TaskSteps { steps, current }：current=已完成数，
+                                    // steps.len()=总数。无 in_progress 细分，用 current 作为
+                                    // 当前进度位置（已完成数）。
+                                    if let AgentStreamEvent::TaskSteps { steps, current } = &event {
+                                        let total = steps.len();
+                                        if total > 0 {
+                                            ch_todo_snapshot =
+                                                Some((*current, total, *current, 0usize));
+                                        }
                                     }
                                 }
                                 None => {
@@ -1701,8 +1755,10 @@ async fn send_message_impl(
                                         // 总结正文为空被前端丢弃，实时渲染只能用丢片的 token 累积，
                                         // 导致完成总结缺行且未格式化（重开软件才正常）。
                                         let event_data = build_agent_event_data(&session_id, &event);
-                                        if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
-                                            tracing::warn!("排空模式推送事件失败: {}", e);
+                                        if emit_agent_events {
+                                            if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
+                                                tracing::warn!("排空模式推送事件失败: {}", e);
+                                            }
                                         }
                                         if event.should_persist() {
                                             consume_events.write().await.push(event);
@@ -1837,7 +1893,9 @@ async fn send_message_impl(
                     session_id: session_id_clone.clone(),
                     data: serde_json::json!({ "message": format!("Agent 运行失败: {}", e) }),
                 };
-                let _ = app_handle_clone.emit("agent-event", &event_data);
+                if emit_agent_events {
+                    let _ = app_handle_clone.emit("agent-event", &event_data);
+                }
 
                 // v1.0.326：失败路径同样先置位 finished，防止周期快照覆盖错误态保存
                 save_guard.mark_finished();
@@ -1875,10 +1933,48 @@ async fn send_message_impl(
         *cancel_token_state.write().await = None;
 
         // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
-        let _queue_processed =
+        let queue_processed =
             emit_next_queued_message(&app_handle_for_queue, &pending_messages_clone).await;
-        // 渠道消息现在由 `forward` 自动触发 `process_channel_message` 处理，
-        // 不再需要在这里做 idle 触发。
+
+        // 渠道队列重触发：放在本轮真正收尾之后（cancel_token 已清、E4 已排空），
+        // 避免在 Done 事件里触发时撞上仍在运行的句柄、把消息反复放回队列。
+        // 有前端排队消息时先让用户消息跑，渠道留给下一轮收尾处理。
+        //
+        // 注意本任务自身还在运行（句柄 is_finished() 尚为 false），所以先等句柄
+        // 结束（有界轮询，最长约 10s）再触发；期间用户若发了新消息，新一轮的
+        // 收尾会再次触发，不会丢消息。process_channel_message 内部会调用
+        // send_message_impl，沿用独立线程跑 block_on，避免阻塞事件排空循环。
+        if !queue_processed
+            && crate::channel_connectors::manager()
+                .has_channel_input()
+                .await
+        {
+            let ch_state = channel_retrigger_state;
+            let ch_app = app_handle_for_queue.clone();
+            let ch_handle = agent_handle_slot;
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                runtime.block_on(async move {
+                    for _ in 0..40 {
+                        let running = {
+                            let h = ch_handle.read().await;
+                            h.as_ref()
+                                .map(|h| !h.inner().is_finished())
+                                .unwrap_or(false)
+                        };
+                        if !running {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    if let Err(e) =
+                        crate::commands::session::process_channel_message(ch_state, ch_app).await
+                    {
+                        tracing::warn!("渠道消息重触发处理失败: {e}");
+                    }
+                });
+            });
+        }
     });
 
     // 保存 Agent 句柄
@@ -1994,15 +2090,18 @@ async fn maybe_auto_title_session(
         }
     }
     // 前端标签同步改名（复用 /name 的 rename-session 动作）。
+    // 渠道会话不在前端标签里，别用未知 sessionId 去驱动 GUI 改名。
     use tauri::Emitter;
-    let _ = app.emit(
-        "slash-ui",
-        serde_json::json!({
-            "action": "rename-session",
-            "sessionId": session_id,
-            "title": title,
-        }),
-    );
+    if !state.channel_view {
+        let _ = app.emit(
+            "slash-ui",
+            serde_json::json!({
+                "action": "rename-session",
+                "sessionId": session_id,
+                "title": title,
+            }),
+        );
+    }
     tracing::info!("AI 概括会话名已确定: {}", title);
 }
 
@@ -2077,6 +2176,53 @@ fn slash_local_name(message: &str) -> String {
 ///
 /// 返回是否派发了一条消息。调用点：Agent 正常收尾、以及用户中断后
 /// （中断会跳过 spawn 任务尾部的队列处理，若不主动派发，队列会永久滞留）。
+/// 渠道任务进度回发：达到迭代间隔阈值时，把当前进度（迭代次数、工具调用次数、
+/// TODO 进度）回发到消息渠道（ClawBot 走 iLink reply）。
+///
+/// 返回值：`Some(new_watermark)` 表示本次回发了，调用方应把水位更新为该值；
+/// `None` 表示未达间隔，调用方保留旧水位继续累积。
+///
+/// 水位推进规则：保持固定节奏——只推进到「不超过当前迭代、且是 interval 整数倍」
+/// 的最大值，避免连续多次命中造成刷屏。
+///
+/// `todo_snapshot` 为 (completed, total, current_index, in_progress)；None 表示
+/// 当前任务没有 TODO 清单，报告中省略该行。
+async fn maybe_send_channel_progress(
+    current_iteration: usize,
+    last_reported_iteration: usize,
+    interval: usize,
+    tool_call_count: usize,
+    todo_snapshot: Option<(usize, usize, usize, usize)>,
+) -> Option<usize> {
+    if interval == 0 {
+        return None;
+    }
+    let elapsed = current_iteration.saturating_sub(last_reported_iteration);
+    if elapsed < interval {
+        return None;
+    }
+    // 推进到「不超过 current_iteration 的 interval 整数倍」，保持固定节奏。
+    let new_watermark = current_iteration - (current_iteration % interval);
+    let _ = new_watermark; // 判定后实际报告内容仍用 current_iteration（最新值）
+
+    let mut report = String::new();
+    report.push_str("⏳ 任务执行中…\n");
+    report.push_str(&format!("· 迭代：第 {} 次\n", current_iteration));
+    report.push_str(&format!("· 工具调用：累计 {} 次", tool_call_count));
+    if let Some((completed, total, current_index, in_progress)) = todo_snapshot {
+        if total > 0 {
+            report.push_str(&format!(
+                "\n· TODO 进度：{} / {}（进行中 {}）",
+                current_index.max(completed),
+                total,
+                in_progress
+            ));
+        }
+    }
+    crate::channel_connectors::notify_clawbot_outbound(&report).await;
+    Some(new_watermark)
+}
+
 async fn emit_next_queued_message(
     app_handle: &tauri::AppHandle,
     queue: &Arc<tokio::sync::Mutex<std::collections::VecDeque<QueuedMessage>>>,

@@ -2055,6 +2055,20 @@ pub struct AgentLoopConfig {
     /// 避免全局 65K headroom 直接吃掉窗口。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compaction_model_policies: Vec<ModelCompactionPolicy>,
+
+    /// 渠道任务进度回发间隔（每完成 N 次迭代向消息渠道回发一条进度报告）。
+    ///
+    /// 长任务执行中，用户希望通过微信/钉钉等渠道随时知道进展。设为正整数时，
+    /// agent 每跑满该数量的迭代（`InferenceStart` 轮次）就回发一条进度，内容
+    /// 含迭代次数、工具调用次数、当前 TODO 进度（如「3/7」）。
+    /// 默认 5；设为 0 表示关闭进度回发。
+    /// 仅对消息渠道触发的任务生效（GUI 本地会话不受影响）。
+    #[serde(default = "default_channel_progress_interval")]
+    pub channel_progress_interval: usize,
+}
+
+fn default_channel_progress_interval() -> usize {
+    5
 }
 
 /// 按 provider/model 精确覆盖的压缩策略（对标 DSH `modelPolicies`）。
@@ -2181,6 +2195,7 @@ impl Default for AgentLoopConfig {
             max_inline_image_bytes: default_max_inline_image_bytes(),
             compaction_summarization_model: None,
             compaction_model_policies: Vec::new(),
+            channel_progress_interval: default_channel_progress_interval(),
         }
     }
 }

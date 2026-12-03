@@ -78,6 +78,7 @@ type SettingKey =
   | "command_idle_timeout_secs"
   | "thinking_only_timeout_secs"
   | "no_content_wall_clock_timeout_secs"
+  | "channel_progress_interval"
   | "output_style"
   | "custom_instructions"
   | "agent_effort_level"
@@ -4348,6 +4349,26 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   浏览
                 </button>
               </div>
+            </SettingField>
+            <SettingField
+              label="渠道任务进度回发间隔"
+              description="长任务执行中，每完成 N 次迭代向消息渠道（微信/钉钉等）回发一条进度报告（含迭代次数、工具调用次数、TODO 进度）。设为 0 关闭。仅对渠道触发的任务生效。"
+              saving={savingKey === "channel_progress_interval"}
+              saved={savedKey === "channel_progress_interval"}
+            >
+              <input
+                type="number"
+                min={0}
+                value={config.channel_progress_interval ?? 5}
+                onChange={(e) =>
+                  updateConfig(
+                    "channel_progress_interval",
+                    e.target.value,
+                  )
+                }
+                placeholder="5"
+                className="input w-32"
+              />
             </SettingField>
           </div>
         );

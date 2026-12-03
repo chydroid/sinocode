@@ -136,6 +136,7 @@ pub(crate) async fn get_config(
         stream_idle_timeout_secs: config.agent.stream_idle_timeout_secs,
         thinking_only_timeout_secs: config.agent.thinking_only_timeout_secs,
         no_content_wall_clock_timeout_secs: config.agent.no_content_wall_clock_timeout_secs,
+        channel_progress_interval: config.agent.channel_progress_interval,
         base_url: config
             .general
             .providers
@@ -1258,6 +1259,11 @@ pub(crate) async fn set_config_impl(
                 config.agent.no_content_wall_clock_timeout_secs = value
                     .parse()
                     .map_err(|e| format!("无效的全程无正文超时: {}", e))?;
+            }
+            "channel_progress_interval" => {
+                config.agent.channel_progress_interval = value
+                    .parse()
+                    .map_err(|e| format!("无效的渠道进度间隔: {}", e))?;
             }
             "project_root" => {
                 let root_path = std::path::Path::new(&value);

@@ -200,6 +200,10 @@ pub(crate) struct AppConfig {
     pub(crate) thinking_only_timeout_secs: u64,
     #[serde(default)]
     pub(crate) no_content_wall_clock_timeout_secs: u64,
+    /// 渠道任务进度回发间隔（每 N 次迭代回发一条进度报告，0 = 关闭）。
+    /// 默认 5。仅对消息渠道触发的任务生效。
+    #[serde(default)]
+    pub(crate) channel_progress_interval: usize,
     #[serde(default)]
     pub(crate) base_url: String,
     /// v1.0.597：设置页的「扩展思考」开关已移除，本字段仅作只读回显
