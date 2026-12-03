@@ -42,6 +42,21 @@ pub struct GenerateRequest<'a> {
     pub output_path: Option<String>,
 }
 
+/// 生图默认请求超时（秒），与工具定义 `with_timeout(300)` 对齐。
+const DEFAULT_IMAGE_TIMEOUT_SECS: u64 = 300;
+/// 视频默认请求超时（秒），与工具定义 `with_timeout(900)` 对齐。
+const DEFAULT_VIDEO_TIMEOUT_SECS: u64 = 900;
+
+/// 解析实际使用的请求超时：配置为 0 时回退到任务类型默认值。
+fn resolve_timeout(config: &MediaModelConfig, default_secs: u64) -> std::time::Duration {
+    let secs = if config.timeout_secs == 0 {
+        default_secs
+    } else {
+        config.timeout_secs
+    };
+    std::time::Duration::from_secs(secs)
+}
+
 fn first_nonempty(values: &[String]) -> Option<&str> {
     values
         .iter()
@@ -172,8 +187,10 @@ async fn request_json(
     url: &str,
     api_key: &str,
     body: &Value,
+    timeout: std::time::Duration,
 ) -> Result<Value, MediaGenerationError> {
     let client = reqwest::Client::builder()
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
@@ -203,8 +220,10 @@ async fn request_json(
 async fn download_bytes(
     url: &str,
     api_key: &str,
+    timeout: std::time::Duration,
 ) -> Result<(String, Vec<u8>), MediaGenerationError> {
     let client = reqwest::Client::builder()
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
@@ -315,8 +334,16 @@ async fn generate(
         }
     }
     let body = config.merged_body(body);
+    let timeout = resolve_timeout(
+        config,
+        if kind == "video" {
+            DEFAULT_VIDEO_TIMEOUT_SECS
+        } else {
+            DEFAULT_IMAGE_TIMEOUT_SECS
+        },
+    );
 
-    let data = request_json(&url, &api_key, &body).await?;
+    let data = request_json(&url, &api_key, &body, timeout).await?;
     let (mime, bytes) = match find_media(&data, kind) {
         Some(media) => media,
         None => {
@@ -328,7 +355,7 @@ async fn generate(
                 .and_then(Value::as_str)
                 .or_else(|| data.get("url").and_then(Value::as_str));
             if let Some(url) = url_value {
-                download_bytes(url, &api_key).await?
+                download_bytes(url, &api_key, timeout).await?
             } else {
                 return Err(MediaGenerationError::NoMedia(format!(
                     "响应缺少 data[].b64_json / data[].url 字段：{}",
@@ -400,6 +427,29 @@ mod tests {
         }
         assert_eq!(body["model"], "seedream-4");
         assert_eq!(body["response_format"], "b64_json");
+    }
+
+    #[test]
+    fn resolve_timeout_uses_config_or_default() {
+        // 配置为 0 时回退到任务类型默认值（生图 300 / 视频 900）
+        let unset = MediaModelConfig::default();
+        assert_eq!(
+            resolve_timeout(&unset, DEFAULT_IMAGE_TIMEOUT_SECS),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            resolve_timeout(&unset, DEFAULT_VIDEO_TIMEOUT_SECS),
+            std::time::Duration::from_secs(900)
+        );
+        // 用户显式配置优先
+        let configured = MediaModelConfig {
+            timeout_secs: 42,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_timeout(&configured, DEFAULT_IMAGE_TIMEOUT_SECS),
+            std::time::Duration::from_secs(42)
+        );
     }
 
     #[test]

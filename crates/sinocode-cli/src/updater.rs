@@ -263,26 +263,39 @@ pub fn is_newer_version(b: &str, a: &str) -> bool {
                 (None, Some(_)) => true,  // b 是正式版，a 是预发布版，b > a
                 (Some(_), None) => false, // b 是预发布版，a 是正式版，b < a
                 (Some(bp), Some(ap)) => {
-                    // 预发布版本比较：按字母序
-                    // 特殊处理：rc > beta > alpha
-                    let rank = |pre: &str| -> u32 {
+                    // 预发布版本比较：先比标签等级（rc > beta > alpha），
+                    // 再比数字后缀（rc10 > rc2），最后按剩余字符串兜底。
+                    // 仅按字符串比较会把 rc10 判成比 rc2 旧。
+                    let parse_pre = |pre: &str| -> (u32, Option<u64>, String) {
                         let lower = pre.to_lowercase();
-                        if lower.starts_with("rc") {
-                            3
-                        } else if lower.starts_with("beta") {
-                            2
-                        } else if lower.starts_with("alpha") {
-                            1
+                        let (rank, rest): (u32, &str) = if let Some(rest) = lower.strip_prefix("rc")
+                        {
+                            (3, rest)
+                        } else if let Some(rest) = lower.strip_prefix("beta") {
+                            (2, rest)
+                        } else if let Some(rest) = lower.strip_prefix("alpha") {
+                            (1, rest)
                         } else {
-                            0
-                        }
+                            (0, lower.as_str())
+                        };
+                        let trimmed = rest.trim_start_matches('.');
+                        let digits: String =
+                            trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        let number = digits.parse::<u64>().ok();
+                        (rank, number, trimmed[digits.len()..].to_string())
                     };
-                    let br = rank(&bp);
-                    let ar = rank(&ap);
+                    let (br, bn, bt) = parse_pre(&bp);
+                    let (ar, an, at) = parse_pre(&ap);
                     if br != ar {
                         return br > ar;
                     }
-                    bp > ap
+                    match (bn, an) {
+                        (Some(bn), Some(an)) if bn != an => return bn > an,
+                        (Some(_), None) => return true,
+                        (None, Some(_)) => return false,
+                        _ => {}
+                    }
+                    bt > at
                 }
             }
         }
@@ -2514,6 +2527,19 @@ mod tests {
         assert_eq!(progress.downloaded_bytes, 500);
         assert_eq!(progress.percentage, 50.0);
         assert_eq!(progress.speed_bytes_per_sec, 1024.0);
+    }
+
+    #[test]
+    fn test_is_newer_version_prerelease_numeric_suffix() {
+        // 同类预发布标签必须按数字后缀比较：rc10 > rc2（字符串序会得出相反结论）
+        assert!(is_newer_version("1.0.0-rc10", "1.0.0-rc2"));
+        assert!(is_newer_version("1.0.0-beta10", "1.0.0-beta2"));
+        assert!(!is_newer_version("1.0.0-rc2", "1.0.0-rc10"));
+        // 标签等级仍优先于数字：rc1 > beta99
+        assert!(is_newer_version("1.0.0-rc1", "1.0.0-beta99"));
+        // 正式版仍高于任何预发布
+        assert!(is_newer_version("1.0.0", "1.0.0-rc10"));
+        assert!(!is_newer_version("1.0.0-rc10", "1.0.0"));
     }
 
     #[test]

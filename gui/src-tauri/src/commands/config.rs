@@ -57,11 +57,23 @@ fn validate_webhook_url(value: &str) -> Result<(), String> {
     }
     // 本地开发仅允许 http://127.0.0.1（可带端口/路径），必须精确匹配主机：
     // 前缀匹配会让 http://127.0.0.1.evil.com 这类地址绕过校验，把明文 webhook
-    // 发往外部域名。取 scheme 后的 authority，去掉端口后与 127.0.0.1 精确比对。
+    // 发往外部域名。取 scheme 后的 authority 精确比对。
     if let Some(rest) = lower.strip_prefix("http://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = authority.split(':').next().unwrap_or("");
-        if host == "127.0.0.1" {
+        // userinfo 必须整体拒绝：`http://127.0.0.1:80@evil.com` 的 authority
+        // 以 `127.0.0.1` 开头，按 `:` 切出来的 host 也是 `127.0.0.1`，但真正的
+        // 请求主机是 `@` 之后的 evil.com —— 明文流量会发往外部域名。
+        // 同理端口必须是纯数字，否则 `127.0.0.1:abc` 的解析口径由底层 HTTP
+        // 客户端决定，不能当作本机地址放行。
+        if authority.contains('@') {
+            return Err("Webhook 地址的 authority 不得包含用户信息（@）".to_string());
+        }
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        let port_ok = port.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if host == "127.0.0.1" && port_ok {
             return Ok(());
         }
     }
@@ -2026,5 +2038,28 @@ mod channel_config_tests {
         assert!(apply_qq_config_field(&mut general, "qq_enabled", "not-bool").is_err());
         // 非 QQ key 不受影响
         assert!(apply_qq_config_field(&mut general, "other_key", "x").is_ok());
+    }
+
+    /// 回归：`http://127.0.0.1` 前缀不能成为绕过校验的跳板。
+    ///
+    /// 旧实现按 `:` 取 host 就放行，`http://127.0.0.1:80@evil.com` 的 authority
+    /// 以 `127.0.0.1` 开头，会被判为本机，明文 webhook / 媒体请求实际发往
+    /// evil.com。CLI 侧 validate_media_base_url 已按 authority 精确校验修复，
+    /// GUI 侧必须同口径，否则设置页仍可写入外部明文端点。
+    #[test]
+    fn webhook_url_rejects_localhost_prefix_bypass() {
+        assert!(validate_webhook_url("https://api.example.com/hook").is_ok());
+        assert!(validate_webhook_url("http://127.0.0.1:8080/hook").is_ok());
+        // 前缀绕过
+        assert!(validate_webhook_url("http://127.0.0.1.evil.com/hook").is_err());
+        // userinfo 绕过：真实主机是 @ 之后的 evil.com
+        assert!(validate_webhook_url("http://127.0.0.1:80@evil.com/hook").is_err());
+        assert!(validate_webhook_url("http://user@127.0.0.1/hook").is_err());
+        assert!(validate_webhook_url("http://127.0.0.1@evil.com/v1").is_err());
+        // 非法端口不能当本机放行
+        assert!(validate_webhook_url("http://127.0.0.1:abc/hook").is_err());
+        assert!(validate_webhook_url("http://127.0.0.1:/hook").is_err());
+        assert!(validate_webhook_url("http://example.com/hook").is_err());
+        assert!(validate_webhook_url("ftp://api.example.com").is_err());
     }
 }

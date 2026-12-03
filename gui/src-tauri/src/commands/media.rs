@@ -83,7 +83,14 @@ pub(crate) async fn test_media_model(
     };
     let endpoint = effective.resolved_endpoint(default_endpoint);
     let url = sinocode_core::media::join_api_url(effective.base_url.trim(), endpoint);
+    // 与真实生成路径同口径：配置为 0 时回退到 300 秒，避免「测试连接」无限挂起。
+    let timeout_secs = if effective.timeout_secs == 0 {
+        300
+    } else {
+        effective.timeout_secs
+    };
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败：{}", e))?;
     let body = serde_json::json!({
