@@ -1,5 +1,16 @@
 ## [1.0.624] — 2026-12-03
 
+### 修复：禁止极短 interval 定时任务刷屏
+
+用户级任务表里残留 4 个 `1s` 间隔、`/plan` 载荷的启用任务，GUI 每次启动都会持续发送
+定时任务消息（截图里 `interval_2`/`interval_4` 反复出现），用户来不及停止。
+
+- `parse_interval` 的最小生产间隔从 1 秒提升到 5 秒，`1s`~`4s` 注册时直接报错。
+- `TaskScheduler::from_path`（`refresh_from_storage` 也经此路径）加载已有任务表时，
+  自动禁用启用中的 `<5s` interval 任务并写 warning；旧任务不会被隐式删除，用户可在
+  `/schedule list` 或 GUI 面板里手动删除。
+- 新增 `test_from_path_quarantines_hyperseconds_interval_tasks` 与 `1s`/`4s` 拒绝测试。
+
 ### 修复：REPL/TUI 定时任务的跨宿主互斥与自管理
 
 1.0.622 上线用户级定时任务后，三个宿主（REPL/TUI/GUI）共享同一份任务表，但只有 TUI/GUI

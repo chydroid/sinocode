@@ -472,6 +472,12 @@ impl CronSchedule {
 
 /// 解析时间间隔字符串
 /// 支持：5s, 5m, 1h, 1d
+///
+/// 1~4 秒的间隔仅供测试使用：GUI/TUI/REPL 共享用户级任务表，极短 interval 一旦
+/// 被误存到 `~/.sinocode/scheduled_tasks.json`，每次启动都会持续向模型发送任务
+/// 载荷，用户无法在界面里及时停止。最小生产间隔设为 5 秒。
+pub const MIN_INTERVAL_SECS: u64 = 5;
+
 pub fn parse_interval(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     if s.is_empty() {
@@ -509,10 +515,32 @@ pub fn parse_interval(s: &str) -> Result<Duration, String> {
     };
     // 0 秒间隔在宿主里是永不满足的到期条件（next_run 恒等于触发时刻），
     // REPL 泵按「最早到期」武装定时器时会把空闲唤醒变成紧循环。
-    if secs == 0 {
-        return Err("间隔至少 1 秒".to_string());
+    // 1~4 秒虽然理论上可调度，但在 GUI 里会持续排队/执行，用户根本来不及停，
+    // 因此统一拒绝并作为启动 quarantine 的下限。
+    if secs < MIN_INTERVAL_SECS {
+        return Err(format!("间隔至少 {MIN_INTERVAL_SECS} 秒"));
     }
     Ok(Duration::from_secs(secs))
+}
+
+/// 把从磁盘读回的任务表规范化：禁用启用中的极短 interval 任务。
+///
+/// 旧版本允许 `1s` 任务落盘，用户手工编辑或测试残留也可能绕过新注册校验。
+/// 在 `from_path` / `refresh_from_storage` 两个入口统一 quarantine，保证
+/// 已存在的坏任务在任意宿主启动时都不会再触发；持久化文件不会被此函数改写。
+fn quarantine_hyperseconds(tasks: &mut [ScheduledTask]) {
+    for task in tasks.iter_mut() {
+        if let ScheduleMode::Interval { seconds, .. } = &task.schedule {
+            if task.enabled && *seconds < MIN_INTERVAL_SECS {
+                tracing::warn!(
+                    task_id = %task.id,
+                    seconds = *seconds,
+                    "定时任务已禁用：间隔小于 {MIN_INTERVAL_SECS}s，避免启动时持续刷屏；请改为更长间隔或删除该任务"
+                );
+                task.enabled = false;
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -566,7 +594,7 @@ impl TaskScheduler {
             next_task_seq: u64,
         }
 
-        let (tasks, next_task_seq) = match std::fs::read_to_string(path) {
+        let (mut tasks, next_task_seq) = match std::fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<Envelope>(&text) {
                 Ok(env) => (env.tasks, env.next_task_seq),
                 Err(e) => {
@@ -596,6 +624,7 @@ impl TaskScheduler {
             })
             .max()
             .unwrap_or(0);
+        quarantine_hyperseconds(&mut tasks);
         Self {
             tasks,
             next_task_seq: next_task_seq.max(max_id_seq),
@@ -1249,6 +1278,44 @@ mod tests {
         // 0 秒会让宿主永远处于「已到期」，空闲唤醒变成紧循环
         assert!(parse_interval("0s").is_err());
         assert!(parse_interval("0m").is_err());
+        // 1~4 秒会在 GUI 启动时持续排队发送消息，用户根本来不及停止
+        assert!(parse_interval("1s").is_err());
+        assert!(parse_interval("4s").is_err());
+        assert!(parse_interval("5s").is_ok());
+    }
+
+    #[test]
+    fn test_from_path_quarantines_hyperseconds_interval_tasks() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-scheduler-quarantine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("scheduled_tasks.json");
+        let now = chrono::Utc::now().to_rfc3339();
+        let json = format!(
+            r#"{{
+              "version": 1,
+              "tasks": [{{
+                "id": "interval_1",
+                "name": "测试残留",
+                "schedule": {{ "type": "interval", "seconds": 1, "description": "1s" }},
+                "command": "/plan",
+                "args": null,
+                "enabled": true,
+                "last_run": null,
+                "next_run": "{now}",
+                "run_count": 0,
+                "created_at": "{now}"
+              }}],
+              "next_task_seq": 1
+            }}"#
+        );
+        std::fs::write(&path, json).expect("write scheduler file");
+
+        let scheduler = TaskScheduler::from_path(&path);
+        assert!(!scheduler.list_tasks()[0].enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
