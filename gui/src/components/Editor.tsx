@@ -28,6 +28,7 @@ import type { DiagnosticItem } from "./ProblemsPanel";
 import { diffEditorDisplayOptions, editorDisplayOptions } from "../utils/editorDisplayOptions";
 import { contentVersion, decideExternalSync } from "../utils/textVersionSync";
 import { sortTabsForDisplay } from "../utils/editorTabs";
+import { disambiguateTabTitles, tabTitleFor } from "../utils/editorTabTitles";
 import { computeDiffStats } from "../utils/diffStats";
 import { detectLanguage } from "../utils/detectLanguage";
 
@@ -1558,6 +1559,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   const currentTab = tabs.find((t) => t.path === activeTab);
   // 固定标签排在左侧，其余保持打开顺序
   const sortedTabs = useMemo(() => sortTabsForDisplay(tabs), [tabs]);
+  const tabTitles = useMemo(() => disambiguateTabTitles(tabs), [tabs]);
 
   // Monaco 主题：默认跟随应用主题（深色 / 高对比度用从 CSS 变量派生的自定义主题），
   // 也可以在设置里固定为 One Dark / Solarized Light（只在编辑器内生效，不影响整个 UI）。
@@ -1608,6 +1610,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
           const isActive = tab.path === activeTab;
           const isToolTab = tab.tabType === "tool";
           const isModified = !isToolTab && tab.content !== tab.originalContent;
+          const displayName = tabTitleFor(tab, tabTitles);
           return (
             <div
               key={tab.path}
@@ -1633,7 +1636,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
               {!isToolTab && tab.isPinned && (
                 <FiLock className="w-2.5 h-2.5 text-text-tertiary flex-shrink-0" />
               )}
-              <span className="truncate max-w-[120px]">{tab.name}</span>
+              <span className="truncate max-w-[120px]">{displayName}</span>
               {!isToolTab && tab.isDiffMode && (
                 <span className="text-2xs px-1 py-0.5 bg-accent/20 text-accent rounded">
                   diff
@@ -1645,7 +1648,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
               <button
                 className="p-0.5 hover:bg-surface-active rounded ml-1"
                 onClick={(e) => closeTab(tab.path, e)}
-                aria-label={`关闭标签页 ${tab.name}`}
+                aria-label={`关闭标签页 ${displayName}`}
                 title="关闭标签页"
               >
                 <FiX className="w-3 h-3" />
