@@ -44,7 +44,7 @@ pub(crate) async fn send_message(
     model: Option<String>,
 ) -> Result<String, String> {
     let state_arc = (*state).clone();
-    send_message_impl(state_arc, app_handle, message, images, model).await
+    send_message_internal(state_arc, app_handle, message, images, model).await
 }
 
 /// 渠道消息 idle 触发的内部入口（绕过 `#[tauri::command]` 的 `State` 参数要求）。
@@ -60,7 +60,48 @@ pub(crate) async fn send_message_internal(
     images: Option<Vec<ImageInput>>,
     model: Option<String>,
 ) -> Result<String, String> {
-    send_message_impl(state, app_handle, message, images, model).await
+    // 前端/GUI 路径：agent 忙时排队进 pending_messages，由前端完成后重发。
+    send_message_impl(
+        state,
+        app_handle,
+        message,
+        images,
+        model,
+        BusyPolicy::QueueWhenBusy,
+    )
+    .await
+}
+
+/// 渠道专用入口：与 `send_message_internal` 相同，但 **agent 忙时不排队进前端
+/// E4 队列**，而是直接返回错误，让调用方把消息留在渠道队列、等 agent 完成后
+/// 重新触发。
+///
+/// 为什么需要独立入口：`send_message_impl` 的 `QueueWhenBusy` 策略拿不到
+/// `send_lock` 时会把消息塞进 `pending_messages`，由前端 `ChatPanel` 在 agent
+/// 完成后重发。渠道消息没有前端重发方，走那条路会把消息发到前端当前查看的
+/// 会话（而非渠道会话），造成串台甚至双重发送。渠道侧必须"忙就留在队列"。
+pub(crate) async fn send_message_internal_exclusive(
+    state: Arc<AppState>,
+    app_handle: tauri::AppHandle,
+    message: String,
+) -> Result<String, String> {
+    send_message_impl(
+        state,
+        app_handle,
+        message,
+        None,
+        None,
+        BusyPolicy::RejectWhenBusy,
+    )
+    .await
+}
+
+/// `send_message_impl` 的"agent 忙"处理策略。
+enum BusyPolicy {
+    /// 前端 GUI 路径：忙时入 `pending_messages` 队列（E4），完成后由前端重发。
+    QueueWhenBusy,
+    /// 渠道路径：忙时直接返回错误，调用方自行把消息留在渠道队列。
+    RejectWhenBusy,
 }
 
 /// `send_message` / `send_message_internal` 共用的核心逻辑（避免行为漂移）。
@@ -73,30 +114,37 @@ async fn send_message_impl(
     message: String,
     images: Option<Vec<ImageInput>>,
     model: Option<String>,
+    busy_policy: BusyPolicy,
 ) -> Result<String, String> {
     // （两个请求同时进入 setup 阶段会导致两个 Agent 并发运行）
     // E4: Queued Prompts — 推理期间发送的新消息入队等待，推理完成后自动处理
     let _send_guard = match state.send_lock.try_lock() {
         Ok(guard) => guard,
-        Err(_) => {
-            // 推理进行中，将消息入队
-            let mut queue = state.pending_messages.lock().await;
-            let queue_position = queue.len() + 1;
-            queue.push_back(QueuedMessage {
-                message: message.clone(),
-                images: images.clone(),
-                model: model.clone(),
-            });
-            tracing::info!("推理中，消息已入队（位置 {}）：{}", queue_position, message);
-            let _ = app_handle.emit(
-                "message-queued",
-                serde_json::json!({
-                    "message": message,
-                    "queue_position": queue_position
-                }),
-            );
-            return Ok(format!("queued:{}", queue_position));
-        }
+        Err(_) => match busy_policy {
+            // 推理进行中（前端 GUI 路径）：将消息入队，前端完成后重发。
+            BusyPolicy::QueueWhenBusy => {
+                let mut queue = state.pending_messages.lock().await;
+                let queue_position = queue.len() + 1;
+                queue.push_back(QueuedMessage {
+                    message: message.clone(),
+                    images: images.clone(),
+                    model: model.clone(),
+                });
+                tracing::info!("推理中，消息已入队（位置 {}）：{}", queue_position, message);
+                let _ = app_handle.emit(
+                    "message-queued",
+                    serde_json::json!({
+                        "message": message,
+                        "queue_position": queue_position
+                    }),
+                );
+                return Ok(format!("queued:{}", queue_position));
+            }
+            // 渠道路径：不排队，直接返回错误，调用方把消息留在渠道队列。
+            BusyPolicy::RejectWhenBusy => {
+                return Err("agent 忙，渠道消息留在队列等待下次触发".to_string());
+            }
+        },
     };
 
     // 任务栏窗口名 = 当前会话名（window_title 模块）：不再把「最近一次用户
@@ -1114,6 +1162,8 @@ async fn send_message_impl(
     // E4: clone pending_messages 供 spawn 任务完成后检查队列
     let pending_messages_clone = state.pending_messages.clone();
     let app_handle_for_queue = app_handle.clone();
+    // 渠道消息重触发专用克隆（event_consume 内 std::thread::spawn 消费）
+    let app_handle_for_channel = app_handle.clone();
     // Bug M3 修复：clone cancel_token 的 Arc 供 spawn 任务完成后清理
     let cancel_token_state = state.cancel_token.clone();
     // 克隆 context_snapshot 的 Arc，供 spawn 内访问最新值
@@ -1448,6 +1498,38 @@ async fn send_message_impl(
                                             &done_msg,
                                         )
                                         .await;
+
+                                        // 渠道消息重触发：本轮 agent 完成后，若渠道队列里
+                                        // 还有待处理消息（之前 agent 忙时被留在队列的），
+                                        // 重新驱动 process_channel_message 顺序处理下一条。
+                                        // 用 spawn 避免阻塞事件排空循环；process_channel_message
+                                        // 内部的 channel_processing 锁保证串行。
+                                        if crate::channel_connectors::manager()
+                                            .has_channel_input()
+                                            .await
+                                        {
+                                            let ch_state = ec_state.clone();
+                                            let ch_app = app_handle_for_channel.clone();
+                                            // process_channel_message 内部会调用
+                                            // send_message_impl（非 Send future），
+                                            // 不能用 tokio::spawn；用独立线程跑 block_on。
+                                            let runtime = tokio::runtime::Handle::current();
+                                            std::thread::spawn(move || {
+                                                runtime.block_on(async move {
+                                                    if let Err(e) =
+                                                        crate::commands::session::process_channel_message(
+                                                            ch_state,
+                                                            ch_app,
+                                                        )
+                                                        .await
+                                                    {
+                                                        tracing::warn!(
+                                                            "渠道消息重触发处理失败: {e}"
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        }
                                     }
                                     // v1.0.202：事件数据构造提取为 build_agent_event_data，
                                     // 与排空模式共用，避免两处构造逻辑漂移（排空模式曾因此

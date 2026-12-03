@@ -975,73 +975,92 @@ pub(crate) async fn process_channel_message(
 ) -> Result<(), String> {
     let mgr = crate::channel_connectors::manager();
 
-    // 取队列第一条
-    if !mgr.has_channel_input().await {
-        return Ok(());
-    }
-    let queued = mgr.take_channel_input().await;
-    let Some((text, _ts)) = queued.first() else {
+    // 串行化「取队列 + 会话分配」：同一时刻只允许一个流程做这件事，
+    // 把并发到达的 A/B/C 串行成顺序处理，避免重复取队列与并发写
+    // channel_session_id。锁范围刻意收窄到"决策"阶段；真正的 agent 任务
+    // 与网络出站放在锁外，避免慢 I/O 阻塞后续渠道消息的排队。
+    let to_process: Option<(String, String)> = {
+        let _processing_guard = mgr.channel_processing_lock().lock().await;
+
+        // 取队列第一条
+        if !mgr.has_channel_input().await {
+            return Ok(());
+        }
+        let queued = mgr.take_channel_input().await;
+        let Some((text, _ts)) = queued.first() else {
+            return Ok(());
+        };
+        // 其余放回
+        let rest = queued
+            .iter()
+            .skip(1)
+            .map(|(t, s)| (t.clone(), *s))
+            .collect::<Vec<_>>();
+        if !rest.is_empty() {
+            let mut guard = mgr.channel_input.write().await;
+            guard.extend(rest);
+        }
+
+        // 检测用户是否明确要求新建会话
+        let wants_new_session = text.to_lowercase().contains("新建会话")
+            || text.to_lowercase().contains("新会话")
+            || text.to_lowercase().contains("new session");
+
+        if wants_new_session {
+            tracing::info!("渠道消息要求新建会话，重置渠道会话");
+            mgr.set_channel_session_id(None).await;
+        }
+
+        // 获取或创建渠道会话
+        let session_id = if let Some(existing) = mgr.channel_session_id().await {
+            // 复用已有渠道会话
+            tracing::info!("渠道消息复用已有会话: {}", existing);
+            existing
+        } else {
+            // 新建渠道会话（在默认项目目录）
+            let new_id = sinocode_core::generate_session_id(None);
+            tracing::info!("渠道消息新建会话: {}", new_id);
+            mgr.set_channel_session_id(Some(new_id.clone())).await;
+            new_id
+        };
+
+        Some((text.clone(), session_id))
+    };
+    let Some((text, session_id)) = to_process else {
         return Ok(());
     };
-    // 其余放回
-    let rest = queued
-        .iter()
-        .skip(1)
-        .map(|(t, s)| (t.clone(), *s))
-        .collect::<Vec<_>>();
-    if !rest.is_empty() {
-        let mut guard = mgr.channel_input.write().await;
-        guard.extend(rest);
-    }
 
-    // 检测用户是否明确要求新建会话
-    let wants_new_session = text
-        .to_lowercase()
-        .contains("新建会话")
-        || text.to_lowercase().contains("新会话")
-        || text.to_lowercase().contains("new session");
-
-    if wants_new_session {
-        tracing::info!("渠道消息要求新建会话，重置渠道会话");
-        mgr.set_channel_session_id(None).await;
-    }
-
-    // 获取或创建渠道会话
-    let session_id = if let Some(existing) = mgr.channel_session_id().await {
-        // 复用已有渠道会话
-        tracing::info!("渠道消息复用已有会话: {}", existing);
-        existing
-    } else {
-        // 新建渠道会话（在默认项目目录）
-        let new_id = sinocode_core::generate_session_id(None);
-        tracing::info!("渠道消息新建会话: {}", new_id);
-        mgr.set_channel_session_id(Some(new_id.clone())).await;
-        new_id
-    };
-
-    // 确保当前会话指针指向渠道会话
+    // 确保当前会话指针指向渠道会话（锁外，仅写 AppState，无跨流程竞争）
     *state.current_session_id.write().await = Some(session_id.clone());
 
-    // 执行中即时反馈：让用户在渠道侧知道任务已开始处理（对标 DSH "正在执行…"）
-    crate::channel_connectors::notify_clawbot_outbound("⏳ SinoCode 正在处理中…")
-        .await;
-
-    // 发送消息
+    // 渠道专用独占入口：agent 忙（send_lock 被占）时不排队进前端 E4 队列，
+    // 而是直接返回错误——此时把消息放回渠道队列头部，等 agent Done 钩子
+    // 重新触发 process_channel_message（见 chat.rs Done 分支）。
     let msg_text = format!("[渠道消息] {}", text);
-    if let Err(e) = crate::commands::chat::send_message_internal(
-        state,
-        app_handle,
+    match crate::commands::chat::send_message_internal_exclusive(
+        state.clone(),
+        app_handle.clone(),
         msg_text,
-        None,
-        None,
     )
     .await
     {
-        tracing::warn!("渠道消息处理失败: {e}");
-        crate::channel_connectors::notify_clawbot_outbound(
-            &format!("❌ 渠道消息处理失败：{e}"),
-        )
-        .await;
+        Ok(_) => {
+            // 执行中即时反馈：让用户在渠道侧知道任务已开始处理（对标 DSH "正在执行…"）。
+            crate::channel_connectors::notify_clawbot_outbound("⏳ SinoCode 正在处理中…").await;
+        }
+        Err(e) if e.contains("agent 忙") => {
+            // agent 忙：放回渠道队列头部（保持顺序），等 agent 完成后重新触发。
+            let mut guard = mgr.channel_input.write().await;
+            guard.insert(0, (text, std::time::SystemTime::now()));
+            tracing::debug!("agent 忙，渠道消息留在队列等待下次触发");
+        }
+        Err(e) => {
+            tracing::warn!("渠道消息处理失败: {e}");
+            crate::channel_connectors::notify_clawbot_outbound(&format!(
+                "❌ 渠道消息处理失败：{e}"
+            ))
+            .await;
+        }
     }
 
     Ok(())

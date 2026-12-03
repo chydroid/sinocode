@@ -57,6 +57,10 @@ pub struct ConnectorManager {
     /// 渠道专用会话 ID：渠道消息自动创建的会话，后续消息复用同一会话。
     /// 用户明确说"新建会话"时才重置为 None。
     channel_session_id: RwLock<Option<String>>,
+    /// 渠道消息处理互斥锁：保证同一时刻只有一个 `process_channel_message`
+    /// 在消费队列并发起 agent 任务，把并发到达的渠道消息（A/B/C）串行成
+    /// 顺序处理，避免重复取队列 / 并发写 channel_session_id。
+    channel_processing: Mutex<()>,
     dingtalk: Mutex<Option<tokio::task::JoinHandle<()>>>,
     wecom: Mutex<Option<(WSClient, tokio::task::JoinHandle<()>)>>,
     clawbot: Mutex<
@@ -77,6 +81,7 @@ impl Default for ConnectorManager {
             last_clawbot_context: RwLock::new(None),
             pending_channel: std::sync::atomic::AtomicBool::new(false),
             channel_session_id: RwLock::new(None),
+            channel_processing: Mutex::new(()),
             dingtalk: Mutex::new(None),
             wecom: Mutex::new(None),
             clawbot: Mutex::new(None),
@@ -166,10 +171,7 @@ impl ConnectorManager {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             // 出站回发：让用户在渠道侧看到"已收到"的即时反馈（不丢消息语义）。
             // 对标 DSH host.ts：渠道消息进队列后渠道侧有响应路径。
-            notify_clawbot_outbound(&format!(
-                "[SinoCode] 已收到消息「{text}」，正在处理中"
-            ))
-            .await;
+            notify_clawbot_outbound(&format!("[SinoCode] 已收到消息「{text}」，正在处理中")).await;
             // 自动触发处理：spawn 一个任务调用 process_channel_message
             // （不能直接调用，因为 forward 本身在 ClawBot 事件循环里，
             //  如果阻塞会卡死整个事件流）。
@@ -212,6 +214,13 @@ impl ConnectorManager {
     /// 设置渠道专用会话 ID（渠道消息自动处理时写入）。
     pub async fn set_channel_session_id(&self, id: Option<String>) {
         *self.channel_session_id.write().await = id;
+    }
+
+    /// 获取渠道处理互斥锁（跨模块串行化渠道消息消费）。
+    /// `process_channel_message` 在「取队列 + 会话分配」阶段持锁，
+    /// 保证同一时刻只有一个流程做这件事。
+    pub fn channel_processing_lock(&self) -> &Mutex<()> {
+        &self.channel_processing
     }
 
     /// 安装/注销出站通知回发钩子（由 `commands::chat::send_message` 在
@@ -670,5 +679,42 @@ mod tests {
             rustls::crypto::CryptoProvider::get_default().is_some(),
             "构造后仍无 rustls provider：ensure_rustls_provider 未生效"
         );
+    }
+
+    /// 回归：channel_session_id 的读写语义（渠道会话复用判定基础）。
+    /// 默认 None；设置后能读回；可重置为 None（用户明确"新建会话"时）。
+    #[tokio::test]
+    async fn channel_session_id_get_set_reset() {
+        let mgr = super::ConnectorManager::default();
+        assert!(mgr.channel_session_id().await.is_none(), "初始应为 None");
+        mgr.set_channel_session_id(Some("sess-1".to_string())).await;
+        assert_eq!(mgr.channel_session_id().await.as_deref(), Some("sess-1"));
+        mgr.set_channel_session_id(None).await;
+        assert!(mgr.channel_session_id().await.is_none(), "重置后应为 None");
+    }
+
+    /// 回归：channel_processing 锁能串行化并发消费（同一时刻只有一个持有者）。
+    /// 持锁期间第二个获取者必须等待（用 timeout 证明它阻塞而非立即成功）。
+    #[tokio::test]
+    async fn channel_processing_lock_serializes_concurrent_consumers() {
+        let mgr = super::ConnectorManager::default();
+        let m1 = std::sync::Arc::new(mgr);
+        let m2 = m1.clone();
+        let lock1 = m1.channel_processing_lock();
+        let _g1 = lock1.lock().await;
+        // 持锁期间，第二个获取者必须等待：用 timeout 包装，证明它阻塞而非立即成功。
+        let m2b = m2.clone();
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(50), async move {
+            let _g = m2b.channel_processing_lock().lock().await;
+        })
+        .await;
+        assert!(
+            matches!(blocked, Err(_)),
+            "第二个消费者应被阻塞（锁被持有），而非立即成功"
+        );
+        drop(_g1);
+        // 释放后立即可获取。
+        let g2 = m2.channel_processing_lock().lock().await;
+        drop(g2);
     }
 }
