@@ -664,11 +664,15 @@ $contracts = @(
     },
     @{
         id = 'schedule-tool-dispatch'; needle = 'execute_schedule_tool('; minHits = 2
-        note = '定时任务工具：schedule_tools 实现 + impl_step 拦截；缺拦截会当普通工具报未实现'
+        note = '定时任务工具执行体：保留兼容/测试调用；模型侧改用 skills/scheduled-tasks 按需 Skill，不再注册 5 个常驻工具'
     },
     @{
-        id = 'schedule-tool-registry'; needle = 'register_schedule_tools'; minHits = 2
-        note = '定时任务工具：registry 定义 + register_builtin_tools 调用；缺调用则模型看不到 5 个工具'
+        id = 'schedule-skill'; needle = 'builtin_scheduled_tasks_skill'; minHits = 2
+        note = '定时任务按需技能：PluginRuntime 内置 scheduled-tasks Skill（定义 + new/reload 装配）；替代 5 个常驻 schedule_* 工具'
+    },
+    @{
+        id = 'schedule-cli'; needle = 'handle_schedule'; minHits = 2
+        note = '定时任务 CLI 执行端：schedule_cmd 定义 + main 分派；Skill 指导模型用已有 run_command 调用，不注册新模型工具'
     },
     @{
         id = 'schedule-shared-handle'; needle = 'SharedTaskScheduler'; minFiles = 4

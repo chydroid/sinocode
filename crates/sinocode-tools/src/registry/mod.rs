@@ -1548,8 +1548,9 @@ impl ToolRegistry {
         // ask_user 的 schema 广告：真正执行在 AgentLoop 元工具层（有用户输入通道
         // 时才会拦截）；这里只让模型看到参数，含 timed 模式的 timeout_secs。
         self.register_ask_user_tool()?;
-        // 定时任务：执行在 AgentLoop，写入宿主共享调度器；无调度器宿主优雅失败。
-        self.register_schedule_tools()?;
+        // 定时任务改为按需 Skill（skills/scheduled-tasks/SKILL.md）：不再注册 5 个
+        // schedule_* 工具，避免常驻 `<deferred_tools>` 索引和 schema 装载成本。
+        // 创建任务的自然语言由 Skill 指导模型使用 GUI 面板 / TUI / REPL 原生命令。
         // worktree：把当前会话移入隔离工作树（复用 /batch 的目录约定），延迟池。
         self.register_worktree_tools()?;
         // 持久终端：会话级 PTY，命令间保持 cwd/env，延迟池。

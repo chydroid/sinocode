@@ -20,6 +20,49 @@ use crate::skills::{Skill, SkillContent, SkillMetadata};
 use crate::subagents::SubagentConfig;
 use serde::{Deserialize, Serialize};
 use sinocode_tools::types::{CustomToolConfig, SkillLoadedContent, SkillLoader, SkillMetadataInfo};
+
+/// 内置定时任务技能正文。元数据常驻 `<skills_metadata>` 仅一行；完整内容由模型
+/// 在用户提出定时/周期任务时用 `read_file` 读 `skill://scheduled-tasks` 按需加载。
+/// 正文直接复用仓库中唯一源 `skills/scheduled-tasks/SKILL.md`，避免两份内容漂移。
+const BUILTIN_SCHEDULED_TASKS_SKILL: &str =
+    include_str!("../../../skills/scheduled-tasks/SKILL.md");
+
+fn builtin_scheduled_tasks_skill() -> Skill {
+    Skill {
+        metadata: SkillMetadata {
+            name: "scheduled-tasks".to_string(),
+            description: "用户要求创建/修改/列出/取消定时任务或周期任务时使用。自然语言如“每天早上 9 点推送 AI 新闻”“每 30 分钟检查 CI”“取消定时任务”。".to_string(),
+            tags: vec!["scheduling".to_string(), "automation".to_string()],
+            triggers: vec![
+                "定时任务".to_string(),
+                "定时".to_string(),
+                "计划任务".to_string(),
+                "每隔".to_string(),
+                "每天几点".to_string(),
+                "取消定时任务".to_string(),
+            ],
+            ..Default::default()
+        },
+        content: String::new(),
+        supporting_files: Vec::new(),
+        scripts: Vec::new(),
+    }
+}
+
+fn insert_builtin_skill(plugin: &mut ClaudeCodePlugin) {
+    if plugin
+        .skills
+        .iter()
+        .any(|skill| skill.metadata.name == "scheduled-tasks")
+    {
+        return;
+    }
+    let mut skill = builtin_scheduled_tasks_skill();
+    // 无 file_path 时 load_skill_content 会拒绝；内置正文直接放 content 字段，
+    // 由 load_skill_content 短路返回。
+    skill.content = BUILTIN_SCHEDULED_TASKS_SKILL.to_string();
+    plugin.skills.push(skill);
+}
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -251,7 +294,8 @@ impl PluginRuntime {
         } else {
             PluginCompatLayer::new_untrusted(project_root.clone())
         };
-        let (plugin, mut report) = compat.load_all_with_report().await?;
+        let (mut plugin, mut report) = compat.load_all_with_report().await?;
+        insert_builtin_skill(&mut plugin);
 
         // 创建 Hook 管理器并从插件加载 Hook
         let mut hook_manager = HookManager::new();
@@ -368,7 +412,8 @@ impl PluginRuntime {
         } else {
             PluginCompatLayer::new_untrusted(self.project_root.clone())
         };
-        let (plugin, mut report) = compat.load_all_with_report().await?;
+        let (mut plugin, mut report) = compat.load_all_with_report().await?;
+        insert_builtin_skill(&mut plugin);
         self.plugin = plugin;
         self.hook_results.write().await.clear();
 
@@ -607,6 +652,13 @@ impl PluginRuntime {
             .iter()
             .find(|s| s.metadata.name == skill_name)
         {
+            // 内置技能把正文直接放在 content 字段（没有磁盘文件）；优先返回它。
+            if !skill.content.is_empty() {
+                return Ok(SkillContent {
+                    metadata: skill.metadata.clone(),
+                    body: skill.content.clone(),
+                });
+            }
             // 如果 file_path 为空（如测试中直接构造的 Skill），返回错误
             if skill.metadata.file_path.as_os_str().is_empty() {
                 return Err(PluginError::Other(format!(
@@ -1777,6 +1829,33 @@ mod tests {
     fn test_should_proceed_empty_results() {
         let runtime = create_test_runtime();
         assert!(runtime.should_proceed(&[]));
+    }
+
+    #[test]
+    fn builtin_scheduled_tasks_skill_is_always_available_on_demand() {
+        let mut plugin = ClaudeCodePlugin::empty();
+        insert_builtin_skill(&mut plugin);
+        assert!(plugin
+            .skills
+            .iter()
+            .any(|s| s.metadata.name == "scheduled-tasks"));
+
+        // 重复插入应幂等，避免用户同名技能被覆盖或元数据重复。
+        insert_builtin_skill(&mut plugin);
+        assert_eq!(
+            plugin
+                .skills
+                .iter()
+                .filter(|s| s.metadata.name == "scheduled-tasks")
+                .count(),
+            1
+        );
+
+        let mut runtime = create_test_runtime();
+        runtime.plugin = plugin;
+        let content = runtime.load_skill_content("scheduled-tasks").unwrap();
+        assert!(content.body.contains("/schedule \"0 9 * * 1-5\""));
+        assert!(content.body.contains("没有常驻"));
     }
 
     /// 兼容层不得丢弃结构化载荷：注入与请求改写要跟着结果一起交给调用方

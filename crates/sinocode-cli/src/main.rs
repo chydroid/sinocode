@@ -82,6 +82,7 @@ mod logging;
 mod markdown_table;
 mod repl;
 mod runtime;
+mod schedule_cmd;
 mod session_auto_title;
 mod slash;
 mod syntax_highlight;
@@ -561,6 +562,7 @@ async fn main_inner() -> anyhow::Result<()> {
             Commands::Provider { action } => provider_cmd::handle_provider(action).await?,
             Commands::Plugin { action } => handle_plugin(action, &project_dir).await?,
             Commands::Session { action } => handle_session(action).await?,
+            Commands::Schedule { action } => schedule_cmd::handle_schedule(action)?,
             Commands::Trace { action } => handle_trace(action).await?,
             Commands::Eval { action } => handle_eval(action).await?,
             Commands::Doctor => handle_doctor()?,

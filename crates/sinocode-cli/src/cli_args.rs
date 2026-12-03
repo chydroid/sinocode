@@ -160,6 +160,12 @@ pub enum Commands {
         action: SessionAction,
     },
 
+    /// 定时任务管理（供 Skill 经已有 run_command 工具调用，不新增模型工具）
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+
     /// 训练轨迹（Training Trace）管理
     ///
     /// 导出 TRL / OpenEnv 可消费的训练样本（JSONL），或查看某会话已落盘的
@@ -306,6 +312,54 @@ pub enum MarketplaceAction {
     Remove { name: String },
     /// 更新市场清单缓存
     Update { name: Option<String> },
+}
+
+/// 定时任务子命令
+#[derive(Subcommand, Debug)]
+pub enum ScheduleAction {
+    /// 添加 cron 定时任务
+    Add {
+        /// 任务名
+        #[arg(long)]
+        name: String,
+        /// 五字段 cron：分 时 日 月 星期（本地时间）
+        #[arg(long)]
+        cron: String,
+        /// 到点载荷（斜杠命令或提示词）
+        #[arg(long)]
+        command: String,
+    },
+    /// 添加固定间隔任务
+    Loop {
+        #[arg(long)]
+        name: String,
+        /// 间隔，如 30m / 1h（最小 5s）
+        #[arg(long)]
+        interval: String,
+        #[arg(long)]
+        command: String,
+    },
+    /// 添加一次性延迟任务
+    Once {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        delay_secs: u64,
+        #[arg(long)]
+        command: String,
+    },
+    /// 列出任务
+    List,
+    /// 删除任务
+    Remove {
+        #[arg(long)]
+        id: String,
+    },
+    /// 启停任务
+    Toggle {
+        #[arg(long)]
+        id: String,
+    },
 }
 
 /// 会话子命令

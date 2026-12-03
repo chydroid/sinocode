@@ -41,6 +41,10 @@
 | `<skills_metadata>` | Skills 非空 | 插件运行时 |
 | 工具使用指南 | 非空 | `ToolRegistry::system_prompt_section()` |
 
+低频工作流优先放 Skill：Tier1 只保留一行「名称 + 何时用」元数据，模型在命中触发词时
+用 `read_file` 读 `skill://<名称>` 获取完整流程。定时任务采用此模式
+（`scheduled-tasks`），不再为 `schedule_*` 单独占用延迟工具索引。
+
 **禁止放入 Tier1**：当前时间/日期、模型名、Git 状态、todo 进度、活跃规则、
 记忆/checkpoint/mission 等任何逐轮可能变化的内容。它们一旦进入 Tier1，会让整段
 前缀缓存（Anthropic `cache_control`、OpenAI 系自动前缀缓存）每轮失效。

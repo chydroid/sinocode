@@ -438,7 +438,7 @@ mod tests {
             .scheduler
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .add_interval_task("切换计划模式".to_string(), "1s", "/plan".to_string(), None)
+            .add_interval_task("切换计划模式".to_string(), "5s", "/plan".to_string(), None)
             .unwrap();
         // 模拟「登记后一直没回到提示符，任务早已到期」
         session

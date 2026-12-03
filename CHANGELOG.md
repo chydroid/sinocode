@@ -1,5 +1,22 @@
 ## [1.0.624] — 2026-12-03
 
+### 优化：定时任务改为按需 Skill，不再常驻 5 个模型工具
+
+此前 `schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view` /
+`schedule_cancel` 作为延迟工具常驻 `<deferred_tools>` 索引，虽不装载完整 schema，
+仍每轮占用 Tier1 token。现在改为内置 `scheduled-tasks` Skill：元数据只占一行，
+用户说「增加定时任务」「每天早上 9 点推送 AI 新闻」等触发词时，模型用
+`read_file` 读 `skill://scheduled-tasks` 获取完整流程，再用**已有的** `run_command`
+调用新增的 `sinocode schedule add|loop|once|list|remove|toggle` 子命令直接创建/管理；
+不会臆造或调用这 5 个模型工具。GUI 任务面板与 TUI `/schedule` / `/loop`、REPL 命令仍可用。
+
+- `ToolRegistry::register_builtin_tools` 不再注册 5 个 schedule_* 工具；执行体保留
+  供兼容/测试，冻结清单同步移除。
+- `PluginRuntime` 内置 `scheduled-tasks` Skill，随 GUI/TUI/REPL 的 Skills 元数据注入
+  自动可用；`load_skill_content` 支持内置 content 直读。
+- `skills/scheduled-tasks/SKILL.md` 提供自然语言→表达式速查、三端操作与安全边界。
+- CLI 新增 `schedule` 子命令，写同一份 `~/.sinocode/scheduled_tasks.json`；模型不新增工具。
+
 ### 修复：禁止极短 interval 定时任务刷屏
 
 用户级任务表里残留 4 个 `1s` 间隔、`/plan` 载荷的启用任务，GUI 每次启动都会持续发送
