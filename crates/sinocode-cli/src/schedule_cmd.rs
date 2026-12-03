@@ -76,10 +76,15 @@ pub(crate) fn handle_schedule(action: ScheduleAction) -> anyhow::Result<()> {
             }
         }
         ScheduleAction::Toggle { id } => {
-            if scheduler.toggle_task(&id) {
-                println!("已切换任务 {id}");
-            } else {
+            // `toggle_task` 返回的是**切换后的启用状态**，不是「是否找到」：
+            // 停用一个启用中的任务会返回 false。直接拿它当命中标志会把「已停用」
+            // 误报成「未找到任务」。先判定命中，再回显新状态（与 TUI
+            // `/schedule toggle` 同口径）。
+            if !scheduler.list_tasks().iter().any(|t| t.id == id) {
                 println!("未找到任务 {id}");
+            } else {
+                let enabled = scheduler.toggle_task(&id);
+                println!("任务 {id} 已{}", if enabled { "启用" } else { "停用" });
             }
         }
     }

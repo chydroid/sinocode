@@ -369,8 +369,14 @@ impl PluginRuntime {
     pub fn empty(project_root: PathBuf) -> Self {
         let hook_manager = HookManager::new();
         let sdk_extensions = hook_manager.extensions_arc();
+        // 与 `new` / `reload` 保持一致：内置 Skill 不依赖磁盘加载，回退运行时
+        // 同样要带上。移除 5 个常驻 schedule_* 工具后，定时任务能力只剩这条
+        // 按需 Skill；所有走 `empty()` 的宿主回退路径（GUI/CLI/server/RPC）
+        // 若缺了它，模型连「怎么用 sinocode schedule」都查不到。
+        let mut plugin = ClaudeCodePlugin::empty();
+        insert_builtin_skill(&mut plugin);
         Self {
-            plugin: ClaudeCodePlugin::empty(),
+            plugin,
             project_root,
             trusted: false,
             hook_manager: Arc::new(RwLock::new(hook_manager)),
@@ -1855,6 +1861,12 @@ mod tests {
         runtime.plugin = plugin;
         let content = runtime.load_skill_content("scheduled-tasks").unwrap();
         assert!(content.body.contains("/schedule \"0 9 * * 1-5\""));
+        assert!(content.body.contains("没有常驻"));
+
+        // 回退运行时（插件加载失败时 GUI/CLI/server 都走它）也必须自带该技能。
+        // 5 个常驻 schedule_* 工具移除后，这是这些宿主唯一能发现定时任务能力的入口。
+        let empty = PluginRuntime::empty(std::env::temp_dir());
+        let content = empty.load_skill_content("scheduled-tasks").unwrap();
         assert!(content.body.contains("没有常驻"));
     }
 
