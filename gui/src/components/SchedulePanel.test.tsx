@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import SchedulePanel from "./SchedulePanel";
 import { mockInvoke } from "../test/setup";
@@ -68,5 +68,23 @@ describe("SchedulePanel", () => {
     expect(screen.getByText(/已跑 3 次/)).toBeInTheDocument();
     // 非触发宿主
     expect(screen.getByText("跟随触发宿主")).toBeInTheDocument();
+  });
+
+  it("计划模式使用中文下拉项并解释表达式", async () => {
+    mockInvoke((cmd: string) => {
+      if (cmd === "list_scheduled_tasks") return Promise.resolve([]);
+      if (cmd === "get_scheduler_status") {
+        return Promise.resolve({ isTriggerHost: true, hasStorage: false, storagePath: null });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(<SchedulePanel onClose={vi.fn()} />);
+    fireEvent.click(screen.getAllByRole("button", { name: "新建任务" })[0]);
+    const kind = screen.getByRole("combobox");
+    expect(screen.getByRole("option", { name: "按计划执行（Cron）" })).toBeInTheDocument();
+    fireEvent.change(kind, { target: { value: "cron" } });
+    expect(screen.getByText(/五个字段依次是/)).toBeInTheDocument();
+    expect(screen.getByText(/工作日早上 9:00 执行/)).toBeInTheDocument();
   });
 });

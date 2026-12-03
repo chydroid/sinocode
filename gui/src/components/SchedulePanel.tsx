@@ -306,7 +306,7 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
               className="px-2 py-1 text-xs bg-surface border border-border rounded text-text focus:outline-none focus:border-accent"
             >
               <option value="interval">固定间隔</option>
-              <option value="cron">cron</option>
+              <option value="cron">按计划执行（Cron）</option>
               <option value="once">一次性延迟</option>
             </select>
           </div>
@@ -315,13 +315,20 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
             onChange={(e) => setFormExpr(e.target.value)}
             placeholder={
               formKind === "cron"
-                ? "cron 表达式，如 */5 * * * *"
+                ? "计划表达式：分 时 日 月 星期，如 0 9 * * 1-5"
                 : formKind === "interval"
                   ? "间隔，如 30s / 5m / 1h"
                   : "延迟秒数，如 60"
             }
             className="px-2 py-1 text-xs bg-surface border border-border rounded text-text placeholder:text-text-tertiary focus:outline-none focus:border-accent"
           />
+          {formKind === "cron" && (
+            <p className="text-[11px] leading-relaxed text-text-tertiary">
+              示例：<code className="font-mono">0 9 * * 1-5</code> 表示工作日早上 9:00 执行；
+              <code className="mx-1 font-mono">*/5 * * * *</code> 表示每 5 分钟执行一次。
+              五个字段依次是「分 时 日 月 星期」，<code className="font-mono">*</code> 表示任意值。按本地时间解释。
+            </p>
+          )}
           <textarea
             value={formCommand}
             onChange={(e) => setFormCommand(e.target.value)}
