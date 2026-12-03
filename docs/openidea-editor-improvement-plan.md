@@ -81,6 +81,10 @@ SinoCode 当前 GUI 使用 React + Monaco，`gui/src/components/Editor.tsx` 已�
 - 可能路径：在 GUI Tauri 侧或独立小 crate 引入 ropey + similar，提供 `apply_edits` / `diff` 命令；前端仍用 Monaco model 版本。
 - 前置条件：阶段 1–3 完成；有真实 bug/性能数据证明当前全量字符串同步成为瓶颈。
 - 验收：crate 级 proptest/回归；`cargo check` → `cargo test -p <crate>` → 全量验证序列。
+- 预算澄清：本计划的 5 MB 指「借鉴 OpenIDEA 代码的总量上限」，用于控制 SinoCode 二进制/维护成本，不是单个文件的 IPC 读取上限。阶段 1–3 改写量约 1.2k 行，远低于该预算；阶段 4 仍只取文本模型契约与少量可验证算法，不整块复制 `ide-text`。
+- 阶段 4 本轮落地：新增 `gui/src/utils/textVersionSync.ts`，借鉴 `ide-text` 的换行归一化与版本边界契约，提供 `normalizeLineEndings` / `contentVersion` / `decideExternalSync` / `positionFromUtf16Offset`。在 `Editor.tsx` 的 AI 工具回读、会话变更单文件/全部还原路径上装配冲突判定：本地有未保存编辑且磁盘内容也已变化时跳过覆盖，避免静默丢失。测试见 `gui/src/utils/textVersionSync.test.ts`。
+- 阶段 4 验证结果：`npm run typecheck` 通过；定向 vitest 25/25 通过；全量 vitest 64 个测试文件通过、1 个跳过，686 个测试通过、1 个跳过。`check-wiring.ps1` 152 条接线契约通过，无新增零引用模块。
+- 阶段 4 取舍：不引入 ropey 或新的 Tauri 命令；Monaco 自带 model version 与 `applyEdits` 仍是编辑真源。借鉴代码量约 2 个小型 TS 模块，远低于 5 MB 总预算；后续若要引入字节/UTF-16 双向坐标命令，需单独评估 IPC 与二进制体积。
 
 ### 阶段 5：项目级代码分析（暂缓，按需立项）
 
@@ -100,6 +104,7 @@ SinoCode 当前 GUI 使用 React + Monaco，`gui/src/components/Editor.tsx` 已�
 - 只改文档：运行 `pwsh ./scripts/check-docs.ps1`。
 - 阶段 1–3 前端改动：`cd gui && npm run typecheck && npm run test`，必要时跑 `npm run test:e2e`。
 - 阶段 1+2 最终全量前端测试完成：`npm run typecheck` 通过；`npm run test` 结果 62 个测试文件通过、1 个跳过，673 个测试通过、1 个跳过（既有 `timestampBackfill.repro`）。
+- 阶段 3 全量前端测试完成：`npm run typecheck` 通过；`npm run test` 结果 63 个测试文件通过、1 个跳过，680 个测试通过、1 个跳过（既有 `timestampBackfill.repro`）。`check-wiring.ps1` 152 条接线契约通过，无新增零引用模块。
 - `pwsh ./scripts/check-wiring.ps1` 通过：152 条接线契约，零引用模块无新增。
 - 任何 Rust 改动：按 `AGENTS.md` §2 的分层验证顺序，先在目标 crate 内收敛。
 - 文档或接线契约变化：运行 `pwsh ./scripts/check-wiring.ps1`。

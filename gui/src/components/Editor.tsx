@@ -26,6 +26,7 @@ import { MarkdownRenderer } from "./MarkdownRenderer";
 import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
 import { diffEditorDisplayOptions, editorDisplayOptions } from "../utils/editorDisplayOptions";
+import { contentVersion, decideExternalSync } from "../utils/textVersionSync";
 import { sortTabsForDisplay } from "../utils/editorTabs";
 import { computeDiffStats } from "../utils/diffStats";
 import { detectLanguage } from "../utils/detectLanguage";
@@ -744,10 +745,25 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
                       path: entry.filePath,
                     });
                     if (!mounted) return;
+                    const decision = decideExternalSync(
+                      { content: entry.originalContent, version: 0 },
+                      newContent,
+                      contentVersion(entry.originalContent),
+                    );
+                    if (!decision.safeApply) {
+                      toast("warning", `${entry.filePath} 有未保存修改，已跳过外部改写预览以避免覆盖`);
+                      continue;
+                    }
                     const fileName = entry.filePath.split(/[/\\]/).pop() || entry.filePath;
                     setTabs((prev) => {
                       const existing = prev.find((t) => t.path === entry.filePath);
                       if (existing) {
+                        const tabsDecision = decideExternalSync(
+                          { content: existing.content, version: 0 },
+                          newContent,
+                          contentVersion(entry.originalContent),
+                        );
+                        if (!tabsDecision.safeApply) return prev;
                         // 更新已有标签：进入 diff 模式
                         return prev.map((tab) =>
                           tab.path === entry.filePath
@@ -889,7 +905,16 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
                     setTabs((prev) =>
                       prev.map((t) =>
                         t.path === fp
-                          ? { ...t, content: c, originalContent: c }
+                          ? (() => {
+                              const decision = decideExternalSync(
+                                { content: t.content, version: 0 },
+                                c,
+                                contentVersion(t.originalContent),
+                              );
+                              return decision.safeApply
+                                ? { ...t, content: c, originalContent: c }
+                                : t;
+                            })()
                           : t
                       )
                     );
@@ -915,7 +940,16 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
                   setTabs((prev) =>
                     prev.map((t) =>
                       t.path === file_path
-                        ? { ...t, content: c, originalContent: c }
+                        ? (() => {
+                            const decision = decideExternalSync(
+                              { content: t.content, version: 0 },
+                              c,
+                              contentVersion(t.originalContent),
+                            );
+                            return decision.safeApply
+                              ? { ...t, content: c, originalContent: c }
+                              : t;
+                          })()
                         : t
                     )
                   );
