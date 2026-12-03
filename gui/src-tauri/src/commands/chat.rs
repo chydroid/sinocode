@@ -1379,21 +1379,56 @@ async fn send_message_impl(
                             match event {
                                 Some(event) => {
                                     // 任务完成：向已启用的 Webhook 渠道群发通知（失败只记日志）。
-                                    if matches!(event, AgentStreamEvent::Done { .. }) {
+                                    if let AgentStreamEvent::Done { output } = &event {
+                                        // 提取任务总结：Text 取原文，Error 取错误信息，
+                                        // ToolCalls/ToolResult 取工具名列表。
+                                        let summary = match output {
+                                            AgentOutput::Text(t) => {
+                                                // 截断过长的回复（微信单条消息上限约 600 字，取前 500）
+                                                let truncated: String =
+                                                    t.chars().take(500).collect();
+                                                if t.chars().count() > 500 {
+                                                    format!("{}…", truncated)
+                                                } else {
+                                                    truncated
+                                                }
+                                            }
+                                            AgentOutput::Error(e) => {
+                                                format!("⚠️ 任务执行出错：{e}")
+                                            }
+                                            AgentOutput::ToolCalls(calls) => {
+                                                let names: Vec<String> = calls
+                                                    .iter()
+                                                    .map(|c| c.function.name.clone())
+                                                    .collect();
+                                                format!(
+                                                    "任务完成，调用了 {} 个工具：{}",
+                                                    names.len(),
+                                                    names.join("、")
+                                                )
+                                            }
+                                            AgentOutput::ToolResult { tool_name, .. } => {
+                                                format!("任务完成，最后一步：{tool_name}")
+                                            }
+                                        };
+                                        let done_msg = format!(
+                                            "✅ SinoCode 任务已完成\n{summary}"
+                                        );
                                         let targets = {
                                             let cfg = ec_state.config.read().await;
                                             crate::message_channels::ChannelTarget::from_config(&cfg)
                                         };
                                         // 后台发送：单条 10s 超时不会卡住事件排空循环。
-                                        let _ = crate::message_channels::notify_targets(
-                                            targets,
-                                            "SinoCode 任务已完成",
-                                        );
+                                        let _ =
+                                            crate::message_channels::notify_targets(
+                                                targets,
+                                                &done_msg,
+                                            );
                                         // 飞书长连接渠道：send_text 此前从未接线（死代码），
                                         // 在此补上——失败只记日志，不阻塞事件排空。
                                         if let Err(e) = ec_state
                                             .feishu_bridge
-                                            .send_text("SinoCode 任务已完成")
+                                            .send_text(&done_msg)
                                             .await
                                         {
                                             tracing::warn!("飞书完成通知发送失败: {e}");
@@ -1402,7 +1437,7 @@ async fn send_message_impl(
                                         // 无入站消息时 send_text 内部静默跳过。
                                         if let Err(e) = ec_state
                                             .qq_bridge
-                                            .send_text("SinoCode 任务已完成")
+                                            .send_text(&done_msg)
                                             .await
                                         {
                                             tracing::warn!("QQ 完成通知发送失败: {e}");
@@ -1410,7 +1445,7 @@ async fn send_message_impl(
                                         // ClawBot iLink reply 兜底出站（webhook 未配置时仍能回发微信）：
                                         // 走最近一次入站消息的 WechatContext，无上下文时静默跳过。
                                         crate::channel_connectors::notify_clawbot_outbound(
-                                            "SinoCode 任务已完成",
+                                            &done_msg,
                                         )
                                         .await;
                                     }
@@ -1758,7 +1793,7 @@ async fn send_message_impl(
         *cancel_token_state.write().await = None;
 
         // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
-        let queue_processed =
+        let _queue_processed =
             emit_next_queued_message(&app_handle_for_queue, &pending_messages_clone).await;
         // 渠道消息现在由 `forward` 自动触发 `process_channel_message` 处理，
         // 不再需要在这里做 idle 触发。

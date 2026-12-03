@@ -438,7 +438,7 @@ pub(crate) async fn get_last_session_id() -> Result<Option<String>, String> {
 #[tauri::command]
 pub(crate) async fn resume_session(
     state: tauri::State<'_, Arc<AppState>>,
-    app_handle: tauri::AppHandle,
+    _app_handle: tauri::AppHandle,
     session_id: String,
 ) -> Result<serde_json::Value, String> {
     // 获取发送锁，防止与 send_message 并发导致竞态
@@ -873,7 +873,7 @@ pub(crate) async fn get_task_graph_impl(
 #[tauri::command]
 pub(crate) async fn new_session(
     state: tauri::State<'_, Arc<AppState>>,
-    app_handle: tauri::AppHandle,
+    _app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
     tracing::debug!("创建新会话");
     // 获取发送锁，防止与 send_message 并发导致竞态
@@ -1022,6 +1022,10 @@ pub(crate) async fn process_channel_message(
     // 确保当前会话指针指向渠道会话
     *state.current_session_id.write().await = Some(session_id.clone());
 
+    // 执行中即时反馈：让用户在渠道侧知道任务已开始处理（对标 DSH "正在执行…"）
+    crate::channel_connectors::notify_clawbot_outbound("⏳ SinoCode 正在处理中…")
+        .await;
+
     // 发送消息
     let msg_text = format!("[渠道消息] {}", text);
     if let Err(e) = crate::commands::chat::send_message_internal(
@@ -1034,6 +1038,10 @@ pub(crate) async fn process_channel_message(
     .await
     {
         tracing::warn!("渠道消息处理失败: {e}");
+        crate::channel_connectors::notify_clawbot_outbound(
+            &format!("❌ 渠道消息处理失败：{e}"),
+        )
+        .await;
     }
 
     Ok(())
