@@ -57,6 +57,20 @@ describe("StatusBar", () => {
     expect(screen.getByText("act")).toBeInTheDocument();
   });
 
+  it("有编辑器光标时显示 Ln/Col", () => {
+    renderWithTheme(<StatusBar editorCursor={{ line: 12, column: 7 }} />);
+    const status = screen.getByTestId("editor-cursor-status");
+    expect(status).toHaveTextContent("Ln");
+    expect(status).toHaveTextContent("12");
+    expect(status).toHaveTextContent("Col");
+    expect(status).toHaveTextContent("7");
+  });
+
+  it("没有活动编辑器时不显示 Ln/Col", () => {
+    renderWithTheme(<StatusBar />);
+    expect(screen.queryByTestId("editor-cursor-status")).not.toBeInTheDocument();
+  });
+
   it("planMode=true 时显示 plan 模式", () => {
     renderWithTheme(<StatusBar planMode={true} />);
     expect(screen.getByText("plan")).toBeInTheDocument();

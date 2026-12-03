@@ -97,6 +97,7 @@ export default function Layout() {
   const [showSymbolSearch, setShowSymbolSearch] = useState(false);
   // 诊断列表（从 Editor 通过事件接收）
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
+  const [editorCursor, setEditorCursor] = useState<{ line: number; column: number } | null>(null);
   // 命令面板状态
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
@@ -348,6 +349,17 @@ export default function Layout() {
     };
     window.addEventListener("diagnostics-updated", handler);
     return () => window.removeEventListener("diagnostics-updated", handler);
+  }, []);
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ line: number; column: number }>).detail;
+      if (detail?.line && detail?.column) {
+        setEditorCursor({ line: detail.line, column: detail.column });
+      }
+    };
+    window.addEventListener("editor-cursor-changed", handler);
+    return () => window.removeEventListener("editor-cursor-changed", handler);
   }, []);
 
   // 拖拽调整宽度
@@ -1222,6 +1234,7 @@ export default function Layout() {
         terminalOpen={bottomPanel === "terminal"}
         onToggleTerminal={handleToggleTerminal}
         planMode={config?.plan_mode ?? false}
+        editorCursor={editorCursor}
       />
 
       {/* 文件搜索面板 */}

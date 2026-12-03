@@ -1,13 +1,22 @@
 /**
  * @ 引用上下文补全检测
  *
- * 支持 @file / @symbol / @docs / @url / @skill 五种引用类型。
+ * 支持 @file / @symbol / @docs / @url / @skill / @problems / @selection / @open-files
+ * 八种引用类型。
  * 本模块仅负责检测用户输入光标处是否处于引用补全上下文，
  * 实际的候选项获取与展开由 ChatPanel 组件和后端 context_reference.rs 处理。
  */
 
 /** 引用补全模式 */
-export type RefMode = "type" | "file" | "symbol" | "skill" | null;
+export type RefMode =
+  | "type"
+  | "file"
+  | "symbol"
+  | "skill"
+  | "problems"
+  | "selection"
+  | "open-files"
+  | null;
 
 /** 检测结果 */
 export interface RefDetection {
@@ -20,7 +29,16 @@ export interface RefDetection {
 }
 
 /** 支持的引用类型前缀 */
-const REF_TYPES = ["file", "symbol", "docs", "url", "skill"] as const;
+const REF_TYPES = [
+  "file",
+  "symbol",
+  "docs",
+  "url",
+  "skill",
+  "problems",
+  "selection",
+  "open-files",
+] as const;
 
 /**
  * 检测用户输入光标处是否处于 @ 引用补全上下文。
@@ -29,6 +47,7 @@ const REF_TYPES = ["file", "symbol", "docs", "url", "skill"] as const;
  * - `@file:query` → file 模式（query 为过滤词）
  * - `@symbol:query` → symbol 模式（query 为搜索词）
  * - `@partial`（partial 为空或 file/symbol/docs/url 的前缀）→ type 模式
+ * - `@problems` / `@selection` / `@open-files` 是无参数的上下文引用，整词匹配后触发；
  * - `@docs:` / `@url:` 后不触发补全（自由文本，无候选列表）
  * - 邮箱、代码中的 @ 不触发（@ 前必须为行首或空白字符）
  *
@@ -62,6 +81,23 @@ export function detectAtReference(
   if (skillMatch && skillMatch.index !== undefined) {
     const atIdx = skillMatch.index + (skillMatch[0].startsWith('@') ? 0 : 1);
     return { mode: "skill", query: skillMatch[1], atPos: atIdx };
+  }
+
+  // 2.6 编辑器上下文引用：@problems / @selection / @open-files
+  // 这类引用没有 `:query` 参数；只有完整词或唯一前缀才触发候选，
+  // 避免用户刚输入 @s 就被两个 s 开头的上下文项抢占。
+  const contextMatch = before.match(/(?:^|\s)@([a-z][a-z-]*)$/);
+  if (contextMatch && contextMatch.index !== undefined) {
+    const partial = contextMatch[1];
+    const contexts = ["problems", "selection", "open-files"] as const;
+    if ((contexts as readonly string[]).includes(partial)) {
+      const atIdx = contextMatch.index + (contextMatch[0].startsWith('@') ? 0 : 1);
+      return {
+        mode: partial as Exclude<RefMode, "type" | "file" | "symbol" | "skill" | null>,
+        query: "",
+        atPos: atIdx,
+      };
+    }
   }
 
   // 3. 检测 @docs: / @url: 模式 — 这些是自由文本，不触发补全
@@ -104,6 +140,9 @@ export function getTypeCandidates(query: string): Array<{
     { label: "文档", detail: "引用文档段落", prefix: "docs" },
     { label: "URL", detail: "引用网页内容", prefix: "url" },
     { label: "技能", detail: "引用已安装的技能（点击显示）", prefix: "skill" },
+    { label: "问题", detail: "引用当前项目的错误与警告", prefix: "problems" },
+    { label: "选区", detail: "引用编辑器当前选中的代码", prefix: "selection" },
+    { label: "打开文件", detail: "引用当前打开的文件路径", prefix: "open-files" },
   ];
   return types.filter((t) => query === "" || t.prefix.startsWith(query));
 }

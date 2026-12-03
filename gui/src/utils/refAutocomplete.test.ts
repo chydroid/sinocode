@@ -57,15 +57,43 @@ describe("detectAtReference", () => {
     const result = detectAtReference("@xyz", 4);
     expect(result).toBeNull();
   });
+
+  it("@problems 识别为 problems 上下文引用", () => {
+    const result = detectAtReference("@problems", 9);
+    expect(result).toEqual({ mode: "problems", query: "", atPos: 0 });
+  });
+
+  it("@selection 识别为 selection 上下文引用", () => {
+    const result = detectAtReference("前缀 @selection", 13);
+    expect(result).toEqual({ mode: "selection", query: "", atPos: 3 });
+  });
+
+  it("@open-files 识别为 open-files 上下文引用", () => {
+    const result = detectAtReference("@open-files", 11);
+    expect(result).toEqual({ mode: "open-files", query: "", atPos: 0 });
+  });
+
+  it("@s 前缀因歧义不直接触发上下文", () => {
+    const result = detectAtReference("@s", 2);
+    expect(result).toEqual({ mode: "type", query: "s", atPos: 0 });
+  });
+
+  it("@o 前缀仍走类型菜单（上下文引用要求完整词）", () => {
+    const result = detectAtReference("@o", 2);
+    expect(result).toEqual({ mode: "type", query: "o", atPos: 0 });
+  });
 });
 
 describe("getTypeCandidates", () => {
-  it("空 query 返回全部 5 项（含 R-FIX-2026-10-12 新增的技能）", () => {
+  it("空 query 返回全部 8 项（含编辑器上下文引用）", () => {
     const result = getTypeCandidates("");
-    expect(result).toHaveLength(5);
+    expect(result).toHaveLength(8);
     expect(result.map((t) => t.prefix).sort()).toEqual([
       "docs",
       "file",
+      "open-files",
+      "problems",
+      "selection",
       "skill",
       "symbol",
       "url",
@@ -78,10 +106,10 @@ describe("getTypeCandidates", () => {
     expect(result[0].prefix).toBe("file");
   });
 
-  it("'s' 前缀返回 symbol 与 skill 两项", () => {
+  it("'s' 前缀返回 symbol、skill、selection 三项", () => {
     const result = getTypeCandidates("s");
-    expect(result).toHaveLength(2);
-    expect(result.map((t) => t.prefix).sort()).toEqual(["skill", "symbol"]);
+    expect(result).toHaveLength(3);
+    expect(result.map((t) => t.prefix).sort()).toEqual(["selection", "skill", "symbol"]);
   });
 
   it("'xyz' 无效前缀返回空数组", () => {

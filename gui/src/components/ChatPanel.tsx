@@ -234,7 +234,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [refIndex, setRefIndex] = useState(0);
   const [refCandidates, setRefCandidates] = useState<RefCandidate[]>([]);
   // 当前候选类别：技能列表条目多、描述长，菜单用 650px 高；其余保持 192px
-  const [refKind, setRefKind] = useState<"type" | "file" | "symbol" | "skill" | null>(null);
+  const [refKind, setRefKind] = useState<"type" | "file" | "symbol" | "skill" | "problems" | "selection" | "open-files" | null>(null);
   const projectFilesRef = useRef<RefCandidate[] | null>(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [availableModels, setAvailableModels] = useState<string[]>([]);
@@ -2745,20 +2745,48 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     if (!detection) return;
     const before = input.slice(0, detection.atPos);
     const after = input.slice(cursorPos);
-    const next = before + candidate.insertText + after;
-    const pos = before.length + candidate.insertText.length;
-    setInput(next);
-    // 光标移到插入文本之后，并立即重检：
-    // 选中一级类型（如「技能」）插入的是 `@skill:` 前缀，需立刻展开二级候选，
-    // 形成「一级菜单 → 技能名列表」的连续二级菜单体验（程序化 setInput 不触发 onChange）。
-    requestAnimationFrame(() => {
-      if (textareaRef.current) {
-        textareaRef.current.selectionStart = pos;
-        textareaRef.current.selectionEnd = pos;
-        textareaRef.current.focus();
-      }
-      openReferenceCandidates(next, pos);
-    });
+    const commit = (insertText: string) => {
+      const next = before + insertText + after;
+      const pos = before.length + insertText.length;
+      setInput(next);
+      // 光标移到插入文本之后，并立即重检：
+      // 选中一级类型（如「技能」）插入的是 `@skill:` 前缀，需立刻展开二级候选。
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.selectionStart = pos;
+          textareaRef.current.selectionEnd = pos;
+          textareaRef.current.focus();
+        }
+        openReferenceCandidates(next, pos);
+      });
+    };
+
+    if (detection.mode === "problems" || detection.mode === "selection" || detection.mode === "open-files") {
+      setRefOpen(false);
+      setRefKind(null);
+      const contextKind = detection.mode;
+      const requestId = `chat:${contextKind}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+      const timeout = window.setTimeout(() => {
+        window.removeEventListener("editor-context-resolved", onResolved);
+      }, 3000);
+      const onResolved = (event: Event) => {
+        const detail = (event as CustomEvent<{ requestId: string; text: string | null }>).detail;
+        if (detail?.requestId !== requestId) return;
+        window.clearTimeout(timeout);
+        window.removeEventListener("editor-context-resolved", onResolved);
+        const text = detail.text?.trim();
+        if (!text) {
+          toast("info", contextKind === "selection" ? "编辑器中没有选中代码" : "当前没有可引用的内容", 2500);
+          return;
+        }
+        commit(`${text}\n\n`);
+      };
+      window.addEventListener("editor-context-resolved", onResolved);
+      window.dispatchEvent(new CustomEvent("editor-context-request", { detail: { requestId } }));
+      return;
+    }
+
+    commit(candidate.insertText);
   };
 
   // 键盘事件处理
@@ -3036,6 +3064,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           setRefOpen(false);
           setRefKind(null);
         });
+    } else if (detection.mode === "problems" || detection.mode === "selection" || detection.mode === "open-files") {
+      const labels = {
+        problems: "项目错误与警告",
+        selection: "编辑器当前选区",
+        "open-files": "当前打开的文件",
+      };
+      const details = {
+        problems: "把当前诊断整理成问题列表",
+        selection: "把选中的代码连同路径和行号加入输入",
+        "open-files": "把打开的文件作为 @file 引用加入输入",
+      };
+      setRefCandidates([{
+        label: labels[detection.mode],
+        detail: details[detection.mode],
+        insertText: `@${detection.mode}`,
+      }]);
+      setRefIndex(0);
+      setRefKind(detection.mode);
+      setRefOpen(true);
     } else if (detection.mode === "skill") {
       // 技能模式（R-FIX-2026-10-12）：调用 list_installed_skills，@ 已安装技能
       const requestId = ++autocompleteRequestIdRef.current;
@@ -4569,16 +4616,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       textareaRef.current.selectionStart = newPos;
                       textareaRef.current.selectionEnd = newPos;
                       textareaRef.current.focus();
-                      const detection = detectAtReference(newValue + after, newPos);
-                      if (detection?.mode === "type") {
-                        setRefCandidates(getTypeCandidates(detection.query).map((t) => ({
-                          label: t.label,
-                          detail: t.detail,
-                          insertText: `@${t.prefix}:`,
-                        })));
-                        setRefIndex(0);
-                        setRefOpen(true);
-                      }
+                      openReferenceCandidates(newValue + after, newPos);
                     }
                   }, 0);
                 }}

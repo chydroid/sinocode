@@ -110,6 +110,8 @@ interface StatusBarProps {
   onToggleTerminal?: () => void;
   /** 初始 plan_mode 状态（来自后端配置） */
   planMode?: boolean;
+  /** 编辑器光标位置：有活动文本编辑器时显示在左侧。 */
+  editorCursor?: { line: number; column: number } | null;
 }
 
 export default function StatusBar({
@@ -125,6 +127,7 @@ export default function StatusBar({
   terminalOpen = false,
   onToggleTerminal,
   planMode = false,
+  editorCursor,
 }: StatusBarProps) {
   const [mode, setMode] = useState<Mode>(planMode ? "plan" : "act");
   const { theme, toggleTheme } = useTheme();
@@ -268,6 +271,14 @@ export default function StatusBar({
     <div className="flex h-7 items-center justify-between px-3.5 bg-surface-secondary/95 border-t border-divider text-[11px] text-text-secondary select-none">
       {/* 左侧信息 */}
       <div className="flex items-center gap-4">
+        {editorCursor && (
+          <span className="flex items-center gap-1" data-testid="editor-cursor-status">
+            <span className="text-text-tertiary">Ln</span>
+            <span>{editorCursor.line}</span>
+            <span className="text-text-tertiary">Col</span>
+            <span>{editorCursor.column}</span>
+          </span>
+        )}
         {/* 模式切换 */}
         <button
           onClick={handleToggleMode}

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from "react";
 import Editor, { DiffEditor, OnMount, Monaco } from "@monaco-editor/react";
-import type { editor, IRange } from "monaco-editor";
+import type { editor, IRange, Position, Selection } from "monaco-editor";
 
 // 注意：Monaco Loader 配置已在 main.tsx 中全局完成（loader.config({ monaco })），
 // 此处不再重复调用，避免潜在冲突。
@@ -18,10 +18,14 @@ import {
   registerEditorThemes,
 } from "../utils/editorThemes";
 import { accessibleClick } from "../utils/a11y";
+import { EditorFeatureRegistry } from "../editor/editorFeatures";
+import { createEditorActionFeatures } from "../editor/editorActions";
+import { createEditorContextSourceFeatures } from "../editor/editorContextSources";
 import { InlineEditInput, InlineEditDiff } from "./InlineEditInput";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
+import { diffEditorDisplayOptions, editorDisplayOptions } from "../utils/editorDisplayOptions";
 import { sortTabsForDisplay } from "../utils/editorTabs";
 import { computeDiffStats } from "../utils/diffStats";
 import { detectLanguage } from "../utils/detectLanguage";
@@ -260,6 +264,8 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; path: string } | null>(null);
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
+  const editorFeaturesRef = useRef(new EditorFeatureRegistry());
+  const unregisterEditorFeaturesRef = useRef<Array<() => void>>([]);
   const providerRef = useRef<ReturnType<Monaco["languages"]["registerInlineCompletionsProvider"]> | null>(null);
   // 跟踪待处理的 diff 操作：call_id -> [{ filePath, originalContent }]（支持多文件编辑）
   const pendingDiffs = useRef<Map<string, Array<{ filePath: string; originalContent: string }>>>(new Map());
@@ -268,6 +274,8 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   const activeTabRef = useRef<string | null>(null);
 
   const isSavingRef = useRef(false);
+  const diagnosticsRef = useRef<DiagnosticItem[]>([]);
+  const rootRef = useRef("");
   const { requestCompletionDirect, dismissCompletion } =
     useInlineCompletion();
   const { isDark, isHighContrast } = useTheme();
@@ -277,6 +285,50 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   const [fontSize, setFontSize] = useState(14);
   // Diff 视图模式：split（分屏对比）或 inline（内联 +/- 标记）
   const [diffViewMode, setDiffViewMode] = useState<"split" | "inline">("split");
+  // 诊断列表（保存后更新，同时作为 @problems 上下文源）
+  const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
+
+  // 编辑器 → Agent 上下文源：ChatPanel 的 @problems / @selection / @open-files
+  // 在用户选中候选时拉取快照，避免输入过程中反复序列化编辑器状态。
+  useEffect(() => {
+    diagnosticsRef.current = diagnostics;
+  }, [diagnostics]);
+
+  useEffect(() => {
+    let active = true;
+    invoke<{ project_root?: string }>("get_config")
+      .then((config) => {
+        if (active && config?.project_root) rootRef.current = config.project_root;
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const resolveContext = (event: Event) => {
+      const request = (event as CustomEvent<{ requestId: string }>).detail;
+      if (!request?.requestId) return;
+      const id = request.requestId.split(":").pop();
+      let text: string | null = null;
+      try {
+        const feature = id ? editorFeaturesRef.current.get(id) : null;
+        text = feature?.kind === "context-source" ? feature.resolve() : null;
+      } catch (error) {
+        console.warn("editor context source failed", error);
+      }
+      window.dispatchEvent(new CustomEvent("editor-context-resolved", {
+        detail: { requestId: request.requestId, text },
+      }));
+    };
+
+    window.addEventListener("editor-context-request", resolveContext);
+    return () => {
+      window.removeEventListener("editor-context-request", resolveContext);
+      unregisterEditorFeaturesRef.current.forEach((unregister) => unregister());
+      unregisterEditorFeaturesRef.current = [];
+    };
+  }, []);
+
   // 光标位置（用于面包屑栏显示）
   const [cursorPosition, setCursorPosition] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
   // Ctrl+K 内联编辑状态
@@ -294,8 +346,6 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
     position: { top: number; left: number };
     references: ReferenceItem[];
   }>({ open: false, position: { top: 0, left: 0 }, references: [] });
-  // 诊断列表（保存后更新，同时通过事件发送给 Layout 的 ProblemsPanel）
-  const [, setDiagnostics] = useState<DiagnosticItem[]>([]);
   // HTML/Markdown 预览模式开关
   const [previewMode, setPreviewMode] = useState(false);
   // Python 运行输出面板（null=关闭）
@@ -1358,70 +1408,74 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
         },
       });
 
-      // Esc 拒绝补全
-      editor.addCommand(
-        monacoInstance.KeyCode.Escape,
-        () => {
-          dismissCompletion();
+      // 编辑器动作与上下文源统一通过贡献点注册表装配。
+      unregisterEditorFeaturesRef.current.forEach((unregister) => unregister());
+      unregisterEditorFeaturesRef.current = [];
+      const featureTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
+      const featureContext = {
+        path: featureTab?.path ?? "",
+        language: featureTab?.language ?? "plaintext",
+      };
+      const host = editor as unknown as {
+        addCommand: (keybinding: number, run: () => void, context?: string) => unknown;
+        addAction: (descriptor: {
+          id: string;
+          label: string;
+          keybindings: number[];
+          run: () => void;
+        }) => unknown;
+        getSelection: () => Selection | null;
+        getModel: () => editor.ITextModel | null;
+        getPosition: () => Position | null;
+        getLayoutInfo: () => editor.EditorLayoutInfo;
+        getTopForLineNumber: (lineNumber: number) => number;
+        revealLineInCenter: (lineNumber: number) => void;
+      };
+      const services = {
+        monaco: monacoInstance,
+        host,
+        context: () => {
+          const tab = tabsRef.current.find((item) => item.path === activeTabRef.current);
+          return { path: tab?.path ?? "", language: tab?.language ?? "plaintext" };
         },
-        "!suggestWidgetVisible"
-      );
-
-      // Ctrl+K — 内联 AI 编辑
-      editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyK, () => {
-        const selection = editor.getSelection();
-        if (!selection || selection.isEmpty()) {
-          toast("warning", "请先选中要编辑的代码");
-          return;
-        }
-        const model = editor.getModel();
-        if (!model) return;
-        const selectedText = model.getValueInRange(selection);
-        const top = editor.getTopForLineNumber(selection.startLineNumber) + 60;
-        const left = editor.getLayoutInfo().contentLeft + 20;
-        setInlineEdit({ mode: "input", position: { top, left }, loading: false, originalText: selectedText, modifiedText: "", range: selection });
+        projectRoot: () => rootRef.current,
+        dismissCompletion,
+        toast,
+        openInlineEdit: (selection: Parameters<typeof setInlineEdit>[0]) => setInlineEdit(selection),
+        openReferences: (widget: { open: true; position: { top: number; left: number }; references: ReferenceItem[] }) =>
+          setRefsWidget(widget),
+        openFile: (path: string, revealLine: (line: number) => void) => {
+          window.dispatchEvent(new CustomEvent("open-file", { detail: path }));
+          void revealLine;
+        },
+        invoke,
+        addSelectionToConversation: (text: string) =>
+          window.dispatchEvent(new CustomEvent("add-file-to-conversation", { detail: `${text}\n\n` })),
+      };
+      createEditorActionFeatures(services).forEach((feature) => {
+        unregisterEditorFeaturesRef.current.push(editorFeaturesRef.current.register(feature));
       });
-
-      // F12 — 跳转定义（CodeGraph）
-      editor.addCommand(monacoInstance.KeyCode.F12, async () => {
-        const position = editor.getPosition();
-        const model = editor.getModel();
-        if (!position || !model) return;
-        const word = model.getWordAtPosition(position);
-        if (!word?.word) { toast("warning", "未找到符号"); return; }
-        try {
-          const result = await invoke<{ name: string; filePath: string; line: number; column: number; kind: string } | null>(
-            "codegraph_find_definition", { symbol: word.word }
-          );
-          if (result) {
-            window.dispatchEvent(new CustomEvent("open-file", { detail: result.filePath }));
-            setTimeout(() => {
-              const ed = editorRef.current;
-              if (ed) ed.revealLineInCenter(result.line);
-            }, 200);
-          } else {
-            toast("info", "未找到定义");
-          }
-        } catch (e) {
-          toast("error", String(e));
-        }
+      const result = editorFeaturesRef.current.activate(featureContext, {
+        registerAction: (feature) => feature.register(),
+        resolveContext: (feature) => feature.resolve(),
       });
+      if (result.issues.length) {
+        console.warn("editor feature activation issues", result.issues);
+      }
 
-      // Shift+F12 — 查找引用（CodeGraph）
-      editor.addCommand(monacoInstance.KeyMod.Shift | monacoInstance.KeyCode.F12, async () => {
-        const position = editor.getPosition();
-        const model = editor.getModel();
-        if (!position || !model) return;
-        const word = model.getWordAtPosition(position);
-        if (!word?.word) { toast("warning", "未找到符号"); return; }
-        try {
-          const refs = await invoke<ReferenceItem[]>("codegraph_find_references", { symbol: word.word });
-          const top = editor.getTopForLineNumber(position.lineNumber) + 40;
-          const left = editor.getLayoutInfo().contentLeft + 40;
-          setRefsWidget({ open: true, position: { top, left }, references: refs });
-        } catch (e) {
-          toast("error", String(e));
-        }
+      createEditorContextSourceFeatures({
+        host: {
+          getSelection: () => editor.getSelection(),
+          getModel: () => editor.getModel(),
+        },
+        context: services.context,
+        projectRoot: services.projectRoot,
+        diagnostics: () => diagnosticsRef.current,
+        openFilePaths: () => tabsRef.current
+          .filter((tab) => tab.tabType !== "tool" && tab.path)
+          .map((tab) => tab.path),
+      }).forEach((feature) => {
+        unregisterEditorFeaturesRef.current.push(editorFeaturesRef.current.register(feature));
       });
 
       // 跟踪光标位置（用于面包屑栏显示）
@@ -1430,12 +1484,19 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
           line: e.position.lineNumber,
           column: e.position.column,
         });
+        window.dispatchEvent(new CustomEvent("editor-cursor-changed", {
+          detail: {
+            path: tabsRef.current.find((tab) => tab.path === activeTabRef.current)?.path ?? null,
+            line: e.position.lineNumber,
+            column: e.position.column,
+          },
+        }));
       });
 
       // 为当前语言注册补全 Provider
-      const currentTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
-      if (currentTab) {
-        registerInlineCompletionProvider(monacoInstance, currentTab.language);
+      const completionTab = tabsRef.current.find((t) => t.path === activeTabRef.current);
+      if (completionTab) {
+        registerInlineCompletionProvider(monacoInstance, completionTab.language);
       }
     },
     [registerInlineCompletionProvider, dismissCompletion]
@@ -1809,20 +1870,9 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
               language={currentTab.language}
               theme={monacoTheme}
               options={{
+                ...diffEditorDisplayOptions({ fontSize, diffViewMode }),
                 // DiffEditor 仅用于审查变更，设为只读避免用户编辑丢失
                 // （DiffEditor 未绑定 onChange，编辑不会回写到 tab.content）
-                readOnly: true,
-                renderSideBySide: diffViewMode === "split",
-                fontSize,
-                fontFamily: '"JetBrains Mono", "Fira Code", monospace',
-                minimap: { enabled: true },
-                scrollBeyondLastLine: false,
-                wordWrap: "on",
-                automaticLayout: true,
-                padding: { top: 8 },
-                lineNumbers: "on",
-                renderLineHighlight: "line",
-                bracketPairColorization: { enabled: true },
                 unicodeHighlight: UNICODE_HIGHLIGHT_OPTIONS,
               }}
             />
@@ -1836,16 +1886,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
               onMount={handleEditorMount}
               theme={monacoTheme}
               options={{
-                fontSize,
-                fontFamily: '"JetBrains Mono", "Fira Code", monospace',
-                minimap: { enabled: true },
-                scrollBeyondLastLine: false,
-                wordWrap: "on",
-                automaticLayout: true,
-                padding: { top: 8 },
-                lineNumbers: "on",
-                renderLineHighlight: "line",
-                bracketPairColorization: { enabled: true },
+                ...editorDisplayOptions({ fontSize, diffViewMode }),
                 unicodeHighlight: UNICODE_HIGHLIGHT_OPTIONS,
                 // 内联补全建议设置
                 suggest: {
