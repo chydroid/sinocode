@@ -73,6 +73,10 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 session.messages.clear();
                 if let Some(agent_loop) = session.agent_loop.as_mut() {
                     agent_loop.set_messages(Vec::new());
+                    // `set_messages` 末尾的 rehydrate 会以 reinject_summary_envelope
+                    // 收尾，把上一段对话的摘要重新写回 builder——不清就等于
+                    // 「/clear 之后模型还记得被折叠的旧内容」。必须显式清空。
+                    agent_loop.clear_compaction_state();
                     // P4：整体重置语义——分支与 context_edit 一并清空
                     agent_loop.reset_entry_tree();
                 }
@@ -732,11 +736,22 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             // （ContextManager::compact_conversation_direct）；provider 不可用或压缩失败时
             // 降级为本地裁剪。此前 CLI 的 /compact 只做「保留 system + 最近 4 条」的
             // 粗暴裁剪，早期上下文信息全部丢失（GUI 用的是 LLM 摘要）。
+            //
+            // 与 GUI 空闲路径同口径（v1.0.62x）：
+            // - PreCompact/PostCompact 钩子（PreCompact 是 Gate，deny 直接终止）；
+            // - 摘要提供商用 resolve_summarization_target 解析（显式配置 > 最近
+            //   assistant 来源 > 当前 provider），否则「路由到更小模型」在手动压缩里失效；
+            // - 压缩状态同步回 ContextSnapshot 槽，避免下一轮引擎失去摘要与水位。
             let running = session
                 .agent_running
                 .load(std::sync::atomic::Ordering::Relaxed);
             if running {
-                println!("Agent 正在运行，请等待任务完成或按 Ctrl+C 中断后再压缩");
+                if let Some(sid) = session.session_id.clone() {
+                    sinocode_core::soft_interrupt::queue_manual_compact(&sid, args.trim());
+                    println!("已排队压缩：Agent 会在下一个迭代边界执行 /compact。");
+                } else {
+                    println!("Agent 正在运行且会话未持久化，无法排队；请稍后重试");
+                }
             } else if session.messages.len() <= 6 {
                 println!("对话历史较短 ({} 条消息)，无需压缩", session.messages.len());
             } else {
@@ -746,21 +761,89 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     .and_then(|n| session.router.get_provider(&n));
                 match provider {
                     Some(p) => {
-                        println!("正在用模型摘要压缩上下文（会调用一次 LLM）...");
-                        let before_count = session.messages.len();
-                        let mut msgs = std::mem::take(&mut session.messages);
-                        match sinocode_core::context::ContextManager::compact_conversation_direct(
-                            &mut msgs,
-                            p.as_ref(),
-                            "",
+                        // 摘要路由：与运行中 step_compact 同一优先级链。
+                        let target =
+                            sinocode_core::context::ContextManager::resolve_summarization_target(
+                                session.agent_cfg.compaction_summarization_model.as_deref(),
+                                Some(session.current_model.as_str()),
+                                &session.current_model,
+                            );
+                        let (target_provider, summarization_model) = target;
+                        // 摘要 provider 必须按解析结果取实例：显式 `provider/model`
+                        // 前缀 → 路由表按模型反查 → 当前 provider。旧实现拿「模型名」
+                        // 当 provider 名查表，永远回落当前 provider（跨 provider 路由失效）。
+                        let summarization_provider = if !target_provider.is_empty() {
+                            session.router.get_provider(&target_provider).cloned()
+                        } else {
+                            session
+                                .router
+                                .resolve_provider_for_model(&summarization_model)
+                                .and_then(|(name, _)| session.router.get_provider(&name).cloned())
+                        }
+                        .unwrap_or_else(|| p.clone());
+
+                        // PreCompact 是 Gate：deny 必须干净终止本轮压缩。
+                        if let Err(reason) = run_compact_hook(
+                            &session.plugin_runtime,
+                            sinocode_plugins::hooks::HookEvent::PreCompact,
+                            session.session_id.as_deref().unwrap_or(""),
+                            true,
                         )
                         .await
                         {
-                            Ok(_) => {
+                            println!("压缩被 Hook 拦截：{reason}");
+                            return true;
+                        }
+
+                        // 策略表命中的摘要输出上限同样生效（与运行中 step_compact 同口径）。
+                        let provider_type = summarization_provider.provider_type();
+                        let summary_max_tokens =
+                            sinocode_core::context::ContextManager::resolve_model_compaction_policy(
+                                &session.agent_cfg.compaction_model_policies,
+                                provider_type.as_str(),
+                                &summarization_model,
+                            )
+                            .and_then(|p| p.max_tokens);
+
+                        println!(
+                            "正在用模型摘要压缩上下文（摘要模型 {}，会调用一次 LLM）...",
+                            summarization_model
+                        );
+                        let before_count = session.messages.len();
+                        let mut msgs = std::mem::take(&mut session.messages);
+                        match sinocode_core::context::ContextManager::compact_conversation_direct_with_budget(
+                            &mut msgs,
+                            summarization_provider.as_ref(),
+                            args.trim(),
+                            summary_max_tokens,
+                        )
+                        .await
+                        {
+                            // `Ok(None)` = 无需压缩 / 摘要未生效：不能当成功上报，
+                            // 也不能把 msgs 写回（此时列表可能已被中途修改）。
+                            Ok(None) => {
+                                // 必须把 msgs 写回：`mem::take` 已把 session.messages
+                                // 掏空，不还原等于整段历史丢失。
+                                session.messages = msgs;
+                                println!("本次没有产生有效压缩，上下文保持不变");
+                            }
+                            Ok(Some(_)) => {
                                 session.messages = msgs;
                                 if let Some(ref mut al) = session.agent_loop {
                                     al.set_messages(session.messages.clone());
+                                    // 引擎长驻：压缩状态需同步回快照槽，
+                                    // 否则 `/model` 重建 / 会话落盘会丢摘要。
+                                    let snapshot = al.create_context_snapshot();
+                                    *session.context_snapshot.write().await = Some(snapshot);
                                 }
+                                // PostCompact（Observer 口径）：只在真的发生压缩时发。
+                                let _ = run_compact_hook(
+                                    &session.plugin_runtime,
+                                    sinocode_plugins::hooks::HookEvent::PostCompact,
+                                    session.session_id.as_deref().unwrap_or(""),
+                                    false,
+                                )
+                                .await;
                                 println!(
                                     "✓ 上下文已压缩（LLM 摘要）：{} 条 → {} 条",
                                     before_count,
@@ -2349,6 +2432,40 @@ fn draw_session_picker(
 // ─────────────────────────────────────────────────────────────────────────────
 // 辅助函数：退出前暂停，防止双击 exe 时窗口闪退
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// 触发 Pre/PostCompact 钩子（与 GUI 空闲态 `/compact` 同一口径）。
+///
+/// `gate=true`（PreCompact）：`proceed=false` 视为拒绝并返回原因，调用方必须
+/// 干净终止压缩。`gate=false`（PostCompact）：只记日志，不回滚已完成压缩
+/// （Observer 语义）。
+async fn run_compact_hook(
+    plugin_runtime: &std::sync::Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>>,
+    event: sinocode_plugins::hooks::HookEvent,
+    session_id: &str,
+    gate: bool,
+) -> Result<(), String> {
+    let hook_manager = plugin_runtime.read().await.hook_manager().clone();
+    let ctx = sinocode_plugins::hooks::HookContext::new(event.clone())
+        .with_session_id(session_id.to_string());
+    let results = {
+        let hm = hook_manager.read().await;
+        hm.execute_hooks(event, &ctx).await
+    };
+    // Gate 判定看 `proceed`，不看理由文本：SDK 扩展可能构造 proceed=false 且无 reason。
+    if !sinocode_plugins::hooks::results_should_proceed(&results) {
+        let reason =
+            sinocode_plugins::hooks::results_denial_reason(&results).unwrap_or("Hook 拒绝");
+        if gate {
+            return Err(reason.to_string());
+        }
+        tracing::warn!(
+            "PostCompact hook 报告问题 (session={}): {}",
+            session_id,
+            reason
+        );
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

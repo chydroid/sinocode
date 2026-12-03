@@ -690,7 +690,23 @@ impl AgentLoop {
         // 否则本次压缩一旦 LLM 降级未产出新摘要，强制续行提醒会误用数小时前
         // 旧任务的摘要（如"CLI 修改 readme"），模型会把它误当当前任务的完成总结
         // 输出——"压缩后立即结束任务并输出无关总结"的根源之一。
-        self.context.clear_compaction_state();
+        //
+        // 但前端每轮新建引擎并把上下文快照灌回（GUI/TUI）时，经
+        // `restore_from_context_snapshot` / `with_context_snapshot` 带进来的摘要
+        // 是**同一会话**的压缩成果，不是「跨任务残留」：无条件清空会让压缩
+        // 只生效一轮。判据取「本引擎装配时是否由外部带入摘要」（构造/恢复期
+        // 置位的 `compaction_summary_carried`），而不是「字段当前非空」——
+        // 后者在 REPL 复用同一引擎跑完一个任务后恒为真，会让跨任务隔离失效。
+        // 先回填历史信封（宿主绕过 `set_messages` 直接塞历史时的兜底），
+        // 再据「装配期携带标记」决定保留还是清空——顺序反过来会把刚判定为
+        // 「跨任务」的摘要又回填回来。
+        self.rehydrate_compaction_state_from_history();
+        let carried_summary = self.compaction_summary_carried();
+        if carried_summary {
+            self.context.reset_task_compaction_gates();
+        } else {
+            self.context.clear_compaction_state();
+        }
 
         // R25-FIX: 捕获权威任务目标。此字段用于上下文压缩后的强制续行提醒与进度摘要，
         // 是"原始任务目标"的唯一可靠来源。此前从 self.messages 扫描首个 user 消息，

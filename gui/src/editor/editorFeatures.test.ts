@@ -87,7 +87,6 @@ describe("editor action features", () => {
         getPosition: () => null,
         getLayoutInfo: () => ({ contentLeft: 100 }),
         getTopForLineNumber: () => 20,
-        revealLineInCenter: vi.fn(),
       } as unknown as EditorActionServices["host"],
       context: () => context,
       projectRoot: () => "D:/repo",
@@ -157,6 +156,24 @@ describe("editor action features", () => {
     expect(editorServices.addSelectionToConversation).toHaveBeenCalledWith(
       expect.stringContaining("@selection src/main.rs"),
     );
+  });
+
+  it("F12 跳转定义时把目标行号一并交给 openFile", async () => {
+    const editorServices = services();
+    editorServices.host = {
+      ...editorServices.host,
+      getPosition: () => ({ lineNumber: 7 }),
+      getModel: () => ({ getWordAtPosition: () => ({ word: "target_fn" }) }),
+    } as unknown as EditorActionServices["host"];
+    editorServices.invoke = vi.fn().mockResolvedValue({ filePath: "D:/repo/src/lib.rs", line: 42 });
+    const feature = createEditorActionFeatures(editorServices).find((item) => item.id === "sinocode.findDefinition")!;
+    feature.register();
+
+    // F12 是 async 命令：必须等它跑完再断言，否则 invoke 的 Promise 还没 settle。
+    await (editorServices.commands.get(3)!() as unknown as Promise<void>);
+    expect(editorServices.invoke).toHaveBeenCalledWith("codegraph_find_definition", { symbol: "target_fn" });
+    // 回归守卫：旧实现把 revealLine 回调丢弃，只打开文件不定位行号。
+    expect(editorServices.openFile).toHaveBeenCalledWith("D:/repo/src/lib.rs", 42);
   });
 });
 

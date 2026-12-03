@@ -18,8 +18,20 @@ fn validate_media_base_url(value: &str) -> anyhow::Result<()> {
     }
     if let Some(rest) = lower.strip_prefix("http://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = authority.split(':').next().unwrap_or("");
-        if host == "127.0.0.1" {
+        // userinfo 必须整体拒绝：`http://127.0.0.1:80@evil.com` 的 authority
+        // 以 `127.0.0.1` 开头，按 `:` 切出来的 "host" 也是 `127.0.0.1`，但
+        // 真正的请求主机是 `@` 之后的 evil.com —— 明文流量会发往外部域名。
+        // 同理端口必须是纯数字，否则 `127.0.0.1:abc` 这类地址的解析口径
+        // 由底层 HTTP 客户端决定，不能当作本机地址放行。
+        if authority.contains('@') {
+            anyhow::bail!("媒体模型 base_url 的 authority 不得包含用户信息（@）");
+        }
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let port_ok = port.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if host == "127.0.0.1" && port_ok {
             return Ok(());
         }
     }
@@ -2504,6 +2516,13 @@ mod tests {
         assert!(validate_media_base_url("http://127.0.0.1.evil.com").is_err());
         assert!(validate_media_base_url("http://example.com").is_err());
         assert!(validate_media_base_url("ftp://api.example.com").is_err());
+        // userinfo 绕过：authority 以 127.0.0.1 开头，真实主机却是 evil.com
+        assert!(validate_media_base_url("http://127.0.0.1:80@evil.com").is_err());
+        assert!(validate_media_base_url("http://user@127.0.0.1").is_err());
+        assert!(validate_media_base_url("http://127.0.0.1@evil.com/v1").is_err());
+        // 非法端口不能当本机放行
+        assert!(validate_media_base_url("http://127.0.0.1:abc").is_err());
+        assert!(validate_media_base_url("http://127.0.0.1:").is_err());
     }
 
     /// 端到端：非 HTTPS 的 base_url 经 `apply_media_config_key` 也被拒，配置不变。

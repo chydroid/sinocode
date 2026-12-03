@@ -544,6 +544,37 @@ impl AgentLoop {
             .unwrap_or_else(|| self.provider.max_output_tokens())
     }
 
+    /// 当前**实际生效**的压缩触发阈值（全局 `compaction_threshold` + 策略表覆盖）。
+    ///
+    /// 策略表（`compaction_model_policies`）按当前 provider/model 精确命中时，
+    /// `threshold_ratio` 会按窗口容量折算成绝对 token 阈值；未命中沿用全局值。
+    /// 这是「小窗口模型单独一档」真正生效的地方——此前只在 step_compact 里打
+    /// debug 日志，触发判定仍然只看全局阈值，等于配置不生效。
+    /// 结果 clamp 到窗口容量，避免用户配出「永远不触发」的值。
+    pub fn effective_compaction_threshold(&self) -> usize {
+        // 基准必须是**配置里的全局阈值**，不能读 builder 的当前值：
+        // 前者是用户配置的唯一真相，后者会被本函数的结果覆盖。
+        // 若读 builder，一旦命中过策略把它改写，之后切到不命中策略的模型
+        // 就永远回退不到全局值（阈值粘滞）。
+        let global = self.config.compaction_threshold;
+        let capacity = self.context.builder().budget().total_capacity;
+        let provider_type = self.provider.provider_type();
+        let provider_name = provider_type.as_str();
+        let policy = crate::context::ContextManager::resolve_model_compaction_policy(
+            &self.config.compaction_model_policies,
+            provider_name,
+            self.model_name(),
+        );
+        match policy.and_then(|p| p.threshold_ratio) {
+            Some(ratio) if (0.0..=1.0).contains(&ratio) && ratio > 0.0 => {
+                // 下限不能写死 1000：`clamp` 要求 min <= max，容量本身小于
+                // 1000（极端小窗口 / 测试用预算）时会 panic。
+                ((capacity as f64 * ratio) as usize).clamp(1_000.min(capacity), capacity)
+            }
+            _ => global.min(capacity),
+        }
+    }
+
     /// 本轮请求实际写入的 `max_tokens`。
     ///
     /// 正常路径等于模型上限；尾部纯思考轮出现过度分析后收敛到

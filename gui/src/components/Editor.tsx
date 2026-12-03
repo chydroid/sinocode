@@ -1463,7 +1463,6 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
         getPosition: () => Position | null;
         getLayoutInfo: () => editor.EditorLayoutInfo;
         getTopForLineNumber: (lineNumber: number) => number;
-        revealLineInCenter: (lineNumber: number) => void;
       };
       const services = {
         monaco: monacoInstance,
@@ -1478,9 +1477,14 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
         openInlineEdit: (selection: Parameters<typeof setInlineEdit>[0]) => setInlineEdit(selection),
         openReferences: (widget: { open: true; position: { top: number; left: number }; references: ReferenceItem[] }) =>
           setRefsWidget(widget),
-        openFile: (path: string, revealLine: (line: number) => void) => {
+        openFile: (path: string, line: number) => {
+          // 打开文件是异步的（read_file → setTabs → setActiveTab），立即发 goto-line
+          // 时 Editor 的 tabsRef 里还没有这个 tab，跳转会静默丢失。与 Layout 的
+          // handleJumpTo 保持同一节奏：先 open-file，200ms 后再发 goto-line。
           window.dispatchEvent(new CustomEvent("open-file", { detail: path }));
-          void revealLine;
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent("goto-line", { detail: { path, line } }));
+          }, 200);
         },
         invoke,
         addSelectionToConversation: (text: string) =>

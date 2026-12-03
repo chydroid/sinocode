@@ -141,7 +141,17 @@ impl AgentLoop {
 
         // R28-FIX(会话/任务隔离)：清除上下文管理器跨任务残留的旧压缩摘要
         //（可能从会话恢复带入），避免 LLM 压缩降级时回退误用数小时前旧任务的摘要。
-        self.context.clear_compaction_state();
+        // 与 run_turn 同口径：引擎构造时若已带摘要（快照恢复，同会话续轮），
+        // 保留摘要本体、只重置任务级闸门；否则按新任务隔离清空。
+        // 判据是装配期置位的携带标记，而非「字段当前非空」（见 run_loop 注释）。
+        // 顺序同 run_turn：先回填历史信封，再按装配期携带标记决定保留/清空。
+        self.rehydrate_compaction_state_from_history();
+        let carried_summary = self.compaction_summary_carried();
+        if carried_summary {
+            self.context.reset_task_compaction_gates();
+        } else {
+            self.context.clear_compaction_state();
+        }
 
         // R25-FIX: 捕获权威任务目标（同 run()），供上下文压缩后强制续行提醒使用。
         self.task_goal = truncate_str(&prompt, 600);

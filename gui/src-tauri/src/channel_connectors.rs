@@ -187,23 +187,30 @@ impl ConnectorManager {
         }
     }
 
-    /// 取出渠道输入队列中所有待发消息（按入队顺序），清空队列。
-    /// `new_session` / `resume_session` / agent 完成入口调用：agent 空闲时
-    /// 渠道消息**触发**新任务。并发互斥由 `send_lock` 承担；本函数只负责
-    /// 原子切出队列，不在 `pending_channel` 为 true 时自锁拒取。
-    pub async fn take_channel_input(&self) -> Vec<ChannelInputItem> {
-        let items = self.channel_input.write().await.split_off(0);
-        if !items.is_empty() {
-            // 取走消息 → 清零标志（允许下一轮消费）
-            self.pending_channel
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        items
-    }
-
     /// 非破坏性查询队列是否有待消费消息。
     pub async fn has_channel_input(&self) -> bool {
         !self.channel_input.read().await.is_empty()
+    }
+
+    /// 原子取出队首一条渠道消息（FIFO），队列其余消息保持原位。
+    ///
+    /// `process_channel_message` 用本函数消费：旧实现「take-all 再放回其余」在
+    /// 取与放之间若有新消息入队，新消息会被 `extend` 排到旧消息**前面**，
+    /// 破坏 FIFO。单条弹出在锁内完成，不会乱序。
+    pub async fn pop_channel_input(&self) -> Option<ChannelInputItem> {
+        let item = {
+            let mut queue = self.channel_input.write().await;
+            if queue.is_empty() {
+                None
+            } else {
+                Some(queue.remove(0))
+            }
+        };
+        if item.is_some() {
+            self.pending_channel
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        item
     }
 
     /// 获取当前渠道专用会话 ID（None 表示尚未创建）。
@@ -654,7 +661,7 @@ mod tests {
         mgr.pending_channel
             .store(false, std::sync::atomic::Ordering::Relaxed);
         mgr.forward("hello", "clawbot").await;
-        // 直接读 channel_input（take_channel_input 会被 pending_channel 拦截）。
+        // 直接读 channel_input 校验入队。
         let queued = mgr.channel_input.read().await.clone();
         assert!(
             queued.iter().any(|(t, _)| t == "hello"),
@@ -663,12 +670,39 @@ mod tests {
         assert!(mgr.has_channel_input().await);
         // 生产入口先以 has_channel_input() 判定再取队列；pending 标志由 forward
         // 置位，不能让第一次消费自锁。这里直接复现真实时序。
-        let taken = mgr.take_channel_input().await;
+        let taken = mgr.pop_channel_input().await;
         assert!(
-            taken.iter().any(|(text, _)| text == "hello"),
+            taken.is_some_and(|(text, _)| text == "hello"),
             "消费入口清 pending 后应能取到队列消息"
         );
         assert!(!mgr.has_channel_input().await);
+    }
+
+    /// 回归：渠道队列必须 FIFO —— 单条弹出期间新入队的消息不得插到旧消息前面。
+    ///
+    /// 旧实现「take-all 再 `extend` 放回其余」在取与放之间若有新消息入队，
+    /// `extend` 会把新消息排在旧消息前，导致 A/B 顺序倒置。
+    #[tokio::test]
+    async fn pop_channel_input_is_fifo_and_leaves_others_in_place() {
+        let mgr = super::ConnectorManager::default();
+        {
+            let mut queue = mgr.channel_input.write().await;
+            queue.clear();
+            queue.push(("first".to_string(), std::time::SystemTime::now()));
+            queue.push(("second".to_string(), std::time::SystemTime::now()));
+        }
+        let first = mgr.pop_channel_input().await.expect("应取到队首");
+        assert_eq!(first.0, "first");
+        // 取走一条后新消息入队，必须排在旧消息之后。
+        mgr.channel_input
+            .write()
+            .await
+            .push(("third".to_string(), std::time::SystemTime::now()));
+        let second = mgr.pop_channel_input().await.expect("应取到第二条");
+        assert_eq!(second.0, "second", "新入队消息不得插到旧消息前面");
+        let third = mgr.pop_channel_input().await.expect("应取到第三条");
+        assert_eq!(third.0, "third");
+        assert!(mgr.pop_channel_input().await.is_none());
     }
 
     /// 构造 client 之后，进程内必须已有 provider（证明 install_default 生效）。
@@ -709,7 +743,7 @@ mod tests {
         })
         .await;
         assert!(
-            matches!(blocked, Err(_)),
+            blocked.is_err(),
             "第二个消费者应被阻塞（锁被持有），而非立即成功"
         );
         drop(_g1);

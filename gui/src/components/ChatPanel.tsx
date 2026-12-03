@@ -2741,7 +2741,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
   // 插入 @ 引用候选项到 textarea
   const insertRefCandidate = (candidate: RefCandidate) => {
-    const cursorPos = textareaRef.current?.selectionStart ?? input.length;    const detection = detectAtReference(input, cursorPos);
+    const cursorPos = textareaRef.current?.selectionStart ?? input.length;
+    const detection = detectAtReference(input, cursorPos);
     if (!detection) return;
     const before = input.slice(0, detection.atPos);
     const after = input.slice(cursorPos);

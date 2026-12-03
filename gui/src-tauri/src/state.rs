@@ -103,6 +103,12 @@ pub struct AppState {
     /// 在 setup 钩子中由 run() 里解析到的 cli_project_root 写入
     pub cli_pending_project_root: Arc<RwLock<Option<String>>>,
     pub(crate) is_second_instance: bool,
+    /// 本状态是否是「渠道回合专用视图」（见 [`AppState::channel_session_view`]）。
+    ///
+    /// 渠道回合与 GUI 共享进程级组件（句柄/锁/审批通道），但会话数据必须隔离。
+    /// 视图态下不把渠道会话名写进任务栏窗口标题，也不向前端 emit agent-event
+    /// （否则渠道对话会串进用户正在看的 GUI 会话）。
+    pub(crate) channel_view: bool,
     // ── 新增模块 ──
     /// 仪表盘 session 级增量缓存（用 metadata.updated_at 校验）
     pub dashboard_session_cache: Arc<tokio::sync::Mutex<HashMap<String, DashboardSessionCache>>>,
@@ -159,11 +165,11 @@ pub struct AppState {
     /// 待发的消息自动发成新一轮对话（对标 DSH host.ts `onChannelMessage` 的
     /// 「忙/空闲分流」：idle 时消息是**触发**新任务，而不是被丢弃）。
     /// 无界队列：渠道消息低频（人工发消息），无丢弃风险；仅消费第一条
-    /// （`take_channel_input` 取 `first` 后把其余放回），保证同一时刻最多一条在途
+    /// （`pop_channel_input` 原子弹出队首），保证同一时刻最多一条在途
     /// （前端在途时新消息继续排队，不丢不重）。
     ///
     /// 实际渠道消息队列在 `channel_connectors::ConnectorManager::channel_input`
-    /// 中维护（与 `forward` / `take_channel_input` 同模块），此处保留字段作为
+    /// 中维护（与 `forward` / `pop_channel_input` 同模块），此处保留字段作为
     /// 备用入口（供外部直接访问），避免跨模块状态分裂。
     #[allow(dead_code)]
     pub channel_input: Arc<tokio::sync::Mutex<Vec<(String, std::time::SystemTime)>>>,
@@ -306,6 +312,33 @@ impl AppState {
     pub(crate) async fn visible_project_root(&self) -> String {
         let root = self.project_root.read().await.clone();
         expose_project_root(self.is_second_instance, &root)
+    }
+
+    /// 构造「渠道回合专用」的会话视图。
+    ///
+    /// 渠道消息（微信/飞书/QQ）是后台回合，不能复用窗口级的
+    /// `current_messages` / `current_session_id` 等字段：旧实现直接把指针指向
+    /// 渠道会话却不载入其历史，导致
+    /// 1. GUI 当前会话的历史被写进渠道会话文件（串档）；
+    /// 2. 渠道模型看到的是 GUI 的对话上下文；
+    /// 3. 指针永久停在渠道会话上，用户 GUI 下一条消息写进渠道会话。
+    ///
+    /// 视图与宿主**共享**进程级组件（`agent_handle` / `send_lock` / 审批与
+    /// ask_user 通道 / E4 队列），保证渠道回合仍与 GUI 回合串行、句柄可被
+    /// 用户操作取消；只把**会话级字段**换成独立 Arc，渠道回合读写的永远是
+    /// 自己的历史、事件、上下文快照与迭代计数。
+    pub(crate) fn channel_session_view(&self) -> AppState {
+        let mut view = self.clone();
+        view.channel_view = true;
+        view.current_messages = Arc::new(RwLock::new(Vec::new()));
+        view.current_session_id = Arc::new(RwLock::new(None));
+        view.current_events = Arc::new(RwLock::new(Vec::new()));
+        view.current_session_meta = Arc::new(RwLock::new(None));
+        view.current_iteration_count = Arc::new(RwLock::new(0));
+        view.current_tool_call_decisions = Arc::new(RwLock::new(HashMap::new()));
+        view.context_snapshot = Arc::new(RwLock::new(None));
+        view.agent_messages_mirror = Arc::new(RwLock::new(None));
+        view
     }
 
     /// 初始化应用状态
@@ -615,6 +648,7 @@ impl AppState {
             project_root: Arc::new(RwLock::new(working_dir.clone())),
             cli_pending_project_root: Arc::new(RwLock::new(None)),
             is_second_instance,
+            channel_view: false,
             memory_store: Arc::new(RwLock::new(memory_store)),
             mode_state: Arc::new(RwLock::new(mode_state)),
             current_iteration_count,
@@ -894,6 +928,11 @@ impl AppState {
     /// 改名（/name）都必须经此同步；`session_title` 为 `None`/空白时保持现有
     /// 窗口标题不变（新会话还没名字 → 沿用「原来的名字」）。
     pub(crate) fn sync_session_window_title(&self, session_title: Option<&str>) {
+        // 渠道回合是在后台跑的独立会话：绝不把它的名字写成任务栏窗口名，
+        // 否则用户会看到窗口标题毫无理由地变成渠道会话标题。
+        if self.channel_view {
+            return;
+        }
         let handle = self
             .app_handle
             .read()

@@ -277,9 +277,9 @@ pub const COMMANDS: &[CommandSpec] = &[
         "compact",
         &["compress"],
         Category::Session,
-        "压缩当前上下文（由模型生成摘要）",
-        "compact [保留轮数]",
-        CommandKind::Prompt,
+        "压缩当前上下文（由模型生成摘要，本地执行不发给模型）",
+        "compact [压缩指令]",
+        CommandKind::Local,
     ),
     cmd(
         "import",

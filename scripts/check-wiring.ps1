@@ -252,11 +252,12 @@ $contracts = @(
         note = '自动写前检查点与轮次检查点都必须走共用快照形状（含稳定 id）；各自 to_value(m) 会让 /rewind 恢复出的历史丢光 id'
     },
     @{
-        # P4：三个请求构造点（step_infer 路由/直连 + tool_execution 续写）都必须挂
-        # `request_messages()`（内部先走 project_for_request，再做空转推理瘦身）；
-        # 缺任一路该路径上的请求就带着被用户移除的消息，与其它路径看到不同上下文
-        id = 'context-edit-projection'; needle = 'request_messages('; minFiles = 3
-        note = 'agent/memory_accessors.rs 定义（内部链 project_for_request → context_edit + 图片卸载 + 空转推理剥离）+ step_infer.rs 两路 + tool_execution.rs 续写；任意一路漏挂，编辑/卸载/瘦身在该路径静默失效'
+        # P4：四个请求构造点（step_infer 路由/直连 + tool_execution 续写 +
+        # run_single 子代理单轮）都必须挂 `request_messages()`（内部先走
+        # project_for_request，再做空转推理瘦身）；缺任一路该路径上的请求就带着
+        # 被用户移除的消息，与其它路径看到不同上下文
+        id = 'context-edit-projection'; needle = 'request_messages('; minFiles = 4
+        note = 'agent/memory_accessors.rs 定义（内部链 project_for_request → context_edit + 图片卸载 + 空转推理剥离）+ step_infer.rs 两路 + tool_execution.rs 续写 + run_single.rs 子代理单轮；任意一路漏挂，编辑/卸载/瘦身在该路径静默失效'
     },
     @{
         id = 'entry-tree-branch-op'; needle = 'switch_branch('; minFiles = 3
@@ -721,6 +722,10 @@ $contracts = @(
     @{
         id = 'window-title-session'; needle = 'sync_session_window_title('; minHits = 5
         note = '任务栏窗口名 = 当前会话名：state 定义 + send_message 首名产生 + resume/switch 切换 + /name 改名；缺一路则该场景窗口名不跟随会话'
+    },
+    @{
+        id = 'channel-session-isolation'; needle = 'state.channel_session_view()'; minFiles = 1
+        note = '渠道回合必须用独立会话视图（state.rs 定义 channel_session_view + session.rs 装配）：直接复用窗口级 current_messages/current_session_id 会把 GUI 会话历史写进渠道会话文件，并把指针永久留在渠道会话上'
     },
     @{
         id = 'session-title-ai-summary'; needle = 'maybe_auto_title_session('; minHits = 2

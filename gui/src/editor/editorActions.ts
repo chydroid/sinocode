@@ -30,7 +30,6 @@ export interface EditorActionHost {
   getPosition(): Position | null;
   getLayoutInfo(): editor.EditorLayoutInfo;
   getTopForLineNumber(lineNumber: number): number;
-  revealLineInCenter(lineNumber: number): void;
 }
 
 export interface EditorActionServices {
@@ -42,7 +41,7 @@ export interface EditorActionServices {
   toast: (type: "warning" | "error" | "info", message: string) => void;
   openInlineEdit: (selection: InlineEditSelection) => void;
   openReferences: (widget: { open: true; position: { top: number; left: number }; references: ReferenceItem[] }) => void;
-  openFile: (path: string, revealLine: (line: number) => void) => void;
+  openFile: (path: string, line: number) => void;
   invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
   addSelectionToConversation: (text: string) => void;
 }
@@ -134,7 +133,7 @@ export function createEditorActionFeatures(services: EditorActionServices): Edit
               { symbol: word.word },
             );
             if (result) {
-              services.openFile(result.filePath, (line) => setTimeout(() => host.revealLineInCenter(line), 200));
+              services.openFile(result.filePath, result.line);
             } else {
               services.toast("info", "未找到定义");
             }

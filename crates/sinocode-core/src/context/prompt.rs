@@ -168,6 +168,36 @@ impl PromptBuilder {
         prompt
     }
 
+    /// builder 里是否有「真正的」基础系统提示条目。
+    ///
+    /// 压缩摘要信封也是 `role == "system"`，但它不是系统提示词：恢复会话时
+    /// builder 可能**只有**信封一条 system 消息（`reinject_summary_envelope`
+    /// 新建引擎时即如此）。此时若按旧口径「有 system 消息就不再注入默认提示词」，
+    /// 模型会丢掉全部基础行为约束。因此判定必须排除信封。
+    fn has_core_system_msg(&self) -> bool {
+        self.messages.iter().any(|m| {
+            m.role == "system" && !ContextManager::is_compaction_summary_envelope(&m.content)
+        })
+    }
+
+    /// 收集系统段：默认系统提示词（缺失时注入）+ builder 中的全部 system 消息。
+    ///
+    /// 三处构建（`build_system_message` / `build_system_message_split` /
+    /// `compute_static_hash`）必须共用本函数，避免一处注入、另一处不注入导致
+    /// 静态哈希与实际发送内容漂移（增量构建会错误复用旧 Tier1）。
+    fn collect_system_parts(&self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if !self.has_core_system_msg() {
+            parts.push(self.core_system_prompt());
+        }
+        for msg in &self.messages {
+            if msg.role == "system" {
+                parts.push(msg.content.clone());
+            }
+        }
+        parts
+    }
+
     /// 返回 Skills 元数据（供 session-context 信封复用，避免与系统前缀重复维护）
     pub fn skills_metadata(&self) -> &str {
         &self.skills_metadata
@@ -492,20 +522,9 @@ impl PromptBuilder {
     /// Skills 元数据和活跃规则按优先级顺序组装为单个系统提示词字符串。
     /// 如果没有添加过系统消息，自动注入默认系统提示词。
     pub fn build_system_message(&self) -> String {
-        let mut parts = Vec::new();
-
-        // 系统核心指令：如果没有添加过系统消息，注入默认系统提示词
-        let has_system_msg = self.messages.iter().any(|m| m.role == "system");
-        if has_system_msg {
-            for msg in &self.messages {
-                if msg.role == "system" {
-                    parts.push(msg.content.clone());
-                }
-            }
-        } else {
-            // 注入默认系统提示词（含按工具表裁剪的条件段落）
-            parts.push(self.core_system_prompt());
-        }
+        // 系统核心指令：没有「真正的」系统消息时注入默认系统提示词
+        // （压缩摘要信封不算，见 `has_core_system_msg`）。
+        let mut parts = self.collect_system_parts();
 
         // 沙箱配置（XML 结构化标签 — 确定性结构化格式，提升 prefix cache 命中率）
         if !self.sandbox_config.is_empty() {
@@ -605,21 +624,11 @@ impl PromptBuilder {
     /// - 拼接为单个系统消息（与 `build_system_message` 等价，向后兼容）
     /// - 拆分为三条系统消息，对 Tier1/Tier2 标记 cache_control（Anthropic）
     pub fn build_system_message_split(&self) -> (String, String, String) {
-        let mut static_parts = Vec::new();
         let mut semi_parts = Vec::new();
         let mut dynamic_parts = Vec::new();
 
         // ===== Tier1 静态前缀（会话期间绝对不变）=====
-        let has_system_msg = self.messages.iter().any(|m| m.role == "system");
-        if has_system_msg {
-            for msg in &self.messages {
-                if msg.role == "system" {
-                    static_parts.push(msg.content.clone());
-                }
-            }
-        } else {
-            static_parts.push(self.core_system_prompt());
-        }
+        let mut static_parts = self.collect_system_parts();
 
         if !self.sandbox_config.is_empty() {
             static_parts.push(format!(
@@ -701,14 +710,10 @@ impl PromptBuilder {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
 
-        // 哈希系统消息（或默认提示词）
-        let has_system_msg = self.messages.iter().any(|m| m.role == "system");
-        if has_system_msg {
-            for msg in self.messages.iter().filter(|m| m.role == "system") {
-                msg.content.hash(&mut hasher);
-            }
-        } else {
-            self.core_system_prompt().hash(&mut hasher);
+        // 哈希系统消息（或默认提示词）——与实际发送内容同源，避免增量构建
+        // 误判 Tier1 未变而复用缺了默认提示词的旧前缀。
+        for part in self.collect_system_parts() {
+            part.hash(&mut hasher);
         }
 
         // 哈希各静态配置
@@ -910,6 +915,15 @@ impl PromptBuilder {
     /// 获取压缩阈值
     pub fn compaction_threshold(&self) -> usize {
         self.compaction_threshold
+    }
+
+    /// 覆盖压缩阈值（策略表按 provider/model 命中时由宿主写入）。
+    ///
+    /// 必须走这条通道而不是只在触发判定处用局部变量，否则「触发用策略阈值、
+    /// 管线内尾部预算/天花板仍按全局阈值」会自相矛盾：小窗口模型按 0.7 触发后，
+    /// 收尾却按全局阈值算保留段，压缩量对不上。
+    pub fn set_compaction_threshold(&mut self, threshold: usize) {
+        self.compaction_threshold = threshold;
     }
 
     /// 重置构建器（清空所有消息，保留预算和项目目录）

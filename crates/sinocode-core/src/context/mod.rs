@@ -408,6 +408,14 @@ impl ContextSnapshot {
             store.watermark_signature = 0;
             store.generating = false;
         }
+
+        // 跨轮恢复必须把摘要重新写回 builder。
+        //
+        // `step_build_prompt` 每轮会 drain 掉开头的 system 消息（防重复注入），
+        // 而摘要信封恰好就是一条 system 条目；若只在字段上恢复 `compacted_summary`
+        // 而不重建 builder，摘要就再也进不了 prompt —— 前端每轮新建引擎
+        // （GUI/TUI）或在轮间重建（REPL `/model`）时，压缩语义会静默丢失。
+        manager.reinject_summary_envelope();
     }
 }
 
@@ -664,6 +672,77 @@ impl ContextManager {
         self.compacted_summary.as_deref()
     }
 
+    /// 判断一条消息文本是不是压缩摘要信封（`[已压缩历史摘要]` 等）。
+    ///
+    /// 这就是「压缩摘要正文」进入消息流时的唯一标识，压缩过滤、跨轮重注入、
+    /// 前端历史回灌都必须用同一口径，否则一处保留、一处丢弃会造成摘要静默丢失。
+    pub fn is_compaction_summary_envelope(text: &str) -> bool {
+        // 必须按**前缀**判定：信封永远以标记开头（`summary_envelope_content`
+        // 构造、`extract_summary_body` 按首行剥离）。旧实现用 `contains`
+        // 会把「Tier1 系统提示 + 历史信封」合并后的整块消息也判成信封——
+        // `rehydrate_compaction_state_from_history` 会把它当摘要剥走，
+        // `clear_compaction_state` 也会连带删除系统提示。
+        text.starts_with("[已压缩历史摘要]")
+            || text.starts_with("[会话摘要]")
+            || text.starts_with("[压缩的对话摘要]")
+    }
+
+    /// 从摘要信封文本里取出摘要正文（去掉标记与尾部恢复指令）。
+    ///
+    /// 用于「历史里有信封、但 ContextManager 的字段是空的」场景：前端恢复历史
+    /// （GUI/TUI 每轮新建引擎）时，摘要只以一条 system 消息存在于历史中，
+    /// 必须反向提炼回 `compacted_summary`，否则下一轮构建 prompt 会把它 drain 掉。
+    pub fn extract_summary_body(text: &str) -> Option<String> {
+        if !Self::is_compaction_summary_envelope(text) {
+            return None;
+        }
+        // 去掉首行标记（`[已压缩历史摘要]` / `[会话摘要]` / `[压缩的对话摘要]`）。
+        // 标记行仅在首行；若首行没有换行（单行信封），正文从标记之后开始。
+        let body = match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => {
+                let marker_end = text.find(']').map(|p| p + 1).unwrap_or(text.len());
+                &text[marker_end..]
+            }
+        };
+        // 去掉尾部恢复指令：用 rfind 定位恢复指令独有的措辞，且从该句所在
+        // 段落的段首（"（以上为..." 的括号处）截断。用 rfind 而非 find，
+        // 避免摘要正文里恰好出现"（以上为"时被提前截断。
+        let cut = body
+            .rfind("以下紧跟的为保留的最近原始对话")
+            .map(|p| body[..p].rfind('（').unwrap_or(p))
+            .or_else(|| body.rfind("（以上为已压缩的历史"))
+            .unwrap_or(body.len());
+        let summary = body[..cut].trim();
+        (!summary.is_empty()).then(|| summary.to_string())
+    }
+
+    /// builder 中是否已有压缩摘要信封。
+    pub fn has_summary_envelope(&self) -> bool {
+        self.builder
+            .messages
+            .iter()
+            .any(|m| Self::is_compaction_summary_envelope(&m.content))
+    }
+
+    /// 构造摘要信封的完整 system 内容（含恢复指令）。
+    ///
+    /// 与 `finalize_llm_compaction` / `compact` 里内联的文案保持一致，避免
+    /// 「恢复后重注入」与「刚压缩时写入」两条路径出现措辞漂移。
+    pub fn summary_envelope_content(summary: &str, aggressive_directive: bool) -> String {
+        if aggressive_directive {
+            format!(
+                "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。\n\n**重要指令**：上下文压缩已完成，你必须继续执行之前的任务，**禁止使用 ask_user 工具**来询问用户选择技能、确认方案等，除非遇到真正需要用户决策的阻塞性问题（如缺少必要的凭据或权限）。）",
+                summary
+            )
+        } else {
+            format!(
+                "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要重复询问已交代过的需求。）",
+                summary
+            )
+        }
+    }
+
     /// 获取压缩记录（一等条目：摘要 + 保留段起点 + 压缩前后水位）
     pub fn compaction_records(&self) -> &[CompactionRecord] {
         &self.compaction_records
@@ -695,6 +774,53 @@ impl ContextManager {
     /// 获取 Prompt 构建器的只读引用
     pub fn builder(&self) -> &PromptBuilder {
         &self.builder
+    }
+
+    /// 把当前 `compacted_summary` 重新写回 builder（幂等）。
+    ///
+    /// 两条路径需要它：
+    /// 1. `ContextSnapshot::apply_to` —— 跨轮/跨进程恢复，builder 是新建的空壳；
+    /// 2. 前端把「压缩后的消息历史」重新 `set_messages` 时，历史里可能只剩
+    ///    摘要信封文本而没有 builder 条目。
+    ///
+    /// 幂等性由「builder 中是否已有摘要信封」决定：已有就替换（摘要内容可能
+    /// 随再次压缩更新），没有就插入到 system 段最前（priority=1，与压缩写入
+    /// 时一致）。不会重复追加，避免把摘要 echoe 成多条。
+    pub fn reinject_summary_envelope(&mut self) {
+        let Some(summary) = self.compacted_summary.clone() else {
+            return;
+        };
+        if summary.trim().is_empty() {
+            return;
+        }
+        let content = Self::summary_envelope_content(&summary, false);
+
+        // 已有信封 → 原地替换正文（保留其 priority/source），不新增条目
+        if let Some(pos) = self
+            .builder
+            .messages
+            .iter()
+            .position(|m| Self::is_compaction_summary_envelope(&m.content))
+        {
+            if self.builder.messages[pos].content != content {
+                // 预算修正：先扣旧、再记新，避免反复替换把 used 累加歪
+                let old_tokens = TokenCounter::count_tokens(&self.builder.messages[pos].content);
+                self.builder.budget.used = self.builder.budget.used.saturating_sub(old_tokens);
+                let new_tokens = TokenCounter::count_tokens(&content);
+                self.builder.budget.used += new_tokens;
+                self.builder.messages[pos].content = content;
+            }
+            return;
+        }
+
+        let tokens = TokenCounter::count_tokens(&content);
+        self.builder.budget.used += tokens;
+        self.builder.messages.push(PromptMessage {
+            role: "system".to_string(),
+            content,
+            source: MessageSource::System,
+            priority: 1,
+        });
     }
 
     /// 获取 Token 使用量
@@ -1214,9 +1340,8 @@ impl ContextManager {
         // 将当前 turn 摘要作为系统消息插入，并带「已压缩历史 / 最近原始对话」边界说明，
         // 防止 LLM 把摘要末尾与最近的原始消息混淆、误判为已丢失上下文而重复询问。
         // 关键修复：添加明确指令禁止压缩后使用 ask_user，避免LLM误判需要用户选择技能
-        result.push(ChatMessage::system(format!(
-            "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。\n\n**重要指令**：上下文压缩已完成，你必须继续执行之前的任务，**禁止使用 ask_user 工具**来询问用户选择技能、确认方案等，除非遇到真正需要用户决策的阻塞性问题（如缺少必要的凭据或权限）。）",
-            summary
+        result.push(ChatMessage::system(Self::summary_envelope_content(
+            &summary, true,
         )));
 
         // 追加最近的消息
@@ -3293,11 +3418,8 @@ impl ContextManager {
             self.builder.budget.used += summary_tokens;
             self.builder.messages.push(PromptMessage {
                 role: "system".to_string(),
-                content: format!(
-                    // v1.0.394：与 LLM 压缩路径统一信封标记
-                    "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要重复询问已交代过的需求。）",
-                    summary
-                ),
+                // v1.0.394：与 LLM 压缩路径统一信封标记
+                content: Self::summary_envelope_content(summary, false),
                 source: MessageSource::System,
                 priority: 1,
             });
@@ -3443,6 +3565,30 @@ impl ContextManager {
         self.compacted_keep.clear();
         self.summary_hierarchy.clear();
         self.session_summary = None;
+        // builder 里的摘要条目一并移除：否则字段清空后 builder 仍留着一份
+        // 「孤儿摘要」，下一轮 prompt 会继续携带它（与 R28 隔离意图相反）。
+        // 删除时必须同步扣减 `budget.used`，否则被删条目仍占额度，
+        // 压缩水位虚高会提前触发下一轮压缩。
+        let mut removed_tokens = 0usize;
+        self.builder.messages.retain(|m| {
+            let is_envelope = Self::is_compaction_summary_envelope(&m.content);
+            if is_envelope {
+                removed_tokens += TokenCounter::count_tokens(&m.content);
+            }
+            !is_envelope
+        });
+        self.builder.budget.used = self.builder.budget.used.saturating_sub(removed_tokens);
+    }
+
+    /// 只重置**任务级**闸门（冷却水位 / 无效熔断），保留摘要本体。
+    ///
+    /// 用于「同一会话的续轮」：前端每轮新建引擎时会把上下文快照灌回，
+    /// 若入口仍无条件 `clear_compaction_state()`，刚恢复的摘要会被立刻抹掉，
+    /// 压缩语义只能活一轮（TUI/GUI 长任务「继续」多轮的典型退化）。
+    /// 冷却水位是任务级指标，跨任务必须归零，故单独提供这个入口。
+    pub fn reset_task_compaction_gates(&mut self) {
+        self.tokens_at_last_compaction = 0;
+        self.llm_compaction_disabled = false;
     }
 
     /// 直接对一段对话消息执行 LLM 语义压缩（供手动 /compact 在 Agent 非运行态调用）。
@@ -3458,9 +3604,38 @@ impl ContextManager {
         provider: &dyn ModelProvider,
         directives: &str,
     ) -> CoreResult<Option<String>> {
+        Self::compact_conversation_direct_with_budget(messages, provider, directives, None).await
+    }
+
+    /// 同 [`Self::compact_conversation_direct`]，但允许显式覆盖摘要输出上限。
+    ///
+    /// 供手动 `/compact` 与「按 provider/model 策略表」对齐：这样用户在策略表里
+    /// 声明的 `max_tokens` 在空闲压缩路径上同样生效，而不是只在运行中生效。
+    pub async fn compact_conversation_direct_with_budget(
+        messages: &mut Vec<ChatMessage>,
+        provider: &dyn ModelProvider,
+        directives: &str,
+        max_tokens_override: Option<u32>,
+    ) -> CoreResult<Option<String>> {
+        // 历史里可能已有一条摘要信封（重复 /compact、快照回灌）：它的正文既是
+        // 增量摘要的起点，也是输出里必须被新信封替换掉的旧条目。原样留在
+        // `system_msgs` 里会与新信封并存，让下一轮 prompt 带两份摘要——重复
+        // `/compact` 后摘要逐次翻倍的根因。先取出正文，再从 system 段剥离。
+        let mut previous_summary: Option<String> = None;
+        for m in messages.iter() {
+            if m.role != "system" {
+                continue;
+            }
+            let text = m.content.as_text();
+            if Self::is_compaction_summary_envelope(&text) && previous_summary.is_none() {
+                previous_summary = Self::extract_summary_body(&text);
+            }
+        }
         let system_msgs: Vec<ChatMessage> = messages
             .iter()
-            .filter(|m| m.role == "system")
+            .filter(|m| {
+                m.role == "system" && !Self::is_compaction_summary_envelope(&m.content.as_text())
+            })
             .cloned()
             .collect();
         let conv: Vec<ChatMessage> = messages
@@ -3476,6 +3651,10 @@ impl ContextManager {
         // 阈值设为 usize::MAX：逐条 add 时不触发内部自动压缩，
         // 统一由下方显式调用 compact_with_llm 一次性完成语义摘要。
         let mut ctx = ContextManager::new(budget, usize::MAX);
+        // 旧摘要作为「增量摘要」的起点：`compact_with_llm_budgeted` 据
+        // `compacted_summary` 决定是否走 UPDATE_SUMMARIZATION 提示，丢掉它会让
+        // 重复 /compact 把已折叠的旧内容重新概括一遍（且更短、信息更少）。
+        ctx.compacted_summary = previous_summary;
         for m in system_msgs.iter() {
             let _ = ctx.builder_mut().add_system_prompt(m.content.as_text());
         }
@@ -3499,12 +3678,12 @@ impl ContextManager {
         // R27-FIX: 传入真实对话消息（与此前 compact_with_llm 签名变更保持一致），
         // 确保 LLM 摘要基于实际对话而非 builder 中的系统提示词。
         let (_llm_ok, llm_usage) = ctx
-            .compact_with_llm(
+            .compact_with_llm_budgeted(
                 messages,
                 provider,
                 provider.default_model(),
                 directives,
-                None,
+                max_tokens_override,
             )
             .await?;
         // v1.0.392：压缩调用同样计费，记入全局用量账本（此路径无 AgentLoop 归属）
@@ -3524,7 +3703,9 @@ impl ContextManager {
             // 这里只过滤掉它们；必须保留摘要信封，否则空闲 /compact 后历史只剩
             // 原始 system + 尾部，被摘要的旧对话语义永久丢失。运行态 step_compact
             // 走同一 compacted_messages() 但不过滤，行为一致。
-            .filter(|m| m.role != "system" || m.content.as_text().contains("[已压缩历史摘要]"))
+            .filter(|m| {
+                m.role != "system" || Self::is_compaction_summary_envelope(&m.content.as_text())
+            })
             .collect();
         if compacted.is_empty() || compacted.len() >= conv.len() {
             return Ok(None);
@@ -3575,15 +3756,28 @@ impl ContextManager {
         // 保留在签名中以稳定调用方接口（压缩请求不传工具，强制纯文本输出）
         _tools: Option<&[ToolDefinition]>,
     ) -> CoreResult<(bool, Option<Usage>)> {
+        self.compact_with_llm_budgeted(messages, provider, model, directives, None)
+            .await
+    }
+
+    /// 同 [`Self::compact_with_llm`]，但允许显式覆盖摘要输出上限（token）。
+    ///
+    /// 供按 provider/model 的压缩策略表（`ModelCompactionPolicy.max_tokens`）真正
+    /// 生效使用：覆盖值会与「0.8 × 预留」「绝对上限」「provider 上限」三者取 min，
+    /// 不会突破任何硬边界。
+    pub async fn compact_with_llm_budgeted(
+        &mut self,
+        messages: &[ChatMessage],
+        provider: &dyn ModelProvider,
+        model: &str,
+        directives: &str,
+        max_tokens_override: Option<u32>,
+    ) -> CoreResult<(bool, Option<Usage>)> {
         // ── 1. 准备工作：提取待压缩消息 + 读取已有摘要（迭代式） ──
         // 过滤掉 system / fewshot / 已有的 summary 信封（避免递归嵌套）。
         // v1.0.394：信封统一为「[已压缩历史摘要]」，同时兼容旧版本残留的
-        // 「[会话摘要]」「[压缩的对话摘要]」前缀。
-        let is_summary_envelope = |s: &str| -> bool {
-            s.contains("已压缩历史摘要")
-                || s.starts_with("[会话摘要]")
-                || s.starts_with("[压缩的对话摘要]")
-        };
+        // 「[会话摘要]」「[压缩的对话摘要]」前缀（判定收敛到 is_compaction_summary_envelope）。
+        let is_summary_envelope = Self::is_compaction_summary_envelope;
         let to_summarize: Vec<&ChatMessage> = messages
             .iter()
             .filter(|m| {
@@ -3632,12 +3826,18 @@ impl ContextManager {
 
         // ── 4. 计算 token 预算（Pi 的 0.8 * reserveTokens 等效） ──
         let capacity = self.builder.budget().total_capacity;
-        let reserve_tokens: u32 = (capacity as f64 * 0.20) as u32; // 20% 预留（Pi 默认 16384 ≈ 0.08 * 200K）
-                                                                   // v1.0.394：摘要输出绝对上限 6000 token。旧公式在 200K 窗口放行 32K，
-                                                                   // 实测摘要膨胀到 9K-15K 字符、压缩后水位不降反升（22 连压的推手之一）。
+        // 20% 预留（Pi 默认 16384 ≈ 0.08 * 200K）
+        // v1.0.394：摘要输出绝对上限 6000 token。旧公式在 200K 窗口放行 32K，
+        // 实测摘要膨胀到 9K-15K 字符、压缩后水位不降反升（22 连压的推手之一）。
+        let reserve_tokens: u32 = (capacity as f64 * 0.20) as u32;
+        // 覆盖值只能**收紧**上限，不能替换掉「0.8 × 预留」这一档；否则策略表
+        // 配一个偏大的 max_tokens 就能突破压缩预算（文档承诺三者取 min）。
+        let reserve_cap = (reserve_tokens as f64 * 0.80) as u32;
         let max_tokens = std::cmp::min(
             std::cmp::min(
-                (reserve_tokens as f64 * 0.80) as u32,
+                max_tokens_override
+                    .map(|o| o.min(reserve_cap))
+                    .unwrap_or(reserve_cap),
                 COMPACTION_SUMMARY_MAX_TOKENS,
             ),
             provider.max_output_tokens(),
@@ -4381,12 +4581,9 @@ Keep each section concise. Preserve exact file paths, function names, and error 
         self.builder.budget.used += summary_tokens;
         self.builder.messages.push(PromptMessage {
             role: "system".to_string(),
-            content: format!(
-                // v1.0.394：与规则压缩路径统一使用「[已压缩历史摘要]」标记，
-                // 下次压缩的 to_summarize 过滤依赖该标记识别旧摘要信封。
-                "[已压缩历史摘要]\n{}\n\n（以上为已压缩的历史对话精要。以下紧跟的为保留的最近原始对话，请结合两者继续当前任务，不要因摘要在前面而认为上下文已丢失，也不要重复询问已交代过的需求。\n\n**重要指令**：上下文压缩已完成，你必须继续执行之前的任务，**禁止使用 ask_user 工具**来询问用户选择技能、确认方案等，除非遇到真正需要用户决策的阻塞性问题（如缺少必要的凭据或权限）。）",
-                summary
-            ),
+            // v1.0.394：与规则压缩路径统一使用「[已压缩历史摘要]」标记，
+            // 下次压缩的 to_summarize 过滤依赖该标记识别旧摘要信封。
+            content: Self::summary_envelope_content(&summary, true),
             source: MessageSource::System,
             priority: 1,
         });

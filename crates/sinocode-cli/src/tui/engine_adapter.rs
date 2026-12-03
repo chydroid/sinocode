@@ -71,6 +71,15 @@ pub(crate) struct EngineTurnConfig {
     /// `Some` = 直接写进 `AgentLoopConfig.reasoning_effort_override`，由 core 的
     /// `effective_reasoning_effort` 做 provider/模型能力门槛与阶梯夹取。
     pub reasoning_effort: Option<sinocode_models::reasoning_effort::ReasoningEffort>,
+    /// 上一轮的上下文压缩状态（摘要 / 压缩次数 / 冷却水位）。
+    ///
+    /// TUI 每轮新建引擎，`run_inner` 入口又会 `clear_compaction_state()`（新任务
+    /// 隔离）。若不跨轮传递，压缩水位与冷却闸门每轮归零：要么重复烧 LLM 摘要，
+    /// 要么「本轮压过、下轮忘了」。由 App 持有一份槽，进出各同步一次。
+    pub context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
+    /// 回写槽：本轮结束后引擎把最新压缩状态发布到这里，供下一轮再灌回。
+    pub context_snapshot_store:
+        Option<Arc<RwLock<Option<sinocode_core::context::ContextSnapshot>>>>,
 }
 
 /// 一轮推理的句柄（替代旧的 `JoinHandle::abort()`）。
@@ -163,8 +172,8 @@ fn approval_fields(
 ///
 /// 新 core 在 `CompactionPerformed.archived` 里直接给出完整归档；此函数只
 /// 留给没有该字段的旧事件源，避免尾部逐字比对成为生产归档的唯一依据。
-#[allow(dead_code)]
-fn archived_prefix(before: &[ChatMessage], after: &[ChatMessage]) -> Vec<ChatMessage> {
+/// 手动 `/compact`（`/compact` 空闲路径）同样复用本函数计算归档前缀。
+pub(super) fn archived_prefix(before: &[ChatMessage], after: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut keep = 0usize;
     let max = before.len().min(after.len());
     while keep < max {
@@ -408,6 +417,10 @@ async fn handle_event(
             // few-shot 示例（name=="fewshot"）。这些是给模型看的临时层，绝不能
             // 替换进 App.messages（否则虚构示例会当成真实对话渲染、下一轮又被
             // 重新灌回、无限膨胀）。这里只保留真实对话消息。
+            //
+            // 压缩摘要也在此过滤：它由 ContextManager 的字段 + builder 承载，
+            // 跨轮由 `set_messages` 的 `rehydrate` 自动重建；留在 App.messages
+            // 只会让展示层多一条 system、并造成下一轮重复注入。
             let mut clean: Vec<ChatMessage> = new_history
                 .iter()
                 .filter(|m| {
@@ -523,6 +536,8 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         tx,
         skills_metadata,
         reasoning_effort,
+        context_snapshot,
+        context_snapshot_store,
     } = cfg;
 
     // ── 1. 装配引擎（B0 唯一装配口：router + hook_manager 强制注入）──
@@ -574,7 +589,20 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
     if let Some(sch) = scheduler {
         spec = spec.with_scheduler(sch);
     }
+    // 跨轮压缩状态：先恢复上一轮（摘要/压缩次数/冷却水位），再装回写槽，
+    // 让本轮结束时的 `save_context_snapshot` 把最新状态发布给下一轮。
+    if let Some(snapshot) = context_snapshot {
+        spec = spec.with_context_snapshot(snapshot);
+    }
+    if let Some(store) = context_snapshot_store {
+        spec = spec.with_context_snapshot_store(store);
+    }
     let (mut agent, mirror) = sinocode_core::build_engine(spec);
+
+    // 历史里的摘要信封 → `compacted_summary` 回填 + builder 重建。
+    // `build_engine` 内部 `set_messages` 已做，但快照可能覆盖字段，这里再
+    // 幂等校准一次，确保「历史有信封、字段为空」的恢复场景不漏。
+    agent.rehydrate_compaction_state_from_history();
 
     let event_rx = agent.subscribe();
     let approval_tx = agent.approval_sender();
@@ -824,6 +852,8 @@ pub(crate) async fn run_agent_loop(
         tx,
         skills_metadata: String::new(),
         reasoning_effort,
+        context_snapshot: None,
+        context_snapshot_store: None,
     };
     let handle = spawn_engine_turn(cfg);
     let _ = handle.run.await;
@@ -996,6 +1026,9 @@ mod tests {
             }
         }
         let synced = synced.expect("应回灌权威历史");
+        // 展示层只保留真实对话：注入 user 消息被过滤；system（含压缩摘要信封）
+        // 也不进 App.messages —— 摘要由 ContextManager 字段 + builder 承载，
+        // 跨轮由 `set_messages` 的 rehydrate 重建，留在历史里会重复注入。
         assert_eq!(synced.len(), 1);
         assert_eq!(synced[0].content.as_text(), "真实问题");
     }

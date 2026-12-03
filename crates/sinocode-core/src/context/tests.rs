@@ -4795,3 +4795,175 @@ fn test_is_substantive_progress_classification() {
         "我复核实际 git 状态，并检查本次会话所写代码是否有遗留问题。"
     ));
 }
+
+// =========================================================================
+// v1.0.62x：压缩摘要跨轮存活（信封识别 / 正文提炼 / builder 重注入）
+// =========================================================================
+
+/// 信封识别必须覆盖当前标记与两种历史遗留标记，且不能误伤普通 system 文本。
+#[test]
+fn test_compaction_summary_envelope_detection() {
+    assert!(ContextManager::is_compaction_summary_envelope(
+        "[已压缩历史摘要]\nGoal: 修复压缩"
+    ));
+    assert!(ContextManager::is_compaction_summary_envelope(
+        "[会话摘要] 旧版残留"
+    ));
+    assert!(ContextManager::is_compaction_summary_envelope(
+        "[压缩的对话摘要] 更早版本"
+    ));
+    assert!(!ContextManager::is_compaction_summary_envelope(
+        "You are a helpful assistant."
+    ));
+    assert!(!ContextManager::is_compaction_summary_envelope(""));
+}
+
+/// 从信封文本提炼摘要正文：去掉标记行与尾部恢复指令，保留正文。
+#[test]
+fn test_extract_summary_body_strips_envelope_and_directive() {
+    let text = ContextManager::summary_envelope_content(
+        "Goal: 定位压缩死循环\nDone: 加了 shrink validation",
+        false,
+    );
+    let body = ContextManager::extract_summary_body(&text).expect("信封必须能提炼正文");
+    assert!(body.contains("定位压缩死循环"));
+    assert!(body.contains("shrink validation"));
+    // 恢复指令与标记不能混进正文
+    assert!(!body.contains("[已压缩历史摘要]"));
+    assert!(!body.contains("以上为已压缩的历史对话精要"));
+
+    // 非信封文本返回 None，避免误把系统提示当摘要
+    assert!(ContextManager::extract_summary_body("普通系统提示").is_none());
+}
+
+/// 恢复快照后摘要必须回到 builder：`step_build_prompt` 每轮会 drain 开头 system，
+/// 只有 builder 里有条目才能在下一轮构建时重新注入。
+#[test]
+fn test_apply_to_reinjects_summary_envelope_into_builder() {
+    let budget = TokenBudget::default();
+    let mut ctx = ContextManager::new(budget, 150_000);
+    assert!(!ctx.has_summary_envelope());
+
+    let snapshot = ContextSnapshot {
+        compacted_summary: Some("Goal: 把压缩摘要跨轮保留住".to_string()),
+        compaction_count: 2,
+        ..Default::default()
+    };
+    snapshot.apply_to(&mut ctx);
+
+    assert!(
+        ctx.has_summary_envelope(),
+        "apply_to 必须把摘要写回 builder，否则下一轮 prompt 里没有摘要"
+    );
+    let envelope = ctx
+        .builder()
+        .messages
+        .iter()
+        .find(|m| ContextManager::is_compaction_summary_envelope(&m.content))
+        .expect("摘要信封必须存在");
+    assert!(envelope.content.contains("把压缩摘要跨轮保留住"));
+    assert_eq!(ctx.compaction_count(), 2, "压缩次数应一并恢复");
+}
+
+/// 重注入幂等：重复调用不得产生第二条摘要信封（否则摘要会被 echo 成多条）。
+#[test]
+fn test_reinject_summary_envelope_is_idempotent() {
+    let budget = TokenBudget::default();
+    let mut ctx = ContextManager::new(budget, 150_000);
+    ctx.compacted_summary = Some("Goal: 幂等性".to_string());
+    ctx.reinject_summary_envelope();
+    ctx.reinject_summary_envelope();
+    ctx.reinject_summary_envelope();
+
+    let count = ctx
+        .builder()
+        .messages
+        .iter()
+        .filter(|m| ContextManager::is_compaction_summary_envelope(&m.content))
+        .count();
+    assert_eq!(count, 1, "重复重注入只能保留一条摘要信封");
+
+    // 摘要内容更新时应原地替换，而不是追加
+    ctx.compacted_summary = Some("Goal: 更新后的摘要".to_string());
+    ctx.reinject_summary_envelope();
+    let envelopes: Vec<_> = ctx
+        .builder()
+        .messages
+        .iter()
+        .filter(|m| ContextManager::is_compaction_summary_envelope(&m.content))
+        .collect();
+    assert_eq!(envelopes.len(), 1, "更新摘要不得追加第二条信封");
+    assert!(envelopes[0].content.contains("更新后的摘要"));
+}
+
+/// 同会话续轮：只重置任务级闸门，摘要本体与 builder 条目必须保留。
+/// 否则前端每轮新建引擎灌回快照后，压缩语义只活一轮。
+#[test]
+fn test_reset_task_gates_keeps_summary_but_clear_removes_it() {
+    let mut ctx = ContextManager::new(TokenBudget::default(), 100_000);
+    ctx.compacted_summary = Some("Goal: 长任务跨轮保留摘要".to_string());
+    ctx.reinject_summary_envelope();
+    ctx.record_compaction_outcome(80_000, 100_000); // 触发无效熔断 + 记录水位
+    assert!(!ctx.llm_compaction_allowed(100_000, 100_000));
+
+    // 续轮：闸门归零可再次压缩，摘要与 builder 条目原样保留
+    ctx.reset_task_compaction_gates();
+    assert!(ctx.llm_compaction_allowed(100_000, 100_000), "闸门应被重置");
+    assert_eq!(
+        ctx.compacted_summary(),
+        Some("Goal: 长任务跨轮保留摘要"),
+        "续轮不得丢掉摘要本体"
+    );
+    assert!(
+        ctx.has_summary_envelope(),
+        "续轮不得丢掉 builder 里的摘要条目"
+    );
+
+    // 新任务：全量清空，builder 里的摘要条目也必须一并移除
+    ctx.clear_compaction_state();
+    assert!(ctx.compacted_summary().is_none());
+    assert!(
+        !ctx.has_summary_envelope(),
+        "清空字段后 builder 不得残留孤儿摘要（否则下一轮 prompt 仍会携带）"
+    );
+}
+
+/// 正文里出现"（以上为"之类字样时不得被当成分隔符提前截断。
+#[test]
+fn test_extract_summary_body_does_not_truncate_on_decoy_phrase() {
+    // 模拟摘要正文里引用了一句以「（以上为」开头的内容
+    let text = ContextManager::summary_envelope_content(
+        "Goal: 复核\n注意（以上为旧结论，不一定还成立）继续核对\nDone: 已核对",
+        false,
+    );
+    let body = ContextManager::extract_summary_body(&text).expect("必须提炼出正文");
+    assert!(
+        body.contains("继续核对"),
+        "正文中的「（以上为」不得被当成恢复指令分隔符: {body}"
+    );
+    assert!(
+        body.contains("已核对"),
+        "恢复指令之前的内容必须完整保留: {body}"
+    );
+    assert!(!body.contains("以上为已压缩的历史对话精要"));
+}
+
+/// 策略表阈值不得「粘滞」：命中后改写 builder，切到未命中策略的模型必须回退
+/// 到配置的全局值，而不是停留在上一个策略的比例阈值。
+#[test]
+fn test_builder_threshold_override_can_be_reset_to_global() {
+    let mut ctx = ContextManager::new(TokenBudget::default(), 100_000);
+    assert_eq!(ctx.builder().compaction_threshold(), 100_000);
+
+    // 命中策略：小窗口模型 32K → 0.7 折算（这里直接注入绝对阈值模拟折算结果）
+    ctx.builder_mut().set_compaction_threshold(70_000);
+    assert_eq!(ctx.builder().compaction_threshold(), 70_000);
+
+    // 切回全局：宿主用 config.compaction_threshold 重写回来（不是读 builder）
+    ctx.builder_mut().set_compaction_threshold(100_000);
+    assert_eq!(
+        ctx.builder().compaction_threshold(),
+        100_000,
+        "阈值必须能回退到全局值，不能粘在策略值上"
+    );
+}

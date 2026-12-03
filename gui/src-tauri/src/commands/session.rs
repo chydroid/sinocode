@@ -982,24 +982,11 @@ pub(crate) async fn process_channel_message(
     let to_process: Option<(String, String)> = {
         let _processing_guard = mgr.channel_processing_lock().lock().await;
 
-        // 取队列第一条
-        if !mgr.has_channel_input().await {
-            return Ok(());
-        }
-        let queued = mgr.take_channel_input().await;
-        let Some((text, _ts)) = queued.first() else {
+        // 原子取队首一条（FIFO，其余不动）。旧实现「取全部再放回其余」会
+        // 在取/放之间插入新消息时把它排到旧消息前面（乱序）。
+        let Some((text, _ts)) = mgr.pop_channel_input().await else {
             return Ok(());
         };
-        // 其余放回
-        let rest = queued
-            .iter()
-            .skip(1)
-            .map(|(t, s)| (t.clone(), *s))
-            .collect::<Vec<_>>();
-        if !rest.is_empty() {
-            let mut guard = mgr.channel_input.write().await;
-            guard.extend(rest);
-        }
 
         // 检测用户是否明确要求新建会话
         let wants_new_session = text.to_lowercase().contains("新建会话")
@@ -1030,15 +1017,23 @@ pub(crate) async fn process_channel_message(
         return Ok(());
     };
 
-    // 确保当前会话指针指向渠道会话（锁外，仅写 AppState，无跨流程竞争）
-    *state.current_session_id.write().await = Some(session_id.clone());
+    // 渠道回合使用**独立的会话视图**（见 `AppState::channel_session_view`）。
+    // 不再改写窗口级 `current_session_id` / `current_messages`：旧实现只切指针
+    // 不载入渠道会话历史，会把 GUI 当前会话的历史写进渠道会话文件，并让渠道
+    // 模型看到 GUI 的上下文；回合结束后指针仍停在渠道会话上，用户下一条 GUI
+    // 消息被写进渠道会话。
+    let round_state = Arc::new(state.channel_session_view());
+    // 载入渠道会话自己的历史（否则本轮以空历史起跑，增量落盘会把渠道会话
+    // 文件原有的对话覆盖成只剩本条消息）。
+    hydrate_channel_session_view(round_state.as_ref(), &session_id).await;
+    *round_state.current_session_id.write().await = Some(session_id.clone());
 
     // 渠道专用独占入口：agent 忙（send_lock 被占）时不排队进前端 E4 队列，
     // 而是直接返回错误——此时把消息放回渠道队列头部，等 agent Done 钩子
     // 重新触发 process_channel_message（见 chat.rs Done 分支）。
     let msg_text = format!("[渠道消息] {}", text);
     match crate::commands::chat::send_message_internal_exclusive(
-        state.clone(),
+        round_state,
         app_handle.clone(),
         msg_text,
     )
@@ -1049,7 +1044,8 @@ pub(crate) async fn process_channel_message(
             crate::channel_connectors::notify_clawbot_outbound("⏳ SinoCode 正在处理中…").await;
         }
         Err(e) if e.contains("agent 忙") => {
-            // agent 忙：放回渠道队列头部（保持顺序），等 agent 完成后重新触发。
+            // agent 忙：本轮没有开始，把消息放回队列头部（保持顺序），
+            // 等 agent 完成后重新触发。视图是独立副本，无需回滚任何指针。
             let mut guard = mgr.channel_input.write().await;
             guard.insert(0, (text, std::time::SystemTime::now()));
             tracing::debug!("agent 忙，渠道消息留在队列等待下次触发");
@@ -1064,6 +1060,38 @@ pub(crate) async fn process_channel_message(
     }
 
     Ok(())
+}
+
+/// 把已落盘的渠道会话数据载入渠道回合视图（会话级字段）。
+///
+/// 渠道回合不能以空历史起跑：`send_message_impl` 在推理前会把
+/// `current_messages` 增量落盘成会话文件，空历史会把渠道会话原有的对话覆盖
+/// 掉。这里补上它不会自行载入的消息历史、事件、上下文快照、迭代计数与工具
+/// 决策；不存在的会话（首次渠道消息）保持空视图。
+async fn hydrate_channel_session_view(view: &AppState, session_id: &str) {
+    let Ok(data) = view.session_store.load(session_id).await else {
+        return;
+    };
+    *view.current_messages.write().await = clean_chat_messages(data.messages);
+    *view.current_iteration_count.write().await = data.iteration_count;
+    *view.current_tool_call_decisions.write().await = data.tool_call_decisions;
+    *view.context_snapshot.write().await = data.context_snapshot;
+    {
+        let mut events = view.current_events.write().await;
+        events.clear();
+        for evt in data.events.unwrap_or_default() {
+            if !matches!(evt, AgentStreamEvent::StateChanged { .. }) {
+                events.push(evt);
+            }
+        }
+    }
+    *view.current_session_meta.write().await = Some(sinocode_core::session::SessionMeta {
+        title: data.title,
+        model: data.model,
+        parent_session_id: data.parent_session_id,
+        snapshot_count: data.snapshots.len(),
+        snapshot_index: data.snapshot_index,
+    });
 }
 
 /// 从源会话数据生成分支数据（纯数据变换，便于单元测试）

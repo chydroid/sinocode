@@ -171,6 +171,12 @@ impl App {
             "provider" => self.push_notice(&self.provider_text()),
             "context" => self.push_notice(&self.context_text()),
             "cost" => self.cmd_cost(args, tx),
+            // 手动压缩：与 GUI 同语义——运行中入队 ManualCompact 软中断
+            //（由 core 在迭代边界执行 step_compact），空闲直接压缩当前消息。
+            // 命令目录把它标成 Prompt（面向 GUI 的「可带指令」语义），TUI 这里
+            // 覆盖为本地命令，避免把「请压缩上下文」当普通问题发给模型（那只会
+            // 让模型口头总结，历史一条都不会被折叠）。
+            "compact" => self.cmd_compact(args, tx),
             "status" => self.push_notice(&self.status_text()),
             "todolist" => self.push_notice(&self.todo_text()),
             // 无参：打开交互式搜索 overlay（逐字实时重算 + 常驻 i/N）；
@@ -236,8 +242,10 @@ impl App {
     fn cmd_clear(&mut self) {
         // 生成中清空会被后台任务收尾的 MessagesSynced 整体换回旧历史，
         // 让用户误以为清空失败；此时明确拒绝，等本轮收口再清。
-        if self.is_generating {
-            self.push_notice("当前仍在生成中：请等本轮结束（或 Esc 停止）后再 /clear。");
+        // 空闲态压缩在途同理：`ManualCompactDone` 回投会整体替换 messages，
+        // 把「已清空」重新写回压缩结果。
+        if self.is_generating || self.compact_inflight {
+            self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /clear。");
             return;
         }
         self.reset_conversation_state();
@@ -245,8 +253,8 @@ impl App {
     }
 
     fn cmd_new(&mut self) {
-        if self.is_generating {
-            self.push_notice("当前仍在生成中：请等本轮结束（或 Esc 停止）后再 /new。");
+        if self.is_generating || self.compact_inflight {
+            self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /new。");
             return;
         }
         self.reset_conversation_state();
@@ -269,6 +277,16 @@ impl App {
         self.scroll_offset = 0;
         self.follow_bottom = true;
         self.undo_stack = tui_edit::UndoStack::default();
+        // 压缩状态属于被清掉的会话：不重置会让下一轮新引擎灌回旧摘要
+        // （表现为 /clear 之后模型还记得上一段对话被折叠的内容）。
+        self.context_snapshot = None;
+        if let Ok(mut guard) = self.context_snapshot_store.try_write() {
+            *guard = None;
+        }
+        self.compaction_notices.clear();
+        // 会话已重置：在途压缩结果不再适用于当前会话，标记一并清零
+        // （否则若后台任务因故未回投事件，App 会永久卡在「压缩中」）。
+        self.compact_inflight = false;
     }
 
     fn cmd_save(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
@@ -289,6 +307,7 @@ impl App {
         let messages = self.messages.clone();
         let model = self.model_name.clone();
         let project_root = self.executor.context().working_dir.clone();
+        let context_snapshot = self.context_snapshot.clone();
         let pending = format!("正在保存会话 {id} …");
 
         spawn_notice(tx, async move {
@@ -298,11 +317,20 @@ impl App {
             };
             let mut data = match store.load_existing(&id).await {
                 Ok(Some(data)) => data,
-                _ => make_session_data(&id, title.clone(), messages.clone(), &model, &project_root),
+                _ => make_session_data(
+                    &id,
+                    title.clone(),
+                    messages.clone(),
+                    &model,
+                    &project_root,
+                    context_snapshot.clone(),
+                ),
             };
             data.messages = messages;
             data.title = title;
             data.model = Some(model);
+            // 当前压缩状态是权威值（/clear 后为 None，必须覆盖旧文件里的残留）。
+            data.context_snapshot = context_snapshot;
             data.updated_at = Utc::now();
             if data.project_root.is_none() {
                 data.project_root = Some(project_root);
@@ -327,10 +355,11 @@ impl App {
         let messages = self.messages.clone();
         let model = self.model_name.clone();
         let project_root = self.executor.context().working_dir.clone();
+        let context_snapshot = self.context_snapshot.clone();
         let target = args.trim().to_string();
 
         spawn_notice(tx, async move {
-            let data = match SessionStore::default_path() {
+            let mut data = match SessionStore::default_path() {
                 Ok(store) => match store.load_existing(&id).await {
                     Ok(Some(mut data)) => {
                         data.messages = messages;
@@ -342,12 +371,20 @@ impl App {
                         messages.clone(),
                         &model,
                         &project_root,
+                        None,
                     ),
                 },
-                Err(_) => {
-                    make_session_data(&id, title.clone(), messages.clone(), &model, &project_root)
-                }
+                Err(_) => make_session_data(
+                    &id,
+                    title.clone(),
+                    messages.clone(),
+                    &model,
+                    &project_root,
+                    None,
+                ),
             };
+            // 导出的会话文件必须带上当前压缩状态，否则导入/恢复后摘要丢失。
+            data.context_snapshot = context_snapshot;
 
             let (content, default_name) = if target.ends_with(".jsonl") {
                 match SessionStore::export_jsonl(&data) {
@@ -622,14 +659,23 @@ impl App {
         let messages = self.messages.clone();
         let model = self.model_name.clone();
         let project_root = self.executor.context().working_dir.clone();
+        // fork 继承父会话的压缩状态：否则新分支带着压缩后的消息列表却没有
+        // 摘要信封，模型看不到被折叠的旧上下文，等于凭空丢掉一半历史。
+        let context_snapshot = self.context_snapshot.clone();
         let new_id_for_task = new_id.clone();
         spawn_notice(tx, async move {
             let store = match SessionStore::default_path() {
                 Ok(store) => store,
                 Err(e) => return format!("派生失败：无法初始化会话存储（{e}）"),
             };
-            let mut data =
-                make_session_data(&new_id_for_task, title, messages, &model, &project_root);
+            let mut data = make_session_data(
+                &new_id_for_task,
+                title,
+                messages,
+                &model,
+                &project_root,
+                context_snapshot,
+            );
             data.parent_session_id = parent;
             match store.save_data(&data).await {
                 Ok(()) => format!(
@@ -1256,6 +1302,162 @@ impl App {
             self.total_prompt_tokens,
             self.total_completion_tokens,
         )
+    }
+
+    /// `/compact`：真正的上下文压缩（与 GUI 同语义）。
+    ///
+    /// - 运行中：入队 `ManualCompact` 软中断，由 core 在迭代边界走 `step_compact`
+    ///   （与 GUI 运行中一致，不抢当前推理）；
+    /// - 空闲：直接调 `compact_conversation_direct`（LLM 摘要），失败降级规则压缩。
+    ///
+    /// 命令目录把 `/compact` 标成 `Prompt` 是面向 GUI 的「可带压缩指令」语义；
+    /// TUI 在这里显式接管，否则命令会被当成一句普通用户消息发给模型——模型只会
+    /// 口头总结一遍，历史一条都不会被折叠。
+    fn cmd_compact(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
+        let directives = args.trim().to_string();
+        // 空闲态压缩在途：重复 /compact 会并发烧两次 LLM，且两个结果互相覆盖。
+        if self.compact_inflight {
+            self.push_notice("上一次压缩仍在进行，请稍候…");
+            return;
+        }
+        if self.is_generating {
+            // 运行中：入队软中断，core 在下一个迭代边界执行 step_compact。
+            let Some(sid) = self.session_id.clone() else {
+                self.push_notice("会话未持久化，无法排队压缩；请等本轮结束后再执行 /compact。");
+                return;
+            };
+            sinocode_core::soft_interrupt::queue_manual_compact(&sid, &directives);
+            self.push_notice("已排队压缩：本轮迭代边界执行，压缩摘要会随后出现在对话区。");
+            return;
+        }
+
+        // 历史太短（只剩 system + 1 轮）时压缩无意义，避免白烧一次 LLM。
+        let conversational = self.messages.iter().filter(|m| m.role != "system").count();
+        if conversational <= 2 {
+            self.push_notice(&format!(
+                "对话历史较短（{conversational} 条对话消息），无需压缩。"
+            ));
+            return;
+        }
+
+        // 摘要路由 + 策略表：与运行中 step_compact 同口径，否则「摘要路由到
+        // 更小模型」「按模型覆盖摘要输出上限」在手动压缩里全部失效。
+        let target = sinocode_core::context::ContextManager::resolve_summarization_target(
+            self.config.agent.compaction_summarization_model.as_deref(),
+            Some(self.model_name.as_str()),
+            &self.model_name,
+        );
+        let (target_provider_name, summarization_model) = target;
+        let provider = if !target_provider_name.is_empty() {
+            self.router
+                .get_provider(&target_provider_name)
+                .cloned()
+                .unwrap_or_else(|| self.provider.clone())
+        } else {
+            self.router
+                .resolve_provider_for_model(&summarization_model)
+                .and_then(|(name, _)| self.router.get_provider(&name).cloned())
+                .unwrap_or_else(|| self.provider.clone())
+        };
+        let provider_type = provider.provider_type();
+        let max_tokens_override =
+            sinocode_core::context::ContextManager::resolve_model_compaction_policy(
+                &self.config.agent.compaction_model_policies,
+                provider_type.as_str(),
+                &summarization_model,
+            )
+            .and_then(|p| p.max_tokens);
+        let history = self.messages.clone();
+        let directives_for_llm = directives.clone();
+        let base_snapshot = self.context_snapshot.clone();
+        let hook_manager = self.hook_manager.clone();
+        let session_id = self.session_id.clone().unwrap_or_default();
+        let tx = tx.clone();
+        self.compact_inflight = true;
+        self.push_notice("正在用模型摘要压缩上下文（会调用一次 LLM）…");
+        tokio::spawn(async move {
+            // 引擎归一 B5：空闲态 /compact 此前完全绕过 hooks。与 GUI
+            // `compress_context_impl` / CLI REPL `run_compact_hook` 同一口径：
+            // PreCompact 是 Gate（deny 必须干净终止），PostCompact 是 Observer。
+            if let Err(reason) = run_tui_compact_hook(
+                &hook_manager,
+                sinocode_plugins::hooks::HookEvent::PreCompact,
+                &session_id,
+                true,
+            )
+            .await
+            {
+                let _ = tx.send(AppEvent::ManualCompactFinished(format!(
+                    "压缩被 Hook 拦截：{reason}"
+                )));
+                return;
+            }
+
+            // 去掉展示层的 system（含旧摘要信封）与 fewshot：摘要函数只吃真实对话，
+            // 旧信封由 ContextManager 内部按 `is_compaction_summary_envelope` 过滤
+            // 并作为增量摘要起点。system 提示会由压缩函数从 messages 里自行保留，
+            // 不在这里预剥——它要按信封/非信封分别处理。
+            let mut msgs: Vec<sinocode_models::types::ChatMessage> = history
+                .iter()
+                .filter(|m| m.name.as_deref() != Some("fewshot"))
+                .cloned()
+                .collect();
+            let before = msgs.len();
+
+            // 走已导出的直接压缩入口（内部自带：旧摘要提取 → 迭代式摘要 →
+            // system 保留/替换 → stable-id 继承），不要在这里再建一份临时
+            // ContextManager：那会重复注入 system 头，也拿不到「是否真的压缩」。
+            let result =
+                sinocode_core::context::ContextManager::compact_conversation_direct_with_budget(
+                    &mut msgs,
+                    provider.as_ref(),
+                    &directives_for_llm,
+                    max_tokens_override,
+                )
+                .await;
+
+            match result {
+                // `Ok(None)` = 无需压缩或摘要未生效（历史太短/LLM 降级且无可折叠段）。
+                // 必须与成功区分，否则会谎报「已压缩」并白白 +1 压缩计数。
+                Ok(None) => {
+                    let _ = tx.send(AppEvent::ManualCompactFinished(
+                        "本次没有产生有效压缩（历史较短或摘要未生效），上下文保持不变。"
+                            .to_string(),
+                    ));
+                }
+                Ok(Some(summary)) => {
+                    // Observer 口径：只记日志，proceed=false 不回滚已完成的压缩。
+                    let _ = run_tui_compact_hook(
+                        &hook_manager,
+                        sinocode_plugins::hooks::HookEvent::PostCompact,
+                        &session_id,
+                        false,
+                    )
+                    .await;
+                    // 被折叠的旧前缀（供上滚归档）：压缩后仍保留的尾部之前的部分
+                    let archived = super::engine_adapter::archived_prefix(&history, &msgs);
+                    // 压缩状态快照：以本轮压缩为准，带上基线的计数。
+                    // `compaction_count` 必须 +1，否则 `/context` 与自动压缩冷却
+                    // 看到的仍是压缩前的计数（GUI 空闲路径同样自增）。
+                    let mut snapshot = base_snapshot.unwrap_or_default();
+                    snapshot.compacted_summary = Some(summary);
+                    snapshot.compaction_count = snapshot.compaction_count.saturating_add(1);
+                    let after = msgs.len();
+                    let _ = tx.send(AppEvent::ManualCompactDone {
+                        messages: msgs,
+                        archived,
+                        before,
+                        after,
+                        snapshot: Some(snapshot),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ManualCompactFinished(format!(
+                        "LLM 摘要压缩失败：{e}。已保留原历史，可稍后重试 /compact。"
+                    )));
+                }
+            }
+        });
     }
 
     fn cmd_cost(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
@@ -2474,6 +2676,40 @@ where
     });
 }
 
+/// 触发一次压缩相关 Hook（与 GUI `fire_compact_hook` / REPL `run_compact_hook` 同口径）。
+///
+/// TUI 没有 `PluginRuntime`，只有装配期注入的 `hook_manager`，因此直接吃它。
+/// `gate = true`（PreCompact）：`proceed=false` 返回 Err 让调用方干净终止压缩；
+/// `gate = false`（PostCompact，Observer）：只记日志，不回滚已完成的压缩。
+async fn run_tui_compact_hook(
+    hook_manager: &std::sync::Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
+    event: sinocode_plugins::hooks::HookEvent,
+    session_id: &str,
+    gate: bool,
+) -> Result<(), String> {
+    let ctx = sinocode_plugins::hooks::HookContext::new(event.clone())
+        .with_session_id(session_id.to_string());
+    let results = {
+        let hm = hook_manager.read().await;
+        hm.execute_hooks(event, &ctx).await
+    };
+    // Gate 判定看 `proceed`（all），不看理由文本：SDK 扩展可以构造
+    // `proceed=false, reason=None`，只用 denial_reason 会漏判。
+    if !sinocode_plugins::hooks::results_should_proceed(&results) {
+        let reason =
+            sinocode_plugins::hooks::results_denial_reason(&results).unwrap_or("Hook 拒绝");
+        if gate {
+            return Err(reason.to_string());
+        }
+        tracing::warn!(
+            "PostCompact hook 报告问题 (session={}): {}",
+            session_id,
+            reason
+        );
+    }
+    Ok(())
+}
+
 impl App {
     /// TUI 退出时把本轮对话落盘（与 CLI/GUI 共用 `~/.sinocode/sessions/`）。
     ///
@@ -2517,11 +2753,15 @@ impl App {
                 self.messages.clone(),
                 &self.model_name,
                 &project_root,
+                None,
             ),
         };
         data.messages = self.messages.clone();
         data.title = title;
         data.model = Some(self.model_name.clone());
+        // 退出保存同样要带压缩状态：否则重启后 `/resume` 看到的是压缩前的
+        // 消息列表但 `context_snapshot` 为 None，摘要被丢掉、压缩计数归零。
+        data.context_snapshot = self.context_snapshot.clone();
         data.updated_at = Utc::now();
         if data.project_root.is_none() {
             data.project_root = Some(project_root);
@@ -2538,6 +2778,7 @@ pub(crate) fn make_session_data(
     messages: Vec<ChatMessage>,
     model: &str,
     project_root: &str,
+    context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
 ) -> SessionData {
     let now = Utc::now();
     SessionData {
@@ -2555,7 +2796,10 @@ pub(crate) fn make_session_data(
         agent_loop_state: None,
         model: Some(model.to_string()),
         interrupt_reason: None,
-        context_snapshot: None,
+        // 压缩状态必须随会话落盘：否则 `/save`、`/export`、`/fork` 与退出保存
+        // 生成的会话文件 `context_snapshot` 恒为 None，`/resume` 后摘要与压缩
+        // 计数全部丢失（`persist_turn_blocking` 已带，此处补齐其余入口）。
+        context_snapshot,
         iteration_count: 0,
         tool_call_decisions: std::collections::HashMap::new(),
         rewind_undo_snapshot: None,
@@ -2583,8 +2827,15 @@ fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
-/// 后台读盘的会话载入结果：`(session_id, title, messages, project_root)`
-type LoadedSession = (String, Option<String>, Vec<ChatMessage>, Option<String>);
+/// 后台读盘的会话载入结果：
+/// `(session_id, title, messages, project_root, context_snapshot)`
+type LoadedSession = (
+    String,
+    Option<String>,
+    Vec<ChatMessage>,
+    Option<String>,
+    Option<sinocode_core::context::ContextSnapshot>,
+);
 
 /// 按会话 ID 载入历史会话（后台读盘 + 发 [`AppEvent::SessionLoaded` 的异步路径）
 ///
@@ -2601,16 +2852,23 @@ pub(crate) fn spawn_load_session_into(tx: &mpsc::UnboundedSender<AppEvent>, sess
                 .await
                 .map_err(|e| format!("恢复会话失败（{session_id}）：{e}"))?;
             let project_root = resolve_session_project_root(&data);
-            Ok((session_id, data.title, data.messages, project_root))
+            Ok((
+                session_id,
+                data.title,
+                data.messages,
+                project_root,
+                data.context_snapshot,
+            ))
         }
         .await;
         match result {
-            Ok((session_id, title, messages, project_root)) => {
+            Ok((session_id, title, messages, project_root, context_snapshot)) => {
                 let _ = tx.send(AppEvent::SessionLoaded {
                     session_id,
                     title,
                     messages,
                     project_root,
+                    context_snapshot,
                 });
             }
             Err(e) => {

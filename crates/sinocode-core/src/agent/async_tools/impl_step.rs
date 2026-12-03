@@ -2104,14 +2104,6 @@ impl AgentLoop {
         // 两者都已在内部重建了压缩后的 builder 状态，故统一同步 compacted_messages，
         // 仅日志与 checkpoint（仅 LLM 摘要存在时保存）不同，避免重复压缩。
         let compact_model = self.model_name().to_string();
-        // C3：压缩请求携带工具 schema（缓存对齐）。锁定的工具快照与主请求一致，
-        // 使压缩请求与主请求共享「系统 + 工具 + 消息」完整前缀，命中输入缓存。
-        let compact_tools = self.tool_definitions().await;
-        let compact_tools_slice: Option<&[ToolDefinition]> = if compact_tools.is_empty() {
-            None
-        } else {
-            Some(&compact_tools)
-        };
 
         // P1（v1.0.618）：摘要路由（对标 DSH summarizationProvider 跟随行为）。
         // 优先级：① 显式配置 compaction_summarization_model；
@@ -2130,16 +2122,45 @@ impl AgentLoop {
             summarization_target.1.clone()
         };
 
+        // 摘要路由的 provider：必须按解析结果取实例，而不是永远用当前主 provider。
+        // 旧实现只取 `summarization_target.1`（模型名），跨 provider 路由时会把
+        // 「另一个 provider 的模型名」发到当前端点（400「模型不存在」）。
+        // 解析优先级：显式 `provider/model` 前缀 → 路由表按模型反查 → 当前 provider。
+        let summarization_provider: std::sync::Arc<dyn sinocode_models::provider::ModelProvider> = {
+            let explicit = summarization_target.0.trim();
+            let from_prefix = (!explicit.is_empty())
+                .then(|| {
+                    self.router
+                        .as_ref()
+                        .and_then(|r| r.get_provider(explicit).cloned())
+                })
+                .flatten();
+            from_prefix
+                .or_else(|| {
+                    self.router
+                        .as_ref()
+                        .and_then(|r| r.resolve_provider_for_model(&summarization_model))
+                        .and_then(|(name, _)| {
+                            self.router
+                                .as_ref()
+                                .and_then(|r| r.get_provider(&name).cloned())
+                        })
+                })
+                .unwrap_or_else(|| self.provider.clone())
+        };
+
         // P1（v1.0.618）：按 provider/model 精确策略表（对标 DSH modelPolicies）。
-        // 命中时覆盖全局 compaction_threshold，未命中沿用全局默认。
-        // 注：此处仅影响本次 LLM 摘要调用的 max_tokens 上限（通过 compact_with_llm
-        // 内部 max_tokens 计算）；保留段 token 预算仍用全局 RECENT_TAIL_* 常量。
-        let current_provider_str = self.provider.provider_type().as_str().to_string();
+        // 命中时覆盖本次 LLM 摘要调用的阈值与输出上限；未命中沿用全局默认。
+        let current_provider_str = summarization_provider.provider_type().as_str().to_string();
         let policy_hit = crate::context::ContextManager::resolve_model_compaction_policy(
             &self.config.compaction_model_policies,
             &current_provider_str,
             &summarization_model,
         );
+        // 摘要输出上限覆盖（真正生效，而非只打日志）：
+        // 策略命中 max_tokens 时，摘要请求的 max_tokens 不得低于该值；
+        // 未命中为 None（沿用 compact_with_llm 内部 min(0.8*reserve, 6000) 口径）。
+        let summary_max_tokens_override = policy_hit.and_then(|p| p.max_tokens);
         if let Some(p) = policy_hit {
             if let Some(ratio) = p.threshold_ratio {
                 let capacity = self.context.builder().budget().total_capacity;
@@ -2153,26 +2174,18 @@ impl AgentLoop {
                     self.context.builder().compaction_threshold()
                 );
             }
-            if let Some(max_tokens) = p.max_tokens {
-                // max_tokens 通过 compact_with_llm 内部 max_tokens 计算生效：
-                // std::cmp::min(std::cmp::min(reserve * 0.8, COMPACTION_SUMMARY_MAX_TOKENS),
-                // provider.max_output_tokens())
-                // 此处仅日志记录；精确覆盖需扩展 compact_with_llm 签名（P2 处理）。
-                debug!(
-                    "P1 压缩策略 max_tokens={} 已声明（精确覆盖在 P2 落地）",
-                    max_tokens
-                );
-            }
         }
 
+        // 记录本次摘要的真实 usage（审计事件与账本共用；规则压缩分支为 None）。
+        let mut compaction_usage: Option<sinocode_models::types::Usage> = None;
         let llm_compact_success = match self
             .context
-            .compact_with_llm(
+            .compact_with_llm_budgeted(
                 &self.messages,
-                self.provider.as_ref(),
+                summarization_provider.as_ref(),
                 &summarization_model,
                 directives,
-                compact_tools_slice,
+                summary_max_tokens_override,
             )
             .await
         {
@@ -2184,9 +2197,10 @@ impl AgentLoop {
                 // v1.0.392：压缩调用计入任务总结统计与用量账本。
                 // P1（v1.0.618）：按**实际摘要模型**记账（可能与主模型不同），
                 // 避免路由到更小模型后用量被记到主模型账上。
-                if let Some(u) = llm_usage {
-                    self.account_aux_usage(&u, &summarization_model, "compaction");
+                if let Some(ref u) = llm_usage {
+                    self.account_aux_usage(u, &summarization_model, "compaction");
                 }
+                compaction_usage = llm_usage;
                 // LLM 压缩成功，从 builder 中同步压缩后的消息
                 let compacted = self.context.compacted_messages();
                 if !compacted.is_empty() {
@@ -2289,6 +2303,42 @@ impl AgentLoop {
             messages_before,
             messages_after
         );
+
+        // P2：运行态 **LLM** 摘要的审计事件（对标 DSH `compaction/summary`）。
+        // 此前只有 4 层管线记录结构化事件，且 usage / summarization_model 恒为 None；
+        // 事故复盘时看不到「摘要用的是哪个模型、花了多少 token」。
+        //
+        // 只在 LLM 摘要成功时记录：`finalize_llm_compaction` 自己不记录，这里是
+        // 该路径的唯一来源；而规则降级走 `auto_compact` → `compact()`，
+        // 后者已在上游 `record_compaction_event_global` 记过一条（is_llm_stream=None），
+        // 此处再记就是同一事件两条，审计统计会翻倍。
+        if llm_compact_success {
+            let trigger = if directives.trim().is_empty() {
+                crate::compaction_event::CompactionTrigger::Auto
+            } else {
+                crate::compaction_event::CompactionTrigger::Manual
+            };
+            let event = crate::compaction_event::CompactionEvent {
+                usage: compaction_usage
+                    .as_ref()
+                    .map(crate::compaction_event::CompactionEvent::usage_from_model_usage),
+                is_llm_stream: Some(true),
+                summarization_model: Some(format!(
+                    "{}/{}",
+                    summarization_provider.provider_type().as_str(),
+                    summarization_model
+                )),
+                summary_chars: self
+                    .context
+                    .compacted_summary
+                    .as_ref()
+                    .map(|s| s.chars().count()),
+                active_messages: Some(messages_after),
+                ..crate::compaction_event::CompactionEvent::new(trigger)
+            };
+            let sid = self.session_id.clone().unwrap_or_default();
+            crate::compaction_event::record_global(&sid, event);
+        }
 
         // 如果有长期记忆管理器，将提取的重要信息保存
         if let Some(ref memory) = self.memory {

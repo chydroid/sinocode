@@ -159,6 +159,22 @@ pub(crate) enum AppEvent {
     CompactionNotice(String),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
+    /// 手动 `/compact` 完成（后台任务回投）：消息历史已整体替换，
+    /// 同时带回最新的压缩状态快照。不复用 `MessagesSynced` 是因为它不是
+    /// 引擎事件，且需要保留 App 侧已归档的前缀与压缩提示。
+    ManualCompactDone {
+        messages: Vec<ChatMessage>,
+        archived: Vec<ChatMessage>,
+        before: usize,
+        after: usize,
+        snapshot: Option<sinocode_core::context::ContextSnapshot>,
+    },
+    /// 空闲态 `/compact` 未产生新历史（无需压缩 / Hook 拦截 / LLM 失败）。
+    ///
+    /// 独立于 `CommandNotice` 的原因：压缩在途标记 `compact_inflight` 必须
+    /// **确定性**清零，否则压缩失败后 App 会永久认为「正在压缩」，follow-up
+    /// 队列再也不提交。`CommandNotice` 的来源太多，不能拿它当清零信号。
+    ManualCompactFinished(String),
     /// 首轮 AI 概括会话名完成（后台任务回投）：更新标题栏会话名与终端标题。
     /// 失败/超时不发本事件（保留截取标题，零打扰）。
     SessionAutoTitled { session_id: String, title: String },
@@ -191,6 +207,8 @@ pub(crate) enum AppEvent {
         /// 会话归属的项目根：`/resume` 后工作目录要跟着切过去。
         /// None = 会话文件没记录（旧文件），保持当前目录不动。
         project_root: Option<String>,
+        /// 落盘的压缩状态：恢复后灌回下一轮引擎，避免 `--resume` 丢掉摘要。
+        context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
     },
     /// 「继续」命中的上一会话全文载入完毕：先接管会话，再重放被延后的用户输入。
     ///
@@ -577,6 +595,16 @@ pub struct App {
     /// 展示历史的全部：压缩裁掉的旧消息进 [`Self::archived_messages`]，
     /// 渲染层按 `archived_messages` + `messages` 的拼接顺序显示。
     messages: Vec<ChatMessage>,
+    /// 跨轮上下文压缩状态槽（摘要 / 压缩次数 / 冷却水位）。
+    ///
+    /// 每轮新建引擎 = 新的 `ContextManager`，而 `run_inner` 入口又按「新任务
+    /// 隔离」清空压缩状态。TUI 同一会话的多轮并不都是新任务：长任务经常跨
+    /// 多轮「继续」，若每轮清零就会反复烧 LLM 摘要、`/context` 水位也失真。
+    /// 这里在轮前灌回、轮后回存，保证同一会话的压缩状态连续。
+    context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
+    /// 压缩状态回写槽：引擎本轮结束发布最新状态，`MessagesSynced` 收口时取回。
+    context_snapshot_store:
+        std::sync::Arc<tokio::sync::RwLock<Option<sinocode_core::context::ContextSnapshot>>>,
     /// 上下文压缩归档：被 [`Self::messages`] 替换掉的旧消息（只增不减）
     ///
     /// 压缩只该影响发给模型的上下文，不该让用户上滚时“失忆”。压缩每次
@@ -706,6 +734,13 @@ pub struct App {
     pending_auto_title: Option<String>,
     /// AI 概括任务在途标记（防重复 spawn；SessionAutoTitled 回投时清零）
     auto_title_inflight: bool,
+    /// 空闲态手动 `/compact` 在途标记（后台摘要任务运行期间为 true）。
+    ///
+    /// 压缩期间用户仍可回车：若放任新一轮推理启动，`ManualCompactDone` 回投时
+    /// 会把 `messages` 整体替换成压缩结果，**覆盖掉用户新发的消息与本轮产出**。
+    /// 因此压缩在途时按「生成中」处理——新输入进 follow-up 队列，等压缩结果
+    /// 落地（成功/无需压缩/失败）后再由 `drain_follow_up` 提交。
+    compact_inflight: bool,
     /// 是否 Plan 模式
     plan_mode: bool,
     /// 右侧面板
@@ -1198,9 +1233,12 @@ impl App {
             session_title: None,
             pending_auto_title: None,
             auto_title_inflight: false,
+            compact_inflight: false,
             plan_mode,
             side_panel: SidePanel::Hidden,
             session_id: None,
+            context_snapshot: None,
+            context_snapshot_store: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             continuation_candidate: None,
             pending_continuation: None,
             task_consume: None,
@@ -1627,7 +1665,11 @@ impl App {
     /// prompt 不记（那是自动构造的指令，不是用户敲的字）。生成中则入 steer 队列
     /// （工具边界注入），不直接丢弃。
     fn submit_message(&mut self, text: String, record: bool, tx: mpsc::UnboundedSender<AppEvent>) {
-        if self.is_generating {
+        // 空闲态 `/compact` 在途：此时 `is_generating` 仍为 false，但历史马上会被
+        // 压缩结果整体替换。直接开新一轮会让 `ManualCompactDone` 覆盖掉本轮刚
+        // 追加的消息，因此与「生成中」同处理——入队，等压缩收口后由
+        // `drain_follow_up` 提交。
+        if self.is_generating || self.compact_inflight {
             self.queue_push(text);
             return;
         }
@@ -1754,6 +1796,8 @@ impl App {
         // `self.messages`（:1155），而 core `run_turn` 会**自行再推一次**（
         // run_loop.rs:622）。若不摘掉，模型每轮看到两条相同 user 消息。
         // 同时过滤 core 注入的 fewshot / system 展示污染（见 adapter 的同款过滤）。
+        // 压缩摘要不靠历史传递：它由 App 持有的 context_snapshot 灌回引擎，
+        // 再由 `set_messages` 的 rehydrate 重建 builder 条目。
         let mut history = self.messages.clone();
         history.retain(|m| m.role != "system" && m.name.as_deref() != Some("fewshot"));
         // 摘掉刚 push 的末尾 user 消息（本轮 prompt 由 user_message 单独传入）。
@@ -1819,6 +1863,8 @@ impl App {
             tx: tx.clone(),
             skills_metadata: self.skills_metadata.clone(),
             reasoning_effort: self.reasoning_effort,
+            context_snapshot: self.context_snapshot.clone(),
+            context_snapshot_store: Some(self.context_snapshot_store.clone()),
         };
         let handle = engine_adapter::spawn_engine_turn(cfg);
         // 保存取消令牌供 stop_generation 优雅取消（替代 JoinHandle::abort()）。
@@ -1832,9 +1878,11 @@ impl App {
     /// 本轮推理结束后提交队列里的下一条
     ///
     /// 正在生成说明本轮没结束；待审批时后台循环只是**挂起**，同样不该被插队。
-    /// 每次只提交一条，剩下的继续排队，避免把队列一次性灌成并发任务。
+    /// 空闲态 `/compact` 在途时同理：压缩结果会整体替换 `messages`，此刻放行
+    /// 新一轮会让压缩结果覆盖用户刚提交的消息。每次只提交一条，剩下的继续排队，
+    /// 避免把队列一次性灌成并发任务。
     fn drain_follow_up(&mut self, tx: &mpsc::UnboundedSender<AppEvent>) {
-        if self.is_generating || self.pending_approval.is_some() {
+        if self.is_generating || self.pending_approval.is_some() || self.compact_inflight {
             return;
         }
         let next = self.queue().pop_front();
@@ -2009,6 +2057,9 @@ impl App {
         let title = self.session_title.clone();
         let model = self.model_name.clone();
         let project_root = self.project_dir.to_string_lossy().into_owned();
+        // 压缩状态随轮落盘：否则 --resume/崩溃恢复时 context_snapshot 恒为 None，
+        // 摘要与压缩次数丢失（REPL 早已接线，TUI 此前一直是缺口）。
+        let context_snapshot = self.context_snapshot.clone();
         // 与 tick_input_draft 同款：同步写盘走 spawn_blocking + 专用
         // current-thread runtime，不用 block_in_place（后者在 current_thread
         // runtime / 单测环境会 panic）。毫秒级本地 IO，join 等待保证顺序：
@@ -2036,6 +2087,7 @@ impl App {
                         messages.clone(),
                         &model,
                         &project_root,
+                        None,
                     ),
                 };
                 data.messages = messages;
@@ -2044,6 +2096,9 @@ impl App {
                     data.title = title.or_else(|| default_title(&data.messages));
                 }
                 data.model = Some(model);
+                if let Some(snapshot) = context_snapshot {
+                    data.context_snapshot = Some(snapshot);
+                }
                 data.updated_at = chrono::Utc::now();
                 if data.project_root.is_none() {
                     data.project_root = Some(project_root);
@@ -4952,6 +5007,14 @@ impl App {
                 // 重新对齐。
                 self.messages = msgs;
                 self.sig_memo.borrow_mut().valid = false;
+                // 压缩状态跨轮回存：引擎本轮结束已把最新快照发布到槽里，
+                // 下一轮 `submit_message` 再灌回新引擎。若不取回，下一轮
+                // 压缩水位与冷却闸门归零（长任务反复压缩 / 摘要反复重写）。
+                if let Ok(guard) = self.context_snapshot_store.try_read() {
+                    if guard.is_some() {
+                        self.context_snapshot = guard.clone();
+                    }
+                }
                 // 插话收口：权威历史刚刚替换完，这是唯一可靠的收口点
                 // （core 在所有退出路径（含取消）之后只发一次 MessagesSynced）。
                 self.finalize_interjections();
@@ -4981,6 +5044,43 @@ impl App {
             }
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
+            }
+            AppEvent::ManualCompactDone {
+                messages,
+                archived,
+                before,
+                after,
+                snapshot,
+            } => {
+                // 手动压缩（空闲路径）收口：与引擎压缩 Keep 同一形状——
+                // 旧前缀进归档（上滚可见），权威历史整体替换，压缩提示落
+                // compaction_notices（不随 messages 替换丢失）。
+                self.compact_inflight = false;
+                if !archived.is_empty() {
+                    self.archived_messages.extend(archived);
+                }
+                // 展示层只要真实对话；system（含摘要信封）留在历史里供下一轮
+                // `set_messages` 回填，不进入渲染。
+                self.messages = messages;
+                self.sig_memo.borrow_mut().valid = false;
+                self.compaction_notices
+                    .push(format!("⟳ 上下文已压缩：{before} → {after} 条消息"));
+                if let Some(snap) = snapshot {
+                    // 同步到槽：引擎下一轮会从这里灌回，压缩计数与摘要保持一致。
+                    self.context_snapshot = Some(snap.clone());
+                    if let Ok(mut guard) = self.context_snapshot_store.try_write() {
+                        *guard = Some(snap);
+                    }
+                }
+                self.persist_turn_blocking();
+            }
+            AppEvent::ManualCompactFinished(text) => {
+                // 压缩未落地（无需压缩 / Hook 拒绝 / LLM 失败）：历史保持不变，
+                // 但必须解除在途标记，让排队的 follow-up 能继续提交。
+                self.compact_inflight = false;
+                if !text.is_empty() {
+                    self.push_notice(&text);
+                }
             }
             AppEvent::LocalCommandFinished {
                 exclude_from_context,
@@ -5023,9 +5123,16 @@ impl App {
                 title,
                 messages,
                 project_root,
+                context_snapshot,
             } => {
                 self.messages = messages;
                 self.sig_memo.borrow_mut().valid = false;
+                // 换会话必须换压缩状态：旧会话的摘要/水位不能带进新会话，
+                // 新会话落盘的快照要灌回下一轮引擎。
+                self.context_snapshot = context_snapshot;
+                if let Ok(mut guard) = self.context_snapshot_store.try_write() {
+                    *guard = self.context_snapshot.clone();
+                }
                 // 换会话 = 换整套展示历史：上一个会话的压缩归档/提示不能带进来
                 self.archived_messages.clear();
                 self.compaction_notices.clear();

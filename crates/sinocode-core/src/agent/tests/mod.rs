@@ -28,6 +28,16 @@ impl MockProvider {
         }
     }
 
+    /// 指定模型上下文窗口的 Mock（预算/压缩阈值口径回归用）
+    fn with_context_window(window: usize) -> Self {
+        let mut config = ProviderConfig::openai("mock-key");
+        config.max_context_window = window;
+        Self {
+            config,
+            response: None,
+        }
+    }
+
     /// 创建返回纯文本回复的 Mock
     fn new_with_text_response(text: &str) -> Self {
         Self {

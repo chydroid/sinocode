@@ -158,7 +158,17 @@ impl AgentLoop {
         // 该估算在下面 4 层管线中同样复用（estimate_hint）：两者作用于同一份
         // messages（中间无任何变更），管线内再全量扫一遍属纯重复工作。
         let estimated = self.current_context_token_estimate();
-        let threshold = self.context.builder().compaction_threshold();
+        // 阈值：全局 compaction_threshold，命中小窗口模型的策略表时按
+        // threshold_ratio 折算（否则「小窗口模型单独一档」只是配置摆设）。
+        let threshold = self.effective_compaction_threshold();
+        // 把有效阈值同步进 builder：4 层管线内部的「尾部预算 / 收尾天花板」
+        // 都读 builder 的阈值，若只改触发判定，策略命中时两处会自相矛盾。
+        // 仅在数值变化时写入，避免每轮无意义覆盖。
+        if self.context.builder().compaction_threshold() != threshold {
+            self.context
+                .builder_mut()
+                .set_compaction_threshold(threshold);
+        }
         // 压缩冷却 / 无效熔断闸门（v1.0.617）：距上次压缩新增内容不足阈值 20%，
         // 或上次压缩已被判定无效（水位仍 ≥70% 阈值）时，不再发起 LLM 压缩，
         // 只走下方 4 层确定性管线。这是 16:33–16:55 连压 21 次事故的兜底闸门。

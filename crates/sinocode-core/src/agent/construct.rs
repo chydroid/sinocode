@@ -18,7 +18,24 @@ impl AgentLoop {
         provider: Arc<dyn ModelProvider>,
         executor: Arc<ToolExecutor>,
     ) -> Self {
-        let budget = TokenBudget::for_model(provider.context_window());
+        // 引擎预算的窗口基准：用户设置（general.context_window）与 provider
+        // 实际窗口**取较小者**。
+        //
+        // 两个相反的风险必须同时兜住：
+        // 1. 只按 provider 窗口：用户把窗口调小到 32K（例如想收紧成本）时，
+        //    压缩阈值与 4 层管线仍按 200K 计算，设置形同虚设（旧实现的缺口）。
+        // 2. 只按用户设置：默认值是 200K，若实际模型只有 32K，压缩永不触发，
+        //    直接在 provider 端 400。
+        //
+        // 取 min 后两种配置都安全：调小立刻生效；默认 200K 也不会突破真实窗口。
+        // 三个前端（GUI/TUI/REPL）都经这里装配，口径统一。
+        let model_window = provider.context_window();
+        let window = config
+            .context_window_override
+            .filter(|w| *w >= 1_000)
+            .map(|w| w.min(model_window))
+            .unwrap_or(model_window);
+        let budget = TokenBudget::for_model(window);
         let mut context = ContextManager::new(budget, config.compaction_threshold);
 
         // 注入工具使用指南（Pi 式 promptSnippet + promptGuidelines 汇总）
@@ -203,6 +220,7 @@ impl AgentLoop {
             event_tx,
             event_rx: Some(event_rx),
             messages: Vec::new(),
+            compaction_summary_carried: false,
             messages_mirror: None,
             entry_tree: crate::session_tree::RuntimeEntryTree::default(),
             task_event_sink: None,
@@ -698,6 +716,57 @@ impl AgentLoop {
         self.messages = messages;
         // v1.0.414：会话恢复整体替换历史，旧 usage 锚点不再可信
         self.invalidate_token_anchor();
+        // 整体替换历史即「外部给了新历史」：先复位携带标记，只有这份历史
+        // 里真的带信封时 `rehydrate` 才会重新置位。REPL 每轮都 set_messages
+        // 且会剥掉 system 消息，因此不会被上一任务自己的压缩误判为「续轮」。
+        self.compaction_summary_carried = false;
+        self.rehydrate_compaction_state_from_history();
+    }
+
+    /// 本引擎装配时是否从外部带入了压缩摘要（快照 / 历史信封）。
+    ///
+    /// 任务入口（`run_turn` / `run_single`）据此区分「同会话续轮」与
+    /// 「跨任务残留」：只有外部带入才保留摘要本体，否则按 R28 清空。
+    pub fn compaction_summary_carried(&self) -> bool {
+        self.compaction_summary_carried
+    }
+
+    /// 把消息历史里的压缩摘要信封回填成 `ContextManager.compacted_summary`，
+    /// 并把摘要**归一化到 builder**（幂等）。
+    ///
+    /// 跨轮/跨引擎重建时，压缩摘要只以一条 `[已压缩历史摘要]` system 消息
+    /// 存在于历史里；而 `step_build_prompt` 每轮会 drain 掉开头的 system 消息。
+    /// 不执行本步则 GUI/TUI 每轮新建引擎、REPL `/model` 轮间重建都会静默丢掉
+    /// 压缩语义（表现为：压缩后模型忘了任务目标、重复询问已交代过的需求）。
+    ///
+    /// 归一化方向是「历史 → 字段 → builder」，**并把信封从 messages 里摘掉**：
+    /// AgentLoop 的 `messages` 应当只存真实对话（系统层每轮由 PromptBuilder 重建），
+    /// 摘要作为「已折叠的历史」本就属于 builder。若把它留在 messages，
+    /// `step_build_prompt` drain 开头 system 与 builder 已插入的副本并存时
+    /// 会形成两条摘要（一条被 drain、一条残留），且 MessagesSynced 把它们再
+    /// 推回前端后下一轮又各被判一次，长期累积成重复注入。
+    pub fn rehydrate_compaction_state_from_history(&mut self) {
+        // 历史里可能有多条信封（历史遗留/多次回灌）：取第一条作为当前摘要，
+        // 其余一律丢弃——摘要只应有唯一一份。
+        let mut from_history: Option<String> = None;
+        self.messages.retain(|m| {
+            if m.role != "system" {
+                return true;
+            }
+            let text = m.content.as_text();
+            if !ContextManager::is_compaction_summary_envelope(&text) {
+                return true;
+            }
+            if from_history.is_none() {
+                from_history = ContextManager::extract_summary_body(&text);
+            }
+            false // 信封移出 messages：其语义由 builder 承载
+        });
+        if let Some(summary) = from_history {
+            self.context.compacted_summary = Some(summary);
+            self.compaction_summary_carried = true;
+        }
+        self.context.reinject_summary_envelope();
     }
 
     /// 安装实时历史镜像，返回可与宿主共享的句柄。
@@ -748,6 +817,18 @@ impl AgentLoop {
         &self.context
     }
 
+    /// 显式清空本引擎的压缩状态（摘要 / 计数 / 冷却水位 / builder 中的信封）。
+    ///
+    /// 供宿主的「清空对话」路径使用（CLI `/clear`）：`set_messages(Vec::new())`
+    /// 末尾会调用 `rehydrate_compaction_state_from_history()`，而该方法以
+    /// `reinject_summary_envelope()` 收尾——旧摘要会被重新写回 builder，等于
+    /// 清空后模型仍带着上一段对话的摘要。先 `set_messages` 再调用本方法即可
+    /// 得到真正的空状态；同时复位携带标记，避免下一次任务入口把它当续轮保留。
+    pub fn clear_compaction_state(&mut self) {
+        self.context.clear_compaction_state();
+        self.compaction_summary_carried = false;
+    }
+
     /// 创建上下文快照（用于持久化）
     ///
     /// 当软件关闭时调用，保存当前会话的上下文状态，
@@ -762,6 +843,10 @@ impl AgentLoop {
     /// 确保上下文压缩信息不会丢失。
     pub fn restore_from_context_snapshot(&mut self, snapshot: &crate::context::ContextSnapshot) {
         snapshot.apply_to(&mut self.context);
+        // 快照带来的摘要属于「同会话续轮」，置位携带标记供任务入口保留。
+        if self.context.compacted_summary.is_some() {
+            self.compaction_summary_carried = true;
+        }
         info!(
             "Agent Loop 已从快照恢复上下文状态: compaction_count={}, summary_hierarchy_len={}",
             self.context.compaction_count(),

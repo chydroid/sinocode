@@ -1,5 +1,108 @@
 ## [1.0.624] — 2026-12-03
 
+### 修复：渠道回合不再劫持 GUI 当前会话（会话串档）
+
+复核近 10 次提交时确认：`process_channel_message` 只把 `current_session_id` 指向
+渠道会话，却没有载入该会话的历史。后果是
+
+1. GUI 当前会话的历史被 `send_message_impl` 增量落盘进渠道会话文件；
+2. 渠道模型看到的是 GUI 的对话上下文，而不是渠道会话自己的；
+3. 回合结束后指针仍停在渠道会话上，用户在 GUI 发的下一条消息被写进渠道会话。
+
+另外渠道回合的 `agent-event` 全部 emit 到前端（前端不按 `session_id` 过滤），渠道
+对话会实时串进用户正打开的会话标签。
+
+- 新增 `AppState::channel_session_view()`：渠道回合在**独立会话视图**上运行，
+  `current_messages` / `current_session_id` / `current_events` / 上下文快照 / 迭代
+  计数 / 工具决策全部换成独立 Arc；与宿主仍共享 `agent_handle` / `send_lock` /
+  审批与 ask_user 通道 / E4 队列，保持渠道回合与 GUI 回合串行、可被用户取消。
+- `hydrate_channel_session_view` 先把渠道会话已落盘的历史载入视图，避免以空历史
+  起跑把渠道会话原有对话覆盖成单条消息（渠道多轮连续性由此保留）。
+- 视图态下不向前端 emit agent-event、不改任务栏窗口名、不用未知 sessionId 驱动前端
+  标签改名（`channel_view` 标志）；渠道侧"正在处理中/完成"回发不受影响。
+- 新增接线契约 `channel-session-isolation`（needle `state.channel_session_view()`），
+  防止回退成直接复用窗口级会话字段。
+
+### 修复：媒体 base_url 的 userinfo 绕过
+
+`validate_media_base_url` 取 authority 后按 `:` 切 host：`http://127.0.0.1:80@evil.com`
+切出的 "host" 是 `127.0.0.1`，但 URL 语义里的真实主机是 `@` 之后的 `evil.com`，明文
+请求会发往外部域名。现在 authority 含 `@` 直接拒绝，端口必须是纯数字
+（`127.0.0.1:abc`、`127.0.0.1:` 同样拒绝）；补 5 条回归断言。
+
+### 修复：渠道队列「取全部再放回」导致乱序
+
+`process_channel_message` 旧实现先 `take_channel_input()` 取走整个队列，再把除
+首条以外的消息 `extend` 放回；取与放之间若新消息入队，`extend` 会让它排到旧消息
+**前面**，破坏 FIFO。改为 `pop_channel_input()` 在锁内原子弹出队首，其余消息原位
+不动，并补 `pop_channel_input_is_fifo_and_leaves_others_in_place` 回归。
+
+### 修复：`context-edit-projection` 接线契约覆盖不足
+
+`request_messages(` 实际有 4 个生产文件（`memory_accessors.rs` 定义 + `step_infer.rs`
+两路 + `tool_execution.rs` 续写 + `run_single.rs` 子代理单轮），契约 `minFiles` 只有 3，
+删掉任一路仍会通过。提升到 4 并在 note 补注 `run_single.rs`。
+
+### 修复：压缩摘要跨轮/跨引擎丢失 + 策略阈值不生效
+
+三处口径问题叠加，导致「压缩后模型忘任务目标、重复问已交代需求」和「小窗口模型
+策略表只是摆设」：
+
+- **摘要只在字段里、没回到 builder**：GUI/TUI 每轮新建引擎、REPL `/model` 轮间重建，
+  压缩摘要只以一条 `[已压缩历史摘要]` system 消息留在历史里；而 `step_build_prompt`
+  每轮 drain 开头 system，不重建 builder 就等于下一轮 prompt 丢掉压缩语义。
+  新增 `AgentLoop::rehydrate_compaction_state_from_history()`：从历史信封反向提炼
+  `compacted_summary`、把信封移出 `messages`（避免展示层多一条 system + 重复注入）、
+  再 `reinject_summary_envelope()` 写回 builder（幂等，原地替换并修正 `budget.used`）。
+  `set_messages` 末尾自动调用。
+- **无条件清空误伤同会话续轮**：`run_loop`/`run_single` 任务入口原本无条件
+  `clear_compaction_state()`，把快照恢复带入的**同一会话**摘要也清掉，压缩只生效一轮。
+  改为按装配期置位的 `compaction_summary_carried` 区分：外部带入（快照/历史信封）→
+  `reset_task_compaction_gates()` 保留摘要本体、只重置任务级闸门；否则按 R28 清空。
+  REPL 复用同一引擎跑完一个任务时该标记仍为 false，跨任务隔离不受影响。
+- **策略阈值从未生效**：`compaction_model_policies` 的 `threshold_ratio` 此前只在
+  `step_compact` 里打 debug 日志，触发判定仍读全局值。新增
+  `effective_compaction_threshold()`（全局阈值 × 策略比例，clamp 到窗口容量，基准取
+  **配置**而非 builder 值以免粘滞），`step_prompt` 每轮据此判定并同步写入 builder，
+  让 4 层管线的尾部预算与触发判定口径一致。
+- **引擎预算窗口取 min**：`AgentLoop::new` 的预算窗口改为 `min(用户 override, provider
+  真实窗口)`。此前只按 provider：用户调小窗口（收紧成本）时阈值与管线仍按大窗口算；
+  只按设置则默认 200K 遇 32K 模型「永不触发压缩」直接 400。
+- **信封识别改前缀匹配**：`is_compaction_summary_envelope` 由 `contains` 改
+  `starts_with`（三种标记），避免「Tier1 系统提示 + 历史信封」合并块被误判成信封，
+  连系统提示一起被剥走/删除。
+- **CLI `/compact` 对齐 GUI 空闲态**：`/clear` 显式 `clear_compaction_state()`（否则
+  `set_messages` 末尾 rehydrate 把旧摘要重新写回 builder）；`/compact` 空闲时补
+  `PreCompact` Gate / `PostCompact` Observer、摘要 provider 走
+  `resolve_summarization_target` 优先级链（修「拿模型名当 provider 名查表」导致跨
+  provider 路由失效）、策略 `max_tokens` 上限、压缩后同步 `ContextSnapshot` 槽；
+  `Ok(None)` 还原 `session.messages`（`mem::take` 已掏空）。运行中排队走
+  `queue_manual_compact`。
+- **TUI `/compact` 复用同一路径**：`ManualCompactDone`/`ManualCompactFinished` 事件、
+  `compact_inflight` 期间挡住新回合/`/clear`/`/new`、`make_session_data` 携带
+  `context_snapshot` 并贯穿 save/export/fork/exit、引擎适配器补
+  `rehydrate_compaction_state_from_history()`。
+
+验证：`cargo test -p sinocode-core --lib`（2662 通过，含 part3 六个压缩生命周期回归）、
+`cargo test -p sinocode-cli --bin sinocode`（649 通过 / 1 ignored）、
+`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace --lib --bins`、`cargo test -p sinocode-tools --test mcp_conformance`、
+`cargo metadata --locked`、`pwsh scripts/check-wiring.ps1`（152 契约 0 失败）、前端
+`npm run typecheck` + `npm run test`（687 通过）+ `npm run test:e2e`（8 通过）全部通过。
+
+### 其它复核修复
+
+- `PluginRuntime::empty()` 也插入内置 `scheduled-tasks` Skill（此前只有 `new()` 插入，
+  降级启动的空运行时拿不到该技能）。
+- `ChannelConnectorManager` 并发测试的 `matches!` 改 `is_err()`，消除 clippy
+  `redundant_pattern_matching`（`-D warnings` 下会挡 CI）。
+
+验证：`cargo clippy -p sinocode-cli --all-targets -- -D warnings`、GUI crate
+`--all-targets` clippy 通过；`cargo test -p sinocode-gui --lib`（118）、靶向
+`commands::tests::media_base_url_validation_is_exact` 与 schedule 相关测试全绿；
+`pwsh scripts/check-wiring.ps1`（152 条契约 0 失败）通过。workspace 全量验证按
+发布流程在并发开发中的核心改动提交后执行。
+
 ### 优化：定时任务改为按需 Skill，不再常驻 5 个模型工具
 
 此前 `schedule_create` / `schedule_edit` / `schedule_list` / `schedule_view` /

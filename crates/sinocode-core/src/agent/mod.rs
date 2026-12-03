@@ -3000,6 +3000,18 @@ pub struct AgentLoop {
     /// 对话历史（维护完整的消息序列，用于发送给模型）
     messages: Vec<ChatMessage>,
 
+    /// 本次引擎装配时是否**从外部带入**了压缩摘要（上下文快照 / 历史信封）。
+    ///
+    /// 与 `context.compacted_summary.is_some()` 语义不同：后者在「本引擎自己
+    /// 压缩过」后也为真。REPL 复用同一个 `AgentLoop` 跑多个任务，若用后者当
+    /// 判据，第一次压缩之后 `clear_compaction_state()` 就再也不会执行，
+    /// 跨任务隔离（R28）失效——旧任务的摘要会被新任务误用。
+    ///
+    /// 本标记只在 `set_messages`（历史回填）与 `restore_from_context_snapshot`
+    /// （快照恢复）里置位，即「引擎启动时外部给的」，任务入口据此决定
+    /// 「保留摘要 + 重置闸门」还是「彻底清空」。
+    compaction_summary_carried: bool,
+
     /// 与外部共享的实时历史镜像（可选）。
     ///
     /// 由 GUI/CLI 通过 `install_messages_mirror()` 安装。每轮构建 Prompt 前

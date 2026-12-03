@@ -2788,6 +2788,61 @@ async fn follow_ups_do_not_jump_the_running_turn() {
     );
 }
 
+/// 空闲态 `/compact` 在途时：新输入入队、队列不排空。
+///
+/// `ManualCompactDone` 会整体替换 `messages`，若此时放行新一轮推理，压缩结果
+/// 会覆盖用户刚发的消息与本轮产出。`compact_inflight` 必须在收口事件里清零，
+/// 否则 follow-up 队列永久卡死。
+#[tokio::test]
+async fn compact_inflight_blocks_new_turns_until_done() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.compact_inflight = true;
+
+    // 直接提交也要进队列，不能开新一轮
+    app.submit_message("压缩期间的新问题".to_string(), false, tx.clone());
+    assert_eq!(app.queue_len(), 1, "压缩在途时输入必须入队");
+    assert!(app.messages.is_empty(), "压缩在途时不得开新一轮");
+    assert!(!app.is_generating);
+
+    // 主循环的排空同样不得放行
+    app.drain_follow_up(&tx);
+    assert_eq!(app.queue_len(), 1, "压缩在途时队列不得排空");
+    assert!(app.messages.is_empty());
+
+    // 收口事件解除标记后，下一帧就能提交
+    app.handle_app_event(AppEvent::ManualCompactFinished(String::new()));
+    assert!(!app.compact_inflight);
+    app.drain_follow_up(&tx);
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some("压缩期间的新问题".to_string()),
+        "压缩收口后排队消息应正常提交"
+    );
+    assert!(app.queue_is_empty());
+}
+
+/// 成功路径同样必须清零在途标记（`ManualCompactDone` 分支）。
+#[test]
+fn manual_compact_done_clears_inflight() {
+    let mut app = test_app();
+    app.compact_inflight = true;
+    app.messages
+        .push(sinocode_models::types::ChatMessage::user("旧问题"));
+    app.handle_app_event(AppEvent::ManualCompactDone {
+        messages: vec![sinocode_models::types::ChatMessage::user("压缩后")],
+        archived: Vec::new(),
+        before: 1,
+        after: 1,
+        snapshot: None,
+    });
+    assert!(!app.compact_inflight, "压缩成功后必须解除在途标记");
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some("压缩后".to_string())
+    );
+}
+
 /// 空输入时 Esc 先把排队的那条取回来，而不是直接退出编辑
 #[tokio::test]
 async fn steer_injects_queued_message_at_tool_boundary() {
@@ -6084,6 +6139,7 @@ fn session_loaded(app: &mut App, project_root: Option<String>) {
         title: Some("别的项目".to_string()),
         messages: vec![ChatMessage::user("改一下 README")],
         project_root,
+        context_snapshot: None,
     });
 }
 
@@ -6198,6 +6254,7 @@ fn session_project_root_prefers_recorded_project_over_config() {
         vec![ChatMessage::user("hi")],
         "m",
         "D:/recorded",
+        None,
     );
     data.config.root_path = Some("D:/config-root".to_string());
     data.config.working_dir = Some("D:/working".to_string());
