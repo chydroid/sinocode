@@ -2,12 +2,16 @@ import { describe, it, expect, vi } from "vitest";
 import type { Monaco } from "@monaco-editor/react";
 import {
   buildCustomTheme,
+  CUSTOM_THEME_BASE_IDS,
   CUSTOM_THEME_COLOR_KEYS,
   CUSTOM_THEME_MONACO_NAME,
   EDITOR_THEME_IDS,
   EDITOR_THEME_MONACO_NAMES,
+  isCustomThemeBaseId,
   normalizeCustomThemeConfig,
+  preserveBaseAlpha,
   registerEditorThemes,
+  resolveCustomThemeBaseColors,
   resolveMonacoTheme,
 } from "./editorThemes";
 
@@ -101,6 +105,29 @@ describe("registerEditorThemes", () => {
   });
 });
 
+describe("isCustomThemeBaseId", () => {
+  it("只认九款内置基底，follow / custom 一律不算", () => {
+    for (const id of CUSTOM_THEME_BASE_IDS) expect(isCustomThemeBaseId(id)).toBe(true);
+    expect(isCustomThemeBaseId("follow")).toBe(false);
+    expect(isCustomThemeBaseId("custom")).toBe(false);
+    expect(isCustomThemeBaseId("not-a-theme")).toBe(false);
+  });
+});
+
+describe("preserveBaseAlpha", () => {
+  it("写回覆盖项时保留基底的 8 位透明度", () => {
+    // one-dark scrollbarSlider.background = #4b526380
+    expect(preserveBaseAlpha("#123456", "#4b526380")).toBe("#12345680");
+    expect(preserveBaseAlpha("#ABCDEF", "#0969da33")).toBe("#abcdef33");
+  });
+
+  it("基底不透明时按原样写入，并吃掉多余的 8 位输入", () => {
+    expect(preserveBaseAlpha("#123456", "#282c34")).toBe("#123456");
+    // 取色器理论上只输出 6 位，防御性截断，避免出现 #rrggbbaa+aa 这种非法色值
+    expect(preserveBaseAlpha("#123456aa", "#282c34")).toBe("#123456");
+  });
+});
+
 describe("custom editor theme", () => {
   it("提供 18 项可编辑颜色", () => {
     expect(CUSTOM_THEME_COLOR_KEYS).toHaveLength(18);
@@ -125,6 +152,42 @@ describe("custom editor theme", () => {
     const theme = buildCustomTheme({ base: "quiet-light", overrides: {} });
     expect(theme.base).toBe("vs");
     expect(theme.colors["editor.background"]).toBe("#faf9f5");
+  });
+
+  it("未覆盖项解析为基底主题的实际颜色，而不是黑色", () => {
+    // 回归：设置页取色器曾对未覆盖项硬回退 #000000，导致「选自定义主题全黑」。
+    const oneDark = resolveCustomThemeBaseColors("one-dark");
+    expect(oneDark["editor.background"]).toBe("#282c34");
+    expect(oneDark["editor.foreground"]).toBe("#abb2bf");
+    expect(oneDark["editorCursor.foreground"]).toBe("#528bff");
+    for (const key of CUSTOM_THEME_COLOR_KEYS) {
+      expect(oneDark[key]).not.toBe("#000000");
+    }
+    const githubLight = resolveCustomThemeBaseColors("github-light");
+    expect(githubLight["editor.background"]).toBe("#ffffff");
+    expect(githubLight["editor.foreground"]).toBe("#24292f");
+  });
+
+  it("基底颜色映射与 buildCustomTheme 的生效颜色一致（含派生项）", () => {
+    for (const base of CUSTOM_THEME_BASE_IDS) {
+      const resolved = resolveCustomThemeBaseColors(base);
+      const built = buildCustomTheme({ base, overrides: {} });
+      expect(Object.keys(resolved).sort()).toEqual([...CUSTOM_THEME_COLOR_KEYS].sort());
+      for (const key of CUSTOM_THEME_COLOR_KEYS) {
+        expect(built.colors[key]).toBe(resolved[key]);
+      }
+      // 缩略图背景沿用编辑器背景，不应是透明黑
+      expect(resolved["minimap.background"]).toBe(resolved["editor.background"]);
+    }
+  });
+
+  it("未覆盖项的取色器值均是可用的 6 位十六进制", () => {
+    for (const base of CUSTOM_THEME_BASE_IDS) {
+      const colors = resolveCustomThemeBaseColors(base);
+      for (const key of CUSTOM_THEME_COLOR_KEYS) {
+        expect(colors[key]).toMatch(/^#[0-9a-f]{6}([0-9a-f]{2})?$/);
+      }
+    }
   });
 
   it("归一化时丢弃非法颜色和未知基底", () => {

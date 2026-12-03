@@ -145,3 +145,84 @@ test("Diff 查看器打开后点会话历史：Diff 关闭且会话历史 Tab �
   await expect(toolTab).toBeVisible({ timeout: 10_000 });
   expect(errors, `视图切换后页面运行时错误:\n${errors.join("\n")}`).toEqual([]);
 });
+
+// 回归：选择「自定义」主题后，取色器曾对未覆盖项硬回退 #000000，导致全部元素显示黑色。
+// 现在未覆盖项应初始化为基底主题（默认 One Dark）的真实颜色。
+test("自定义编辑器主题的取色器继承基底主题颜色", async ({ page }) => {
+  const errors = collectRuntimeErrors(page);
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await page.locator('button[aria-label="设置"]').click();
+  await page.getByText("外观", { exact: true }).click();
+
+  // 先切到 One Dark 再切自定义：基底应自动沿用 One Dark（而不是停在 localStorage 里的旧基底）
+  await page.locator('select[aria-label="编辑器主题"]').selectOption("one-dark");
+  await page.locator('select[aria-label="编辑器主题"]').selectOption("custom");
+  const baseSelect = page.locator('select[aria-label="自定义主题基底"]');
+  await expect(baseSelect).toHaveValue("one-dark", { timeout: 10_000 });
+
+  const background = page.locator('input[aria-label="编辑器背景 (editor.background)"]');
+  await expect(background).toHaveValue("#282c34", { timeout: 10_000 });
+  const foreground = page.locator('input[aria-label="编辑器文字 (editor.foreground)"]');
+  await expect(foreground).toHaveValue("#abb2bf");
+  const cursor = page.locator('input[aria-label="光标 (editorCursor.foreground)"]');
+  await expect(cursor).toHaveValue("#528bff");
+
+  // 换成浅色基底后，未覆盖项跟着基底变化
+  await baseSelect.selectOption("github-light");
+  await expect(background).toHaveValue("#ffffff");
+  await expect(foreground).toHaveValue("#24292f");
+
+  expect(errors, `自定义主题取色后页面运行时错误:\n${errors.join("\n")}`).toEqual([]);
+});
+
+// 回归：切回内置主题再切回自定义时，不能覆盖用户已经调好的配色。
+test("已有自定义配色时不因切换主题被重置", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await page.locator('button[aria-label="设置"]').click();
+  await page.getByText("外观", { exact: true }).click();
+
+  const themeSelect = page.locator('select[aria-label="编辑器主题"]');
+  const baseSelect = page.locator('select[aria-label="自定义主题基底"]');
+  const background = page.locator('input[aria-label="编辑器背景 (editor.background)"]');
+
+  await themeSelect.selectOption("custom");
+  await baseSelect.selectOption("monokai");
+  // 用户挑了一个配色
+  await background.evaluate((el: HTMLInputElement) => {
+    // React 的 value tracker 会吞掉直接赋值，必须走原型上的原生 setter
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(el, "#112233");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await expect(background).toHaveValue("#112233");
+
+  // 出去逛一圈再回到自定义：基底与覆盖项都必须原样保留
+  await themeSelect.selectOption("dracula");
+  await themeSelect.selectOption("custom");
+  await expect(baseSelect).toHaveValue("monokai");
+  await expect(background).toHaveValue("#112233");
+
+  // 带透明度的项（滚动条 = alpha 0x80）只改颜色时不能丢掉 alpha
+  const scrollbar = page.locator('input[aria-label="滚动条 (scrollbarSlider.background)"]');
+  await scrollbar.evaluate((el: HTMLInputElement) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setter.call(el, "#abcdef");
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const stored = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem("sinocode-editor-custom-theme") ?? "{}")
+  );
+  expect(stored.overrides["scrollbarSlider.background"]).toBe("#abcdef80");
+
+  // 清除覆盖后，未覆盖项依然按 monokai 基底显示
+  await page.getByRole("button", { name: "清除全部覆盖" }).click();
+  await expect(background).toHaveValue("#272822");
+});

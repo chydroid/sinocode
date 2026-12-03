@@ -44,6 +44,9 @@ import {
   CUSTOM_THEME_BASE_IDS,
   CUSTOM_THEME_COLOR_KEYS,
   EDITOR_THEME_IDS,
+  isCustomThemeBaseId,
+  preserveBaseAlpha,
+  resolveCustomThemeBaseColors,
   type CustomThemeBaseId,
   type CustomThemeColorKey,
   type EditorThemeId,
@@ -389,6 +392,11 @@ export default function Settings({ onClose }: SettingsProps) {
   const { setTheme: applyTheme } = useTheme();
   const [editorTheme, setEditorTheme] = useEditorTheme();
   const [customTheme, setCustomTheme] = useCustomEditorTheme();
+  // 未覆盖项在取色器里展示基底主题的真实颜色（而不是黑色），用户可在此基础上小改。
+  const customBaseColors = useMemo(
+    () => resolveCustomThemeBaseColors(customTheme.base),
+    [customTheme.base]
+  );
   const { t, language, setLanguage } = useI18n();
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -3612,7 +3620,22 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             >
               <select
                 value={editorTheme}
-                onChange={(e) => setEditorTheme(e.target.value as EditorThemeId)}
+                onChange={(e) => {
+                  const next = e.target.value as EditorThemeId;
+                  // 「在某个内置主题上小修」的常见用法：从 One Dark 切到自定义时，
+                  // 基底自动沿用刚才那款主题，用户不必再手动选一遍基底。
+                  // 仅在还没有任何自定义配色时生效——已有覆盖项是用户调好的成果，
+                  // 换基底会让它们套到别的配色上，必须由用户在下方显式选择。
+                  if (
+                    next === "custom" &&
+                    isCustomThemeBaseId(editorTheme) &&
+                    Object.keys(customTheme.overrides).length === 0 &&
+                    customTheme.base !== editorTheme
+                  ) {
+                    setCustomTheme({ base: editorTheme, overrides: {} });
+                  }
+                  setEditorTheme(next);
+                }}
                 className="input w-full"
                 aria-label={t("settings.appearance.editor_theme")}
               >
@@ -3668,6 +3691,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   <div className="grid gap-2 md:grid-cols-2">
                     {CUSTOM_THEME_COLOR_KEYS.map((key) => {
                       const overridden = customTheme.overrides[key];
+                      const baseColor = customBaseColors[key];
+                      const effectiveColor = overridden ?? baseColor;
                       return (
                         <div
                           key={key}
@@ -3676,13 +3701,21 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                           <input
                             type="color"
                             aria-label={`${CUSTOM_THEME_COLOR_LABELS[key]} (${key})`}
-                            value={overridden?.slice(0, 7) ?? "#000000"}
+                            title={
+                              overridden
+                                ? effectiveColor
+                                : `${effectiveColor} · ${t(
+                                    "settings.appearance.custom_theme_inherited"
+                                  )}`
+                            }
+                            value={effectiveColor.slice(0, 7)}
                             onChange={(e) =>
                               setCustomTheme({
                                 ...customTheme,
                                 overrides: {
                                   ...customTheme.overrides,
-                                  [key]: e.target.value,
+                                  // 保留基底透明度：取色器只输出 6 位，直接写会丢掉 alpha
+                                  [key]: preserveBaseAlpha(e.target.value, baseColor),
                                 },
                               })
                             }

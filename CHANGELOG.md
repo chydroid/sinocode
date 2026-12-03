@@ -1,3 +1,33 @@
+### 修复：自定义编辑器主题的未覆盖元素显示为黑色
+
+**根因**：`Settings.tsx` 的自定义颜色取色器把未覆盖项硬编码回退成黑色
+（`value={overridden?.slice(0, 7) ?? "#000000"}`），因此一选「自定义」主题，
+18 个元素全部显示 `#000000`。实际上 `buildCustomTheme` 早就从基底主题继承了颜色
+（渲染结果是对的），错的是设置页给用户看的初值——用户以为必须逐项从黑色重新配色。
+
+- `editorThemes.ts` 新增 `resolveCustomThemeBaseColors(base)`，按基底主题列出全部
+  可编辑项的生效颜色；派生项 `minimap.background` 复用 `editor.background`（原先
+  `buildCustomTheme` 里写死 `#00000000` 透明黑，现统一走同一兜底 `baseColorOf`）。
+- `Settings.tsx` 用 `useMemo` 缓存基底颜色映射，取色器取 `overridden ?? baseColor`：
+  未覆盖项显示 One Dark 的 `#282c34` / `#abb2bf` 等真实颜色，悬停提示标注「继承」；
+  切换基底（如改到 Quiet Light）后未覆盖项随之变化，已覆盖项保持不变。
+- 从某款内置主题切到「自定义」时，基底自动沿用那款主题（`isCustomThemeBaseId(editorTheme)`
+  守卫，`follow` / `custom` 不动），「在 One Dark 上小修」无需再手动选一遍基底；该动作
+  **仅在还没有任何覆盖项时**执行，避免切回内置主题再切回来时把用户调好的配色重置。
+- 新增 `preserveBaseAlpha(color, baseColor)`：`<input type="color">` 只输出 6 位，而
+  选中区 / 滚动条等在基底里带透明度（如 `scrollbarSlider.background` = `#4b526380`），
+  写回覆盖项时保留基底 alpha，否则用户改一次颜色就会把半透明元素变成不透明。
+- 回归：`editorThemes.test.ts` 新增基底颜色非黑 / 映射与 `buildCustomTheme` 逐项一致 /
+  全部为合法十六进制 / 基底守卫 / alpha 保留 4 组断言；`Settings.customTheme.test.ts` 静态
+  断言生产代码里不再出现 `"#000000"` 回退与裸写 `e.target.value`；e2e `smoke.spec.ts` 新增
+  「自定义主题取色器继承基底颜色」与「已有自定义配色时不因切换主题被重置」两例：前者验证
+  One Dark `#282c34` / GitHub Light `#ffffff`，后者验证基底与覆盖项在主题往返后保持，且
+  改滚动条颜色后 localStorage 里仍是 `#abcdef80`（alpha 未丢）。
+
+验证：`cd gui && npm run typecheck && npm run test`（704 passed, 1 skipped）、
+`npx playwright test`（10 passed）、`pwsh ./scripts/check-wiring.ps1`（152 条契约全通过）、
+`pwsh ./scripts/check-file-sizes.ps1`（781 个文件无新增超限）。
+
 ## [1.0.624] — 2026-12-03
 
 ### 修复：渠道回合不再劫持 GUI 当前会话（会话串档）

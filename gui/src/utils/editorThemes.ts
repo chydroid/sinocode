@@ -41,6 +41,11 @@ export const CUSTOM_THEME_BASE_IDS = [
 ] as const;
 export type CustomThemeBaseId = (typeof CUSTOM_THEME_BASE_IDS)[number];
 
+/** 判断某个编辑器主题 id 是否可作为自定义主题基底（排除 follow / custom）。 */
+export function isCustomThemeBaseId(id: string): id is CustomThemeBaseId {
+  return (CUSTOM_THEME_BASE_IDS as readonly string[]).includes(id);
+}
+
 /** 内置主题对应的 Monaco 主题名（须先经 registerEditorThemes 注册）。 */
 export const EDITOR_THEME_MONACO_NAMES: Record<
   Exclude<EditorThemeId, "follow" | "custom">,
@@ -500,6 +505,44 @@ export type CustomThemeColorKey = (typeof CUSTOM_THEME_COLOR_KEYS)[number];
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/;
 
+/** 基底主题里没有显式声明 `minimap.background` 等派生项时的兜底。 */
+function baseColorOf(baseTheme: editor.IStandaloneThemeData, key: CustomThemeColorKey): string {
+  const background = baseTheme.colors["editor.background"] ?? "#000000";
+  if (key === "minimap.background") return background;
+  return baseTheme.colors[key] ?? baseTheme.colors["editor.foreground"] ?? background;
+}
+
+/**
+ * 列出某个基底主题下全部可编辑项的生效颜色（含派生项），与 buildCustomTheme 结果一致。
+ *
+ * 设置页用它把「尚未覆盖」的项初始化为基底主题的颜色（而不是黑色），
+ * 用户只需要在 One Dark 等基底上小改几项即可，无需逐项重新填色。
+ * 返回值可能是带 alpha 的 8 位十六进制，取色器展示时截取前 7 位。
+ */
+export function resolveCustomThemeBaseColors(
+  base: CustomThemeBaseId
+): Record<CustomThemeColorKey, string> {
+  const baseTheme = BUILTIN_THEMES[base];
+  const colors = {} as Record<CustomThemeColorKey, string>;
+  for (const key of CUSTOM_THEME_COLOR_KEYS) {
+    colors[key] = baseColorOf(baseTheme, key);
+  }
+  return colors;
+}
+
+/**
+ * 把取色器选出的 6 位颜色写回覆盖项时，保留基底颜色的 alpha。
+ *
+ * `<input type="color">` 只认 `#rrggbb`，而选中区、滚动条这些项本身带透明度
+ * （如 One Dark 的 `scrollbarSlider.background` = `#4b526380`）。若直接把
+ * `#4b5263` 写死，用户只改一次色就会把滚动条从半透明变成不透明。
+ */
+export function preserveBaseAlpha(color: string, baseColor: string): string {
+  const rgb = color.slice(0, 7).toLowerCase();
+  const baseAlpha = baseColor.length === 9 ? baseColor.slice(7) : "";
+  return baseAlpha ? `${rgb}${baseAlpha}` : rgb;
+}
+
 export interface CustomThemeConfig {
   base: CustomThemeBaseId;
   overrides: Partial<Record<CustomThemeColorKey, string>>;
@@ -543,7 +586,7 @@ export function buildCustomTheme(config: CustomThemeConfig): editor.IStandaloneT
     rules: baseTheme.rules.map((rule) => ({ ...rule })),
     colors: {
       ...baseTheme.colors,
-      "minimap.background": baseTheme.colors["editor.background"] ?? "#00000000",
+      "minimap.background": baseColorOf(baseTheme, "minimap.background"),
       ...normalized.overrides,
     },
   };
