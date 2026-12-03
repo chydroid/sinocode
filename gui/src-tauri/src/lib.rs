@@ -707,10 +707,14 @@ Start-Sleep -Milliseconds 300
                 // feishu-conn-state / qq-conn-state / channel-status-changed）。
                 {
                     let handle = app.handle().clone();
-                    tauri::async_runtime::block_on(async {
-                        app_state_for_setup.feishu_bridge.set_app_handle(handle.clone()).await;
-                        app_state_for_setup.qq_bridge.set_app_handle(handle.clone()).await;
+                    let state_arc: std::sync::Arc<crate::AppState> =
+                        app.state::<std::sync::Arc<crate::AppState>>().inner().clone();
+                    let setup_state = app_state_for_setup.clone();
+                    tauri::async_runtime::block_on(async move {
+                        setup_state.feishu_bridge.set_app_handle(handle.clone()).await;
+                        setup_state.qq_bridge.set_app_handle(handle.clone()).await;
                         crate::channel_connectors::set_app_handle(handle);
+                        crate::channel_connectors::set_app_state(state_arc);
                     });
                 }
 

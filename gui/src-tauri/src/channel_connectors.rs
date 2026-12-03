@@ -9,12 +9,12 @@
 // 入站分流（对标 DSH host.ts onChannelMessage 的 busy/idle 分流）：
 //   - Agent 正在等待输入（ask_user / 审批）→ `forward` 直接 try_send 注入通道；
 //   - Agent 空闲 / 未启动 / 忙碌 → 消息进 `channel_input` 队列，由
-//     `new_session` / `resume_session` 取出发成新一轮对话（idle 时消息
-//     触发新任务，而不是被丢弃）。出站经 `notify_clawbot_outbound` 回发
-//     到微信，保证"发必有响应"。
+//     `process_channel_message` 自动触发处理（在默认项目目录新建或复用
+//     渠道专用会话）。出站经 `notify_clawbot_outbound` 回发到微信，
+//     保证"发必有响应"。
 // =============================================================================
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -30,6 +30,8 @@ use dingtalk_stream::{
 use wechat_ilink::{Credentials, LoginQrEvent, WechatEvent, WechatIlinkClient};
 use wecom_aibot_rust_sdk::{WSClient, WSClientOptions};
 
+use crate::AppState;
+
 #[derive(Default, Clone, serde::Serialize)]
 pub struct ConnectorStatus {
     pub dingtalk: bool,
@@ -39,7 +41,7 @@ pub struct ConnectorStatus {
 
 pub struct ConnectorManager {
     user_input_tx: RwLock<Option<mpsc::Sender<String>>>,
-    /// 渠道输入队列（agent 不在等待态时入站消息暂存，由 new_session/resume_session 消费）。
+    /// 渠道输入队列（agent 不在等待态时入站消息暂存，由渠道自动处理入口消费）。
     pub channel_input: RwLock<Vec<ChannelInputItem>>,
     /// 出站通知回发通道：agent 完成/回复时把消息发回渠道。
     #[allow(dead_code)]
@@ -49,9 +51,12 @@ pub struct ConnectorManager {
     /// 供 `notify_clawbot_outbound` 走 `WechatIlinkClient::send_text_with_context` 回发。
     last_clawbot_context: RwLock<Option<wechat_ilink::WechatContext>>,
     /// 渠道消息消费互斥标志（对标 DSH `pending_channel`）：`forward` 进队列后置 true，
-    /// `new_session` / `resume_session` 消费前校验并清零。保证同一时刻最多一条在途，
+    /// `process_channel_message` 消费前校验并清零。保证同一时刻最多一条在途，
     /// 避免并发触发 `send_message` 撞 send_lock。
     pending_channel: std::sync::atomic::AtomicBool,
+    /// 渠道专用会话 ID：渠道消息自动创建的会话，后续消息复用同一会话。
+    /// 用户明确说"新建会话"时才重置为 None。
+    channel_session_id: RwLock<Option<String>>,
     dingtalk: Mutex<Option<tokio::task::JoinHandle<()>>>,
     wecom: Mutex<Option<(WSClient, tokio::task::JoinHandle<()>)>>,
     clawbot: Mutex<
@@ -71,6 +76,7 @@ impl Default for ConnectorManager {
             outbound_notify: RwLock::new(None),
             last_clawbot_context: RwLock::new(None),
             pending_channel: std::sync::atomic::AtomicBool::new(false),
+            channel_session_id: RwLock::new(None),
             dingtalk: Mutex::new(None),
             wecom: Mutex::new(None),
             clawbot: Mutex::new(None),
@@ -81,10 +87,16 @@ impl Default for ConnectorManager {
 
 static MANAGER: OnceLock<ConnectorManager> = OnceLock::new();
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static APP_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 
 /// 注入 Tauri AppHandle（setup 钩子调用），用于 emit 渠道状态事件到前端
 pub fn set_app_handle(handle: AppHandle) {
     let _ = APP_HANDLE.set(handle);
+}
+
+/// 注入 AppState（setup 钩子调用），用于渠道消息自动触发处理
+pub fn set_app_state(state: Arc<AppState>) {
+    let _ = APP_STATE.set(state);
 }
 
 pub fn manager() -> &'static ConnectorManager {
@@ -102,9 +114,8 @@ impl ConnectorManager {
     /// 分流规则：
     /// 1. Agent 正在等待输入（`user_input_tx` 已注入且通道未满）→ `try_send` 即时消费；
     /// 2. Agent 空闲 / 未启动 / 忙碌且通道满 → 进 `channel_input` 队列，
-    ///    由 `new_session` / `resume_session` 取出发成新一轮对话（idle 时消息
-    ///    **触发**新任务，而不是被丢弃）；出站经 `notify_clawbot_outbound` 回发到
-    ///    渠道侧（ClawBot 走 iLink reply，其他走 webhook），保证"发必有响应"。
+    ///    由 `process_channel_message` 自动触发处理（在默认项目目录新建或复用
+    ///    渠道专用会话），出站经 `notify_clawbot_outbound` 回发到渠道侧。
     ///
     /// 【必须非阻塞】`user_input_tx` 是容量 4 的 `mpsc::Sender`，而接收端
     /// （`AgentLoop::run` 的 ask_user 分支）**只在等待用户输入时才 recv**。
@@ -138,12 +149,12 @@ impl ConnectorManager {
                 }
             },
             None => {
-                tracing::warn!("[{channel}] 无活动 Agent，转入渠道队列（新会话触发时消费）");
+                tracing::warn!("[{channel}] 无活动 Agent，转入渠道队列（自动处理）");
                 false
             }
         };
         if !injected {
-            // agent 不在等待态 → 进渠道输入队列，等待 new_session / resume_session 消费。
+            // agent 不在等待态 → 进渠道输入队列，等待 process_channel_message 自动处理。
             // 无界队列，渠道消息低频（人工发消息），不丢弃。
             self.channel_input
                 .write()
@@ -156,9 +167,21 @@ impl ConnectorManager {
             // 出站回发：让用户在渠道侧看到"已收到"的即时反馈（不丢消息语义）。
             // 对标 DSH host.ts：渠道消息进队列后渠道侧有响应路径。
             notify_clawbot_outbound(&format!(
-                "[SinoCode] 已收到消息「{text}」，将在新会话触发时处理"
+                "[SinoCode] 已收到消息「{text}」，正在处理中"
             ))
             .await;
+            // 自动触发处理：spawn 一个任务调用 process_channel_message
+            // （不能直接调用，因为 forward 本身在 ClawBot 事件循环里，
+            //  如果阻塞会卡死整个事件流）。
+            let state_arc = APP_STATE.get().cloned();
+            let app_handle = APP_HANDLE.get().cloned();
+            if let (Some(state_arc), Some(app_handle)) = (state_arc, app_handle) {
+                tokio::spawn(async move {
+                    crate::commands::session::process_channel_message(state_arc, app_handle)
+                        .await
+                        .ok();
+                });
+            }
         }
     }
 
@@ -179,6 +202,16 @@ impl ConnectorManager {
     /// 非破坏性查询队列是否有待消费消息。
     pub async fn has_channel_input(&self) -> bool {
         !self.channel_input.read().await.is_empty()
+    }
+
+    /// 获取当前渠道专用会话 ID（None 表示尚未创建）。
+    pub async fn channel_session_id(&self) -> Option<String> {
+        self.channel_session_id.read().await.clone()
+    }
+
+    /// 设置渠道专用会话 ID（渠道消息自动处理时写入）。
+    pub async fn set_channel_session_id(&self, id: Option<String>) {
+        *self.channel_session_id.write().await = id;
     }
 
     /// 安装/注销出站通知回发钩子（由 `commands::chat::send_message` 在

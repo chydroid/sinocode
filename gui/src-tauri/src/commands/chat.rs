@@ -1144,8 +1144,6 @@ async fn send_message_impl(
     // 事件消费任务内需要在任务完成时向已启用的消息渠道推送通知。
     // 必须在 move 进 spawn 之前克隆，否则 state 被移走后无法再借用。
     let ec_state = Arc::clone(&state);
-    // 渠道消息 idle 触发：单独克隆一份供 std::thread::spawn 内使用
-    let channel_trigger_state = Arc::clone(&state);
     // 首轮回复完成后 AI 概括会话名（长首条指令）：spawn 内不能借用 state，
     // 单独克隆一份 AppState（内部全是 Arc，克隆廉价）。
     let title_state = Arc::clone(&state);
@@ -1762,56 +1760,8 @@ async fn send_message_impl(
         // E4: Queued Prompts — 推理完成后检查队列，自动处理下一条排队消息
         let queue_processed =
             emit_next_queued_message(&app_handle_for_queue, &pending_messages_clone).await;
-
-        // 渠道消息 idle 触发（对标 DSH host.ts idle 分流）：agent 空闲后
-        // 立即检查 `channel_input` 队列，若有待发渠道消息则自动开新一轮对话。
-        // 仅当 E4 排队队列为空（`queue_processed == false`）时才触发，避免与
-        // 排队消息竞争；`pending_channel` 标志保证同一时刻最多一条在途。
-        if !queue_processed
-            && crate::channel_connectors::manager()
-                .has_channel_input()
-                .await
-        {
-            let queued = crate::channel_connectors::manager()
-                .take_channel_input()
-                .await;
-            if let Some((text, _ts)) = queued.first() {
-                let rest = queued
-                    .iter()
-                    .skip(1)
-                    .map(|(t, s)| (t.clone(), *s))
-                    .collect::<Vec<_>>();
-                if !rest.is_empty() {
-                    let mut guard = crate::channel_connectors::manager()
-                        .channel_input
-                        .write()
-                        .await;
-                    guard.extend(rest);
-                }
-                let trigger_state = channel_trigger_state.clone();
-                let trigger_text = format!("[渠道消息] {text}");
-                let trigger_app = app_handle_for_queue.clone();
-                // send_message_internal 返回的 future 非 Send（内部持有
-                // RwLockReadGuard 跨 await），不能用 tokio::spawn / tauri::async_runtime::spawn。
-                // 用 std::thread 起一个独立线程跑 tokio 运行时上的任务。
-                let runtime = tokio::runtime::Handle::current();
-                std::thread::spawn(move || {
-                    runtime.block_on(async move {
-                        if let Err(e) = crate::commands::chat::send_message_internal(
-                            trigger_state,
-                            trigger_app,
-                            trigger_text,
-                            None,
-                            None,
-                        )
-                        .await
-                        {
-                            tracing::warn!("渠道消息 idle 触发新任务失败: {e}");
-                        }
-                    });
-                });
-            }
-        }
+        // 渠道消息现在由 `forward` 自动触发 `process_channel_message` 处理，
+        // 不再需要在这里做 idle 触发。
     });
 
     // 保存 Agent 句柄

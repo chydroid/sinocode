@@ -582,53 +582,6 @@ pub(crate) async fn resume_session(
         token_count
     );
 
-    // 渠道输入队列消费（对标 DSH host.ts idle 分流）：agent 空闲时渠道消息
-    // 触发新任务——把 `channel_input` 里待发的渠道消息（微信/钉钉/企微）发成
-    // 新一轮对话。无排队消息时静默跳过。
-    //
-    // 非破坏性检查队列后只消费**第一条**：`take_channel_input` 一次切出全部，
-    // 这里取 `first` 并把其余放回。`send_message` 用 `send_lock` 串行化，避免
-    // 同一时刻启动多条并发 send_message。
-    if crate::channel_connectors::manager()
-        .has_channel_input()
-        .await
-    {
-        let queued = crate::channel_connectors::manager()
-            .take_channel_input()
-            .await;
-        if let Some((text, _ts)) = queued.first() {
-            let rest = queued
-                .iter()
-                .skip(1)
-                .map(|(t, s)| (t.clone(), *s))
-                .collect::<Vec<_>>();
-            if !rest.is_empty() {
-                let mut guard = crate::channel_connectors::manager()
-                    .channel_input
-                    .write()
-                    .await;
-                guard.extend(rest);
-            }
-            let state_clone = (*state).clone();
-            let text_clone = text.clone();
-            let app_handle_clone = app_handle.clone();
-            tokio::spawn(async move {
-                let msg_text = format!("[渠道消息] {text_clone}");
-                if let Err(e) = crate::commands::chat::send_message_internal(
-                    state_clone,
-                    app_handle_clone,
-                    msg_text,
-                    None,
-                    None,
-                )
-                .await
-                {
-                    tracing::warn!("渠道消息触发新任务失败: {e}");
-                }
-            });
-        }
-    }
-
     // 返回完整的会话数据供前端更新 UI
     let messages = map_session_messages(&data);
     let events = data
@@ -1005,56 +958,85 @@ pub(crate) async fn new_session(
         Some(session_id.clone()),
     );
 
-    // 渠道输入队列消费（对标 DSH host.ts idle 分流）：agent 空闲时渠道消息
-    // 触发新任务——把 `channel_input` 里待发的渠道消息（微信/钉钉/企微）发成
-    // 新一轮对话。无排队消息时静默跳过。
-    //
-    // 非破坏性检查队列后只消费**第一条**：`take_channel_input` 一次切出全部，
-    // 这里取 `first` 并把其余放回。`send_message` 用 `send_lock` 串行化，避免
-    // 同一时刻启动多条并发 send_message。
-    if crate::channel_connectors::manager()
-        .has_channel_input()
-        .await
-    {
-        let queued = crate::channel_connectors::manager()
-            .take_channel_input()
-            .await;
-        if let Some((text, _ts)) = queued.first() {
-            // 把剩余消息放回队列（保持入队顺序）。
-            let rest = queued
-                .iter()
-                .skip(1)
-                .map(|(t, s)| (t.clone(), *s))
-                .collect::<Vec<_>>();
-            if !rest.is_empty() {
-                let mut guard = crate::channel_connectors::manager()
-                    .channel_input
-                    .write()
-                    .await;
-                guard.extend(rest);
-            }
-            let state_clone = (*state).clone();
-            let text_clone = text.clone();
-            let app_handle_clone = app_handle.clone();
-            tokio::spawn(async move {
-                let msg_text = format!("[渠道消息] {text_clone}");
-                if let Err(e) = crate::commands::chat::send_message_internal(
-                    state_clone,
-                    app_handle_clone,
-                    msg_text,
-                    None,
-                    None,
-                )
-                .await
-                {
-                    tracing::warn!("渠道消息触发新任务失败: {e}");
-                }
-            });
-        }
-    }
-
     tracing::info!("创建新会话: {}", session_id);
     Ok(session_id)
+}
+
+/// 渠道消息自动处理入口：消费 `channel_input` 队列第一条消息，
+/// 在默认项目目录下自动创建或复用渠道专用会话，触发 agent 处理。
+///
+/// 语义：
+/// - 首次消息：在默认项目目录新建一个会话，记入 `channel_session_id`；
+/// - 后续消息：复用已有渠道会话，除非用户明确说"新建会话"；
+/// - 用户明确说"新建会话"：重置 `channel_session_id`，下条消息会新建。
+pub(crate) async fn process_channel_message(
+    state: Arc<AppState>,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    let mgr = crate::channel_connectors::manager();
+
+    // 取队列第一条
+    if !mgr.has_channel_input().await {
+        return Ok(());
+    }
+    let queued = mgr.take_channel_input().await;
+    let Some((text, _ts)) = queued.first() else {
+        return Ok(());
+    };
+    // 其余放回
+    let rest = queued
+        .iter()
+        .skip(1)
+        .map(|(t, s)| (t.clone(), *s))
+        .collect::<Vec<_>>();
+    if !rest.is_empty() {
+        let mut guard = mgr.channel_input.write().await;
+        guard.extend(rest);
+    }
+
+    // 检测用户是否明确要求新建会话
+    let wants_new_session = text
+        .to_lowercase()
+        .contains("新建会话")
+        || text.to_lowercase().contains("新会话")
+        || text.to_lowercase().contains("new session");
+
+    if wants_new_session {
+        tracing::info!("渠道消息要求新建会话，重置渠道会话");
+        mgr.set_channel_session_id(None).await;
+    }
+
+    // 获取或创建渠道会话
+    let session_id = if let Some(existing) = mgr.channel_session_id().await {
+        // 复用已有渠道会话
+        tracing::info!("渠道消息复用已有会话: {}", existing);
+        existing
+    } else {
+        // 新建渠道会话（在默认项目目录）
+        let new_id = sinocode_core::generate_session_id(None);
+        tracing::info!("渠道消息新建会话: {}", new_id);
+        mgr.set_channel_session_id(Some(new_id.clone())).await;
+        new_id
+    };
+
+    // 确保当前会话指针指向渠道会话
+    *state.current_session_id.write().await = Some(session_id.clone());
+
+    // 发送消息
+    let msg_text = format!("[渠道消息] {}", text);
+    if let Err(e) = crate::commands::chat::send_message_internal(
+        state,
+        app_handle,
+        msg_text,
+        None,
+        None,
+    )
+    .await
+    {
+        tracing::warn!("渠道消息处理失败: {e}");
+    }
+
+    Ok(())
 }
 
 /// 从源会话数据生成分支数据（纯数据变换，便于单元测试）
