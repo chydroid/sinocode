@@ -225,6 +225,9 @@ impl ReplSession {
             max_tool_iterations: max_iterations,
             extended_thinking,
             scheduler: scheduler.clone(),
+            // 触发宿主锁由 `handle_interactive` 在真正进入交互时装配；
+            // 构造期不抢锁（测试与一次性命令不该持有跨进程锁）。
+            trigger_host: None,
             output_style: OutputStyle::Default,
             agent_effort_level: AgentEffortLevel::default(),
             agent_loop,

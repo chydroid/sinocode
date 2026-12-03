@@ -167,6 +167,22 @@ fn print_sandbox_config(config: &SinoCodeConfig) {
 
 /// 处理交互模式
 pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
+    // 触发宿主锁：REPL 与 TUI/GUI 是不同进程却共享 `~/.sinocode/scheduled_tasks.json`，
+    // 只有拿到锁的宿主推进任务表（`repl::pump::fire_due_tasks` 据此判定是否 `tick`），
+    // 其余宿主只读刷新 + 节流重抢。锁不可用（home 缺失）时为 None，按唯一宿主处理。
+    session.trigger_host = sinocode_core::scheduler::TriggerHost::acquire();
+    match session.trigger_host.as_ref() {
+        Some(host) if host.is_owner() => {
+            tracing::info!("REPL 已取得定时任务触发权");
+        }
+        Some(_) => {
+            tracing::info!("定时任务触发权由其它宿主持有；REPL 只读同步任务表，每分钟重试");
+        }
+        None => {
+            tracing::warn!("触发宿主锁不可用；REPL 退化为唯一触发宿主");
+        }
+    }
+
     let model_c = cli_color(&session.current_model.clone(), "\x1b[1;32m");
     println!("{}", cli_color("🔄 进入交互模式", "\x1b[1;36m"));
     println!("    模型:   {model_c}");

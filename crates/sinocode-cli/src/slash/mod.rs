@@ -1716,6 +1716,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             }
         }
         "/tasks" => {
+            // 任务表可能刚被 TUI/GUI 或模型 schedule_* 工具在别的进程里登记/推进；
+            // 不刷新的话列表会一直停在 REPL 启动时的那一份。
+            crate::repl::pump::refresh_scheduler(&session.scheduler);
             let guard = session.scheduler.lock().unwrap_or_else(|e| e.into_inner());
             let tasks = guard.list_tasks();
             if tasks.is_empty() {
@@ -1753,7 +1756,12 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     );
                 }
                 println!("{}", "─".repeat(80));
-                println!("这些任务只在当前 REPL 会话里触发（TUI/GUI 不会触发它们）。");
+                println!(
+                    "任务表用户级持久化（~/.sinocode/scheduled_tasks.json），REPL/TUI/GUI 与模型工具共享。"
+                );
+                println!(
+                    "到点只由「触发宿主」执行一次：本进程持锁时由 REPL 空闲泵触发；TUI/GUI 持锁时由它们的常驻 watcher 触发，本列表只读同步。"
+                );
             }
         }
         "/task-graph" => {

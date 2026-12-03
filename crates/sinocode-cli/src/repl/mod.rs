@@ -54,6 +54,15 @@ pub(crate) struct ReplSession {
     /// 定时任务调度器（/schedule、/loop 与模型 schedule_* 工具共用同一实例）
     pub(crate) scheduler: sinocode_core::scheduler::SharedTaskScheduler,
 
+    /// 跨进程触发宿主锁（与 TUI/GUI 的常驻 watcher 同一把锁）。
+    ///
+    /// `~/.sinocode/scheduled_tasks.json` 被多个宿主共享：若每个进程都推进任务表，
+    /// 同一到期任务会被各触发一次（模型跑 N 遍、成本翻倍）。交互会话由
+    /// `handle_interactive` 装配本字段：拿到锁的 REPL 才 `tick`，其余只
+    /// `refresh_from_storage` 只读刷新 + 节流重抢。`None`（测试 / 未装配）按
+    /// 唯一宿主处理，保持旧行为。
+    pub(crate) trigger_host: Option<sinocode_core::scheduler::TriggerHost>,
+
     /// 输出风格
     pub(crate) output_style: OutputStyle,
 

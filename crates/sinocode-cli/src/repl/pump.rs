@@ -74,7 +74,7 @@ pub(crate) fn idle_wake_allowed(session: &ReplSession) -> bool {
 
 /// 一条到点载荷该怎么执行。
 #[derive(Debug, PartialEq, Eq)]
-enum Payload<'a> {
+pub(crate) enum Payload<'a> {
     /// 斜杠命令：在当前位置按命令执行
     Slash(&'a str),
     /// 自然语言：作为一条用户消息注入会话（pi 的调度载荷同样是提示词）
@@ -93,7 +93,10 @@ enum Payload<'a> {
 /// 控制台独占命令（`/resume` 的会话选择器、`/model <未知模型>` 的确认）只在空闲
 /// 唤醒时挡掉：那时 rustyline 正握着控制台，后台再读 stdin / 切 raw 模式会抢同一个
 /// 输入缓冲（表现为按键乱码、确认永远等不到回答）。回到提示符边界执行就没有冲突。
-fn plan_payload(command: &str, idle_wake: bool) -> Payload<'_> {
+///
+/// TUI 的常驻 watcher 复用同一判定（同进程 crate 内 `pub(crate)`），保证「哪些
+/// 载荷能自动跑」在 REPL 与 TUI 只有一份实现。
+pub(crate) fn plan_payload(command: &str, idle_wake: bool) -> Payload<'_> {
     let trimmed = command.trim();
     if !trimmed.starts_with('/') {
         return Payload::Prompt(trimmed);
@@ -113,16 +116,53 @@ fn plan_payload(command: &str, idle_wake: bool) -> Payload<'_> {
     Payload::Slash(trimmed)
 }
 
+/// 本段唤醒的调度推进：**两个角色都** `refresh_from_storage`（owner 才能看到别的
+/// 宿主刚登记的任务，非 owner 保持内存表最新），但只有触发宿主 `tick`。
+///
+/// 拆成纯同步函数便于直接断言「非触发宿主不推进」——`fire_due_tasks` 里的
+/// `tick` 一旦被无条件调用，同一到期任务就会被多个宿主各触发一次。
+fn advance_scheduler(
+    scheduler: &sinocode_core::scheduler::SharedTaskScheduler,
+    is_trigger_host: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<SchedulerEvent> {
+    let mut guard = scheduler.lock().unwrap_or_else(|e| e.into_inner());
+    guard.refresh_from_storage();
+    if is_trigger_host {
+        guard.tick(now)
+    } else {
+        Vec::new()
+    }
+}
+
+/// 只读刷新内存任务表（`/tasks` 列表等纯读路径用）。
+///
+/// 任务表可能刚被 TUI/GUI/模型工具在别的进程里登记或推进；不刷新的话列表会一直
+/// 停在 REPL 启动时的那一份。本函数只读文件、不改调度状态。
+pub(crate) fn refresh_scheduler(scheduler: &sinocode_core::scheduler::SharedTaskScheduler) {
+    scheduler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .refresh_from_storage();
+}
+
 /// 触发所有到点的定时任务。
 ///
 /// 载荷是斜杠命令就按命令执行；自然语言则作为一条用户消息发给模型。返回触发条数
 /// （含被跳过的条数——任务状态已由 `tick` 推进，不会下一轮再问一次）。
+///
+/// 与 `SchedulerRunner::start_dynamic_hosted` 同一套跨进程语义：REPL 与 TUI/GUI
+/// 共享 `~/.sinocode/scheduled_tasks.json`，只有拿到触发宿主锁的进程推进任务表；
+/// 其余进程每段唤醒只 `refresh_from_storage`（把别的宿主登记/推进的任务同步进
+/// 内存表，供 `/tasks` 与模型 `list_scheduled_tasks` 读到），不 `tick`——否则同一
+/// 到期任务会被多个宿主各触发一次。`trigger_host` 为 None（测试 / 未装配）时按
+/// 唯一宿主处理，保持旧行为。
 pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -> usize {
-    let events = session
-        .scheduler
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .tick(chrono::Utc::now());
+    let is_trigger_host = match session.trigger_host.as_mut() {
+        Some(host) => host.beat_or_retry(),
+        None => true,
+    };
+    let events = advance_scheduler(&session.scheduler, is_trigger_host, chrono::Utc::now());
     let count = events.len();
     for event in events {
         let SchedulerEvent::TaskTriggered { task_id, command } = event else {
@@ -444,6 +484,80 @@ mod tests {
         let before = session.plan_mode;
         assert_eq!(fire_due_tasks(&mut session, false).await, 0);
         assert_eq!(session.plan_mode, before, "未到点不应再动状态");
+    }
+
+    /// 非触发宿主只刷新、不推进：同一到期任务不能被多个宿主各触发一次。
+    ///
+    /// 用同一份文件构造两个调度器实例（模拟 REPL 与 TUI/GUI 两个进程）：
+    /// 宿主 A 登记并推进任务表落盘，宿主 B 的内存表还是旧的；B 的
+    /// `advance_scheduler(.., false, ..)` 必须把 A 落盘的任务读进来（证明
+    /// `refresh_from_storage` 真的调了），但**不能** `tick`（返回空、run_count
+    /// 不变）；切到触发宿主身份后才触发一次。
+    #[test]
+    fn non_trigger_host_refreshes_but_never_ticks() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("sinocode-pump-host-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("scheduled_tasks.json");
+        let _ = std::fs::remove_file(&path);
+
+        // 宿主 A：登记任务后先落盘（此时 next_run 在未来）
+        let mut host_a = sinocode_core::scheduler::TaskScheduler::from_path(&path);
+        host_a
+            .add_interval_task("提醒".to_string(), "1h", "/status".to_string(), None)
+            .unwrap();
+        host_a.persist();
+
+        // 宿主 B：读到「未到期」的旧表（next_run 仍是未来）
+        let host_b = Arc::new(std::sync::Mutex::new(
+            sinocode_core::scheduler::TaskScheduler::from_path(&path),
+        ));
+        {
+            let guard = host_b.lock().unwrap();
+            let next = guard.list_tasks()[0]
+                .next_run
+                .as_ref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .unwrap();
+            assert!(
+                next.with_timezone(&chrono::Utc) > chrono::Utc::now(),
+                "前置条件：B 载入时应是未到期的旧表"
+            );
+        }
+
+        // 宿主 A 把 next_run 拨到过去并落盘（模拟「早已到期」，B 尚未察觉）
+        for task in host_a.list_tasks_mut() {
+            task.next_run = Some((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
+        }
+        host_a.persist();
+
+        // 非触发宿主：刷新到「已到期」但绝不 tick
+        let events = advance_scheduler(&host_b, false, chrono::Utc::now());
+        assert!(events.is_empty(), "非触发宿主不得 tick");
+        {
+            let guard = host_b.lock().unwrap();
+            assert_eq!(
+                guard.list_tasks()[0].run_count,
+                0,
+                "非触发宿主不得推进任务状态"
+            );
+            let next = guard.list_tasks()[0]
+                .next_run
+                .as_ref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .unwrap();
+            assert!(
+                next.with_timezone(&chrono::Utc) <= chrono::Utc::now(),
+                "refresh_from_storage 必须把 A 落盘的到期状态读进来"
+            );
+        }
+
+        // 切为触发宿主：同一份到期任务这时才触发一次
+        let events = advance_scheduler(&host_b, true, chrono::Utc::now());
+        assert_eq!(events.len(), 1, "触发宿主应推进一次");
+        assert_eq!(host_b.lock().unwrap().list_tasks()[0].run_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 缺陷 2：`start_ambient` 此前只往注册表塞一条记录，循环从不推进。

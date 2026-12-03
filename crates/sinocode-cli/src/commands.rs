@@ -6,6 +6,48 @@ use super::*;
 use sinocode_core::config::ApiKeyValues;
 use sinocode_core::session_store::SessionMetadata;
 
+/// 校验媒体生成端点的 base_url（与 GUI `validate_webhook_url` 同口径）。
+///
+/// 只允许 HTTPS，或精确的 `http://127.0.0.1[:port][/path]` 本机开发地址。前缀匹配
+/// 会让 `http://127.0.0.1.evil.com` 这类地址绕过校验，把明文请求发往外部域名，
+/// 故取 scheme 后的 authority、去掉端口后与 `127.0.0.1` 精确比对。
+fn validate_media_base_url(value: &str) -> anyhow::Result<()> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or("");
+        if host == "127.0.0.1" {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("媒体模型 base_url 必须使用 HTTPS（本地开发仅允许 http://127.0.0.1）")
+}
+
+/// 把 `/config set image_model|video_model <JSON>` 的值写进配置槽位。
+///
+/// 与 GUI `set_config` 同形：值是**整个对象**的 JSON。解析失败或 base_url 非 HTTPS
+/// 时返回错误、不落盘。抽成纯函数便于回归测试直接覆盖解析与校验分支。
+fn apply_media_config_key(
+    config: &mut SinoCodeConfig,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<()> {
+    let media: sinocode_core::media::MediaModelConfig = serde_json::from_str(value)
+        .map_err(|e| anyhow::anyhow!("无效的 {key} 配置（应为 JSON 对象）: {e}"))?;
+    if !media.base_url.trim().is_empty() {
+        validate_media_base_url(&media.base_url)?;
+    }
+    if key == "image_model" {
+        config.image_model = media;
+    } else {
+        config.video_model = media;
+    }
+    Ok(())
+}
+
 /// 处理配置子命令
 pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow::Result<()> {
     match action {
@@ -392,6 +434,13 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                         .parse()
                         .map_err(|_| anyhow::anyhow!("strict_mode 必须是 true 或 false"))?;
                 }
+                // ── [image_model] / [video_model] 任务型模型槽位 ──
+                // 与 GUI `set_config` 同形：值是**整个对象**的 JSON（不是子键），
+                // 例如 `{"provider":"openai","model":"gpt-image-1","base_url":"https://..."}`。
+                // 直接解析成 MediaModelConfig 再整体覆盖，避免逐子键写盘时漏字段。
+                "image_model" | "video_model" => {
+                    apply_media_config_key(&mut config, &key, &value)?;
+                }
                 k if k.starts_with("api_keys.") => {
                     let provider_name = k
                         .strip_prefix("api_keys.")
@@ -432,6 +481,7 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                          memory.auto_capture, memory.recall_budget_chars\n  \
                          server.host, server.port\n  \
                          sandbox.network_enabled, sandbox.strict_mode\n  \
+                         image_model, video_model（整对象 JSON：{{\"provider\":..,\"model\":..,\"base_url\":..}}）\n  \
                          api_keys.<provider_name>\n（可加 --scope user|project|active 指定写入作用域）",
                         key
                     );
@@ -2398,4 +2448,75 @@ fn truncate_cell(text: &str, max: usize) -> String {
     }
     let head: String = text.chars().take(max.saturating_sub(1)).collect();
     format!("{head}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/config set image_model` 走整对象 JSON：解析后落到正确槽位。
+    #[test]
+    fn media_config_key_writes_image_slot() {
+        let mut config = SinoCodeConfig::default();
+        apply_media_config_key(
+            &mut config,
+            "image_model",
+            r#"{"provider":"openai","model":"gpt-image-1","base_url":"https://api.example.com","timeout_secs":120}"#,
+        )
+        .expect("合法配置应通过");
+        assert_eq!(config.image_model.model, "gpt-image-1");
+        assert_eq!(config.image_model.base_url, "https://api.example.com");
+        assert_eq!(config.image_model.timeout_secs, 120);
+        // 只写对应槽位，视频槽位保持默认
+        assert!(config.video_model.model.is_empty());
+    }
+
+    #[test]
+    fn media_config_key_writes_video_slot() {
+        let mut config = SinoCodeConfig::default();
+        apply_media_config_key(
+            &mut config,
+            "video_model",
+            r#"{"provider":"openai","model":"sora","base_url":"https://api.example.com"}"#,
+        )
+        .expect("合法配置应通过");
+        assert_eq!(config.video_model.model, "sora");
+        assert!(config.image_model.model.is_empty(), "不应误写生图槽位");
+    }
+
+    /// 非对象 JSON 必须 fail-fast，而不是静默把槽位清空。
+    #[test]
+    fn media_config_key_rejects_non_object() {
+        let mut config = SinoCodeConfig::default();
+        let err = apply_media_config_key(&mut config, "image_model", "not-json")
+            .expect_err("非法 JSON 必须报错");
+        assert!(err.to_string().contains("应为 JSON 对象"), "{err}");
+        assert!(config.image_model.model.is_empty(), "失败不得改动配置");
+    }
+
+    /// base_url 校验：只放行 HTTPS 与精确的 127.0.0.1 本机地址。
+    #[test]
+    fn media_base_url_validation_is_exact() {
+        assert!(validate_media_base_url("https://api.example.com").is_ok());
+        assert!(validate_media_base_url("http://127.0.0.1:8080/v1").is_ok());
+        assert!(validate_media_base_url("  HTTPS://API.EXAMPLE.COM  ").is_ok());
+        // 前缀绕过必须被挡：127.0.0.1.evil.com 不是本机
+        assert!(validate_media_base_url("http://127.0.0.1.evil.com").is_err());
+        assert!(validate_media_base_url("http://example.com").is_err());
+        assert!(validate_media_base_url("ftp://api.example.com").is_err());
+    }
+
+    /// 端到端：非 HTTPS 的 base_url 经 `apply_media_config_key` 也被拒，配置不变。
+    #[test]
+    fn media_config_key_rejects_plain_http_remote() {
+        let mut config = SinoCodeConfig::default();
+        let err = apply_media_config_key(
+            &mut config,
+            "video_model",
+            r#"{"model":"sora","base_url":"http://example.com"}"#,
+        )
+        .expect_err("明文远程地址必须被拒");
+        assert!(err.to_string().contains("必须使用 HTTPS"), "{err}");
+        assert!(config.video_model.model.is_empty());
+    }
 }

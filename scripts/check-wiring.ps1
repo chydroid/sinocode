@@ -683,6 +683,10 @@ $contracts = @(
         note = '宿主感知常驻调度器：core 定义 + TUI watcher + GUI watcher；缺任一端则该宿主不再触发到点任务（此前被误删过一次，见 CHANGELOG 1.0.622）'
     },
     @{
+        id = 'schedule-trigger-host'; needle = 'beat_or_retry'; minFiles = 2
+        note = '跨进程触发权：REPL 空闲泵必须持有 TriggerHost 并在每拍 beat_or_retry（core 定义 + repl/pump.rs 调用）。缺则 REPL 与 TUI/GUI 并行时同一到期任务被多宿主各触发一次'
+    },
+    @{
         id = 'worktree-tool-dispatch'; needle = 'execute_worktree_tool('; minHits = 2
         note = 'worktree 工具：worktree_tools 实现 + impl_step 拦截；缺拦截会当普通工具报未实现'
     },

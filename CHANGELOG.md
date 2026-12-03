@@ -1,3 +1,40 @@
+## [1.0.624] — 2026-12-03
+
+### 修复：REPL/TUI 定时任务的跨宿主互斥与自管理
+
+1.0.622 上线用户级定时任务后，三个宿主（REPL/TUI/GUI）共享同一份任务表，但只有 TUI/GUI
+的常驻 watcher 走 `TriggerHost` 触发权，REPL 侧三处未接线——并行运行时会重复触发，且
+REPL 的 `/tasks` 文案与 TUI 的 `/schedule` 能力都有缺口。本版把两侧补齐并对齐语义。
+
+- **REPL 接入触发宿主锁**：`handle_interactive` 装配 `TriggerHost::acquire()`；
+  `repl/pump.rs::fire_due_tasks` 每拍 `beat_or_retry()`，只有持有者 `tick`，其余只
+  `refresh_from_storage()`。抽出的 `advance_scheduler` 直接断言「非触发宿主刷新但绝不推进」，
+  防止 `tick` 被无条件调用后同一到期任务被多宿主各跑一遍（模型跑 N 遍、成本翻倍）。
+- **TUI watcher 挡掉会结束会话的载荷**：此前 `/schedule "*/5 * * * *" /quit` 到点会真的
+  结束 TUI。现在 `enqueue_triggered_task` 复用 REPL 的 `plan_payload`，`EndSession` 只推
+  警告通知、不入队（`plan_payload` / `Payload` 提为 `pub(crate)`，判定在 REPL/TUI 只有一份）。
+- **REPL `/tasks` 文案纠正 + 读盘刷新**：旧文案「这些任务只在当前 REPL 会话里触发（TUI/GUI
+  不会触发它们）」与共享持久化的事实相反；改为说明「用户级共享、只有触发宿主执行一次」，
+  并在列前 `refresh_scheduler` 同步别的宿主登记/推进的任务。
+- **TUI `/schedule` 管理子命令**：新增 `list|ls`、`remove|rm|delete <ID>`、
+  `toggle|enable|disable <ID>`，复用核心 `list_tasks`/`remove_task`/`toggle_task`，每次先
+  `refresh_from_storage`。修正 `toggle_task` 返回值语义误用——它返回**切换后的启用状态**
+  而非「是否找到」，停用启用中的任务会返回 `false`，原实现会误报「找不到任务」（实测
+  2026-12-03）；现先判命中再切换并回显「已启用/已停用」。
+- **媒体配置在 TUI/CLI 可管理**：`/config set image_model|video_model <JSON>` 进 CLI 白名单
+  （与 GUI `set_config` 同形，整对象 JSON，base_url 仅 HTTPS 或精确 `http://127.0.0.1`，
+  拒绝 `127.0.0.1.evil.com` 前缀绕过）；TUI `reload_config` 调 `refresh_media_tools_from_config`
+  重建 `spawn_image`/`spawn_video` 执行体（注册表是活的，`build_engine` 每轮重读，下一轮模型可见）。
+- **接线门禁**：新增 `schedule-trigger-host` 契约（needle `beat_or_retry`, minFiles=2：
+  core 定义 + `repl/pump.rs` 调用），防止 REPL 触发权接线被静默删除。
+
+验证：`cargo check -p sinocode-cli --bins --tests`；靶向测试 `repl::pump`（8）、
+`commands::tests`（5）、`tui::tests`（191，含新增 `tui_schedule_management_reads_and_mutates_shared_table`、
+`triggered_task_enqueues_executable_payloads_and_blocks_quit`、
+`reload_config_refreshes_media_tools_with_new_slot_config`、
+`media_config_value_keeps_json_with_spaces`）全绿；
+`pwsh scripts/check-wiring.ps1`（150 条契约 0 失败 / 零引用 28，基线 29）通过。
+
 ## [1.0.623] — 2026-12-03
 
 ### 修复：纯思考空转止损、媒体能力接线与渠道队列自锁

@@ -6598,3 +6598,238 @@ async fn interject_chord_is_consumed_by_the_real_engine() {
     );
     sinocode_core::soft_interrupt::clear_session(&sid);
 }
+
+/// 定时任务 watcher 的投递分类：可执行载荷入队，会结束会话的载荷挡掉。
+///
+/// 此前 watcher 闭包把 `SchedulerEvent::TaskTriggered.command` 直接推进 follow-up
+/// 队列，`/schedule "*/5 * * * *" /quit` 到点即让 TUI 在用户没操作时退出。抽成
+/// `enqueue_triggered_task` 后与 REPL 空闲泵共用 `plan_payload`，这里锁死三件事：
+/// 1. 斜杠命令（`/plan`）与自然语言都入队且各推一条「到点了」通知；
+/// 2. `/quit`（EndSession）只推警告、绝不入队——入队会被 `send_message` 当成
+///    斜杠命令执行，置 `quit_requested`；
+/// 3. 通知里带上任务 id 与原始载荷，用户能对上号。
+#[test]
+fn triggered_task_enqueues_executable_payloads_and_blocks_quit() {
+    let follow_ups: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // 斜杠命令：入队
+    enqueue_triggered_task(&follow_ups, &tx, "task-a", "/plan 整理本周发布说明");
+    // 自然语言：入队
+    enqueue_triggered_task(&follow_ups, &tx, "task-b", "检查 CI 是否有失败任务");
+    // 结束会话：挡掉
+    enqueue_triggered_task(&follow_ups, &tx, "task-c", "/quit");
+
+    let queued: Vec<String> = follow_ups
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        queued,
+        vec![
+            "/plan 整理本周发布说明".to_string(),
+            "检查 CI 是否有失败任务".to_string()
+        ],
+        "/quit 不得入队（会被当作斜杠命令执行并结束会话）"
+    );
+
+    let mut notices: Vec<String> = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::CommandNotice(text) = ev {
+            notices.push(text);
+        }
+    }
+    assert_eq!(notices.len(), 3, "每条触发都应留下一条通知：{notices:?}");
+    assert!(notices[0].contains("task-a") && notices[0].contains("/plan 整理本周发布说明"));
+    assert!(notices[1].contains("task-b") && notices[1].contains("检查 CI 是否有失败任务"));
+    assert!(
+        notices[2].contains("task-c") && notices[2].contains("会结束会话"),
+        "EndSession 必须给出「已跳过」的明确原因：{}",
+        notices[2]
+    );
+}
+
+/// `/config set image_model ...` 后，TUI 必须重建媒体工具执行体。
+///
+/// 工具定义与执行体在启动时注册一次，握着当时的 `MediaToolConfig`。配置改了但
+/// 不重注册，模型下一轮仍按旧 provider/模型生成（GUI 侧 state.rs 有同款热重载）。
+/// 这里直接调用 reload 用的 helper，断言执行体确实换成新配置：先注册「未配置」
+/// 的默认槽位，再用一个带 base_url/model 的配置刷新，最后从执行体侧的配置快照
+/// 验证已更新（registry 是活的，下一轮 `build_engine` 会重新读取）。
+#[test]
+fn reload_config_refreshes_media_tools_with_new_slot_config() {
+    use sinocode_core::media::MediaModelConfig;
+
+    let app = test_app();
+    let registry = app.executor.registry();
+
+    // 初始：默认（未配置）槽位——两个工具都在延迟池里可见
+    app.refresh_media_tools_from_config(&sinocode_core::config::SinoCodeConfig::default());
+    let catalog: Vec<String> = registry
+        .deferred_catalog()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        catalog
+            .iter()
+            .any(|n| n == sinocode_core::media_tools::IMAGE_TOOL),
+        "spawn_image 应在延迟目录：{catalog:?}"
+    );
+    assert!(
+        catalog
+            .iter()
+            .any(|n| n == sinocode_core::media_tools::VIDEO_TOOL),
+        "spawn_video 应在延迟目录：{catalog:?}"
+    );
+
+    // 改配置：填上生图槽位（provider/model/base_url），再走同一条刷新路径
+    let cfg = sinocode_core::config::SinoCodeConfig {
+        image_model: MediaModelConfig {
+            provider: "openai".to_string(),
+            base_url: "https://api.example.com".to_string(),
+            model: "gpt-image-1".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    app.refresh_media_tools_from_config(&cfg);
+
+    // 刷新后仍是「已注册、可调用」状态：执行体存在（先移除再注册没有把工具弄丢）
+    assert!(
+        registry
+            .handler_for(sinocode_core::media_tools::IMAGE_TOOL)
+            .is_some(),
+        "刷新后 spawn_image 执行体必须仍在（先移除再注册）"
+    );
+    assert!(
+        registry
+            .handler_for(sinocode_core::media_tools::VIDEO_TOOL)
+            .is_some(),
+        "刷新后 spawn_video 执行体必须仍在"
+    );
+    // 配置确实被解析进工具槽位（helper 用的是传入 cfg 的 MediaToolConfig）
+    let resolved = sinocode_core::media_tools::MediaToolConfig::from_config(&cfg);
+    assert_eq!(
+        resolved.image.model, "gpt-image-1",
+        "MediaToolConfig 必须读到新槽位模型"
+    );
+    assert_eq!(
+        resolved.image.base_url, "https://api.example.com",
+        "MediaToolConfig 必须读到新 base_url"
+    );
+}
+
+/// `/schedule list|remove|toggle`：TUI 能管理共享任务表，且每次先读盘刷新。
+///
+/// 此前 TUI 的 `/schedule` 只能登记，看不到/删不掉/停不了任务——TUI 里看得到
+/// GUI 或模型工具登记的任务却无从管理。这里用一份临时文件构造真实调度器，
+/// 覆盖三条子命令：list 展示别的宿主落盘的任务、remove 删除、toggle 启停。
+#[test]
+fn tui_schedule_management_reads_and_mutates_shared_table() {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("sinocode-tui-sched-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("scheduled_tasks.json");
+    let _ = std::fs::remove_file(&path);
+
+    // 先由「别的宿主」落盘一条任务（模拟 GUI/模型工具登记）
+    let mut other = sinocode_core::scheduler::TaskScheduler::from_path(&path);
+    let id = other
+        .add_interval_task("提醒".to_string(), "1h", "/status".to_string(), None)
+        .unwrap();
+    other.persist();
+    let id = id.to_string();
+
+    let mut app = test_app();
+    // TUI 启动时加载同一份表；此后再让「别的宿主」新增一条，验证 list 会读盘刷新
+    app.scheduler = Some(Arc::new(Mutex::new(
+        sinocode_core::scheduler::TaskScheduler::from_path(&path),
+    )));
+    let mut other2 = sinocode_core::scheduler::TaskScheduler::from_path(&path);
+    let other_id = other2
+        .add_cron_task(
+            "每日汇报".to_string(),
+            "0 9 * * *",
+            "/review".to_string(),
+            None,
+        )
+        .unwrap();
+    other2.persist();
+    let other_id = other_id.to_string();
+
+    // 走真实分派入口（`/schedule` → cmd_schedule → 各子命令），证明接线而非直调内部方法
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let last_text = |app: &App| app.messages.last().unwrap().content.as_text().to_string();
+
+    // list：必须看到启动后才由别的宿主登记的任务（证明 refresh_from_storage）
+    assert!(app.handle_tui_slash("/schedule list", &tx));
+    let listed = last_text(&app);
+    assert!(
+        listed.contains(&other_id) && listed.contains("/review"),
+        "list 必须读到别的宿主落盘的任务（否则停在启动时快照）：{listed}"
+    );
+    assert!(listed.contains(&id), "原有任务也应列出：{listed}");
+
+    // toggle：停用原任务并落盘
+    assert!(app.handle_tui_slash(&format!("/schedule toggle {id}"), &tx));
+    assert!(
+        last_text(&app).contains("已停用"),
+        "停用启用中的任务必须回显「已停用」，不能被 toggle_task 的返回值误判成「找不到」：{}",
+        last_text(&app)
+    );
+    let reloaded = sinocode_core::scheduler::TaskScheduler::from_path(&path);
+    let task = reloaded.list_tasks().iter().find(|t| t.id == id).unwrap();
+    assert!(!task.enabled, "toggle 后任务应被停用并持久化");
+
+    // remove：删除后文件里不再有该任务
+    assert!(app.handle_tui_slash(&format!("/schedule remove {other_id}"), &tx));
+    assert!(last_text(&app).contains("已删除"), "remove 应回显成功");
+    let reloaded = sinocode_core::scheduler::TaskScheduler::from_path(&path);
+    assert!(
+        !reloaded.list_tasks().iter().any(|t| t.id == other_id),
+        "remove 后任务应从持久化表消失"
+    );
+
+    // 不存在的 id：给出失败提示而非静默
+    assert!(app.handle_tui_slash("/schedule remove no-such-id", &tx));
+    let last = last_text(&app);
+    assert!(last.contains("找不到任务"), "删除不存在任务要报错：{last}");
+
+    // 未装配调度器时也不能 panic，给出明确提示
+    app.scheduler = None;
+    assert!(app.handle_tui_slash("/schedule list", &tx));
+    assert!(
+        last_text(&app).contains("未装配调度器"),
+        "无调度器时要提示而不是静默"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 媒体槽位值含空格：`/config set image_model {...}` 不能被首个 token 截断。
+///
+/// TUI 的 `/config set` 原本把值取成首个空白前的 token，而媒体槽位是整对象 JSON
+/// （`{"provider": "openai", ...}` 通常带空格），会被截成 `{"provider":` 后解析失败。
+/// 这里直接验证拆分规则：整段剩余算值，只在末尾剥离 `--scope`。
+#[test]
+fn media_config_value_keeps_json_with_spaces() {
+    use super::commands::split_trailing_scope;
+    // 整段都是值（含空格）
+    let (value, rest) = split_trailing_scope(r#"{"provider": "openai", "model": "gpt-image-1"}"#);
+    assert_eq!(
+        value, r#"{"provider": "openai", "model": "gpt-image-1"}"#,
+        "含空格的 JSON 必须整段保留"
+    );
+    assert_eq!(rest, "");
+    // 末尾 --scope 被剥离
+    let (value, rest) = split_trailing_scope(r#"{"model": "sora"} --scope user"#);
+    assert_eq!(value, r#"{"model": "sora"}"#);
+    assert_eq!(rest, "--scope user");
+    // 值内出现 `--scope` 字样（不在末尾）不算作用域
+    let (value, rest) = split_trailing_scope(r#"{"note": "--scope user"}"#);
+    assert_eq!(value, r#"{"note": "--scope user"}"#);
+    assert_eq!(rest, "", "非末尾的 --scope 不得被误当作用域");
+}

@@ -6010,6 +6010,41 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// 把一条到点任务的载荷投递给主循环：可执行的入 follow-up 队列，会结束会话的挡掉。
+///
+/// 与 REPL 空闲泵共用 [`crate::repl::pump::plan_payload`]：`/schedule "*/5 * * * *" /quit`
+/// 是合法登记，但到点照跑会让用户在某次操作前发现 TUI 自己关了。分类结果决定：
+/// - `EndSession`：只推一条警告通知，**不**入队（否则 `send_message` → `/quit` 会置
+///   `quit_requested`，界面在用户没操作时退出）；
+/// - 其余（斜杠命令 / 自然语言）：推「到点了」通知并入队，忙时排队、闲时由
+///   `drain_follow_up` 执行。
+///
+/// 用 `idle_wake = false`：TUI 的斜杠命令走自己的 `handle_tui_slash`，不存在 REPL
+/// 里 rustyline 抢占控制台的问题，只有「结束会话」这一类需要挡。
+fn enqueue_triggered_task(
+    follow_ups: &Arc<Mutex<VecDeque<String>>>,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+    task_id: &str,
+    command: &str,
+) {
+    match crate::repl::pump::plan_payload(command, false) {
+        crate::repl::pump::Payload::EndSession => {
+            let _ = tx.send(AppEvent::CommandNotice(format!(
+                "⚠ 定时任务 {task_id} 的载荷「{command}」会结束会话，已跳过（下次到期仍会提示）"
+            )));
+        }
+        _ => {
+            let _ = tx.send(AppEvent::CommandNotice(format!(
+                "⏰ 定时任务 {task_id} 触发：{command}"
+            )));
+            follow_ups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(command.to_string());
+        }
+    }
+}
+
 // =============================================================================
 // TUI 主入口
 // =============================================================================
@@ -6267,13 +6302,7 @@ pub async fn run_tui(
                 else {
                     return;
                 };
-                let _ = trigger_tx.send(AppEvent::CommandNotice(format!(
-                    "⏰ 定时任务 {task_id} 触发：{command}"
-                )));
-                follow_ups
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(command);
+                enqueue_triggered_task(&follow_ups, &trigger_tx, &task_id, &command);
             })
             .await;
         scheduler_handle = Some(handle);

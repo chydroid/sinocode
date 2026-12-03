@@ -45,6 +45,24 @@ pub(super) fn command_help(name: &str) -> Option<String> {
     sinocode_core::slash_catalog::command_help(name, sinocode_core::slash_catalog::Surface::Tui)
 }
 
+/// 把「整对象 JSON 值 + 可选尾部 `--scope X`」拆开，供媒体槽位这类含空格的值使用。
+///
+/// 只认**末尾**的 `--scope user|project|active`：JSON 内容里若恰好出现 `--scope`
+/// 字样（如某个字段值），不在末尾就仍算值的一部分，不会误切。
+pub(super) fn split_trailing_scope(tail: &str) -> (&str, &str) {
+    let trimmed = tail.trim_end();
+    for scope in ["user", "project", "active"] {
+        let suffix = format!("--scope {scope}");
+        if let Some(value) = trimmed.strip_suffix(&suffix) {
+            // 值必须非空，且 `--scope` 前至少隔一个空白（避免把 `x--scope` 误拆）
+            if value.ends_with(char::is_whitespace) {
+                return (value.trim_end(), &trimmed[value.len()..]);
+            }
+        }
+    }
+    (trimmed, "")
+}
+
 // =============================================================================
 // 分发入口
 // =============================================================================
@@ -998,9 +1016,36 @@ impl App {
         let rest = args.trim();
         if rest.is_empty() {
             self.push_notice(
-                "用法: /schedule <cron表达式> <命令或提示词>\n示例: /schedule \"0 9 * * 1-5\" /review\n      /schedule \"*/5 * * * *\" 汇总昨天的提交并列出风险点\ncron 按本地时间解释；到点由本 TUI 触发（忙时排队、闲时执行）。",
+                "用法: /schedule <cron表达式> <命令或提示词>\n示例: /schedule \"0 9 * * 1-5\" /review\n      /schedule \"*/5 * * * *\" 汇总昨天的提交并列出风险点\n管理: /schedule list | /schedule remove <ID> | /schedule toggle <ID>\ncron 按本地时间解释；到点由本 TUI 触发（忙时排队、闲时执行）。",
             );
             return;
+        }
+        // 管理子命令：cron 表达式只含数字与 `* , - /`，不会与这些词冲突。
+        let mut tokens = rest.split_whitespace();
+        match tokens.next().unwrap_or("") {
+            "list" | "ls" => {
+                self.push_notice(&self.schedule_list_text());
+                return;
+            }
+            "remove" | "rm" | "delete" => {
+                let id = tokens.next().unwrap_or("").to_string();
+                if id.is_empty() {
+                    self.push_notice("用法: /schedule remove <任务ID>（ID 见 /schedule list）");
+                    return;
+                }
+                self.schedule_mutate(&id, true);
+                return;
+            }
+            "toggle" | "enable" | "disable" => {
+                let id = tokens.next().unwrap_or("").to_string();
+                if id.is_empty() {
+                    self.push_notice("用法: /schedule toggle <任务ID>（ID 见 /schedule list）");
+                    return;
+                }
+                self.schedule_mutate(&id, false);
+                return;
+            }
+            _ => {}
         }
         // 解析带引号的 cron 表达式；不带引号则首个空格前是表达式。
         let (expression, command) = if let Some(stripped) = rest.strip_prefix('"') {
@@ -1041,6 +1086,91 @@ impl App {
                 id, expression
             )),
             Err(e) => self.push_notice(&format!("添加定时任务失败: {e}")),
+        }
+    }
+
+    /// `/schedule list`：列出用户级任务表（先读刷新，看到别的宿主登记/推进的任务）。
+    fn schedule_list_text(&self) -> String {
+        let tasks = match self.scheduler.clone() {
+            Some(scheduler) => {
+                let mut guard = scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                guard.refresh_from_storage();
+                guard.list_tasks().to_vec()
+            }
+            None => {
+                return "当前 TUI 未装配调度器".to_string();
+            }
+        };
+        if tasks.is_empty() {
+            return "没有定时任务。用 /schedule <cron表达式> <命令> 或 /loop <间隔> <命令> 登记。"
+                .to_string();
+        }
+        let mut s = format!("定时任务列表 (共 {} 个)：\n", tasks.len());
+        for task in &tasks {
+            let status = if task.enabled { "启用" } else { "禁用" };
+            let schedule_desc = match &task.schedule {
+                sinocode_core::scheduler::ScheduleMode::Cron { expression } => {
+                    format!("cron: {expression}")
+                }
+                sinocode_core::scheduler::ScheduleMode::Interval { description, .. } => {
+                    format!("间隔: {description}")
+                }
+                sinocode_core::scheduler::ScheduleMode::Once { delay_seconds } => {
+                    format!("延迟: {delay_seconds}s")
+                }
+            };
+            s.push_str(&format!(
+                "[{}] {} - {} ({})\n  下次执行: {}  已执行: {} 次\n",
+                task.id,
+                status,
+                task.command,
+                schedule_desc,
+                task.next_run.as_deref().unwrap_or("N/A"),
+                task.run_count
+            ));
+        }
+        s.push_str("删除: /schedule remove <ID>   启停: /schedule toggle <ID>");
+        s
+    }
+
+    /// 删除（`remove = true`）或启停一条任务，并把结果推成通知。
+    ///
+    /// 注意 `TaskScheduler::toggle_task` 的返回值是**切换后的启用状态**，不是
+    /// 「是否找到」：停用一个启用中的任务会返回 `false`。若直接拿它当成功标志，
+    /// 停用会被误报成「找不到任务」（实测 2026-12-03）。这里先查任务是否在表里
+    /// 判定命中，再切换并把新的启用状态回显出来。
+    fn schedule_mutate(&mut self, id: &str, remove: bool) {
+        let outcome = match self.scheduler.clone() {
+            Some(scheduler) => {
+                let mut guard = scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                guard.refresh_from_storage();
+                if remove {
+                    guard.remove_task(id).then_some(None)
+                } else {
+                    let exists = guard.list_tasks().iter().any(|t| t.id == id);
+                    if exists {
+                        let now_enabled = guard.toggle_task(id);
+                        Some(Some(now_enabled))
+                    } else {
+                        None
+                    }
+                }
+            }
+            None => {
+                self.push_notice("当前 TUI 未装配调度器");
+                return;
+            }
+        };
+        match outcome {
+            Some(None) => self.push_notice(&format!("已删除定时任务 {id}")),
+            Some(Some(true)) => self.push_notice(&format!("已启用定时任务 {id}")),
+            Some(Some(false)) => self.push_notice(&format!("已停用定时任务 {id}")),
+            None => {
+                let action = if remove { "删除" } else { "切换状态" };
+                self.push_notice(&format!(
+                    "{action}失败：找不到任务 {id}（用 /schedule list 查看 ID）"
+                ));
+            }
         }
     }
 
@@ -2018,29 +2148,37 @@ impl App {
             self.push_notice(&self.config_text());
             return;
         }
-        let mut parts = rest.split_whitespace();
-        match parts.next() {
-            Some("set") | Some("s") => {
-                let key = match parts.next() {
-                    Some(k) if !k.is_empty() => k.to_string(),
-                    _ => {
-                        self.push_notice(
-                            "用法：/config set <键> <值> [--scope user|project|active]",
-                        );
-                        return;
+        let (sub, tail) = match rest.split_once(char::is_whitespace) {
+            Some((sub, tail)) => (sub, tail.trim_start()),
+            None => (rest, ""),
+        };
+        match sub {
+            "set" | "s" => {
+                let (key, tail) = match tail.split_once(char::is_whitespace) {
+                    Some((k, t)) => (k, t.trim_start()),
+                    None => (tail, ""),
+                };
+                if key.is_empty() {
+                    self.push_notice("用法：/config set <键> <值> [--scope user|project|active]");
+                    return;
+                }
+                // 媒体槽位是**整对象 JSON**（通常含空格），整段剩余都算值，只剥离尾部
+                // 的 `--scope`；其它键沿用「值取首个 token」，避免改变既有命令语义。
+                let (value, scope_tail) = if matches!(key, "image_model" | "video_model") {
+                    split_trailing_scope(tail)
+                } else {
+                    match tail.split_once(char::is_whitespace) {
+                        Some((v, t)) => (v, t.trim_start()),
+                        None => (tail, ""),
                     }
                 };
-                let value = match parts.next() {
-                    Some(v) if !v.is_empty() => v.to_string(),
-                    _ => {
-                        self.push_notice(
-                            "用法：/config set <键> <值> [--scope user|project|active]",
-                        );
-                        return;
-                    }
-                };
-                let scope = match parts.next() {
-                    Some("--scope") => match parts.next() {
+                if value.is_empty() {
+                    self.push_notice("用法：/config set <键> <值> [--scope user|project|active]");
+                    return;
+                }
+                let mut scope_parts = scope_tail.split_whitespace();
+                let scope = match scope_parts.next() {
+                    Some("--scope") => match scope_parts.next() {
                         Some("user") => crate::cli_args::ScopeArg::User,
                         Some("project") => crate::cli_args::ScopeArg::Project,
                         Some("active") => crate::cli_args::ScopeArg::Active,
@@ -2063,7 +2201,11 @@ impl App {
                 };
                 // 复用 CLI 的 handle_config（quiet=true 避免 stdout 污染 TUI 屏幕）
                 match crate::commands::handle_config(
-                    Some(crate::cli_args::ConfigAction::Set { key, value, scope }),
+                    Some(crate::cli_args::ConfigAction::Set {
+                        key: key.to_string(),
+                        value: value.to_string(),
+                        scope,
+                    }),
                     true,
                 ) {
                     Ok(()) => {
@@ -2076,12 +2218,11 @@ impl App {
                     }
                 }
             }
-            Some(other) => {
+            other => {
                 self.push_notice(&format!(
                     "未知 /config 子命令：{other}。用法：/config [set <键> <值>]"
                 ));
             }
-            None => {}
         }
     }
 
@@ -2099,12 +2240,36 @@ impl App {
         self.context_window = cfg.general.context_window;
         self.plan_mode = cfg.agent.plan_mode;
         self.config = cfg.clone();
+        // 媒体工具热重载：`/config set image_model ...` / `video_model` 改了槽位后，
+        // 已注册的 spawn_image / spawn_video 仍握着旧配置（工具定义与执行体在启动时
+        // 注册一次）。与 GUI state.rs 同口径：用新配置重建执行体（先移除再注册），
+        // 否则「配置改得进、工具仍按旧 provider/模型生成」。失败只告警不中断配置重载。
+        self.refresh_media_tools_from_config(&cfg);
         // 推理强度覆盖（`/think` 设置）不随配置重载清除。
         // 配置里没有 reasoning-effort 的键（只有 `agent.thinking_effort_level` 走
         // 扩展思考预算，与 `reasoning_effort` 是两条通道），故重载时没有可跟随的
         // 值；此前这里无条件置 `None`，等于用户 `reload` 一次就丢掉刚设的强度。
         // 需要回到 `agent_effort_level` 四档映射时，用 `/think auto` 显式清除。
         // 权限/沙箱规则已在各自命令里直接落盘，这里只刷新引用
+    }
+
+    /// 用给定配置重建已注册的媒体工具执行体（`spawn_image` / `spawn_video`）。
+    ///
+    /// 抽成独立方法便于回归测试直接验证「配置变化 → 执行体被重建」，而不必
+    /// 走 `/config set` 的落盘路径。注册表是活的：`spawn_engine_turn` 每轮由
+    /// `build_engine` 重新读 `executor.registry()`，因此重注册对下一轮模型可见。
+    pub(crate) fn refresh_media_tools_from_config(
+        &self,
+        cfg: &sinocode_core::config::SinoCodeConfig,
+    ) {
+        let working_dir = std::path::PathBuf::from(&self.executor.context().working_dir);
+        if let Err(e) = sinocode_core::media_tools::refresh_media_tools(
+            self.executor.registry(),
+            sinocode_core::media_tools::MediaToolConfig::from_config(cfg),
+            working_dir,
+        ) {
+            tracing::warn!("媒体工具热重载失败: {e}");
+        }
     }
 
     fn doctor_text(&self) -> String {
