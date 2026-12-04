@@ -35,7 +35,7 @@ pub(super) fn arg_shape_hint(tool_name: &str) -> Option<&'static str> {
         "run_command" => Some(
             "正确形态: {\"command\": \"...\", \"cwd\": \"...\", \"timeout_ms\": 600000}\n\
              注意: 不要传 intent/reason 等描述字段（会被自动忽略）；\
-             多行脚本先 write_file 成 .ps1，再用 -File 执行，不要拼 powershell -Command。",
+             多行脚本先 write_file 成脚本文件再执行（Windows 默认 Git Bash 用 .sh，PowerShell 模式用 .ps1），不要嵌套同壳调用。",
         ),
         _ => None,
     }

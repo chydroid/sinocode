@@ -101,6 +101,8 @@ export interface AppConfig {
   command_idle_timeout_secs?: number;
   thinking_only_timeout_secs?: number;
   no_content_wall_clock_timeout_secs?: number;
+  /** Windows 默认命令体系：git_bash（默认）/ powershell */
+  default_shell?: "git_bash" | "powershell";
   /** 渠道任务进度回发间隔（每 N 次迭代回发一条进度报告，0 = 关闭），默认 5 */
   channel_progress_interval?: number;
   base_url?: string;

@@ -100,11 +100,8 @@ async fn test_run_command_spills_large_output_to_readable_file() {
     lines[19_999] = "LAST_LINE_anchor".to_string();
     std::fs::write(temp_dir.path().join("big.txt"), lines.join("\n")).unwrap();
 
-    let command = if cfg!(target_os = "windows") {
-        "type big.txt"
-    } else {
-        "cat big.txt"
-    };
+    // 默认命令体系是 Git Bash（POSIX），`type` 是 cmd 内建、在 bash 下不存在。
+    let command = "cat big.txt";
     let registry = Arc::new(ToolRegistry::default());
     // 落盘累加器挂在**流式读取路径**上（CLI/GUI 的 agent 循环都带 output_callback）
     let mut context = test_context(temp_dir.path());
@@ -196,11 +193,7 @@ async fn test_run_command_non_streaming_large_output_does_not_deadlock() {
     lines[19_999] = "NONSTREAM_LAST_anchor".to_string();
     std::fs::write(temp_dir.path().join("big.txt"), lines.join("\n")).unwrap();
 
-    let command = if cfg!(target_os = "windows") {
-        "type big.txt"
-    } else {
-        "cat big.txt"
-    };
+    let command = "cat big.txt";
     let registry = Arc::new(ToolRegistry::default());
     // 故意**不装** output_callback → 走 run_command_with_process_tree 非流式路径
     let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
@@ -449,12 +442,10 @@ async fn test_run_command_user_timeout_converts_to_background_not_kill() {
     // 反复重置（select! 每轮重建 future → 1 秒计时归零），于是永不触发。
     // 用纯计算循环而非 ping：ping 依赖 ICMP，在沙箱/容器里可能立刻退化为
     // 退出码 1（无可回显目标），让本测试变成随机失败（实测踩过）。
-    let long_command = if cfg!(target_os = "windows") {
-        // 每秒输出一行，共 30 秒
-        "1..30 | ForEach-Object { Write-Output \"tick $_\"; Start-Sleep -Seconds 1 }"
-    } else {
-        "i=0; while [ $i -lt 30 ]; do echo tick $i; sleep 1; i=$((i+1)); done"
-    };
+    // 默认命令体系是 Git Bash（POSIX），每秒输出一行。
+    // 不用 `$((...))` / `$(...)`：POSIX 下 `$(` 命中危险命令的「命令替换」规则，
+    // 会被前置拦截而走不到超时转后台路径。循环本身无限，靠末尾 kill 清理。
+    let long_command = "while true; do echo tick; sleep 1; done";
 
     let start = std::time::Instant::now();
     let result = executor
@@ -1403,11 +1394,8 @@ async fn test_shell_delete_not_undone() {
     assert_eq!(executor.undo_stack_size().await, 1);
 
     // shell 删除不入撤销栈
-    let del_cmd = if cfg!(target_os = "windows") {
-        "Remove-Item -Path delete_me.txt"
-    } else {
-        "rm delete_me.txt"
-    };
+    // 默认命令体系是 Git Bash（POSIX）。
+    let del_cmd = "rm delete_me.txt";
     let del = executor
         .execute("run_command", &serde_json::json!({"command": del_cmd}))
         .await

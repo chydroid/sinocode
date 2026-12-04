@@ -491,6 +491,11 @@ pub(super) fn default_command_idle_timeout_secs() -> u64 {
     180
 }
 
+/// Windows 默认命令体系：`git_bash`（POSIX 语法）。
+pub(super) fn default_shell_kind() -> String {
+    "git_bash".to_string()
+}
+
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
 pub(super) fn default_agent_timeout_secs() -> u64 {
     1800

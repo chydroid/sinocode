@@ -200,6 +200,9 @@ pub(crate) struct AppConfig {
     pub(crate) thinking_only_timeout_secs: u64,
     #[serde(default)]
     pub(crate) no_content_wall_clock_timeout_secs: u64,
+    /// Windows 默认命令体系：`git_bash` / `powershell`
+    #[serde(default = "default_shell_kind")]
+    pub(crate) default_shell: String,
     /// 渠道任务进度回发间隔（每 N 次迭代回发一条进度报告，0 = 关闭）。
     /// 默认 5。仅对消息渠道触发的任务生效。
     #[serde(default)]
@@ -288,6 +291,10 @@ pub(crate) struct AppConfig {
     pub(crate) qq_app_id: String,
     #[serde(default)]
     pub(crate) qq_app_secret: String,
+}
+
+fn default_shell_kind() -> String {
+    "git_bash".to_string()
 }
 
 /// 聊天请求（前端格式）

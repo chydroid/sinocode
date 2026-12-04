@@ -1979,6 +1979,11 @@ pub struct AgentLoopConfig {
     #[serde(default = "default_command_idle_timeout_secs")]
     pub command_idle_timeout_secs: u64,
 
+    /// Windows 上的默认命令体系：`git_bash`（默认）/ `powershell`。
+    /// 由 CLI/GUI 写入 ToolContext；非 Windows 平台忽略。
+    #[serde(default = "default_shell_kind")]
+    pub default_shell: String,
+
     /// 任务完成前自动触发代码审查（子 Agent 编排，ModeAgent/PlanCheck）。
     /// 开启后，任务产生最终答复前会自动运行 repo_map + review 子代理校验并把小结回写。
     /// 默认关闭（避免额外模型成本）；开启需配置 SubagentManager。
@@ -2186,6 +2191,7 @@ impl Default for AgentLoopConfig {
             max_low_output_iterations: default_max_low_output_iterations(),
             no_content_wall_clock_timeout_secs: default_no_content_wall_clock_timeout_secs(),
             command_idle_timeout_secs: default_command_idle_timeout_secs(),
+            default_shell: default_shell_kind(),
             auto_review: false,
             context_window_override: None,
             strict_tool_param_validation: true,

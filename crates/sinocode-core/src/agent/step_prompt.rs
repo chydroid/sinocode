@@ -401,26 +401,35 @@ impl AgentLoop {
         // v1.0.227：确定当前环境需要的 Shell 类型。安装/启动时即确定本版本 SinoCode 运行
         // 的真实环境，权威地告诉 LLM 该用哪种语法，杜绝"用本环境不兼容的命令"导致的
         // （如 Windows 下跑 bash 的 ls/mv 报『不是内部或外部命令』）反复失败重试。
+        // Windows 下按用户设置 `default_shell` 显示（默认 Git Bash），与执行器实际
+        // 使用的 shell 同源，避免提示词说 PowerShell 却实际跑 bash 的语法错配。
+        let windows_bash = os_name == "windows"
+            && sinocode_tools::types::ShellKind::from_config(&self.config.default_shell)
+                == sinocode_tools::types::ShellKind::GitBash;
         let shell_display = match os_name {
+            "windows" if windows_bash => "Git Bash（POSIX）",
             "windows" => "PowerShell 7 (pwsh)",
             "linux" => "bash（POSIX）",
             "macos" => "zsh/bash（POSIX）",
             other => other,
         };
         let shell_commands_hint = match os_name {
-            "windows" => {
+            "windows" if !windows_bash => {
                 "PowerShell 语法：Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content"
             }
             _ => "POSIX 语法：ls / mv / cp / rm / grep / find",
         };
         let shell_forbidden_hint = match os_name {
-            "windows" => "禁止 bash/Unix 语法（ls / mv / cp / rm / cat / cd /d 等）",
+            "windows" if !windows_bash => {
+                "禁止 bash/Unix 语法（ls / mv / cp / rm / cat / cd /d 等）"
+            }
+            "windows" => "禁止 PowerShell 专有语法（Get-ChildItem / Set-Content 等）",
             _ => "禁止 cmd/PowerShell 专有语法",
         };
         // 命令由本 shell 直接执行。模型若再套一层 `pwsh -Command "..."`，外层会先把
         // 内层双引号里的 $变量 展开成空串（2026-10-29 连续 ParserError 事故）。
         let shell_nesting_hint = match os_name {
-            "windows" => "\n命令已由该 Shell 直接执行：不要嵌套 `pwsh -Command \"...\"`；需要字面 $ 时用单引号字符串。",
+            "windows" if !windows_bash => "\n命令已由该 Shell 直接执行：不要嵌套 `pwsh -Command \"...\"`；需要字面 $ 时用单引号字符串。",
             _ => "\n命令已由该 Shell 直接执行：不要嵌套 `sh -c \"...\"` 造成二次展开。",
         };
         let project_root_str = self.project_root.to_string_lossy();

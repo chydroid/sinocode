@@ -1381,7 +1381,7 @@ impl ToolRegistry {
             .with_timeout(300)
             .with_usage_guidelines([
                 "删除/移动前先 search_files 确认路径；批量/递归用 shell 语法，勿逐文件循环调用",
-                "命令由「环境信息」的 Shell 直接执行：勿嵌套 `pwsh -Command \"...\"`（外层会展开 $变量）；字面 $ 用单引号",
+                "命令由「环境信息」的 Shell 直接执行（Windows 默认 Git Bash，可在设置切 PowerShell）：勿再嵌套一层同壳调用（外层会展开 $变量）；字面 $ 用单引号",
             ])
             .with_output_schema(serde_json::json!({
                 "type": "object",

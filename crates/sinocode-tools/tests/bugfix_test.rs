@@ -23,6 +23,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
         command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+        default_shell: Arc::new(RwLock::new(sinocode_tools::types::ShellKind::default())),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         session_history_searcher: None,
@@ -60,6 +61,7 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
         command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+        default_shell: Arc::new(RwLock::new(sinocode_tools::types::ShellKind::default())),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         session_history_searcher: None,
@@ -688,6 +690,11 @@ async fn test_run_command_unwraps_nested_powershell() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let executor = create_executor(tmp.path());
+    // 本用例验证的是 PowerShell 下的嵌套解包，显式切到 PowerShell 体系
+    // （默认已是 Git Bash，解包逻辑只在 PowerShell 上下文生效）。
+    executor
+        .context()
+        .set_shell_kind(sinocode_tools::types::ShellKind::PowerShell);
 
     let r = executor
         .execute(

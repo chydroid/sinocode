@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use crate::types::ShellKind;
 
 /// 执行 search_files：按 glob 模式搜索文件
 ///
@@ -502,18 +503,29 @@ pub fn is_dangerous_command(command: &str) -> bool {
     is_dangerous_impl(command, 0, false)
 }
 
-/// 危险命令的**唯一**判定口径：命中即硬拒（不弹审批、不因用户授权放行）。
+/// 危险命令的**唯一**判定口径（平台默认语义）：命中即硬拒（不弹审批、不因用户授权放行）。
 ///
 /// 预检（`check_permission`）与执行层（run_command 前台/后台、MCP 撤销）必须用
 /// 这同一句话——此前预检说「危险命令被拒绝（即使用户已授权该工具）」、执行层说
 /// 「危险命令被阻止」，同一件事两处理由不同，审批按键与实际拦截对不上。
+///
+/// Windows 默认命令体系是 Git Bash（POSIX 语义），故按非 PowerShell 判定；
+/// 用户在设置里切到 PowerShell 后，生产路径改用
+/// [`dangerous_command_reason_for_context`]，按实际 shell 语义判定。
 pub fn dangerous_command_reason(command: &str) -> Option<String> {
-    // 参与判定的 shell 由平台决定：Windows 上 run_command 一律经 PowerShell
-    // （`run_command_shell()`），POSIX 的 `$(...)`/反引号命令替换启发式在此
-    // 不成立——反引号是 PS 转义符（`` `n ``/`` `t ``），不是命令替换。
-    // 【会话实证 2026-10-25】`git add ...; git commit -m "…`n`n- …"` 在 Windows
-    // 被 `!is_ps && contains('`')` 硬拦，模型只好改用 --file 变通，浪费一轮往返。
-    dangerous_command_reason_for_shell(command, cfg!(target_os = "windows"))
+    dangerous_command_reason_for_shell(command, false)
+}
+
+/// 按 `ToolContext` 中的实际 shell 判定危险命令（生产路径统一入口）。
+///
+/// Windows + PowerShell 时反引号/`$()` 为良性 PS 语法，其它情况按 POSIX 语义
+/// 把反引号/`$()` 当命令替换拦截。非 Windows 恒为 POSIX。
+pub fn dangerous_command_reason_for_context(
+    command: &str,
+    context: &crate::types::ToolContext,
+) -> Option<String> {
+    let powershell = cfg!(target_os = "windows") && context.shell_kind() == ShellKind::PowerShell;
+    dangerous_command_reason_for_shell(command, powershell)
 }
 
 /// 显式指定「目标 shell 是否为 PowerShell」的判定入口（便于测试与跨平台复用）。
@@ -1024,9 +1036,6 @@ pub(super) fn split_command_chain(command: &str) -> Vec<String> {
     result
 }
 
-/// run_command 使用的 shell 与固定前缀参数。
-/// Windows 用 PowerShell（优先 pwsh 7，回退 5.1），与系统提示词声明的环境一致；
-/// POSIX 用 `sh -c`。
 /// 格式化后台命令启动回执（v1.0.439）
 ///
 /// 三个内置工具（check_command / list_background_commands /
@@ -1082,32 +1091,209 @@ pub(super) fn format_background_launch(
     msg
 }
 
-pub(super) fn run_command_shell() -> (String, Vec<String>) {
+/// run_command 使用的 shell 与固定前缀参数（按 `ToolContext` 的设置选择）。
+///
+/// - Windows + `GitBash`（默认）：`bash -c <脚本>`，bash 程序按
+///   [`windows_git_bash_program`] 探测（PATH → 常见安装路径 → `bash`）。
+/// - Windows + `PowerShell`：`pwsh -NoLogo -NoProfile … -EncodedCommand <base64>`。
+/// - 非 Windows：恒为 `sh -c`，忽略本设置。
+pub(super) fn run_command_shell_for(context: &crate::types::ToolContext) -> (String, Vec<String>) {
     if cfg!(target_os = "windows") {
-        (
-            windows_shell_program(),
-            vec![
-                "-NoLogo".to_string(),
-                "-NoProfile".to_string(),
-                "-NonInteractive".to_string(),
-                "-ExecutionPolicy".to_string(),
-                "Bypass".to_string(),
-                // 脚本通过 -EncodedCommand 传入：外层 PowerShell 不会再解析脚本文本，
-                // 因此嵌套 `powershell -Command "...$x..."` 里的 $变量不会被提前展开。
-                "-EncodedCommand".to_string(),
-            ],
-        )
+        match context.shell_kind() {
+            ShellKind::GitBash => (
+                windows_git_bash_program(),
+                vec![
+                    "--noprofile".to_string(),
+                    "--norc".to_string(),
+                    "-c".to_string(),
+                ],
+            ),
+            ShellKind::PowerShell => (
+                windows_shell_program(),
+                vec![
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    // 脚本通过 -EncodedCommand 传入：外层 PowerShell 不会再解析脚本文本，
+                    // 因此嵌套 `powershell -Command "...$x..."` 里的 $变量不会被提前展开。
+                    "-EncodedCommand".to_string(),
+                ],
+            ),
+        }
     } else {
         ("sh".to_string(), vec!["-c".to_string()])
     }
 }
 
+#[cfg(test)]
+mod shell_selection_tests {
+    use super::*;
+
+    #[test]
+    fn shell_kind_from_config_defaults_to_git_bash() {
+        assert_eq!(ShellKind::from_config("git_bash"), ShellKind::GitBash);
+        assert_eq!(ShellKind::from_config("powershell"), ShellKind::PowerShell);
+        assert_eq!(ShellKind::from_config("PoSh"), ShellKind::PowerShell);
+        assert_eq!(
+            ShellKind::from_config("PowerShell 7"),
+            ShellKind::PowerShell
+        );
+        assert_eq!(ShellKind::from_config("git bash"), ShellKind::GitBash);
+        assert_eq!(ShellKind::from_config("unknown"), ShellKind::GitBash);
+        assert_eq!(ShellKind::default(), ShellKind::GitBash);
+        assert_eq!(ShellKind::PowerShell.as_config(), "powershell");
+    }
+
+    #[test]
+    fn bash_arguments_are_not_base64_encoded() {
+        // 回归：编码函数曾按「Windows 且非 sh」一刀切，Git Bash 也会被
+        // UTF-16LE base64 化，bash -c 收到的是乱码脚本。
+        let raw = "echo $HOME && ls -la";
+        assert_eq!(encoded_command_arg("bash.exe", raw), raw);
+        assert_eq!(encoded_command_arg("powershell", raw), {
+            use base64::Engine;
+            let units: Vec<u16> = raw.encode_utf16().collect();
+            let mut bytes = Vec::new();
+            for u in units {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_selection_follows_context_and_is_hot_swappable() {
+        let ctx = crate::types::ToolContext::default();
+        let (shell, args) = run_command_shell_for(&ctx);
+        assert_eq!(program_stem(&shell), "bash");
+        assert_eq!(args, vec!["--noprofile", "--norc", "-c"]);
+
+        ctx.set_shell_kind(ShellKind::PowerShell);
+        let (shell, args) = run_command_shell_for(&ctx);
+        assert_eq!(program_stem(&shell), program_stem(&windows_shell_program()));
+        assert!(args.iter().any(|a| a == "-EncodedCommand"));
+
+        // 同一 Arc 被 clone 的 executor 上下文也即时感知（热更新契约）。
+        let clone = ctx.clone();
+        assert_eq!(clone.shell_kind(), ShellKind::PowerShell);
+        clone.set_shell_kind(ShellKind::GitBash);
+        assert_eq!(ctx.shell_kind(), ShellKind::GitBash, "设置切换必须全局生效");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dangerous_reason_follows_shell_semantics() {
+        let ctx = crate::types::ToolContext::default();
+        // Git Bash（POSIX）下反引号是命令替换，必须拦截。
+        assert!(dangerous_command_reason_for_context("echo `whoami`", &ctx).is_some());
+        ctx.set_shell_kind(ShellKind::PowerShell);
+        // PowerShell 下反引号是转义符，不应误拦。
+        assert!(dangerous_command_reason_for_context("echo `n", &ctx).is_none());
+    }
+}
+
+/// 探测 Windows 上的 Git Bash：`bash.exe`。
+///
+/// 探测顺序：PATH 中路径含 `git` 的 `bash.exe` → Git for Windows 常见安装路径
+/// （`Git\bin`、`Git\usr\bin`，含 ProgramFiles / LOCALAPPDATA / 绿色安装盘符）→
+/// PATH 中其它 `bash.exe`（排除 System32 的 WSL 启动器）。
+/// 刻意不优先 System32：那里的 `bash.exe` 是 WSL，对 Windows 路径不可见。
+/// 全部落空时回退 `bash.exe`（由创建进程时的 PATH 解析；缺失则给出真实的
+/// "找不到程序"错误，避免把命令偷偷交给 PowerShell 执行、造成语法静默错配）。
+#[cfg(windows)]
+pub fn windows_git_bash_program() -> String {
+    use std::sync::OnceLock;
+    static DETECTED: OnceLock<String> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect())
+                .unwrap_or_default();
+
+            // 1. PATH 中路径含 "git" 的 bash.exe。优先这一遍是刻意的：
+            //    `C:\Windows\System32\bash.exe` 是 WSL 启动器，直接跑 `uname` 会得到
+            //    Linux——它对 Windows 路径（D:\proj）不可见，选中它等于所有命令都失败。
+            for dir in &path_dirs {
+                if dir.to_string_lossy().to_ascii_lowercase().contains("git") {
+                    let candidate = dir.join("bash.exe");
+                    if candidate.is_file() {
+                        debug!("检测到 PATH 中的 Git Bash: {}", candidate.display());
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
+
+            // 2. 常见 Git for Windows 安装路径（PATH 缺失时兜底，如 GUI 服务会话）。
+            let mut roots: Vec<PathBuf> = Vec::new();
+            for env_key in ["ProgramFiles", "ProgramW6432"] {
+                if let Some(p) = std::env::var_os(env_key) {
+                    roots.push(PathBuf::from(p).join("Git"));
+                }
+            }
+            if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+                // 用户级安装（免管理员）落在 Program Files 之外。
+                roots.push(PathBuf::from(&p).join("Programs").join("Git"));
+                roots.push(PathBuf::from(p).join("Git"));
+            }
+            for drive in ['C', 'D', 'E'] {
+                roots.push(PathBuf::from(format!("{drive}:\\Program Files\\Git")));
+                roots.push(PathBuf::from(format!("{drive}:\\ProgramFiles\\Git")));
+            }
+            for root in roots {
+                for rel in [r"bin\bash.exe", r"usr\bin\bash.exe"] {
+                    let candidate = root.join(rel);
+                    if candidate.is_file() {
+                        debug!("检测到固定路径的 Git Bash: {}", candidate.display());
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
+
+            // 3. PATH 里其它 bash.exe，但排除 System32 的 WSL 启动器（见上）。
+            for dir in &path_dirs {
+                if dir
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .trim_end_matches(['\\', '/'])
+                    .ends_with("system32")
+                {
+                    continue;
+                }
+                let candidate = dir.join("bash.exe");
+                if candidate.is_file() {
+                    debug!("检测到 PATH 中的 bash: {}", candidate.display());
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+
+            warn!("未检测到 Git Bash（bash.exe），回退裸 bash.exe；请安装 Git for Windows 或把 Git Bash 加入 PATH");
+            "bash.exe".to_string()
+        })
+        .clone()
+}
+
+#[cfg(not(windows))]
+pub fn windows_git_bash_program() -> String {
+    "bash".to_string()
+}
+
 /// 把模型给出的命令转换为 shell 的最后一个 argv 参数。
 ///
-/// Windows + PowerShell 家族 → UTF-16LE base64（配 `-EncodedCommand`）；
-/// POSIX sh → 原样（配 `-c`）。这样外层 shell 完全看不到脚本里的 `$`。
+/// PowerShell 家族 → UTF-16LE base64（配 `-EncodedCommand`）；
+/// Git Bash / POSIX sh → 原样（配 `-c`），脚本里的 `$` 由目标 shell 解释。
+/// 用程序名启发式判断而非整条上下文，调用方传入的 `shell` 即最终程序。
 pub fn encoded_command_arg(shell: &str, command: &str) -> String {
-    if cfg!(windows) && !shell.eq_ignore_ascii_case("sh") {
+    let stem = shell
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(shell)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_ascii_lowercase();
+    if cfg!(windows) && matches!(stem.as_str(), "pwsh" | "powershell") {
         use base64::Engine;
         let units: Vec<u16> = command.encode_utf16().collect();
         let mut bytes = Vec::with_capacity(units.len() * 2);
@@ -1133,14 +1319,23 @@ pub fn encoded_command_arg(shell: &str, command: &str) -> String {
 /// - 程序名与运行器自身的 shell 相同（避免把 `powershell` 5.1 改成 pwsh 7）；
 /// - 参数只含无副作用的通用开关（-NoLogo/-NoProfile/-NonInteractive/-ExecutionPolicy）；
 /// - `-Command` 之后是**单个**完整引号包裹的脚本，且脚本内不再含同种引号。
-pub(super) fn unwrap_self_nested_shell(command: &str) -> Option<String> {
+pub(super) fn unwrap_self_nested_shell(
+    command: &str,
+    context: &crate::types::ToolContext,
+) -> Option<String> {
     #[cfg(windows)]
     {
-        unwrap_self_nested_shell_impl(command)
+        // 只在 PowerShell 命令体系下解包 PS 自嵌套；Git Bash 下 `bash -c "..."`
+        // 是合法调用（虽通常冗余），不能按 PS 规则把内层掏出来直接执行。
+        if context.shell_kind() == ShellKind::PowerShell {
+            unwrap_self_nested_shell_impl(command)
+        } else {
+            None
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = command;
+        let _ = (command, context);
         None
     }
 }
@@ -1485,12 +1680,20 @@ mod nested_shell_tests {
         program_stem(&windows_shell_program())
     }
 
+    /// 这些用例断言的是 PowerShell 命令体系下的解包语义；默认已是 Git Bash，
+    /// 必须显式构造 PowerShell 上下文（生产路径由设置写入）。
+    fn ps_context() -> crate::types::ToolContext {
+        let ctx = crate::types::ToolContext::default();
+        ctx.set_shell_kind(ShellKind::PowerShell);
+        ctx
+    }
+
     #[test]
     fn unwraps_redundant_same_shell_command() {
         let name = runner_name();
         let cmd = format!("{name} -NoProfile -Command \"$x=1; Write-Host $x\"");
         assert_eq!(
-            unwrap_self_nested_shell(&cmd).as_deref(),
+            unwrap_self_nested_shell(&cmd, &ps_context()).as_deref(),
             Some("$x=1; Write-Host $x")
         );
     }
@@ -1502,15 +1705,21 @@ mod nested_shell_tests {
             "& \"{name}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '$env:FOO = 1'"
         );
         assert_eq!(
-            unwrap_self_nested_shell(&cmd).as_deref(),
+            unwrap_self_nested_shell(&cmd, &ps_context()).as_deref(),
             Some("$env:FOO = 1")
         );
     }
 
     #[test]
     fn ignores_other_programs() {
-        assert_eq!(unwrap_self_nested_shell("python -c \"print(1)\""), None);
-        assert_eq!(unwrap_self_nested_shell("pwsh -File .\\scripts.ps1"), None);
+        assert_eq!(
+            unwrap_self_nested_shell("python -c \"print(1)\"", &ps_context()),
+            None
+        );
+        assert_eq!(
+            unwrap_self_nested_shell("pwsh -File .\\scripts.ps1", &ps_context()),
+            None
+        );
     }
 
     #[test]
@@ -1521,18 +1730,21 @@ mod nested_shell_tests {
             "pwsh"
         };
         let cmd = format!("{other} -Command \"Write-Host $x\"");
-        assert_eq!(unwrap_self_nested_shell(&cmd), None);
+        assert_eq!(unwrap_self_nested_shell(&cmd, &ps_context()), None);
     }
 
     #[test]
     fn ignores_unquoted_or_nested_quotes() {
         let name = runner_name();
         assert_eq!(
-            unwrap_self_nested_shell(&format!("{name} -Command Write-Host")),
+            unwrap_self_nested_shell(&format!("{name} -Command Write-Host"), &ps_context()),
             None
         );
         assert_eq!(
-            unwrap_self_nested_shell(&format!("{name} -Command \"Write-Host \"x\"\"")),
+            unwrap_self_nested_shell(
+                &format!("{name} -Command \"Write-Host \"x\"\""),
+                &ps_context(),
+            ),
             None
         );
     }

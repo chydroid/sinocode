@@ -103,6 +103,9 @@ pub(crate) fn create_executor(
         command_timeout_secs: 120,
         // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，读 config.agent.command_idle_timeout_secs
         command_idle_timeout_secs: Arc::new(StdRwLock::new(agent_cfg.command_idle_timeout_secs)),
+        default_shell: Arc::new(StdRwLock::new(
+            sinocode_tools::types::ShellKind::from_config(&agent_cfg.default_shell),
+        )),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(StdRwLock::new(None)),
         session_history_searcher: Some(Arc::new(

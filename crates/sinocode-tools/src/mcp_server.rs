@@ -21,7 +21,7 @@
 
 use crate::executor::ToolExecutor;
 use crate::registry::ToolRegistry;
-use crate::types::ToolContext;
+use crate::types::{ShellKind, ToolContext};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -65,6 +65,7 @@ impl Default for McpServerRunConfig {
                 max_file_read_size: 10 * 1024 * 1024,
                 command_timeout_secs: 120,
                 command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+                default_shell: Arc::new(RwLock::new(ShellKind::default())),
                 os_sandbox_config: None,
                 checkpoint_callback: Arc::new(RwLock::new(None)),
                 session_history_searcher: None,

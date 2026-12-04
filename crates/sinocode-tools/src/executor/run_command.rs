@@ -142,7 +142,7 @@ pub(super) async fn execute_run_command(
 
     // 自嵌套解包：`pwsh -Command "…"` 里的 $变量 会被外层 shell 先行展开成空串。
     // 命令本就由 pwsh 直接执行，这层嵌套没有意义，直接执行内层脚本。
-    let (command, nested_shell_note) = match unwrap_self_nested_shell(raw_command) {
+    let (command, nested_shell_note) = match unwrap_self_nested_shell(raw_command, context) {
         Some(inner) => (
             std::borrow::Cow::Owned(inner),
             Some(
@@ -167,7 +167,7 @@ pub(super) async fn execute_run_command(
 
     // 危险命令黑名单：破坏性命令（rm -rf /、format、黑名单等）硬拦截、绝不弹窗。
     // 必须先于白名单门校验，防止破坏性命令退化为用户审批弹窗。
-    if let Some(reason) = dangerous_command_reason(command) {
+    if let Some(reason) = dangerous_command_reason_for_context(command, context) {
         return Ok(ToolExecutionResult::failure("run_command", reason));
     }
 
@@ -264,7 +264,7 @@ pub(super) async fn execute_run_command(
         if os_sandbox_config.enabled {
             tracing::info!("OS 沙箱已启用，使用沙箱执行命令");
             // 将完整命令通过 shell 执行
-            let (shell, mut shell_args) = run_command_shell();
+            let (shell, mut shell_args) = run_command_shell_for(context);
             shell_args.push(encoded_command_arg(&shell, command));
             let shell_args: Vec<&str> = shell_args.iter().map(|s| s.as_str()).collect();
 
@@ -316,8 +316,8 @@ pub(super) async fn execute_run_command(
     // 使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
     // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
 
-    // 根据操作系统选择 shell（Windows→PowerShell 与文档一致，见 run_command_shell）
-    let (shell, shell_prefix) = run_command_shell();
+    // 根据操作系统与用户设置选择 shell（Windows 默认 Git Bash，见 run_command_shell_for）
+    let (shell, shell_prefix) = run_command_shell_for(context);
 
     // 如果有流式输出回调且 stream_output 为 true，使用流式模式
     let has_output_callback = context

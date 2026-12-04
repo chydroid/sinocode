@@ -2111,6 +2111,8 @@ no_content_wall_clock_timeout_secs = 300
 # 命令空闲超时（秒，合法区间 60..=900）：仅当连续 N 秒无任何输出且进程仍存活，
 # run_command 才判定"卡死/静默"并自动转入后台执行（不硬杀）。默认 180。
 command_idle_timeout_secs = 180
+# Windows 默认命令体系：git_bash（默认，POSIX 语法）/ powershell（PowerShell 7 优先）
+default_shell = "git_bash"
 
 [sandbox]
 # 是否启用网络访问
@@ -2981,6 +2983,7 @@ mod tests {
         assert_eq!(config.agent.compaction_threshold, 100_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
+        assert_eq!(config.agent.default_shell, "git_bash");
         // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 1800s 且 0/上限校验合法
         assert_eq!(config.agent.no_content_wall_clock_timeout_secs, 600);
         assert!(config.agent.validate().is_ok());

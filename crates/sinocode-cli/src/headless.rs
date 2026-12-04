@@ -184,6 +184,7 @@ impl AgentCore {
             checkpoint_callback,
             plugin_runtime.clone(),
             app_config.agent.strict_tool_param_validation,
+            &app_config.agent.default_shell,
             Some(&media_tool_config),
         );
 
@@ -563,6 +564,7 @@ fn create_headless_router(config: &SinoCodeConfig, model: &str) -> anyhow::Resul
 }
 
 /// 创建 Headless 模式的工具执行器
+#[allow(clippy::too_many_arguments)] // 与主入口/子代理工厂同参数面：模式、工作目录、插件、校验、shell、媒体缺一不可
 fn create_headless_executor(
     plan_mode: bool,
     skip_approval: bool,
@@ -570,6 +572,7 @@ fn create_headless_executor(
     checkpoint_callback: Option<Arc<dyn sinocode_tools::types::CheckpointCallback>>,
     plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>>,
     strict_param_validation: bool,
+    default_shell: &str,
     media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
@@ -593,6 +596,9 @@ fn create_headless_executor(
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+        default_shell: Arc::new(RwLock::new(sinocode_tools::types::ShellKind::from_config(
+            default_shell,
+        ))),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(checkpoint_callback)),
         session_history_searcher: None,

@@ -443,6 +443,9 @@ impl AppState {
             command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(
                 config.agent.command_idle_timeout_secs,
             )),
+            default_shell: Arc::new(std::sync::RwLock::new(
+                sinocode_tools::types::ShellKind::from_config(&config.agent.default_shell),
+            )),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             session_history_searcher: Some(history_searcher),
@@ -814,6 +817,19 @@ impl AppState {
                     if *auto_guard != new_auto {
                         *auto_guard = new_auto;
                         tracing::info!("GUI 配置热重载：executor.auto_approve_low_risk 已同步");
+                    }
+                }
+
+                // 4.0c 默认命令体系热重载：外部编辑 config.toml 改 default_shell 后，
+                // 执行器必须同步切换，否则设置页显示与真实 shell 不一致。
+                {
+                    let new_shell = sinocode_tools::types::ShellKind::from_config(
+                        &new_config.agent.default_shell,
+                    );
+                    let ctx = app_state.executor.context();
+                    if ctx.shell_kind() != new_shell {
+                        ctx.set_shell_kind(new_shell);
+                        tracing::info!("GUI 配置热重载：executor.default_shell 已同步");
                     }
                 }
 

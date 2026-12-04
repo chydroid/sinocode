@@ -85,6 +85,7 @@ type SettingKey =
   | "auto_review"
   | "stream_idle_timeout_secs"
   | "command_idle_timeout_secs"
+  | "default_shell"
   | "thinking_only_timeout_secs"
   | "no_content_wall_clock_timeout_secs"
   | "channel_progress_interval"
@@ -3131,6 +3132,22 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 onChange={(v) => updateConfig("auto_approve_low_risk", v)}
                 label="自动审批低风险"
               />
+            </SettingField>
+
+            <SettingField
+              label="默认命令体系"
+              description="Windows 上 run_command 使用的 Shell：Git Bash（默认，POSIX 语法）或 PowerShell。非 Windows 系统忽略此项；切换后立即生效，无需重启"
+              saving={savingKey === "default_shell"}
+              saved={savedKey === "default_shell"}
+            >
+              <select
+                value={config.default_shell ?? "git_bash"}
+                onChange={(e) => updateConfig("default_shell", e.target.value)}
+                className="input w-full"
+              >
+                <option value="git_bash">Git Bash</option>
+                <option value="powershell">PowerShell</option>
+              </select>
             </SettingField>
 
             <SettingField

@@ -1279,6 +1279,43 @@ fn glob_match_impl(pattern: &[u8], text: &[u8]) -> bool {
 // 工具调用上下文
 // =============================================================================
 
+/// Windows 上 `run_command` / 后台命令使用的命令体系。
+///
+/// 默认 Git Bash（POSIX 语法）；用户可在设置中切回 PowerShell。
+/// 非 Windows 平台忽略本设置，始终使用 `sh -c`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellKind {
+    /// Git Bash（默认）：`bash -c <脚本>`
+    #[default]
+    GitBash,
+    /// PowerShell（优先 pwsh 7，回退 5.1）：`-EncodedCommand <UTF-16LE base64>`
+    PowerShell,
+}
+
+impl ShellKind {
+    /// 解析配置字符串；未知值回退到默认（Git Bash）。
+    ///
+    /// 宽容匹配是刻意的：配置常被手工编辑（`PowerShell 7`、`pwsh`、`posh`），
+    /// 一个字母的拼写差异不该让命令体系静默变回 Git Bash。
+    pub fn from_config(s: &str) -> Self {
+        let normalized = s.trim().to_ascii_lowercase();
+        if normalized.contains("powershell") || matches!(normalized.as_str(), "pwsh" | "posh") {
+            Self::PowerShell
+        } else {
+            Self::GitBash
+        }
+    }
+
+    /// 写入配置 / 传给前端的稳定值。
+    pub fn as_config(self) -> &'static str {
+        match self {
+            Self::GitBash => "git_bash",
+            Self::PowerShell => "powershell",
+        }
+    }
+}
+
 /// 交互式工具的 stdin 输入请求
 ///
 /// 当工具（如 bash）检测到子进程需要 stdin 输入时，通过此结构体
@@ -1353,6 +1390,14 @@ pub struct ToolContext {
     /// 使用 Arc<RwLock> 支持在设置面板热更新后即时生效。
     #[serde(skip)]
     pub command_idle_timeout_secs: Arc<RwLock<u64>>,
+
+    /// Windows 上的默认命令体系（Git Bash / PowerShell）。
+    /// 使用 Arc<RwLock> 支持设置面板切换后热更新，所有持有该上下文的
+    /// ToolExecutor 实例同步感知；非 Windows 平台忽略。
+    /// 与其它热更新字段一致用 `#[serde(skip)]`：反序列化取 Default（Git Bash），
+    /// 不改变 ToolContext 的序列化形状。
+    #[serde(skip)]
+    pub default_shell: Arc<RwLock<ShellKind>>,
 
     /// OS 级沙箱配置（可选）
     pub os_sandbox_config: Option<sinocode_sandbox::OsSandboxConfig>,
@@ -1518,6 +1563,7 @@ impl Default for ToolContext {
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
             command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+            default_shell: Arc::new(RwLock::new(ShellKind::default())),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
             session_history_searcher: None,
@@ -1667,6 +1713,18 @@ impl ToolContext {
             .map(|g| *g)
             .unwrap_or(180);
         v.clamp(60, 900)
+    }
+
+    /// 读取当前默认命令体系；锁毒化时回退到 Git Bash。
+    pub fn shell_kind(&self) -> ShellKind {
+        self.default_shell.read().map(|g| *g).unwrap_or_default()
+    }
+
+    /// 设置默认命令体系（设置页热更新入口）。
+    pub fn set_shell_kind(&self, kind: ShellKind) {
+        if let Ok(mut g) = self.default_shell.write() {
+            *g = kind;
+        }
     }
 }
 

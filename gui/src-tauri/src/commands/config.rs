@@ -148,6 +148,7 @@ pub(crate) async fn get_config(
         stream_idle_timeout_secs: config.agent.stream_idle_timeout_secs,
         thinking_only_timeout_secs: config.agent.thinking_only_timeout_secs,
         no_content_wall_clock_timeout_secs: config.agent.no_content_wall_clock_timeout_secs,
+        default_shell: config.agent.default_shell.clone(),
         channel_progress_interval: config.agent.channel_progress_interval,
         base_url: config
             .general
@@ -1601,6 +1602,15 @@ pub(crate) async fn set_config_impl(
                     "GUI set_config：command_idle_timeout_secs={} 已热更新",
                     clamped
                 );
+            }
+            "default_shell" => {
+                let kind = sinocode_tools::types::ShellKind::from_config(&value);
+                let normalized = kind.as_config().to_string();
+                config.agent.default_shell = normalized.clone();
+                // 热更新：与 command_idle_timeout_secs 同口径，设置页切换后立即生效，
+                // 无需重启/新开会话（正在进行的命令仍按启动时 shell 跑完）。
+                state.executor.context().set_shell_kind(kind);
+                tracing::info!("GUI set_config：default_shell={} 已热更新", normalized);
             }
             "server_host" => {
                 config.server.host = value;

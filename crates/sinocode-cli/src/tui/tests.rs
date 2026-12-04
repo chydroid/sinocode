@@ -6779,6 +6779,38 @@ fn reload_config_refreshes_media_tools_with_new_slot_config() {
     );
 }
 
+/// `/config set agent.default_shell ...` 后执行器必须立即换 Shell。
+///
+/// 系统提示（step_prompt）读的是 `self.config`，执行器读的是自己的 `ToolContext`；
+/// 只更新前者会让模型按「PowerShell 语法」被提示、实际却仍由 Git Bash 执行。
+/// 与 GUI state.rs 4.0c 热重载同口径。
+#[test]
+fn reload_config_applies_default_shell_to_executor_context() {
+    use sinocode_tools::types::ShellKind;
+
+    let app = test_app();
+    let mut cfg = sinocode_core::config::SinoCodeConfig::default();
+    app.apply_shell_kind_from_config(&cfg);
+    assert_eq!(
+        app.executor.context().shell_kind(),
+        ShellKind::GitBash,
+        "默认配置必须落到 Git Bash"
+    );
+
+    cfg.agent.default_shell = "powershell".to_string();
+    app.apply_shell_kind_from_config(&cfg);
+    assert_eq!(
+        app.executor.context().shell_kind(),
+        ShellKind::PowerShell,
+        "改配置后执行器必须立即切到 PowerShell"
+    );
+
+    // 宽容解析：手工编辑的别名也要生效
+    cfg.agent.default_shell = "PowerShell 7".to_string();
+    app.apply_shell_kind_from_config(&cfg);
+    assert_eq!(app.executor.context().shell_kind(), ShellKind::PowerShell);
+}
+
 /// `/schedule list|remove|toggle`：TUI 能管理共享任务表，且每次先读盘刷新。
 ///
 /// 此前 TUI 的 `/schedule` 只能登记，看不到/删不掉/停不了任务——TUI 里看得到

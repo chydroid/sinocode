@@ -68,6 +68,7 @@ pub async fn build_provider_and_executor(
         plugin_runtime.clone(),
         extension_tools,
         config.agent.strict_tool_param_validation,
+        &config.agent.default_shell,
         Some(&media_tool_config),
     );
 
@@ -81,6 +82,7 @@ pub async fn build_provider_and_executor(
 }
 
 /// 创建工具执行器（与主入口逻辑一致，便于复用）。
+#[allow(clippy::too_many_arguments)] // 与 headless 工厂同参数面：模式、工作目录、插件、校验、shell、媒体缺一不可
 fn create_executor(
     plan_mode: bool,
     project_dir: &str,
@@ -88,6 +90,7 @@ fn create_executor(
     plugin_runtime: Arc<RwLock<PluginRuntime>>,
     extension_tools: Vec<CustomToolConfig>,
     strict_param_validation: bool,
+    default_shell: &str,
     media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
@@ -137,6 +140,9 @@ fn create_executor(
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         command_idle_timeout_secs: Arc::new(StdRwLock::new(180)),
+        default_shell: Arc::new(StdRwLock::new(
+            sinocode_tools::types::ShellKind::from_config(default_shell),
+        )),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(StdRwLock::new(None)),
         session_history_searcher: Some(Arc::new(

@@ -209,6 +209,9 @@ async fn main() -> anyhow::Result<()> {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 120,
         command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(180)),
+        default_shell: Arc::new(std::sync::RwLock::new(
+            sinocode_tools::types::ShellKind::from_config(&config.agent.default_shell),
+        )),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
         session_history_searcher: None,
@@ -654,6 +657,9 @@ mod tests {
             max_file_read_size: 10 * 1024 * 1024,
             command_timeout_secs: 120,
             command_idle_timeout_secs: std::sync::Arc::new(std::sync::RwLock::new(180)),
+            default_shell: std::sync::Arc::new(std::sync::RwLock::new(
+                sinocode_tools::types::ShellKind::default(),
+            )),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
             session_history_searcher: None,

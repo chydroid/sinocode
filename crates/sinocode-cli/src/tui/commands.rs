@@ -2442,6 +2442,11 @@ impl App {
         self.context_window = cfg.general.context_window;
         self.plan_mode = cfg.agent.plan_mode;
         self.config = cfg.clone();
+        // 默认命令体系热重载：`/config set agent.default_shell ...` 后执行器必须立即
+        // 换 Shell。否则系统提示已按新值描述（step_prompt 读的是 self.config），
+        // 实际 run_command 仍走旧 Shell，模型收到的语法指引与执行语义不一致。
+        // 与 GUI state.rs 的 4.0c 热重载同口径。
+        self.apply_shell_kind_from_config(&cfg);
         // 媒体工具热重载：`/config set image_model ...` / `video_model` 改了槽位后，
         // 已注册的 spawn_image / spawn_video 仍握着旧配置（工具定义与执行体在启动时
         // 注册一次）。与 GUI state.rs 同口径：用新配置重建执行体（先移除再注册），
@@ -2453,6 +2458,18 @@ impl App {
         // 值；此前这里无条件置 `None`，等于用户 `reload` 一次就丢掉刚设的强度。
         // 需要回到 `agent_effort_level` 四档映射时，用 `/think auto` 显式清除。
         // 权限/沙箱规则已在各自命令里直接落盘，这里只刷新引用
+    }
+
+    /// 用给定配置把 `agent.default_shell` 同步到执行器上下文（`/config set` 后立即生效）。
+    ///
+    /// 抽成独立方法便于回归测试直接断言「配置变化 → 执行器 Shell 变化」，不必走
+    /// `/config set` 的落盘路径（`reload_config` 从磁盘读，测试会碰真实用户配置）。
+    pub(crate) fn apply_shell_kind_from_config(&self, cfg: &sinocode_core::config::SinoCodeConfig) {
+        self.executor
+            .context()
+            .set_shell_kind(sinocode_tools::types::ShellKind::from_config(
+                &cfg.agent.default_shell,
+            ));
     }
 
     /// 用给定配置重建已注册的媒体工具执行体（`spawn_image` / `spawn_video`）。

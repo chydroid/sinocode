@@ -552,7 +552,7 @@ impl ToolExecutor {
         // 理由文案与执行层同源（dangerous_command_reason），预检与执行不各说各话。
         if tool_name == "run_command" || tool_name == "bash" || tool_name == "shell" {
             if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
-                if let Some(reason) = dangerous_command_reason(command) {
+                if let Some(reason) = dangerous_command_reason_for_context(command, &self.context) {
                     return Some(reason);
                 }
             }
@@ -1487,7 +1487,7 @@ impl ToolExecutor {
                 };
 
                 // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
-                if let Some(reason) = dangerous_command_reason(command) {
+                if let Some(reason) = dangerous_command_reason_for_context(command, &self.context) {
                     return Ok(ToolExecutionResult::failure("run_command", reason));
                 }
 

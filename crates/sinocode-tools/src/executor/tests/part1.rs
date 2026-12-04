@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use crate::types::ShellKind;
 
 // ══════════════════════════════════════════════════════════════════
 // v1.0.437：受保护文件的「完全访问放行」
@@ -1021,6 +1022,7 @@ pub(super) fn test_context(temp_dir: &std::path::Path) -> ToolContext {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
         command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+        default_shell: Arc::new(RwLock::new(ShellKind::default())),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         session_history_searcher: None,
@@ -3088,7 +3090,10 @@ async fn test_run_command_native_inline_php_quotes() {
         return;
     }
 
-    let (shell, mut args) = run_command_shell();
+    // 本用例专测 PowerShell 7 的引号处理，显式构造 PS 上下文（默认已是 Git Bash）。
+    let ps_ctx = ToolContext::default();
+    ps_ctx.set_shell_kind(ShellKind::PowerShell);
+    let (shell, mut args) = run_command_shell_for(&ps_ctx);
     // 与会话中失败命令同形态：单引号包裹、内嵌双引号的 PHP 一行代码
     args.push(encoded_command_arg(
         &shell,

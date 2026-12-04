@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use crate::types::ShellKind;
 
 impl ToolExecutor {
     /// 执行 MCP 工具
@@ -481,7 +482,7 @@ impl ToolExecutor {
         } else {
             format!("{} {}", command, final_args.join(" "))
         };
-        if let Some(reason) = dangerous_command_reason(&full_command) {
+        if let Some(reason) = dangerous_command_reason_for_context(&full_command, context) {
             return Ok(ToolExecutionResult::failure(tool_name, reason));
         }
 
@@ -567,13 +568,11 @@ impl ToolExecutor {
             )
         };
 
-        // v1.0.225：Windows 语法误用提示——bash/Unix 命令在 PowerShell 下直接报
-        // "不是内部或外部命令"。实测该类错误让模型反复尝试不同 shell 变体、徒增
-        // 多轮迭代与失败重试。失败时若命中典型 bash 关键词，注入一条精炼纠正确实
-        // 指引（含命令本身时判断），帮模型在下一条消息立即切换正确工具/语法。
+        // v1.0.225：Windows 语法误用提示——命令体系混用会报"不是内部或外部命令"。
+        // 实测该类错误让模型反复尝试不同 shell 变体、徒增多轮迭代与失败重试。
         // v1.0.227：失败纠错提示按实际 OS 动态生成（不再写死 Windows）。
-        // Windows 下"不是内部或外部命令"多为 bash/Unix 语法误用；给出正确命令集与
-        // 专用工具替换建议，帮模型在下一条消息立即切换，避免反复重试徒增 token。
+        // Windows 默认 shell 已是 Git Bash（设置可切 PowerShell），故提示按当前
+        // ToolContext 的 shell 生成，避免默认 bash 下还引导用 PowerShell 语法。
         let os_is_windows = std::env::consts::OS == "windows";
         let result_content = if !output.status.success()
             && (os_is_windows
@@ -581,12 +580,16 @@ impl ToolExecutor {
                 || stderr.contains("not recognized as an internal || external command"))
         {
             if os_is_windows {
-                format!(
-                    "{}\n[环境纠错] 当前为 Windows + PowerShell 环境：上述报错通常来自使用了 bash/Unix 语法（ls/mv/cp/rm/cat）。\
+                let hint = if context.shell_kind() == ShellKind::PowerShell {
+                    "[环境纠错] 当前为 Windows + PowerShell 环境：上述报错通常来自使用了 bash/Unix 语法（ls/mv/cp/rm/cat）。\
                      请改用 PowerShell（Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content），\
-                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 PowerShell 命令。",
-                    result_content
-                )
+                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 PowerShell 命令。"
+                } else {
+                    "[环境纠错] 当前为 Windows + Git Bash 环境：上述报错通常来自使用了 PowerShell 专有语法（Get-ChildItem / Set-Content / $null 等）。\
+                     请改用 POSIX 语法（ls / mv / cp / rm / grep / find），\
+                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 POSIX 命令。"
+                };
+                format!("{}\n{}", result_content, hint)
             } else {
                 format!(
                     "{}\n[环境纠错] 当前为 POSIX/Linux/macOS 环境：上述报错通常来自 shell 语法混用。\

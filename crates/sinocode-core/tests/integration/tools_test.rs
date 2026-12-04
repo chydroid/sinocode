@@ -25,6 +25,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         max_file_read_size: 10 * 1024 * 1024,
         command_timeout_secs: 0,
         command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+        default_shell: Arc::new(RwLock::new(sinocode_tools::types::ShellKind::default())),
         os_sandbox_config: None,
         checkpoint_callback: Arc::new(RwLock::new(None)),
         session_history_searcher: None,
@@ -188,10 +189,11 @@ async fn test_search_files_invalid_regex() {
 /// 2026-11-26 新增 2 个 MCP 资源工具、ask_user schema、5 个 schedule 工具 → 延迟池 30 个。
 /// 2026-11-26 再新增 3 个 worktree 工具 → 延迟池 33 个。
 /// 2026-11-26 再新增 6 个 terminal 工具 → 延迟池 39 个。
+/// 2026-12-03 定时任务改为按需 Skill，移除 5 个 schedule_* 工具 → 延迟池 34 个。
 ///
 /// 判定点：
 /// - 活跃核心集 = 5（count 不含延迟池）
-/// - 延迟池 = 39
+/// - 延迟池 = 34
 /// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
 /// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
@@ -205,15 +207,15 @@ fn test_all_builtin_tools_registered() {
         "活跃核心工具应为 5 个，实际 {}",
         registry.count()
     );
-    // 延迟池 39 个（v1.0.448 加入 memory_search / memory_save，
+    // 延迟池 34 个（v1.0.448 加入 memory_search / memory_save，
     // v1.0.492 加入 write_file / list_directory，
     // 2026-11-23 加入 job_list / job_output / job_kill，
     // 2026-11-24 加入 read_attachment、4 个子代理控制工具与 3 个目标工具，
     // 2026-11-26 加入 MCP 资源 2 个、ask_user schema、5 个 schedule、3 个 worktree 与 6 个 terminal 工具）
     assert_eq!(
         registry.deferred_catalog().len(),
-        39,
-        "延迟工具应为 39 个，实际 {}",
+        34,
+        "延迟工具应为 34 个，实际 {}",
         registry.deferred_catalog().len()
     );
 

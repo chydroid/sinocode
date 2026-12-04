@@ -27,7 +27,7 @@ impl ToolExecutor {
         };
 
         // 检查危险命令（破坏性命令硬拦截，绝不弹窗）
-        if let Some(reason) = dangerous_command_reason(command) {
+        if let Some(reason) = dangerous_command_reason_for_context(command, &self.context) {
             return Ok(ToolExecutionResult::failure("run_command", reason));
         }
 
@@ -264,7 +264,7 @@ impl ToolExecutor {
         // 后台命令本身低频，开销可忽略。
         let _ = self.list_background_processes().await;
 
-        let (shell, shell_args) = run_command_shell();
+        let (shell, shell_args) = run_command_shell_for(&self.context);
 
         let mut child_cmd = command_no_window(&shell);
         child_cmd

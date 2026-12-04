@@ -81,11 +81,8 @@ async fn integration_file_crud_workflow() {
 
     // Delete
     // v1.0.405：delete_file 不再注册（默认工具集 13 → 9），删除走 run_command
-    let del_cmd = if cfg!(target_os = "windows") {
-        "Remove-Item -Path workflow.txt"
-    } else {
-        "rm -f workflow.txt"
-    };
+    // 默认命令体系是 Git Bash（POSIX）。
+    let del_cmd = "rm -f workflow.txt";
     let del_res = executor
         .execute("run_command", &serde_json::json!({"command": del_cmd}))
         .await
@@ -105,11 +102,7 @@ async fn integration_directory_workflow() {
     );
 
     // v1.0.388：create_directory 已移除，目录创建走 run_command
-    let mkdir_cmd = if cfg!(target_os = "windows") {
-        "New-Item -ItemType Directory -Force -Path src/components"
-    } else {
-        "mkdir -p src/components"
-    };
+    let mkdir_cmd = "mkdir -p src/components";
     let mkdir_res = executor
         .execute("run_command", &serde_json::json!({"command": mkdir_cmd}))
         .await

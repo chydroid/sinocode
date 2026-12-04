@@ -305,6 +305,10 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                         .parse()
                         .map_err(|_| anyhow::anyhow!("command_idle_timeout_secs 必须是正整数"))?;
                 }
+                "agent.default_shell" => {
+                    let kind = sinocode_tools::types::ShellKind::from_config(&value);
+                    config.agent.default_shell = kind.as_config().to_string();
+                }
                 "agent.trusted_tools" => {
                     config.agent.trusted_tools = value
                         .split(',')
@@ -509,7 +513,8 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                          agent.auto_test_after_edit, agent.auto_fix_after_edit\n  \
                          agent.auto_commit_after_task, agent.stream_idle_timeout_secs\n  \
                          agent.thinking_only_timeout_secs, agent.no_content_wall_clock_timeout_secs\n  \
-                         agent.command_idle_timeout_secs, agent.trusted_tools, agent.tool_permissions\n  \
+                         agent.command_idle_timeout_secs, agent.default_shell, agent.trusted_tools\n  \
+                         agent.tool_permissions\n  \
                          agent.agent_effort_level, agent.output_style\n  \
                          agent.extended_thinking_enabled, agent.thinking_effort_level\n  \
                          agent.show_international_models\n  \
