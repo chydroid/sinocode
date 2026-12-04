@@ -1252,6 +1252,10 @@ impl AgentLoop {
             )))
             .await;
 
+        // 新模型是新的推进周期：旧模型累计的 Think-only 计数不能带过去，
+        // 否则新模型可能下一轮就被推到第 13 轮上限直接失败。
+        self.state.think_only_retries = 0;
+
         true
     }
 

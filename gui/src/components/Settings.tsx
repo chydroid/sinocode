@@ -495,7 +495,7 @@ export default function Settings({ onClose }: SettingsProps) {
     default_model: "",
     context_window: 200000,
     inference_timeout_secs: 120,
-    agent_timeout_secs: 1800,
+    agent_timeout_secs: 3600,
     compaction_threshold: 150000,
   });
   const [testingConnection, setTestingConnection] = useState(false);
@@ -750,7 +750,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             default_model: cardDefaultModel,
             context_window: result.context_window ?? 200000,
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
-            agent_timeout_secs: result.agent_timeout_secs ?? 1800,
+            agent_timeout_secs: result.agent_timeout_secs ?? 3600,
             compaction_threshold: result.compaction_threshold ?? 150000,
           });
           setAutoSelectModels(result.auto_select_models ?? []);
@@ -2804,7 +2804,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
               <SettingField
                 label="Agent 总超时"
-                description="整个 Agent 运行（多轮推理+工具调用）的总超时时间（秒），默认 1800（30 分钟）"
+                description="整个 Agent 运行（多轮推理+工具调用）的总超时时间（秒），默认 3600（60 分钟）"
               >
                 <input
                   type="number"
@@ -3214,15 +3214,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
             <SettingField
               label="思考超时（秒）"
-              description="模型连续仅输出思考/工具调用的最大时间（0=禁用），默认 180 秒"
+              description="模型连续仅输出思考/工具调用的最大时间（0=禁用，上限 600），默认 600 秒"
               saving={savingKey === "thinking_only_timeout_secs"}
               saved={savedKey === "thinking_only_timeout_secs"}
             >
               <input
                 type="number"
-                value={config.thinking_only_timeout_secs ?? 180}
+                value={config.thinking_only_timeout_secs ?? 600}
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("thinking_only_timeout_secs", n); }}
                 min={0}
+                max={600}
                 step={1}
                 className="input w-full"
               />

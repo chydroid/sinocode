@@ -810,102 +810,117 @@ impl AgentLoop {
         if self.config.max_iterations > 1 {
             match &classification {
                 StepClassification::ThinkOnly => {
-                    let retry_number = self.state.think_only_retries.saturating_add(1);
                     let reasoning_only =
                         content.trim().is_empty() && self.last_inference_had_thinking;
-                    // 纯思考轮先判「有没有推进」：推理过长或只是复述前几轮，都属于
-                    // 空转。有推进（推理短且含新增内容）时保留原有 6 轮宽限；已空转
-                    // 时切换为强制落地提示，避免 2026-12-02 18:13 会话那样连续 6 轮
-                    // × 2 分钟反复重写同一方案。提示按用户要求仅在 5/6 轮以黄字提示，
-                    // 前几轮静默注入 system 消息（只写内部日志）。
-                    let (stalled_rounds, overthought) = if reasoning_only {
-                        think_only_progress_signal(&self.messages)
+                    // 纯思考轮先判「有没有推理进展」：文本重合度 + 行动意图。
+                    // 只看文本重合会漏掉「改写措辞、重复同一计划」的停滞：
+                    // 2026-12-04 14:48 会话连续 16 轮都在计划派发子代理，每轮
+                    // 措辞不同（8-gram 覆盖率最高仅 0.47），却都以「Let me
+                    // dispatch / I need to ...」收尾。这类轮次没有产生新的分析
+                    // 结论，不能按进展重置，否则第 13 轮上限永远够不到。
+                    // 同时不把「推理很长」本身当作停滞——大规模代码审查本来
+                    // 就需要多轮长推理，不能因为暂时没调用工具就判失败。
+                    let repeat_streak = if reasoning_only {
+                        think_only_repeat_streak(&self.messages)
                     } else {
-                        (0, false)
+                        0
                     };
-                    let stalled = reasoning_only && stalled_rounds > 0;
-                    let prompt = if stalled {
-                        // 连续空转达到阈值时直接使用最后阶段文案（最强），
-                        // 否则随恢复轮次逐步升级。
-                        let action_retry = if stalled_rounds >= THINK_ONLY_MAX_STALLED_ROUNDS {
-                            THINK_ONLY_MAX_RECOVERY_RETRIES
-                        } else {
-                            retry_number
-                        };
-                        think_only_action_prompt(action_retry)
-                    } else {
-                        think_only_recovery_prompt(retry_number, reasoning_only)
-                    };
-                    if let Some(prompt) = prompt {
-                        self.state.think_only_retries = retry_number;
-                        if stalled {
-                            warn!(
-                                "识别到纯思考连续 {} 轮无推进（{}），注入强制落地提示（恢复轮次 {}）",
-                                stalled_rounds,
-                                if overthought {
-                                    "推理过长"
-                                } else {
-                                    "内容重复"
-                                },
-                                retry_number
+                    let current_reasoning = self
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "assistant")
+                        .and_then(|m| m.reasoning_content.as_deref())
+                        .unwrap_or_default();
+                    let planning_like = !current_reasoning.is_empty()
+                        && (Self::starts_with_task_intent(current_reasoning)
+                            || Self::reasoning_has_pending_action_tail(current_reasoning));
+                    if reasoning_only
+                        && think_only_current_has_reasoning(&self.messages)
+                        && repeat_streak == 0
+                        && !planning_like
+                    {
+                        // 有推理进展（或本轮的上一轮不是纯思考）：开启一个新的
+                        // 连续计数周期。计为 1 而不是 0——本轮本身就是新周期的
+                        // 第 1 轮，否则第一轮纯思考永远不计数，4/13 的阈值会整体
+                        // 后移一轮，达不到用户要求的「第 4 次开始提醒、第 13 次
+                        // 终止」。
+                        //
+                        // 还要求历史里确有推理文本：`last_inference_had_thinking`
+                        // 可能为 true 而思考并未落进消息历史。此时 repeat_streak
+                        // 必然是 0，若据此重置，计数永远停在 1，13 轮上限失效。
+                        if self.state.think_only_retries > 0 {
+                            info!(
+                                "纯思考轮出现新增推理内容，重置 Think-only 连续计数（此前 {}）",
+                                self.state.think_only_retries
                             );
                         }
-                        // 用户可见的黄色提示只在第 5/6 轮出现；前几轮静默恢复。
-                        if retry_number >= 5 {
-                            let is_last_attempt = retry_number == THINK_ONLY_MAX_RECOVERY_RETRIES;
-                            warn!(
-                                "模型连续未完成响应已达第 {} 轮，注入{}恢复提示",
-                                retry_number,
-                                if is_last_attempt {
-                                    "最后一次"
-                                } else {
-                                    "升级"
-                                }
-                            );
-                            let stall_detail = if stalled {
-                                format!(
-                                    "（已识别到推理{}，要求立即调用工具写出最小实现）",
-                                    if overthought { "过长" } else { "重复" }
-                                )
-                            } else {
-                                String::new()
-                            };
-                            let _ = self
-                                .event_tx
-                                .send(AgentStreamEvent::Warning(format!(
-                                    "模型已连续 {retry_number} 轮未完成响应{stall_detail}，现注入第 {retry_number} 次{}恢复提示；若仍无实质输出将自动停止。",
-                                    if is_last_attempt {
-                                        "也是最后一次"
-                                    } else {
-                                        "升级"
-                                    }
-                                )))
-                                .await;
-                        }
-                        self.messages.push(ChatMessage::system(prompt));
+                        self.state.think_only_retries = 1;
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
-                    warn!("Think-only 恢复已耗尽，终止任务并如实报错");
-                    let stall_detail = if stalled {
-                        format!(
-                            "（其中连续 {stalled_rounds} 轮推理{}）",
-                            if overthought {
-                                "过长、把方案整段写进了思考区"
+
+                    let retry_number = self.state.think_only_retries.saturating_add(1);
+                    if retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
+                        // 用户规则：第 4 轮开始提醒，第 5..12 轮继续且逐步加强，
+                        // 这些提醒只作为内部 system 消息注入、不向用户显示；直到
+                        // 第 13 轮才中止任务并给出红字错误。
+                        warn!(
+                            "Think-only 连续 {} 轮无推进，达到上限，终止任务",
+                            retry_number
+                        );
+                        // 不用 repeat_streak 报轮数：它只统计尾部 8 轮窗口，
+                        // 实际连续 13 轮时最多报 7，会与主句自相矛盾。
+                        let stall_detail = if reasoning_only && repeat_streak > 0 {
+                            "，推理内容在反复重复，没有产生新结论".to_string()
+                        } else if planning_like {
+                            "，推理始终以「即将调用工具」收尾，却从未真正发起调用".to_string()
+                        } else {
+                            String::new()
+                        };
+                        let reminder_count =
+                            THINK_ONLY_MAX_RECOVERY_RETRIES - THINK_ONLY_FIRST_REMINDER + 1;
+                        // 与切模型逻辑划清边界：这里模型有正常响应，只是没有交付
+                        // 结果，不属于「模型不可用」，因此不触发自动切换模型。
+                        self.handle_event(AgentEvent::ErrorOccurred(
+                            format!(
+                                "模型连续 {} 轮未完成响应{stall_detail}（第 {}–{} 轮已静默注入 {} 次递进提醒），任务无法继续。\n\
+                                 说明：模型本身有正常响应，只是未能产出可交付结果，因此不会自动切换模型。\n\
+                                 常见原因：推理没有转化为答复或工具操作，或上下文已偏离任务目标。\n\
+                                 建议：把任务拆成更小的步骤重试，或手动更换模型 / 降低思考档位后继续。",
+                                retry_number,
+                                THINK_ONLY_FIRST_REMINDER,
+                                THINK_ONLY_MAX_RECOVERY_RETRIES,
+                                reminder_count
+                            ),
+                        ))
+                        .await?;
+                        return Ok(());
+                    }
+
+                    self.state.think_only_retries = retry_number;
+                    // 前 3 轮完全静默（不注入任何提示），给模型足够自由完成
+                    // 多轮推理；第 4..12 轮注入逐步升级的内部提示。所有提示都
+                    // 走 system 消息，绝不向用户显示黄字。
+                    if retry_number >= THINK_ONLY_FIRST_REMINDER {
+                        let prompt = if reasoning_only {
+                            think_only_action_prompt(retry_number)
+                        } else {
+                            think_only_recovery_prompt(retry_number, false)
+                        };
+                        if let Some(prompt) = prompt {
+                            if reasoning_only {
+                                warn!(
+                                    "识别到纯思考连续 {} 轮重复，静默注入第 {} 轮递进提示",
+                                    repeat_streak, retry_number
+                                );
                             } else {
-                                "内容重复"
+                                debug!("答复未完成，静默注入第 {} 轮续写提示", retry_number);
                             }
-                        )
-                    } else {
-                        String::new()
-                    };
-                    self.handle_event(AgentEvent::ErrorOccurred(
-                        format!(
-                            "模型连续 {} 次未完成响应{stall_detail}（已给出 {} 次恢复提示），任务无法继续。\n常见原因：模型未能将推理转化为可交付答复或工具操作，或上下文已偏离任务目标导致无法推进。\n建议：把任务拆成更小的步骤重试，或更换模型 / 降低思考档位后继续。",
-                            retry_number, THINK_ONLY_MAX_RECOVERY_RETRIES
-                        ),
-                    ))
-                    .await?;
+                            self.messages.push(ChatMessage::system(prompt));
+                        }
+                    }
+                    self.transition_to(AgentState::BuildingPrompt, None);
                     return Ok(());
                 }
                 StepClassification::Invalid => {

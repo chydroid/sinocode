@@ -1273,69 +1273,102 @@ impl AgentLoop {
                         last_activity_instant = std::time::Instant::now();
                     } else {
                         // 本次推理仅产出思考/工具调用而无正文。
-                        // 改进：若模型调用了与上次不同的工具（正在推进任务），视为正常
-                        // 探索进展，重置连续无正文计数；仅当重复调用相同工具（病态循环）
-                        // 或纯思考无工具调用时递增。修复：原实现任何无正文迭代都递增，
-                        // search_files→read_file 等正常探索序列 4 次即被误判为
-                        // "工具调用循环"而停止任务。
-                        let current_signature = self
-                            .last_inference_tool_calls
-                            .as_ref()
-                            .map(|tcs| tool_calls_signature(tcs));
-                        // 等待类工具轮询（check_command / read_tool_result 等）：
-                        // 长编译、长批次运行期间模型反复轮询是正常行为，重复相同的
-                        // 轮询调用不是病态循环，不能据此切模型。
-                        let polling_only = self
-                            .last_inference_tool_calls
-                            .as_ref()
-                            .map(|tcs| {
-                                !tcs.is_empty()
-                                    && tcs.iter().all(|tc| is_wait_polling_tool(&tc.function.name))
-                            })
-                            .unwrap_or(false);
-                        // v1.0.577：有后台/异步任务在飞时同样豁免——发布/编译类长任务
-                        // 期间模型用 Get-Content/tail 反复查看日志属于合法等待
-                        // （2026-11-16 01:26 会话实测：publish 后台跑 16 分钟，模型每
-                        // 15s 轮询一次 build log，命令族签名相同，若计入停滞会在
-                        // 180s 触发无意义的模型切换）。收敛压力由 churn 提示承担。
-                        let background_pending = !self.async_tools.is_empty();
+                        //
+                        // 纯思考轮（有 reasoning、无可见正文、无工具调用）由
+                        // step_decide 的 Think-only 预算统一管理：那里按「是否
+                        // 重复」决定计数重置 / 第 4..12 轮递进提醒 / 第 13 轮
+                        // 终止。这里若继续按「相同空工具签名」累加，会在第 8 轮
+                        // 抢在提醒序列走完前切模型/停止，与用户要求的 4..12 节奏
+                        // 冲突。因此纯思考轮一律清零本计数，并刷新 run 级墙钟：
+                        // 600s「无正文/无工具产出」兜底原本会在约第 4 轮就把
+                        // 正在做多轮审查的模型切走。纯思考的真正上限交给
+                        // step_decide（13 轮无推进）与 agent_timeout。
+                        // 必须同时「无工具调用」：工具调用轮常常也带 reasoning，
+                        // 若只看 reasoning+空正文会把病态工具循环误当纯思考放过。
+                        let thinking_only = super::heuristics::is_thinking_only_round(
+                            self.last_inference_had_thinking,
+                            self.last_inference_tool_calls
+                                .as_ref()
+                                .map_or(0, |tcs| tcs.len()),
+                            self.last_inference_content.as_deref(),
+                        );
                         let is_pathological;
-                        match current_signature {
-                            Some(sig) => {
-                                if polling_only || background_pending {
-                                    // 正常等待：不计入停滞，保留墙钟/总超时兜底
-                                    consecutive_no_content_iterations = 0;
-                                    adaptive_nudge_done = false;
-                                    adaptive_nudge_count = 0;
-                                    last_no_content_tool_signature = None;
-                                    is_pathological = false;
-                                } else if last_no_content_tool_signature.as_deref()
-                                    != Some(sig.as_str())
-                                {
-                                    // 工具调用发生变化 → 正常进展，重置计数
-                                    consecutive_no_content_iterations = 0;
-                                    adaptive_nudge_done = false;
-                                    adaptive_nudge_count = 0;
-                                    // 同步重置会话级无正文超时计时器：工具调用变化说明模型
-                                    // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
-                                    last_content_instant = std::time::Instant::now();
-                                    // 注意：不要在这里重置 last_wall_content_instant。
-                                    // 墙钟按「工具是否真的成功执行」刷新（见 Executing 分支），
-                                    // 而不是按"签名变了"刷新——否则失败的空转也能绕过检测。
-                                    is_pathological = false;
-                                    last_no_content_tool_signature = Some(sig);
-                                } else {
-                                    // 重复相同工具调用 → 病态循环信号，递增
-                                    consecutive_no_content_iterations += 1;
-                                    is_pathological = true;
-                                    last_no_content_tool_signature = Some(sig);
+                        if thinking_only {
+                            consecutive_no_content_iterations = 0;
+                            last_no_content_tool_signature = None;
+                            adaptive_nudge_done = false;
+                            adaptive_nudge_count = 0;
+                            last_wall_content_instant = std::time::Instant::now();
+                            wall_tool_blocked = std::time::Duration::ZERO;
+                            // 单次推理内的纯思考超时仍由 stream 层
+                            // thinking_only_timeout_secs 负责；这里不再叠加
+                            // no_content_timeout（同样只度量单次迭代）。
+                            is_pathological = false;
+                        } else {
+                            // 非纯思考的无正文轮（工具调用/不完整正文）。
+                            // 若模型调用了与上次不同的工具（正在推进任务），视为
+                            // 正常探索进展，重置连续无正文计数；仅当重复调用相同
+                            // 工具（病态循环）时递增。
+                            let current_signature = self
+                                .last_inference_tool_calls
+                                .as_ref()
+                                .map(|tcs| tool_calls_signature(tcs));
+                            // 等待类工具轮询（check_command / read_tool_result 等）：
+                            // 长编译、长批次运行期间模型反复轮询是正常行为，重复相同的
+                            // 轮询调用不是病态循环，不能据此切模型。
+                            let polling_only = self
+                                .last_inference_tool_calls
+                                .as_ref()
+                                .map(|tcs| {
+                                    !tcs.is_empty()
+                                        && tcs
+                                            .iter()
+                                            .all(|tc| is_wait_polling_tool(&tc.function.name))
+                                })
+                                .unwrap_or(false);
+                            // v1.0.577：有后台/异步任务在飞时同样豁免——发布/编译类长任务
+                            // 期间模型用 Get-Content/tail 反复查看日志属于合法等待
+                            // （2026-11-16 01:26 会话实测：publish 后台跑 16 分钟，模型每
+                            // 15s 轮询一次 build log，命令族签名相同，若计入停滞会在
+                            // 180s 触发无意义的模型切换）。收敛压力由 churn 提示承担。
+                            let background_pending = !self.async_tools.is_empty();
+                            match current_signature {
+                                Some(sig) => {
+                                    if polling_only || background_pending {
+                                        // 正常等待：不计入停滞，保留墙钟/总超时兜底
+                                        consecutive_no_content_iterations = 0;
+                                        adaptive_nudge_done = false;
+                                        adaptive_nudge_count = 0;
+                                        last_no_content_tool_signature = None;
+                                        is_pathological = false;
+                                    } else if last_no_content_tool_signature.as_deref()
+                                        != Some(sig.as_str())
+                                    {
+                                        // 工具调用发生变化 → 正常进展，重置计数
+                                        consecutive_no_content_iterations = 0;
+                                        adaptive_nudge_done = false;
+                                        adaptive_nudge_count = 0;
+                                        // 同步重置会话级无正文超时计时器：工具调用变化说明模型
+                                        // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
+                                        last_content_instant = std::time::Instant::now();
+                                        // 注意：不要在这里重置 last_wall_content_instant。
+                                        // 墙钟按「工具是否真的成功执行」刷新（见 Executing 分支），
+                                        // 而不是按"签名变了"刷新——否则失败的空转也能绕过检测。
+                                        is_pathological = false;
+                                        last_no_content_tool_signature = Some(sig);
+                                    } else {
+                                        // 重复相同工具调用 → 病态循环信号，递增
+                                        consecutive_no_content_iterations += 1;
+                                        is_pathological = true;
+                                        last_no_content_tool_signature = Some(sig);
+                                    }
                                 }
-                            }
-                            None => {
-                                // 无工具调用（纯思考）→ 递增
-                                consecutive_no_content_iterations += 1;
-                                last_no_content_tool_signature = None;
-                                is_pathological = true;
+                                None => {
+                                    // 无工具调用、也非纯思考（例如空响应）→ 递增
+                                    consecutive_no_content_iterations += 1;
+                                    last_no_content_tool_signature = None;
+                                    is_pathological = true;
+                                }
                             }
                         }
 

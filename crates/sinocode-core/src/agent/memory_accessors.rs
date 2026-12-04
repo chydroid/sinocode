@@ -615,9 +615,14 @@ impl AgentLoop {
     ///
     /// 三档：
     /// - 触顶收尾轮（`max_iterations_nudge_injected`）→ `None`，与既有行为一致；
-    /// - 连续停滞达到 [`super::heuristics::THINK_ONLY_MAX_STALLED_ROUNDS`] 且
-    ///   provider 明确支持 → `Required`，把「只思考不落地」强行扭成一个工具调用；
+    /// - 连续**重复**推理达到 [`super::heuristics::THINK_ONLY_FIRST_REMINDER`] 轮
+    ///   且 provider 明确支持 → `Required`，把「只复述不落地」强行扭成一个工具
+    ///   调用；
     /// - 其余 → `Auto`，保留正常推理/工具自由。
+    ///
+    /// 只用「重复」而不是「过度分析」作判据：长推理本身可能是有效的多轮审查，
+    /// 不能因为单轮推理长就强制调用工具。强制阈值与静默提醒节奏对齐（第 4 轮），
+    /// 避免在第 2 轮就抢在用户要求的 4..12 提醒序列之前介入。
     ///
     /// `supports_forced` 由调用方按**实际路由**的 provider 传入；不支持时不得
     /// 消费 Required（其他协议的强制工具语法尚未映射）。
@@ -630,8 +635,8 @@ impl AgentLoop {
             return ToolChoice::None;
         }
         if supports_forced {
-            let (stalled_rounds, _) = super::heuristics::think_only_progress_signal(&self.messages);
-            if stalled_rounds >= super::heuristics::THINK_ONLY_MAX_STALLED_ROUNDS {
+            let repeat_streak = super::heuristics::think_only_repeat_streak(&self.messages);
+            if repeat_streak >= super::heuristics::THINK_ONLY_FIRST_REMINDER {
                 return ToolChoice::Required;
             }
         }

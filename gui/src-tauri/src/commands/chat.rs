@@ -473,7 +473,7 @@ async fn send_message_impl(
     // 高频噪声由下方事件循环按 100ms 窗口合并（零丢失），前端按片段追加不做 JSON 解析。
     agent_config.emit_tool_call_delta = true;
     // 整个 agent.run() 的外层兜底总超时（绝对墙钟，仅防灾难性挂死）。
-    // agent_timeout_secs（默认 1800s）语义已改为内部「产出感知」滚动超时：
+    // agent_timeout_secs（默认 3600s）语义已改为内部「产出感知」滚动超时：
     // 持续推进的长任务会自动重置，不再被固定墙钟误停。因此外层兜底需放得更宽，
     // 以容纳 max_iterations * 单次推理 + 长工具预留，同时保证内部优雅路径先于
     // 外层触发（外层只在真正的灾难性挂死时才兜底）。
@@ -1252,7 +1252,7 @@ async fn send_message_impl(
         // 添加超时检测：如果 Agent 运行超过 agent_timeout_secs 秒仍未完成，
         // 主动发送 error 事件，防止前端无限等待。
         // 注意：agent_timeout_secs 与 inference_timeout_secs 解耦——
-        // 后者保护单次 LLM 调用（默认 120s），前者保护整个 agent.run()（默认 1800s）。
+        // 后者保护单次 LLM 调用（默认 120s），前者保护整个 agent.run()（默认 3600s）。
         let agent_run = async move {
             tracing::info!(
                 "Agent 任务开始执行，消息长度: {} 字符，静止超时: {}s，外层兜底: {}s",

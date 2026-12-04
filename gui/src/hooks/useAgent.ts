@@ -220,8 +220,8 @@ export function useAgent() {
 
   // 记录上次发送时间，用于超时重置检测
   const lastSendTimeRef = useRef<number>(0);
-  // R1.3i: isRunning 超时阈值对齐后端 agent_timeout_secs（默认 1800s = 30 分钟）
-  const RUNNING_TIMEOUT_MS = 1_900_000; // 1900 秒（略大于后端 1800 秒，留出收尾时间）
+  // R1.3i: isRunning 超时阈值对齐后端 agent_timeout_secs（默认 3600s = 60 分钟）
+  const RUNNING_TIMEOUT_MS = 3_700_000; // 3700 秒（略大于后端 3600 秒，留出收尾时间）
   // 首事件超时：invoke 成功后如果 30 秒内未收到任何事件，说明后端可能异常
   // R1.3i: 从 15 秒延长到 30 秒，慢模型/冷启动场景首 token 可能 >15s
   const NO_EVENT_TIMEOUT_MS = 30_000; // 30 秒
@@ -613,7 +613,7 @@ export function useAgent() {
     // 注意：此处不再做前端"事件间超时"告警（旧逻辑每静默 120s 就向对话推送
     // 一条"已 N 秒未收到新事件，任务可能卡住了"，并重置计时导致每 120s 重复刷）。
     // 长推理、上下文压缩、慢模型首 token 等正常静默都会误报，干扰极大。真正的
-    // 僵死由后端兜底：流式 chunk-idle 180s、单工具 300s、agent 总超时 1800s；
+    // 僵死由后端兜底：流式 chunk-idle 180s、单工具 300s、agent 总超时 3600s；
     // 前端仅保留 invoke 后 30s 首事件告警（后端事件流彻底无响应）与 1900s
     // isRunning 硬兜底。
 

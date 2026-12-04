@@ -2088,8 +2088,8 @@ api_key_env = "OPENAI_API_KEY"
 max_iterations = 200
 # 推理超时时间（秒）
 inference_timeout_secs = 120
-# Agent 运行总超时（秒，默认 1800=30 分钟，包裹整个 agent.run()）
-agent_timeout_secs = 1800
+# Agent 运行总超时（秒，默认 3600=60 分钟，包裹整个 agent.run()）
+agent_timeout_secs = 3600
 # 上下文压缩阈值（Token 数，超过此值触发压缩）
 # v1.0.282：150000 → 100000，更早压缩以降低长会话单次推理成本并提升模型聚焦
 compaction_threshold = 100000
@@ -2101,9 +2101,9 @@ auto_approve_low_risk = true
 # 从 180 秒降低：先降到 30 秒，实测对强模型长考仍偏短易误触发，
 # 现定为 60 秒，在"快速检测连接问题"与"容忍 LLM 长考"间取得平衡
 stream_idle_timeout_secs = 60
-# 模型连续仅输出思考/工具调用的最大时间（秒，0=禁用）
-# 关键修复：从 180 秒降低到 60 秒，更快中断只思考不输出的情况
-thinking_only_timeout_secs = 60
+# 模型连续仅输出思考/工具调用的最大时间（秒，0=禁用，上限 600）
+# 默认 600：大规模代码审查的单轮长推理可能持续数分钟
+thinking_only_timeout_secs = 600
 # 跨迭代"无正文且无有效工具产出"的全程墙钟超时（秒，0=禁用）。
 # 正文输出、工具成功执行、后台任务进度都会刷新基准；长编译/打包等正常工具
 # 推进不会触发切换。仅保留对模型卡死/无法连接的兜底。
@@ -2979,12 +2979,12 @@ mod tests {
 
         assert_eq!(config.agent.max_iterations, 200);
         assert_eq!(config.agent.inference_timeout_secs, 120);
-        assert_eq!(config.agent.agent_timeout_secs, 1800);
+        assert_eq!(config.agent.agent_timeout_secs, 3600);
         assert_eq!(config.agent.compaction_threshold, 100_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
         assert_eq!(config.agent.default_shell, "git_bash");
-        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 1800s 且 0/上限校验合法
+        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 3600s 且 0/上限校验合法
         assert_eq!(config.agent.no_content_wall_clock_timeout_secs, 600);
         assert!(config.agent.validate().is_ok());
         let mut cfg = config.agent;

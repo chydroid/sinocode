@@ -1,3 +1,47 @@
+## [1.0.627] — 2026-12-04
+
+### 修复：纯思考停摆改为「进展感知 + 4..12 静默递进提醒」，第 13 轮才终止
+
+**根因**：2026-12-04 14:48 会话（`session_202612041444241860000.jsonl`）两轮尝试都连续
+7 轮只产出 reasoning、没有正文和工具调用（rec34–56、rec70–90），旧实现固定 6 轮预算，
+第 7 轮直接 `ErrorOccurred`。这些推理是「拆 4 组派发子代理审计」的同义改写，与更早轮次的
+8-gram 覆盖率最高仅 0.47，纯文本重复检测无法命中；模型本身有正常响应，不属于「模型
+不可用」，因此自动切换模型的 `try_model_recovery` 路径本来就不该被触发。
+
+**改造**（`agent/heuristics.rs`、`agent/step_decide.rs`）：
+
+- 提醒节奏：1–3 轮完全静默，4–6 轻提醒、7–9 升级、10–12 强提醒，全部以 system 消息注入，
+  不发送用户可见 Warning；第 13 轮才红字终止。
+- 进展感知：本轮推理与更早轮次不重复、且不以「马上调用工具」行动计划收尾时，计数重置为
+  新周期第 1 轮；工具调用/可见正文/成功切换模型都会清零。新增
+  `reasoning_has_pending_action_tail` 回看最后 3 句，专门识别「改写措辞重复同一计划」
+  （真实事故每轮都以 `Let me dispatch` / `I'll dispatch` 等收尾）。
+  `last_inference_had_thinking` 为真但思考未落进消息历史时不允许重置，避免 13 轮上限
+  永远够不到。
+- 边界：切模型仍只由推理报错（认证/429/连通性/模型不可用）与守卫兜底触发；第 13 轮红字
+  明确说明「模型有正常响应、不会自动切换模型」。
+
+**配套**（`agent/run_loop.rs`、`agent/construct.rs`、`agent/memory_accessors.rs`）：
+
+- 纯思考轮不再计入 8 次无正文迭代 / 180s 无正文 / 600s 墙钟守卫（这些守卫会在第 4 轮
+  左右抢先切模型），改由 13 轮阶梯 + `agent_timeout_secs` 约束；工具调用轮即使带
+  reasoning 也不会被误豁免（新增 `is_thinking_only_round` 单测）。
+- 强制工具选择只在连续重复 ≥4 轮且 provider 支持时启用，长推理本身不再触发。
+
+**调整**（`agent/heuristics.rs`、`agent/mod.rs`、GUI 设置）：
+
+- `thinking_only_timeout_secs` 默认 180 → 600（配置允许的上限），单轮长推理不再被
+  3 分钟误中断；跨轮空转仍由 4..12 提醒与第 13 轮上限收敛。
+- `agent_timeout_secs` 默认 1800 → 3600（产出感知滚动超时），给多轮代码审查留出余量；
+  GUI 设置回退值/说明、前端 `isRunning` 兜底（3700s）与示例配置同步更新。
+
+**验证**：`cargo fmt --all -- --check`、`cargo clippy -p sinocode-core --all-targets -- -D warnings`、
+`cargo test -p sinocode-core --lib`（2668 passed）、`pwsh scripts/check-wiring.ps1`
+（152 项契约，0 失败）。真实会话 13 条改写行动计划已固化为回归测试
+`think_only_paraphrased_action_intent_still_reaches_hard_stop`（随本主题迁入
+`agent/tests/part3.rs`，即「无进展空转熔断」测试文件；part2 从 8160 回落到 7895 行，
+满足 8000 行体积棘轮——按主题迁移而非无语义切割）。
+
 ## [1.0.626] — 2026-12-04
 
 ### 修复：全仓 bug 审计确认的 24 处缺陷

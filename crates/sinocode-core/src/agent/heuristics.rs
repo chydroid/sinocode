@@ -42,10 +42,19 @@ pub(super) fn default_max_consecutive_no_content_iterations() -> u64 {
     8
 }
 
-/// Think-only recovery allowance. Pure reasoning can be useful on complex
-/// tasks, so retain the existing six retry opportunities and escalate the
-/// prompt rather than treating a short streak as proof of no progress.
-pub(super) const THINK_ONLY_MAX_RECOVERY_RETRIES: u32 = 6;
+/// Think-only 连续「无推进」轮数达到该值后开始静默注入递进提示。
+///
+/// 用户规则（2026-12-04）：第 4 轮开始提醒、第 5..12 轮继续提醒，力度逐级
+/// 提升；这些提醒只作为内部 system 消息注入，**不向用户显示黄字**。只有到
+/// 第 13 轮才中止任务并给出红字错误。
+pub(super) const THINK_ONLY_FIRST_REMINDER: u32 = 4;
+
+/// Think-only 恢复预算：连续无推进 12 轮内只提醒，第 13 轮终止。
+///
+/// 不再按「总轮数」一刀切：只要本轮推理确有新增内容（非重复，且不再以
+/// 「马上调用工具」这类行动意图收尾），计数立即清零。大规模代码审查需要
+/// 多轮长推理，不能因为某一轮没有立刻调用工具就判定失败。
+pub(super) const THINK_ONLY_MAX_RECOVERY_RETRIES: u32 = 12;
 
 /// Recovery prompt for a non-final assistant step.
 ///
@@ -56,40 +65,38 @@ pub(super) fn think_only_recovery_prompt(
     retry_number: u32,
     reasoning_only: bool,
 ) -> Option<&'static str> {
-    if retry_number == 0 || retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
+    // 前 3 轮完全静默：给模型足够的自由完成多轮推理/审查。
+    if !(THINK_ONLY_FIRST_REMINDER..=THINK_ONLY_MAX_RECOVERY_RETRIES).contains(&retry_number) {
         return None;
     }
 
     if reasoning_only {
         match retry_number {
-            1 => Some(
-                "轻提醒：复杂任务可以继续必要推理；请记住已完成的分析，尽量聚焦尚未解决的关键问题。",
+            // 4..=6：轻提醒——允许继续推理，只要求聚焦、别复述。
+            4..=6 => Some(
+                "轻提醒：复杂任务可以继续必要推理，但请保持聚焦——记录已完成的分析，只围绕尚未解决的关键问题继续，避免重复已有推导。",
             ),
-            2 => Some(
-                "请对照已完成的分析和仍未解决的问题继续推理，避免重复已有内容；如果关键判断已经足够，就给出阶段性结论或执行下一项必要操作。",
+            // 7..=9：中提醒——要求明确剩余问题并收敛。
+            7..=9 => Some(
+                "提醒升级：你已连续多轮只有思考。请先明确当前尚未解决的具体问题，只推进其中一个；若关键判断已经足够，请给出阶段性结论或执行下一项必要操作。",
             ),
-            3 => Some(
-                "请明确区分已解决与未解决的问题，只围绕具体未决点继续；若没有实质性未决点，就停止重复分析，给出阶段性结论或执行下一项必要操作。",
-            ),
-            4 => Some(
-                "你已连续多轮只有思考、没有面向用户的答复或工具操作。请先判断是否仍有具体未决问题：若有，简要指出并只围绕它继续；若已有足够把握，立即执行下一项必要操作或给出阶段性结论。不要重复之前的推导。",
-            ),
-            5 => Some(
-                "请检查是否在重复相同的推理路径。若任务确实复杂，继续解决尚未回答的具体问题；若关键判断已形成，就立即采取下一项必要操作或向用户汇报，不要重新开始分析。",
-            ),
+            // 10..=12：强提醒——要求立刻收口。
             _ => Some(
-                "这是最后一次自动恢复机会。若仍需推理，请只解决一个明确的剩余问题并给出结果；若已具备足够信息，立即采取下一项必要操作或汇报。若存在真实阻碍，请简洁说明。",
+                "强烈提醒：连续多轮纯思考已明显拖慢任务。请立即停止重复分析，保留已有结论，只做一个最小的下一步（给出结论、调用工具或说明真实阻碍）。",
             ),
         }
     } else {
         match retry_number {
-            1..=3 | 5..=THINK_ONLY_MAX_RECOVERY_RETRIES => {
-                Some("请从上一轮未完成处继续，保留已经完成的推导；补全答复或执行尚未完成的动作，不要从头重复。")
-            }
-            4 => Some(
+            // 4..=6：不完整正文——从断点续写。
+            4..=6 => Some(
                 "你的上一轮答复尚未完成。请从已有内容继续，补全缺失部分；如果只是描述了待执行动作，请现在调用对应工具，不要重做已完成的分析。",
             ),
-            _ => None,
+            7..=9 => Some(
+                "你已连续多轮未完成答复。请只补全最关键的一段，然后给出阶段性结论或执行下一项必要操作；不要从头重写。",
+            ),
+            _ => Some(
+                "多次未完成答复已影响任务推进。请立即基于现有内容收口：给出可交付结论，或调用工具完成一个明确的小步骤。",
+            ),
         }
     }
 }
@@ -123,15 +130,6 @@ pub(super) const THINK_ONLY_LONG_REASONING_CHARS: usize = 8_000;
 /// 上述会话相邻长推理为 0.95–0.97；同一任务但已进入不同阶段的 2.5 万字符推理
 /// 只有 0.62。取 0.90 可以区分「重写同一份方案」与「进入下一步」。
 pub(super) const THINK_ONLY_CHAR_DISTRIBUTION_SIMILARITY: f32 = 0.90;
-
-/// 连续出现多少轮「无推进」的纯思考后升级到最强恢复文案。
-///
-/// 「无推进」= 本轮推理过度分析（超过 [`THINK_ONLY_OVERTHINK_CHARS`]）或大部分
-/// 内容在此前轮次已出现过。达到 2 轮时说明普通强制落地提示没有奏效，直接使用
-/// 最后阶段的恢复文案（明确小步骤 + 要求调用工具）；真正的终止仍由
-/// [`THINK_ONLY_MAX_RECOVERY_RETRIES`] 兜底，以保持用户要求的「前几轮静默、
-/// 第 5/6 轮才黄字」节奏。
-pub(super) const THINK_ONLY_MAX_STALLED_ROUNDS: u32 = 2;
 
 /// 回溯纯思考轮次的上限（用于判断重复/过度分析）。
 pub(super) const THINK_ONLY_STALLED_HISTORY: usize = 8;
@@ -267,22 +265,14 @@ fn char_distribution_similarity(a: &str, b: &str) -> f32 {
     2.0 * matched as f32 / total as f32
 }
 
-/// 从消息尾部回看纯思考轮，返回 `(连续无推进轮数, 本轮是否过度分析)`。
+/// 收集消息尾部连续「无正文、无工具调用」的纯思考推理文本（最新在前）。
 ///
-/// 只看「无正文、无工具调用」的连续 assistant 轮；遇到任何带工具调用或正文的
-/// assistant 即停止（那是真实推进点）。判断「无推进」有两条独立依据：
-/// 1. 本轮推理过长（超过 [`THINK_ONLY_OVERTHINK_CHARS`]）——方案被整段写进
-///    推理预算，输出窗口可能已无余量产生工具调用；
-/// 2. 本轮推理大部分内容在此前几轮已出现过（近似逐字，或长推理的字符分布
-///    与上一轮高度重合）——只是在复述同一份方案。
-///
-/// 只有**连续**满足（从最新一轮往回数）才计入 `stalled_rounds`；中途出现一轮
-/// 有新增内容的推理即停止计数。这样复杂任务里多轮**有推进**的思考不会被误判。
-pub(super) fn think_only_progress_signal(messages: &[ChatMessage]) -> (u32, bool) {
+/// 用户消息是轮次边界，不能把上一轮尾巴上的推理算进本轮停滞计数；恢复提示
+/// 以 system 注入，会自然跳过。最新一条纯思考轮若没有推理文本，则无从判断，
+/// 返回空列表（调用方按「有推进/无法判定」保守处理）。
+fn think_only_tail_texts(messages: &[ChatMessage]) -> Vec<&str> {
     let mut texts: Vec<&str> = Vec::new();
     for m in messages.iter().rev() {
-        // 用户消息是轮次边界：不能把上一轮尾巴上的推理算进本轮停滞计数。
-        // 恢复提示以 system 注入，会自然跳过。
         if m.role == "user" {
             break;
         }
@@ -299,10 +289,6 @@ pub(super) fn think_only_progress_signal(messages: &[ChatMessage]) -> (u32, bool
             .as_deref()
             .filter(|r| !r.trim().is_empty())
         else {
-            // 最新一条纯思考轮没有推理文本 → 无从判断，保守地视为有推进。
-            if texts.is_empty() {
-                return (0, false);
-            }
             break;
         };
         texts.push(reasoning);
@@ -310,35 +296,115 @@ pub(super) fn think_only_progress_signal(messages: &[ChatMessage]) -> (u32, bool
             break;
         }
     }
+    texts
+}
+
+/// 第 `i` 轮推理（`texts` 最新在前）是否在复述更早的某一轮。
+///
+/// 两条重复判据：
+/// 1. 精确 8-gram 覆盖率——近乎逐字复述；
+/// 2. 长推理的字符分布重合——改写措辞/语序后仍在复述同一方案
+///    （与紧邻的上一轮比较；实测相邻轮 0.95+，跨阶段 0.62）。
+fn think_only_round_repeats(
+    texts: &[&str],
+    sets: &[std::collections::HashSet<u64>],
+    i: usize,
+) -> bool {
+    if i + 1 >= texts.len() {
+        // 没有更早的纯思考轮可比：按「有新增内容」处理。
+        return false;
+    }
+    let prior: Vec<&std::collections::HashSet<u64>> = sets[i + 1..].iter().collect();
+    reasoning_overlap_with_prior(&prior, &sets[i]) >= THINK_ONLY_REPEAT_SIMILARITY
+        || (texts[i].chars().count() >= THINK_ONLY_LONG_REASONING_CHARS
+            && char_distribution_similarity(texts[i], texts[i + 1])
+                >= THINK_ONLY_CHAR_DISTRIBUTION_SIMILARITY)
+}
+
+fn think_only_shingle_sets(texts: &[&str]) -> Vec<std::collections::HashSet<u64>> {
+    texts.iter().map(|t| reasoning_shingle_set(t)).collect()
+}
+
+/// 从消息尾部回看纯思考轮，返回 `(连续无推进轮数, 本轮是否过度分析)`。
+///
+/// 只看「无正文、无工具调用」的连续 assistant 轮；遇到任何带工具调用或正文的
+/// assistant 即停止（那是真实推进点）。判断「无推进」有两条独立依据：
+/// 1. 本轮推理过长（超过 [`THINK_ONLY_OVERTHINK_CHARS`]）——方案被整段写进
+///    推理预算，输出窗口可能已无余量产生工具调用；
+/// 2. 本轮推理大部分内容在此前几轮已出现过（近似逐字，或长推理的字符分布
+///    与上一轮高度重合）——只是在复述同一份方案。
+///
+/// 只有**连续**满足（从最新一轮往回数）才计入 `stalled_rounds`；中途出现一轮
+/// 有新增内容的推理即停止计数。这样复杂任务里多轮**有推进**的思考不会被误判。
+pub(super) fn think_only_progress_signal(messages: &[ChatMessage]) -> (u32, bool) {
+    let texts = think_only_tail_texts(messages);
     let Some(current) = texts.first().copied() else {
         return (0, false);
     };
-    let sets: Vec<std::collections::HashSet<u64>> =
-        texts.iter().map(|t| reasoning_shingle_set(t)).collect();
+    let sets = think_only_shingle_sets(&texts);
     let mut stalled_rounds = 0u32;
     for i in 0..texts.len() {
         let overthink = texts[i].chars().count() >= THINK_ONLY_OVERTHINK_CHARS;
-        let prior: Vec<&std::collections::HashSet<u64>> = sets[i + 1..].iter().collect();
-        // 两条重复判据：
-        // 1. 精确 8-gram 覆盖率——近乎逐字复述；
-        // 2. 长推理的字符分布重合——改写措辞/语序后仍在复述同一方案
-        //    （与上一轮比较；实测相邻轮 0.95+，跨阶段 0.62）。
-        let repeated = if prior.is_empty() {
-            false
-        } else {
-            reasoning_overlap_with_prior(&prior, &sets[i]) >= THINK_ONLY_REPEAT_SIMILARITY
-                || (texts[i].chars().count() >= THINK_ONLY_LONG_REASONING_CHARS
-                    && char_distribution_similarity(texts[i], texts[i + 1])
-                        >= THINK_ONLY_CHAR_DISTRIBUTION_SIMILARITY)
-        };
-        if overthink || repeated {
+        if overthink || think_only_round_repeats(&texts, &sets, i) {
             stalled_rounds += 1;
         } else {
             break;
         }
     }
-    let overthink = current.chars().count() >= THINK_ONLY_OVERTHINK_CHARS;
-    (stalled_rounds, overthink)
+    let overthought = current.chars().count() >= THINK_ONLY_OVERTHINK_CHARS;
+    (stalled_rounds, overthought)
+}
+
+/// 尾部纯思考轮中，从最新一轮往回数「内容重复」的连续轮数（**不看过度分析**）。
+///
+/// 与 [`think_only_progress_signal`] 的差别：推理长本身不算停滞——大规模代码
+/// 审查确实可能需要多轮长推理。只有「本轮在复述更早的推理」才说明没有新增
+/// 结论，才应累加恢复计数。
+///
+/// 返回 0 表示本轮没有复述更早的推理；调用方还须排除「以行动意图收尾」的
+/// 空转轮（见 `step_decide`），再决定是否重置 Think-only 计数。单轮纯思考
+/// 没有可比较的历史，同样返回 0，避免第一轮就被计为停滞。
+pub(super) fn think_only_repeat_streak(messages: &[ChatMessage]) -> u32 {
+    let texts = think_only_tail_texts(messages);
+    let sets = think_only_shingle_sets(&texts);
+    let mut streak = 0u32;
+    for i in 0..texts.len() {
+        if think_only_round_repeats(&texts, &sets, i) {
+            streak += 1;
+        } else {
+            break;
+        }
+    }
+    streak
+}
+
+/// 本次推理是否属于「纯思考轮」：有 reasoning、无可见正文、无工具调用。
+///
+/// run_loop 用它把纯思考从「无正文迭代数 / 600s 墙钟」守卫中豁免，交给
+/// step_decide 的 4..12 递进提醒与第 13 轮上限统一管理。必须同时「无工具
+/// 调用」：工具调用轮常常也带 reasoning，若只看 reasoning + 空正文，病态
+/// 工具循环会被误当作纯思考放过。
+pub(super) fn is_thinking_only_round(
+    had_thinking: bool,
+    tool_call_count: usize,
+    content: Option<&str>,
+) -> bool {
+    had_thinking && tool_call_count == 0 && content.map(|c| c.trim().is_empty()).unwrap_or(true)
+}
+
+/// 当前轮助手消息是否真的携带了非空推理文本。
+///
+/// `last_inference_had_thinking` 只表示流里出现过思考增量；若思考最终为空、
+/// 未落进消息历史，[`think_only_repeat_streak`] 会因为没有可比较文本而返回 0。
+/// 若把 0 一律当作「有进展」，计数会每轮重置为 1，13 轮上限永远够不到，形成
+/// 无提醒、无硬停的死循环。只有历史里确有推理文本时，才允许按进展重置。
+pub(super) fn think_only_current_has_reasoning(messages: &[ChatMessage]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .and_then(|m| m.reasoning_content.as_deref())
+        .is_some_and(|r| !r.trim().is_empty())
 }
 
 /// 尾部纯思考轮中是否已出现「过度分析」轮（供请求侧压缩思考预算）。
@@ -426,18 +492,19 @@ pub(super) fn strip_stalled_reasoning(messages: &mut [ChatMessage]) -> usize {
 /// 的普通纯思考轮（轻提醒、逐步升级）；本函数用于已判定停滞的轮次，文案禁止
 /// 继续分析并要求立即调用工具，把「想清楚」转成「写下来再迭代」。
 pub(super) fn think_only_action_prompt(retry_number: u32) -> Option<&'static str> {
-    if retry_number == 0 || retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
+    // 与普通提醒同一节奏：前 3 轮静默，4..=12 递进，13 轮由调用方终止。
+    if !(THINK_ONLY_FIRST_REMINDER..=THINK_ONLY_MAX_RECOVERY_RETRIES).contains(&retry_number) {
         return None;
     }
     match retry_number {
-        1 => Some(
+        4..=6 => Some(
             "（系统提示）上一轮只产生了思考，没有可见答复或工具调用。请不要再把方案继续写在思考里：立即调用一个具体工具推进任务；若还需要落方案，先用 write_file 写出最小可运行骨架，再用 edit_file 迭代完善。",
         ),
-        2 => Some(
-            "（系统提示）上一轮推理没有推进任务（内容与此前重复，或整段方案写进了思考区）。现在禁止继续分析：立即调用工具（write_file / edit_file），把已经确定的部分落成最小实现，只做下一步最小改动，之后再增量推进。",
+        7..=9 => Some(
+            "（系统提示）连续多轮纯思考且内容重复，任务没有推进。现在禁止继续重复分析：立即调用工具（write_file / edit_file），把已经确定的部分落成最小实现，只做下一步最小改动，之后再增量推进。",
         ),
         _ => Some(
-            "（系统提示）连续多轮纯思考没有推进任务。现在进入强制落地阶段：立即调用工具（write_file / edit_file / read_file）执行一个明确的小步骤；不要再输出纯分析，也不要重复既有方案。若确实存在外部阻碍，请用一句话说明。",
+            "（系统提示）连续多轮纯思考仍无推进。请立即执行一个明确的工具动作（write_file / edit_file / read_file）或给出可交付结论；不要再输出纯分析，也不要重复既有方案。若确实存在外部阻碍，请用一句话说明。",
         ),
     }
 }
@@ -472,10 +539,13 @@ pub(super) fn default_no_content_wall_clock_timeout_secs() -> u64 {
 /// 文案与输入框回退值、本文件多处注释均写「默认 180 秒」，三方不一致导致
 /// 用户按 180 认知使用、运行时却按 60 生效：推理模型（如 glm-5.3-flash）在
 /// 复杂任务上连续思考 60s 属正常产出，却被误判中断、丢弃全部思考进度后重来
-/// （2026-10-12 18:23 实测会话两次触发）。180 仍受退化思考熔断 + 任务级
-/// 自适应 nudge / 模型切换 / 全程无正文止损多层兜底保护。
+/// （2026-10-12 18:23 实测会话两次触发）。
+///
+/// v1.0.627：默认提高到 600s（配置允许的上限）。大规模代码审查的单轮推理
+/// 可能持续数分钟，180s 会在正常的长时间思考中误中断；跨轮空转由 step_decide
+/// 的 4..12 递进提醒与第 13 轮上限管理，不依赖单轮超时兜底。
 pub(super) fn default_thinking_only_timeout_secs() -> u64 {
-    180
+    600
 }
 
 /// `stream_idle_timeout_secs` 的默认值（供 serde 属性使用）
@@ -497,8 +567,12 @@ pub(super) fn default_shell_kind() -> String {
 }
 
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
+///
+/// 语义是「产出感知滚动超时」：正文输出或工具有效执行都会重置基准，只有
+/// 整个窗口内既无正文也无工具活动才触发。v1.0.627 提高到 3600s，给多轮
+/// 长推理审查留出余量；跨轮空转仍由 13 轮 Think-only 阶梯更早收敛。
 pub(super) fn default_agent_timeout_secs() -> u64 {
-    1800
+    3600
 }
 
 /// `goal_judge_before_stop` 的默认值函数（供 serde 属性使用）

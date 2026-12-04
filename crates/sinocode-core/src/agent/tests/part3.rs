@@ -361,3 +361,272 @@ async fn test_engine_budget_never_exceeds_provider_window() {
         "预算必须被 provider 真实窗口夹住，不能按 200K 配置放大"
     );
 }
+
+// ===================================================================
+// 纯思考（Think-only）轮次：提醒阶梯、进展重置与硬停
+// ===================================================================
+
+#[tokio::test]
+async fn think_only_retry_streak_resets_when_model_requests_a_tool() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.state.state = AgentState::Deciding;
+    agent.state.think_only_retries = 2;
+
+    let tool_calls = vec![ToolCall {
+        id: "call_progress".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_file".to_string(),
+            arguments: r#"{"file_path":"Cargo.toml"}"#.to_string(),
+        },
+    }];
+    agent
+        .messages
+        .push(ChatMessage::assistant_with_tools("", tool_calls.clone()));
+    agent.last_inference_tool_calls = Some(tool_calls);
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("tool_calls".to_string());
+
+    agent
+        .step_decide()
+        .await
+        .expect("有效工具调用应正常进入执行阶段");
+
+    assert_eq!(agent.state.state, AgentState::Executing);
+    assert_eq!(agent.state.think_only_retries, 0);
+}
+
+/// run_loop 的纯思考豁免只针对「有 reasoning、无正文、无工具调用」。工具调用轮
+/// 也常带 reasoning，不能被误豁免；没有 reasoning 的空响应仍走原有停滞守卫。
+#[test]
+fn test_is_thinking_only_round_requires_no_content_and_no_tools() {
+    assert!(heuristics::is_thinking_only_round(true, 0, Some("  \n")));
+    assert!(heuristics::is_thinking_only_round(true, 0, None));
+    assert!(
+        !heuristics::is_thinking_only_round(true, 1, Some("")),
+        "带工具调用的轮次不是纯思考，不能豁免工具循环检测"
+    );
+    assert!(!heuristics::is_thinking_only_round(
+        true,
+        0,
+        Some("可交付正文")
+    ));
+    assert!(
+        !heuristics::is_thinking_only_round(false, 0, Some("")),
+        "没有 reasoning 的空响应仍走原有停滞守卫"
+    );
+}
+
+/// 用户规则（2026-12-04）：纯思考连续无推进时，前 3 轮静默；第 4..12 轮
+/// 静默注入逐级加强的内部提示（不向用户显示黄字）；第 13 轮红字终止。
+/// 只要本轮推理有新增内容（非重复），计数立即重置，给多轮审查足够自由。
+#[tokio::test]
+async fn think_only_reminders_escalate_silently_and_stop_on_thirteenth() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.last_inference_model = Some("test-model".to_string());
+    let mut events = agent.subscribe().expect("应可订阅 agent 事件");
+
+    // 每轮都输出相同的推理：属于「大量反复重复」，应触发计数与提醒。
+    let reasoning = "需要先核对现有实现，再决定下一步改动范围，然后验证。";
+    let mut prompts: Vec<String> = Vec::new();
+
+    for expected_retry in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        agent.state.state = AgentState::Deciding;
+        agent.last_inference_tool_calls = Some(Vec::new());
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("stop".to_string());
+        agent.last_inference_had_thinking = true;
+        let mut msg = ChatMessage::assistant("");
+        msg.reasoning_content = Some(reasoning.to_string());
+        agent.messages.push(msg);
+
+        let before = agent.messages.len();
+        agent.step_decide().await.expect("提醒应回到下一轮推理");
+
+        assert_eq!(agent.state.think_only_retries, expected_retry);
+        assert_eq!(agent.state.state, AgentState::BuildingPrompt);
+        if expected_retry < THINK_ONLY_FIRST_REMINDER {
+            assert_eq!(
+                agent.messages.len(),
+                before,
+                "前 3 轮必须完全静默，不注入任何提示"
+            );
+        } else {
+            assert_eq!(agent.messages.len(), before + 1);
+            let last = agent.messages.last().expect("应注入内部提示");
+            assert_eq!(last.role, "system", "提醒必须是内部 system 消息");
+            prompts.push(last.content.as_text());
+        }
+    }
+
+    // 第 13 轮：红字错误终止，不再注入提醒。
+    agent.state.state = AgentState::Deciding;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("stop".to_string());
+    agent.last_inference_had_thinking = true;
+    let mut msg = ChatMessage::assistant("");
+    msg.reasoning_content = Some(reasoning.to_string());
+    agent.messages.push(msg);
+
+    agent.step_decide().await.expect("恢复耗尽应以明确错误收尾");
+    assert_eq!(
+        agent.state.think_only_retries, THINK_ONLY_MAX_RECOVERY_RETRIES,
+        "第 13 轮不应把计数写成 13"
+    );
+    assert_eq!(agent.state.state, AgentState::Error);
+
+    // 提醒覆盖第 4..12 轮，共 9 条，且力度逐级提升。
+    assert_eq!(
+        prompts.len() as u32,
+        THINK_ONLY_MAX_RECOVERY_RETRIES - THINK_ONLY_FIRST_REMINDER + 1
+    );
+    assert!(prompts[0].contains("不要再把方案继续写在思考里"));
+    assert!(prompts.iter().any(|p| p.contains("任务没有推进")));
+    assert!(prompts.last().unwrap().contains("仍无推进"));
+
+    // 这些提醒绝不向用户显示黄字。
+    let warnings: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AgentStreamEvent::Warning(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        warnings.is_empty(),
+        "Think-only 提醒必须静默，不应发出用户可见 Warning: {warnings:?}"
+    );
+}
+
+/// 有推理进展（本轮内容不是复述）时必须重置连续计数，而不是继续累积到 13 轮。
+#[tokio::test]
+async fn think_only_progress_resets_consecutive_counter() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.last_inference_model = Some("test-model".to_string());
+
+    let repeated = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
+    // 先制造连续 6 轮重复，把计数推到 6（已进入提醒区）。
+    for expected_retry in 1..=6 {
+        agent.state.state = AgentState::Deciding;
+        agent.last_inference_tool_calls = Some(Vec::new());
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("stop".to_string());
+        agent.last_inference_had_thinking = true;
+        let mut msg = ChatMessage::assistant("");
+        msg.reasoning_content = Some(repeated.clone());
+        agent.messages.push(msg);
+        agent.step_decide().await.expect("应继续下一轮");
+        assert_eq!(agent.state.think_only_retries, expected_retry);
+    }
+
+    // 新一轮推理包含了全新的判断：计数必须重置为新周期的第 1 轮。
+    agent.state.state = AgentState::Deciding;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("stop".to_string());
+    agent.last_inference_had_thinking = true;
+    let mut msg = ChatMessage::assistant("");
+    msg.reasoning_content =
+        Some("决定改为只修改 session_tree.rs 的 entry_tree 投影，然后跑定向测试。".to_string());
+    agent.messages.push(msg);
+
+    let before = agent.messages.len();
+    agent.step_decide().await.expect("有进展应继续下一轮");
+    assert_eq!(
+        agent.state.think_only_retries, 1,
+        "有推理进展时计数必须重置（本轮作为新周期第 1 轮）"
+    );
+    assert_eq!(agent.state.state, AgentState::BuildingPrompt);
+    assert_eq!(agent.messages.len(), before, "有进展的轮次不应注入任何提醒");
+}
+
+/// 回归：`last_inference_had_thinking` 为 true、但思考没有落进消息历史时，
+/// `think_only_repeat_streak` 恒为 0。不能把这种轮次当成「有推理进展」反复
+/// 重置计数，否则第 4..12 轮提醒与第 13 轮硬停都永远不会发生。
+#[tokio::test]
+async fn think_only_missing_reasoning_text_still_reaches_hard_stop() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.last_inference_model = Some("test-model".to_string());
+
+    for expected_retry in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        agent.state.state = AgentState::Deciding;
+        agent.last_inference_tool_calls = Some(Vec::new());
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("stop".to_string());
+        agent.last_inference_had_thinking = true;
+        // 只有 had_thinking 标记，助手消息不带 reasoning_content。
+        agent.messages.push(ChatMessage::assistant(""));
+
+        agent.step_decide().await.expect("应继续下一轮");
+        assert_eq!(
+            agent.state.think_only_retries, expected_retry,
+            "无可比较推理文本也必须累计计数"
+        );
+    }
+
+    agent.state.state = AgentState::Deciding;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("stop".to_string());
+    agent.last_inference_had_thinking = true;
+    agent.messages.push(ChatMessage::assistant(""));
+
+    agent.step_decide().await.expect("恢复耗尽应以明确错误收尾");
+    assert_eq!(agent.state.state, AgentState::Error);
+}
+
+/// 回归（2026-12-04 14:48 会话）：模型每轮都换一种说法重复「马上派发子代理」，
+/// 却从不真正发起工具调用。文本 8-gram 覆盖率很低（< 0.7），只靠文本重合会
+/// 被误判为「有推理进展」而无限重置；行动意图收尾必须仍计入停滞并走到第 13 轮。
+#[tokio::test]
+async fn think_only_paraphrased_action_intent_still_reaches_hard_stop() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.last_inference_model = Some("test-model".to_string());
+
+    let rounds = [
+        "Plan the batch audit: four explore agents, each covering a file group. Ask for file:line evidence and no style nits. Let me dispatch.",
+        "I should split the CLI review across four read-only explorers. Require exact code frames and confirmed/likely severity. I'll dispatch.",
+        "Next step is sending the tasks in parallel. Prompts must be self-contained and say which audit doc to consult. Let me write the call.",
+        "The todo list still shows pending work. Four investigators can take separate modules while I consolidate findings. Let's dispatch.",
+        "I need to actually start the review instead of describing it. Four agents, separate directories, output format is mandated. I need to dispatch now.",
+        "Before mapping call sites, set up the explore jobs. One per subsystem, read-only, cite every claim. Now let me dispatch.",
+        "Break the 470KB tree into four chunks and delegate each one. Emphasize logic bugs over wording. I'm going to dispatch.",
+        "Recheck the plan: no dependencies between the four review tasks, all can run together. Each must return evidence. I will dispatch.",
+        "Construct four prompts: repl, slash, cli leftovers, and misc. Include the known-issues document. Let me call run_subagents_parallel.",
+        "The earlier attempt produced words only. This round has to launch the workers. Specify file lists and confidence labels. First, let me dispatch.",
+        "Audit batch two should begin with the CLI directories. Ask each explorer for clean areas too. Next, I'll dispatch.",
+        "Draft the per-agent instructions, keep them precise, and avoid duplicate findings. Then let me dispatch.",
+        "No more analysis: send the four parallel tasks immediately and collect the reports. I'll dispatch now.",
+    ];
+
+    for (idx, reasoning) in rounds.iter().enumerate() {
+        agent.state.state = AgentState::Deciding;
+        agent.last_inference_tool_calls = Some(Vec::new());
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("stop".to_string());
+        agent.last_inference_had_thinking = true;
+        let mut msg = ChatMessage::assistant("");
+        msg.reasoning_content = Some((*reasoning).to_string());
+        agent.messages.push(msg);
+
+        agent.step_decide().await.expect("应继续下一轮");
+        let expected = (idx as u32 + 1).min(THINK_ONLY_MAX_RECOVERY_RETRIES);
+        assert_eq!(
+            agent.state.think_only_retries,
+            expected,
+            "第 {} 轮改写措辞重复行动计划，不得被当作推理进展重置",
+            idx + 1
+        );
+    }
+
+    assert_eq!(
+        agent.state.state,
+        AgentState::Error,
+        "连续 13 轮只重复行动计划、从不调用工具，必须红字终止"
+    );
+}

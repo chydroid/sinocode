@@ -935,6 +935,8 @@ impl AgentLoop {
             "i am about to",
             "i need to",
             "i still need",
+            "i must ",
+            "i have to ",
             "now let me",
             "now i'll",
             "next, let me",
@@ -958,6 +960,62 @@ impl AgentLoop {
         ]
         .iter()
         .any(|s| tail_lower.starts_with(s))
+    }
+
+    /// 推理文本的最后几句是否仍在承诺「马上动手」却没有真正调用工具。
+    ///
+    /// `content_ends_with_pending_action` 只检查最后一句，适用于判定正文是否
+    /// 收尾；但纯思考轮里模型常在行动意图句之后又补一句「Keep prompts
+    /// concrete.」之类的备注，把真正的「Let me dispatch」挤到倒数第二、第三句。
+    /// 2026-12-04 14:48 会话的 16 轮停滞里，每轮都以这类改写过的意图句收尾，
+    /// 文本 8-gram 覆盖率最高仅 0.47，只看文本重合会把它误判成推理进展。
+    ///
+    /// 最多回看 3 句，命中任一即视为「仍在计划、没有推进」。
+    pub(super) fn reasoning_has_pending_action_tail(content: &str) -> bool {
+        let mut text = content.trim();
+        for _ in 0..3 {
+            if text.is_empty() {
+                return false;
+            }
+            if Self::content_ends_with_pending_action(text) {
+                return true;
+            }
+            // 去掉最后一句，让倒数第二句成为新的「最后一句」。
+            let without_trailing = text.trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    '.' | '。'
+                        | '!'
+                        | '！'
+                        | '?'
+                        | '？'
+                        | ';'
+                        | '；'
+                        | '"'
+                        | '\''
+                        | '”'
+                        | '’'
+                        | ')'
+                        | '）'
+                        | '`'
+                        | '*'
+                        | ' '
+                )
+            });
+            let cut = without_trailing
+                .char_indices()
+                .filter(|(_, c)| {
+                    matches!(c, '.' | '。' | '!' | '！' | '?' | '？' | ';' | '；' | '\n')
+                })
+                .map(|(idx, c)| idx + c.len_utf8())
+                .next_back()
+                .unwrap_or(0);
+            if cut == 0 {
+                return false;
+            }
+            text = without_trailing[..cut].trim_end();
+        }
+        false
     }
 
     /// 检查内容开头是否是任务意图短语（如"让我检查…"、"I need to…"）

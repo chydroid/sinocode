@@ -1233,27 +1233,45 @@ fn test_adaptive_stall_nudge_should_fire() {
 }
 
 #[test]
-fn test_think_only_recovery_escalates_to_action_and_has_a_finite_budget() {
-    let second_round = think_only_recovery_prompt(1, true).expect("第 2 轮应有轻提醒");
-    assert!(second_round.contains("轻提醒"));
-    assert!(second_round.contains("复杂任务可以继续必要推理"));
+fn test_think_only_recovery_escalates_from_four_to_twelve() {
+    // 前 3 轮完全静默：给复杂审查任务足够自由。
+    for n in 1..THINK_ONLY_FIRST_REMINDER {
+        assert!(
+            think_only_recovery_prompt(n, true).is_none(),
+            "第 {n} 轮不应注入任何提醒"
+        );
+        assert!(think_only_recovery_prompt(n, false).is_none());
+    }
 
-    let third_round = think_only_recovery_prompt(2, true).expect("第 3 轮应提示避免重复");
-    assert!(third_round.contains("已完成的分析"));
-    assert!(third_round.contains("阶段性结论"));
+    let light = think_only_recovery_prompt(4, true).expect("第 4 轮开始轻提醒");
+    assert!(light.contains("轻提醒"));
+    assert!(light.contains("继续必要推理"));
+    assert!(think_only_recovery_prompt(6, true)
+        .expect("第 6 轮仍在轻提醒档")
+        .contains("轻提醒"));
 
-    let escalation = think_only_recovery_prompt(4, true).expect("四轮后应明确重评估");
-    assert!(escalation.contains("具体未决问题"));
-    assert!(escalation.contains("阶段性结论"));
+    let medium = think_only_recovery_prompt(7, true).expect("第 7 轮升级提醒");
+    assert!(medium.contains("提醒升级"));
+    assert!(medium.contains("尚未解决的具体问题"));
 
-    let final_attempt = think_only_recovery_prompt(6, true).expect("应保留六次恢复机会");
-    assert!(final_attempt.contains("最后一次自动恢复机会"));
-    assert!(think_only_recovery_prompt(6, false)
-        .expect("不完整正文也应允许续写")
-        .contains("从上一轮未完成处继续"));
+    let strong = think_only_recovery_prompt(12, true).expect("第 12 轮仍是强提醒");
+    assert!(strong.contains("强烈提醒"));
+    assert!(strong.contains("只做一个最小的下一步"));
+
+    // 不完整正文的续写提示同样只在 4..=12 轮注入并逐级加强。
+    assert!(think_only_recovery_prompt(4, false)
+        .expect("不完整正文第 4 轮应续写")
+        .contains("从已有内容继续"));
+    assert!(think_only_recovery_prompt(8, false)
+        .expect("第 8 轮应升级")
+        .contains("只补全最关键的一段"));
+    assert!(think_only_recovery_prompt(12, false)
+        .expect("第 12 轮仍应提醒")
+        .contains("多次未完成答复"));
+
     assert!(
-        think_only_recovery_prompt(7, true).is_none(),
-        "六次恢复机会用尽后应停止继续空转"
+        think_only_recovery_prompt(THINK_ONLY_MAX_RECOVERY_RETRIES + 1, true).is_none(),
+        "第 13 轮由调用方终止，不再注入提醒"
     );
 }
 
@@ -1264,8 +1282,12 @@ fn test_think_only_recovery_escalates_to_action_and_has_a_finite_budget() {
 /// 因此停滞轮必须给出明确要求调用工具的文案。
 #[test]
 fn test_think_only_action_prompt_forces_tool_use() {
-    for n in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
-        let prompt = think_only_action_prompt(n).expect("恢复预算内应有强制落地提示");
+    // 前 3 轮静默，4..=12 递进；13 轮由调用方终止。
+    for n in 0..THINK_ONLY_FIRST_REMINDER {
+        assert!(think_only_action_prompt(n).is_none(), "第 {n} 轮应静默");
+    }
+    for n in THINK_ONLY_FIRST_REMINDER..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        let prompt = think_only_action_prompt(n).expect("提醒预算内应有强制落地提示");
         assert!(prompt.contains("系统提示"));
         assert!(prompt.contains("工具"));
         assert!(
@@ -1273,14 +1295,14 @@ fn test_think_only_action_prompt_forces_tool_use() {
             "停滞轮不应再鼓励继续思考: {prompt}"
         );
     }
-    assert!(think_only_action_prompt(0).is_none());
     assert!(think_only_action_prompt(THINK_ONLY_MAX_RECOVERY_RETRIES + 1).is_none());
-    assert!(think_only_action_prompt(1)
+    assert!(think_only_action_prompt(THINK_ONLY_FIRST_REMINDER)
         .unwrap()
         .contains("不要再把方案继续写在思考里"));
-    assert!(think_only_action_prompt(2)
+    assert!(think_only_action_prompt(7)
         .unwrap()
-        .contains("没有推进任务"));
+        .contains("任务没有推进"));
+    assert!(think_only_action_prompt(12).unwrap().contains("仍无推进"));
 }
 
 fn think_only_reasoning_msg(reasoning: &str) -> ChatMessage {
@@ -1453,9 +1475,10 @@ fn test_strip_stalled_reasoning_keeps_latest_plan() {
     assert!(across_turn[1].reasoning_content.is_some());
 }
 
-/// 强制工具选择只在连续停滞 ≥2 轮且 provider 明确支持时启用；触顶优先 None。
+/// 强制工具选择只在连续**重复**达到提醒阈值（第 4 轮）且 provider 明确支持
+/// 时启用；单纯「推理很长」不算停滞；触顶优先 None。
 #[test]
-fn test_tool_choice_for_request_requires_two_stalled_rounds() {
+fn test_tool_choice_for_request_requires_four_repeat_rounds() {
     use sinocode_models::types::ToolChoice;
 
     let provider = Arc::new(MockProvider::new());
@@ -1466,18 +1489,38 @@ fn test_tool_choice_for_request_requires_two_stalled_rounds() {
     let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
 
     let long = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
+    let novel = "运行 cargo test 确认失败复现，然后只改一个函数并重新验证。";
     agent.messages.push(think_only_reasoning_msg(&long));
     assert_eq!(
         agent.tool_choice_for_request(true),
         ToolChoice::Auto,
         "单轮过度分析只收敛预算，不直接强制工具"
     );
+    agent.messages.push(think_only_reasoning_msg(novel));
+    assert_eq!(
+        agent.tool_choice_for_request(true),
+        ToolChoice::Auto,
+        "有新增内容的长推理属于进展，不得强制工具"
+    );
 
-    agent.messages.push(think_only_reasoning_msg(&long));
+    // 在 novel 之后补 3 轮相同推理：尾部重复 streak=2，仍在静默期内。
+    for _ in 0..3 {
+        agent.messages.push(think_only_reasoning_msg(&long));
+    }
+    assert_eq!(
+        agent.tool_choice_for_request(true),
+        ToolChoice::Auto,
+        "连续重复未到第 4 轮提醒阈值，不提前强制工具"
+    );
+
+    // 再补 2 轮，使尾部连续 5 轮相同：重复 streak=4，达到提醒阈值。
+    for _ in 0..2 {
+        agent.messages.push(think_only_reasoning_msg(&long));
+    }
     assert_eq!(
         agent.tool_choice_for_request(true),
         ToolChoice::Required,
-        "连续两轮停滞且 provider 支持时才强制调用工具"
+        "连续重复达到第 4 轮且 provider 支持时才强制调用工具"
     );
     assert_eq!(
         agent.tool_choice_for_request(false),
@@ -1508,8 +1551,10 @@ fn test_tool_choice_for_request_does_not_inherit_default_provider_capability() {
     let mut agent = AgentLoop::new(AgentLoopConfig::default(), provider, executor);
 
     let long = "检查现有实现并修改文件。".repeat(THINK_ONLY_OVERTHINK_CHARS / 10);
-    agent.messages.push(think_only_reasoning_msg(&long));
-    agent.messages.push(think_only_reasoning_msg(&long));
+    // 尾部连续 5 轮相同 → 重复 streak=4，达到第 4 轮阈值。
+    for _ in 0..5 {
+        agent.messages.push(think_only_reasoning_msg(&long));
+    }
 
     assert_eq!(
         agent.tool_choice_for_request(true),
