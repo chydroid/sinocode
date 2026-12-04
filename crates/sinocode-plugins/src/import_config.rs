@@ -414,13 +414,24 @@ impl ConfigImporter {
             let target_path = target_dir.join("settings.json");
             let mut target_settings = if target_path.exists() {
                 let existing = std::fs::read_to_string(&target_path)?;
-                serde_json::from_str::<serde_json::Value>(&existing)
-                    .unwrap_or(serde_json::json!({}))
+                let value: serde_json::Value = serde_json::from_str(&existing).map_err(|e| {
+                    crate::error::PluginError::Other(format!(
+                        "目标 settings.json 不是有效 JSON，拒绝覆盖: {}",
+                        e
+                    ))
+                })?;
+                if !value.is_object() {
+                    return Err(crate::error::PluginError::Other(
+                        "目标 settings.json 顶层不是 JSON 对象，拒绝覆盖".to_string(),
+                    ));
+                }
+                value
             } else {
                 serde_json::json!({})
             };
 
             if target_settings.get("api_key").is_none() {
+                // 上面已确认目标为对象，以下索引写入不会 panic
                 target_settings["api_key"] = serde_json::Value::String(api_key.to_string());
                 let json = serde_json::to_string_pretty(&target_settings)?;
                 if let Some(parent) = target_path.parent() {
@@ -672,19 +683,33 @@ impl ConfigImporter {
         };
 
         let target_path = target_dir.join("mcp").join("servers.json");
-        let mut target_servers: serde_json::Map<String, serde_json::Value> = if target_path.exists()
-        {
+        // 保留目标文件已有顶层键（如 x-sinocode-on-demand），只合并 mcpServers
+        let mut target_value: serde_json::Value = if target_path.exists() {
             let existing = std::fs::read_to_string(&target_path)?;
             let existing_val: serde_json::Value = serde_json::from_str(&existing)?;
+            if !existing_val.is_object() {
+                return Err(crate::error::PluginError::Other(
+                    "目标 mcp/servers.json 顶层不是 JSON 对象，拒绝覆盖".to_string(),
+                ));
+            }
             existing_val
-                .get("mcpServers")
-                .or_else(|| existing_val.get("mcp_servers"))
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default()
         } else {
-            serde_json::Map::new()
+            serde_json::json!({})
         };
+        // 写回沿用目标文件已有的键名：`McpServersFile` 用 alias 把 mcpServers /
+        // mcp_servers 映到同一字段，两个键同时存在会报 duplicate field，整份配置加载失败。
+        let servers_key = if target_value.get("mcpServers").is_some() {
+            "mcpServers"
+        } else if target_value.get("mcp_servers").is_some() {
+            "mcp_servers"
+        } else {
+            "mcpServers"
+        };
+        let mut target_servers: serde_json::Map<String, serde_json::Value> = target_value
+            .get(servers_key)
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
 
         let mut count = 0;
         for (key, value) in source_servers_map {
@@ -698,8 +723,8 @@ impl ConfigImporter {
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let output = serde_json::json!({ "mcpServers": target_servers });
-            let json = serde_json::to_string_pretty(&output)?;
+            target_value[servers_key] = serde_json::Value::Object(target_servers);
+            let json = serde_json::to_string_pretty(&target_value)?;
             std::fs::write(&target_path, json)?;
         }
 
@@ -719,19 +744,33 @@ impl ConfigImporter {
         };
 
         let target_path = target_dir.join("mcp").join("servers.json");
-        let mut target_servers: serde_json::Map<String, serde_json::Value> = if target_path.exists()
-        {
+        // 保留目标文件已有顶层键（如 x-sinocode-on-demand），只合并 mcpServers
+        let mut target_value: serde_json::Value = if target_path.exists() {
             let existing = std::fs::read_to_string(&target_path)?;
             let existing_val: serde_json::Value = serde_json::from_str(&existing)?;
+            if !existing_val.is_object() {
+                return Err(crate::error::PluginError::Other(
+                    "目标 mcp/servers.json 顶层不是 JSON 对象，拒绝覆盖".to_string(),
+                ));
+            }
             existing_val
-                .get("mcpServers")
-                .or_else(|| existing_val.get("mcp_servers"))
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default()
         } else {
-            serde_json::Map::new()
+            serde_json::json!({})
         };
+        // 写回沿用目标文件已有的键名：`McpServersFile` 用 alias 把 mcpServers /
+        // mcp_servers 映到同一字段，两个键同时存在会报 duplicate field，整份配置加载失败。
+        let servers_key = if target_value.get("mcpServers").is_some() {
+            "mcpServers"
+        } else if target_value.get("mcp_servers").is_some() {
+            "mcp_servers"
+        } else {
+            "mcpServers"
+        };
+        let mut target_servers: serde_json::Map<String, serde_json::Value> = target_value
+            .get(servers_key)
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
 
         let mut count = 0;
         for (key, value) in source_servers {
@@ -745,8 +784,8 @@ impl ConfigImporter {
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let output = serde_json::json!({ "mcpServers": target_servers });
-            let json = serde_json::to_string_pretty(&output)?;
+            target_value[servers_key] = serde_json::Value::Object(target_servers);
+            let json = serde_json::to_string_pretty(&target_value)?;
             std::fs::write(&target_path, json)?;
         }
 
@@ -1133,6 +1172,92 @@ mod tests {
         let content = std::fs::read_to_string(target_mcp_dir.join("servers.json")).unwrap();
         assert!(content.contains("database"));
         assert!(content.contains("github"));
+    }
+
+    #[test]
+    fn test_import_mcp_servers_json_keeps_existing_snake_case_key() {
+        // 回归：目标文件用 snake_case 时不得再写入 mcpServers。
+        // `McpServersFile` 用 alias 把两个键映到同一字段，同时存在会报 duplicate field。
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let target_mcp_dir = target.join("mcp");
+        std::fs::create_dir_all(&target_mcp_dir).unwrap();
+        std::fs::write(
+            target_mcp_dir.join("servers.json"),
+            r#"{"mcp_servers": {"legacy": {"command": "old"}}}"#,
+        )
+        .unwrap();
+
+        let source = tmp.path().join("servers.json");
+        std::fs::write(
+            &source,
+            r#"{"mcpServers": {"github": {"command": "github-server"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ConfigImporter::import_mcp_servers_json(&source, &target).unwrap(),
+            1
+        );
+
+        let text = std::fs::read_to_string(target_mcp_dir.join("servers.json")).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            written.get("mcpServers").is_none(),
+            "不应新增第二个键: {text}"
+        );
+        assert!(written["mcp_servers"]["legacy"].is_object());
+        assert!(written["mcp_servers"]["github"].is_object());
+    }
+
+    #[test]
+    fn test_import_mcp_servers_json_preserves_top_level_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let target_mcp_dir = target.join("mcp");
+        std::fs::create_dir_all(&target_mcp_dir).unwrap();
+        std::fs::write(
+            target_mcp_dir.join("servers.json"),
+            r#"{"x-sinocode-on-demand": true, "mcpServers": {}}"#,
+        )
+        .unwrap();
+
+        let source = tmp.path().join("servers.json");
+        std::fs::write(
+            &source,
+            r#"{"mcpServers": {"github": {"command": "github-server"}}}"#,
+        )
+        .unwrap();
+
+        let count = ConfigImporter::import_mcp_servers_json(&source, &target).unwrap();
+        assert_eq!(count, 1);
+
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(target_mcp_dir.join("servers.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["x-sinocode-on-demand"], serde_json::json!(true));
+        assert!(written["mcpServers"]["github"].is_object());
+    }
+
+    #[test]
+    fn test_import_settings_json_rejects_non_object_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("settings-source.json");
+        std::fs::write(&source, r#"{"api_key": "sk-test"}"#).unwrap();
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let target_settings = target.join("settings.json");
+        std::fs::write(&target_settings, "[1, 2, 3]").unwrap();
+
+        let err = ConfigImporter::import_settings_json(&source, &target).unwrap_err();
+        assert!(err.to_string().contains("对象"));
+        // 拒绝覆盖：原文件内容保持不变
+        assert_eq!(
+            std::fs::read_to_string(&target_settings).unwrap(),
+            "[1, 2, 3]"
+        );
     }
 
     #[test]

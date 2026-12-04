@@ -255,7 +255,7 @@ impl AgentCore {
 }
 
 /// 跨轮会话状态（rpc 模式持久；headless 单轮即弃）
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct TurnState {
     pub messages: Vec<ChatMessage>,
     pub total_prompt_tokens: usize,
@@ -640,7 +640,10 @@ fn create_headless_executor(
 fn emit_event(event: &HeadlessEvent, output_format: &OutputFormat) {
     if output_format == &OutputFormat::JsonStream {
         if let Ok(jsonl) = event.to_jsonl() {
-            println!("{}", jsonl);
+            // 下游管道（如 `| head -n1`）提前关闭时 println! 会 panic；JSONL
+            // 流写失败只应安静结束，不应把整个进程打成 101。
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout(), "{}", jsonl);
         }
     }
 }

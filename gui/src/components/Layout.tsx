@@ -203,7 +203,7 @@ export default function Layout() {
     let mounted = true;
     (async () => {
       try {
-        unlisten = await listen("config-reloaded", async () => {
+        const fn = await listen("config-reloaded", async () => {
           if (!mounted || !isMountedRef.current) return;
           try {
             const cfg = await invoke<AppConfig>("get_config");
@@ -214,6 +214,11 @@ export default function Layout() {
             console.error("热重载后重新加载配置失败:", e);
           }
         });
+        if (!mounted) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       } catch (e) {
         console.error("监听 config-reloaded 事件失败:", e);
       }

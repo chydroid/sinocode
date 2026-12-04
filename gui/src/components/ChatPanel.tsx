@@ -1818,27 +1818,32 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // R-FIX-2026-10-12：/rewind 斜杠命令回滚后，重载当前会话使对话视图
   // 与回退后的历史/文件状态保持一致（复用回退按钮同一套加载逻辑）。
   useEffect(() => {
-    let active = true;
+    let disposed = false;
     let un: UnlistenFn | null = null;
     (async () => {
       try {
-        un = await listen("reload-active-session", async () => {
-          if (!active || !isMountedRef.current || agent.isRunning) return;
+        const fn = await listen("reload-active-session", async () => {
+          if (disposed || !isMountedRef.current || agent.isRunning) return;
           try {
             const detail = await invoke<SessionDetail>("get_session", { id: activeSessionId });
-            if (!active || !isMountedRef.current) return;
+            if (disposed || !isMountedRef.current) return;
             latestLoadSessionIdRef.current = activeSessionId;
             await applyLoadedSession(detail);
           } catch (e) {
             console.error("重载当前会话失败:", e);
           }
         });
+        if (disposed) {
+          fn();
+        } else {
+          un = fn;
+        }
       } catch {
         // 监听失败静默（非关键路径）
       }
     })();
     return () => {
-      active = false;
+      disposed = true;
       un?.();
     };
   }, [activeSessionId, applyLoadedSession, agent.isRunning]);
@@ -1981,24 +1986,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // input 变化时实时保存到 inputDraftsRef 并（防抖）落盘
-  // 旧实现只更新内存 Map，落盘发生在卸载时 —— 关闭/重启时 React 不会卸载，
-  // 草稿就此丢失。现在每次变化都排一次防抖写入，退出钩子在 pagehide 时 flush。
-  useEffect(() => {
-    saveInputDraft(inputDraftsRef.current, activeSessionId, input);
-  }, [input, activeSessionId]);
-
-  // 会话切换时从 inputDraftsRef 恢复草稿
+  // 输入变化时实时保存草稿；会话切换时先把旧会话的输入写回旧 ID，再恢复新 ID 的草稿。
+  // 必须放在同一个 effect 里：拆成两个时保存 effect 会先于恢复执行，把旧会话的
+  // 输入写到新会话 ID 下，造成草稿串台。
   useEffect(() => {
     const prevId = prevActiveSessionIdRef.current;
-    const currId = activeSessionId;
-    if (prevId !== currId) {
-      const draft = inputDraftsRef.current.get(currId) ?? "";
+    if (prevId !== activeSessionId) {
+      saveInputDraft(inputDraftsRef.current, prevId, input);
+      const draft = inputDraftsRef.current.get(activeSessionId) ?? "";
       setInput(draft);
-      prevActiveSessionIdRef.current = currId;
+      prevActiveSessionIdRef.current = activeSessionId;
+    } else {
+      saveInputDraft(inputDraftsRef.current, activeSessionId, input);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSessionId]);
+  }, [input, activeSessionId]);
 
   // 组件卸载时也立即落盘（切换到仪表盘等面板会卸载聊天面板，不等防抖）
   useEffect(() => {

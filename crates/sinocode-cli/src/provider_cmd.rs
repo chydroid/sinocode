@@ -203,7 +203,15 @@ pub(crate) fn load_and_target(scope: &ScopeArg) -> Result<(SinoCodeConfig, std::
             let cwd = std::env::current_dir().context("获取当前目录失败")?;
             cwd.join(".sinocode").join("config.toml")
         }
-        ScopeArg::Active => SinoCodeConfig::find_config_file().unwrap_or(user_path),
+        ScopeArg::Active => {
+            let cwd = std::env::current_dir().context("获取当前目录失败")?;
+            let project_path = cwd.join(".sinocode").join("config.toml");
+            if project_path.exists() && sinocode_core::workspace_trust::is_workspace_trusted(&cwd) {
+                project_path
+            } else {
+                user_path
+            }
+        }
     };
     let config = SinoCodeConfig::load_scope_file(&path);
     Ok((config, path))
@@ -562,10 +570,7 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
                 "       setx {}  \"你的密钥\"    （Windows，注意要重开终端）",
                 var
             );
-            println!(
-                "       sinocode provider set-key-env {} {}",
-                outcome.name, var
-            );
+            println!("       或在 config.toml 中把该 provider 的 api_key_env 指向已有变量");
         }
     }
     if !existed {

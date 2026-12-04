@@ -620,6 +620,8 @@ pub struct App {
     /// `!!` 的记录一次也不会进入请求（`!` 的记录另以注入消息进 `messages`）。
     /// 换会话/清屏时与 `messages` 一同清空。
     local_commands: Vec<local_command::LocalCommandRecord>,
+    /// 是否有本地命令（`!` / `!!`）正在执行；用于拒绝并发，避免结果按末条串位
+    local_command_inflight: bool,
     /// 上下文压缩提示（只增不减，随会话存在）：每次压缩在对话流压缩点插入
     /// 一行系统提示（如「⟳ 上下文已压缩：42 → 12 条消息」）。
     ///
@@ -1197,6 +1199,7 @@ impl App {
             messages: Vec::new(),
             archived_messages: Vec::new(),
             local_commands: Vec::new(),
+            local_command_inflight: false,
             compaction_notices: Vec::new(),
             sig_memo: RefCell::new(MsgSigMemo::default()),
             // 引擎归一 B4：缓存路由键由 core `AgentLoop::prompt_cache_key()`
@@ -1431,7 +1434,7 @@ impl App {
         &mut self,
         cmd: local_command::LocalCommand,
         tx: mpsc::UnboundedSender<AppEvent>,
-    ) {
+    ) -> bool {
         // 生成中不允许直连执行：本端命令会与后台轮次抢同一份输出/终端，
         // 且 `!!` 的「不进上下文」在轮次中途没有可靠的插入点。与 Pi 同口径
         // （它是「已有 bash 在跑就先提示取消」），这里更严格地要求先结束本轮。
@@ -1439,14 +1442,19 @@ impl App {
             self.push_notice(
                 "正在推理中，无法执行本地命令（`!` / `!!`）。请等本轮结束，或按 Esc 中断后再试。",
             );
-            return;
+            return false;
         }
         // Plan 模式只读：`!` 的语义是「动手」，与只读契约冲突，直接拒绝而不是
         // 悄悄执行（否则 Plan 模式形同虚设）。
         if self.plan_mode {
             self.push_notice("Plan 模式（只读）下不执行本地命令。按 Ctrl+P 退出 Plan 模式后再试。");
-            return;
+            return false;
         }
+        if self.local_command_inflight {
+            self.push_notice("已有本地命令正在执行，请等它结束再试。");
+            return false;
+        }
+        self.local_command_inflight = true;
 
         let executor = self.executor.clone();
         let command = cmd.command.clone();
@@ -1526,6 +1534,7 @@ impl App {
                 result: Box::new(result),
             });
         });
+        true
     }
 
     /// 收尾一条本地命令：补全执行记录，并决定是否写入模型上下文
@@ -1538,6 +1547,7 @@ impl App {
         exclude_from_context: bool,
         result: &sinocode_tools::error::ToolResult<sinocode_tools::types::ToolExecutionResult>,
     ) {
+        self.local_command_inflight = false;
         let Some(record) = self.local_commands.last_mut() else {
             // 没有占位记录（理论上不会发生）：说明本端状态被清过，不再补写
             return;
@@ -1596,9 +1606,16 @@ impl App {
         // 与斜杠命令同理——绝不把 "!xxx" 当普通文本发给模型（模型只会
         // 把它读成一句带感叹号的请求，而不是「请在本机跑这条命令」）。
         if let Some(cmd) = local_command::parse_local_command(&expanded) {
-            self.clear_input_after_send();
-            self.remember_history(expanded.trim());
-            self.run_bang_command(cmd, tx);
+            // 先确认命令真的能启动，再清输入：推理中 / Plan 模式 / 已有命令在跑时
+            // `run_bang_command` 会拒绝，提前清空会把用户刚敲的命令丢掉。
+            if self.run_bang_command(cmd, tx) {
+                self.clear_input_after_send();
+                self.remember_history(expanded.trim());
+            }
+            return;
+        }
+        if self.local_command_inflight {
+            self.push_notice("本地命令执行中，请等它结束再发送消息。");
             return;
         }
         let text = expanded.trim().to_string();

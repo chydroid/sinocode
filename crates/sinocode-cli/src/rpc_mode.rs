@@ -234,18 +234,20 @@ impl RpcSession {
             let tool_log = |line: &str| {
                 tracing::debug!("rpc turn: {}", line);
             };
-            let mut state_guard = state.lock().await;
+            // 不跨整个 turn 持锁：否则 get_state/get_messages 等读请求会阻塞
+            // 单线程 stdin 循环，排在其后的 abort 也无法被读取。
+            let mut local_state = state.lock().await.clone();
             let cancel_ref = &cancel;
             let outcome = crate::headless::run_turn(
                 &core,
-                &mut state_guard,
+                &mut local_state,
                 &message,
                 cancel_ref,
                 &sink,
                 &tool_log,
             )
             .await;
-            drop(state_guard);
+            *state.lock().await = local_state;
             busy.store(false, Ordering::SeqCst);
             *current_cancel.lock().await = None;
             let _ = out.send(response(
@@ -662,6 +664,59 @@ mod tests {
             }
             _ => unreachable!(),
         }
+        assert!(
+            !session.busy.load(Ordering::SeqCst),
+            "abort 后 busy 必须复位"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_state_during_running_turn_does_not_block_abort() {
+        let session = session_with(vec![ScriptedStep::Hang]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        session
+            .handle_line(r#"{"type":"prompt","id":"1","message":"慢任务"}"#, &tx)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = drain(&mut rx).await;
+
+        // 旧实现：turn 任务跨整个 run_turn 持 state 锁，get_state 会一直等锁，
+        // 单线程 stdin 循环也随之中断，后面的 abort 永远读不到。
+        let state_call = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            session.handle_line(r#"{"type":"get_state","id":"s"}"#, &tx),
+        )
+        .await;
+        assert!(state_call.is_ok(), "get_state 不应被挂起 turn 阻塞");
+        let items = drain(&mut rx).await;
+        let state_resp = items
+            .iter()
+            .find(|o| matches!(o, RpcOutbound::Response { command, .. } if command == "get_state"))
+            .expect("get_state 响应");
+        match state_resp {
+            RpcOutbound::Response {
+                id, success, data, ..
+            } => {
+                assert_eq!(id.as_deref(), Some("s"));
+                assert!(*success);
+                assert_eq!(data.as_ref().unwrap()["busy"], true);
+            }
+            _ => unreachable!(),
+        }
+
+        // get_state 已返回后，abort 仍能被读取并生效。
+        session
+            .handle_line(r#"{"type":"abort","id":"9"}"#, &tx)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let items = drain(&mut rx).await;
+        assert!(
+            items
+                .iter()
+                .any(|o| matches!(o, RpcOutbound::Response { command, .. } if command == "abort")),
+            "abort 响应应到达"
+        );
         assert!(
             !session.busy.load(Ordering::SeqCst),
             "abort 后 busy 必须复位"

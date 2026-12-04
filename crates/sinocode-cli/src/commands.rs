@@ -60,6 +60,32 @@ fn apply_media_config_key(
     Ok(())
 }
 
+/// 解析并校验 agent 数值字段，范围与 `AgentLoopConfig::validate()` 保持一致。
+fn parse_agent_bounded<T>(value: &str, field: &str, min: T, max: T) -> anyhow::Result<T>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    let n: T = value
+        .parse()
+        .map_err(|e| anyhow::anyhow!("{field} 解析失败: {e}"))?;
+    if n < min || n > max {
+        anyhow::bail!("{field} 必须在 {min}..={max} 之间（当前: {n}）");
+    }
+    Ok(n)
+}
+
+/// 校验 agent.permission_mode 枚举，与 `AgentLoopConfig::validate()` 保持一致。
+fn validate_permission_mode(value: &str) -> anyhow::Result<()> {
+    match value {
+        "strict" | "recommended" | "relaxed" | "full" => Ok(()),
+        other => anyhow::bail!(
+            "permission_mode '{}' 无效，必须是 strict/recommended/relaxed/full 之一",
+            other
+        ),
+    }
+}
+
 /// 处理配置子命令
 pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow::Result<()> {
     match action {
@@ -204,24 +230,20 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                     config.general.context_window = n;
                 }
                 "agent.max_iterations" => {
-                    config.agent.max_iterations = value
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("max_iterations 必须是正整数"))?;
+                    config.agent.max_iterations =
+                        parse_agent_bounded(&value, "max_iterations", 1, 10000)?;
                 }
                 "agent.inference_timeout_secs" => {
-                    config.agent.inference_timeout_secs = value
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("inference_timeout_secs 必须是正整数"))?;
+                    config.agent.inference_timeout_secs =
+                        parse_agent_bounded(&value, "inference_timeout_secs", 1, 3600)?;
                 }
                 "agent.agent_timeout_secs" => {
-                    config.agent.agent_timeout_secs = value
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("agent_timeout_secs 必须是正整数"))?;
+                    config.agent.agent_timeout_secs =
+                        parse_agent_bounded(&value, "agent_timeout_secs", 1, 86400)?;
                 }
                 "agent.compaction_threshold" => {
-                    config.agent.compaction_threshold = value
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("compaction_threshold 必须是正整数"))?;
+                    config.agent.compaction_threshold =
+                        parse_agent_bounded(&value, "compaction_threshold", 1000, 2_000_000)?;
                 }
                 "agent.plan_mode" => {
                     config.agent.plan_mode = value
@@ -234,6 +256,7 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                     })?;
                 }
                 "agent.permission_mode" => {
+                    validate_permission_mode(&value)?;
                     config.agent.permission_mode = value.clone();
                 }
                 "agent.auto_review" => {
@@ -1314,10 +1337,14 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                             Ok(text) => println!("{}", text),
                             Err(e) => println!("[错误] 导出失败: {}", e),
                         },
-                        _ => match SessionStore::export_json(&data) {
+                        "json" => match SessionStore::export_json(&data) {
                             Ok(json) => println!("{}", json),
                             Err(e) => println!("[错误] 导出失败: {}", e),
                         },
+                        other => println!(
+                            "[错误] 未知导出格式: {}（支持 json / markdown / jsonl）",
+                            other
+                        ),
                     },
                     Err(e) => println!("[错误] 加载会话失败: {}", e),
                 },
@@ -1347,17 +1374,26 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                 data.id = tid;
             }
             match SessionStore::default_path() {
-                Ok(store) => match store.save_data(&data).await {
-                    Ok(()) => {
+                Ok(store) => {
+                    if store.load(&data.id).await.is_ok() {
                         println!(
-                            "✅ 已导入会话: {}（{} 条消息）",
-                            data.id,
-                            data.messages.len()
+                            "[错误] 会话 {} 已存在，未覆盖。请用 --id 指定新的会话 ID。",
+                            data.id
                         );
-                        println!("使用 sinocode --resume {} 恢复该会话", data.id);
+                        return Ok(());
                     }
-                    Err(e) => println!("[错误] 保存导入会话失败: {}", e),
-                },
+                    match store.save_data(&data).await {
+                        Ok(()) => {
+                            println!(
+                                "✅ 已导入会话: {}（{} 条消息）",
+                                data.id,
+                                data.messages.len()
+                            );
+                            println!("使用 sinocode --resume {} 恢复该会话", data.id);
+                        }
+                        Err(e) => println!("[错误] 保存导入会话失败: {}", e),
+                    }
+                }
                 Err(e) => println!("[错误] 无法初始化会话存储: {}", e),
             }
         }
@@ -2537,5 +2573,27 @@ mod tests {
         .expect_err("明文远程地址必须被拒");
         assert!(err.to_string().contains("必须使用 HTTPS"), "{err}");
         assert!(config.video_model.model.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::{parse_agent_bounded, validate_permission_mode};
+
+    #[test]
+    fn agent_numeric_bounds_match_validate() {
+        assert!(parse_agent_bounded("10000", "max_iterations", 1, 10000usize).is_ok());
+        assert!(parse_agent_bounded("0", "max_iterations", 1, 10000usize).is_err());
+        assert!(parse_agent_bounded("10001", "max_iterations", 1, 10000usize).is_err());
+        assert!(parse_agent_bounded("500", "compaction_threshold", 1000, 2_000_000usize).is_err());
+        assert!(parse_agent_bounded("3601", "inference_timeout_secs", 1, 3600u64).is_err());
+        assert!(parse_agent_bounded("0", "agent_timeout_secs", 1, 86400u64).is_err());
+    }
+
+    #[test]
+    fn permission_mode_rejects_unknown() {
+        assert!(validate_permission_mode("full").is_ok());
+        assert!(validate_permission_mode("recommended").is_ok());
+        assert!(validate_permission_mode("yolo").is_err());
     }
 }

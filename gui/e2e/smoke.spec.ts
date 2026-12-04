@@ -68,6 +68,30 @@ test("点击设置按钮打开设置面板", async ({ page }) => {
   });
 });
 
+// 回归：设置页是编辑器工具标签，切到文件预览等其它标签会卸载重挂。曾因 activeTab
+// 初值硬编码为 "model"，每次回到设置页都跳回「模型设置」，用户停在「外观」的位置丢失。
+test("设置页重新打开后记住上次停留的标签", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await page.locator('button[aria-label="设置"]').click();
+  await page.getByText("外观", { exact: true }).click();
+  await expect(page.locator('select[aria-label="编辑器主题"]')).toBeVisible({
+    timeout: 10_000,
+  });
+
+  // 关闭设置页再重新打开：应恢复「外观」标签，而不是回到「模型设置」
+  await page.keyboard.press("Escape");
+  await expect(page.locator('select[aria-label="编辑器主题"]')).toHaveCount(0);
+  await page.locator('button[aria-label="设置"]').click();
+  await expect(page.locator('select[aria-label="编辑器主题"]')).toBeVisible({
+    timeout: 10_000,
+  });
+  // 模型设置专属内容不应再出现
+  await expect(page.getByText("已配置提供商", { exact: true })).toHaveCount(0);
+});
+
 test("切换编辑器独立主题不产生运行时错误", async ({ page }) => {
   const errors = collectRuntimeErrors(page);
   await page.goto("/");

@@ -1,3 +1,78 @@
+## [1.0.626] — 2026-12-04
+
+### 修复：全仓 bug 审计确认的 24 处缺陷
+
+本轮对 `sinocode-plugins`、CLI（入口/RPC/命令层/slash/REPL/TUI）、GUI 前端做逐行复核，
+只修经代码证据确认的问题；存疑项与设计取舍未动。完整证据与复核边界见
+`docs/bug-audit-2026-12-04.md`。
+
+**插件与配置导入**
+
+- 默认市场源被迁移逻辑无条件补回，用户 `remove` 掉的默认源每次启动都会复活：
+  迁移改为仅在配置仍含旧版遗留标记时执行（`marketplace.rs::needs_legacy_migration`）。
+- Windows 跨盘符路径被误判为同源（`C:\proj` 与 `D:\proj`、`/a/proj` 与 `/b/proj`）：
+  比较键保留 `Prefix` / `RootDir`（`resolution.rs::strip_lexical`）。
+- 导入 `settings.json` 时目标为合法非对象 JSON 会 panic、损坏文件被静默覆盖：
+  改为明确报错且不动原文件。
+- 导入 MCP 配置整体重写 `mcp/servers.json`，丢失 `x-sinocode-on-demand` 等顶层键：
+  改为只更新 `mcpServers` 键；目标文件用 snake_case `mcp_servers` 时沿用原键名，
+  避免 `McpServersFile` 的 serde alias 同时命中两个键报 `duplicate field`。
+- settings.json 的 hook `if` / `timeout` / `async` 被解析丢弃；显式 `mode: observer`
+  未参与派发与结果改写过滤（Observer 语义失效）；hook 命令的 stdin 写入在超时保护
+  之外，命令不读 stdin 时可永久阻塞：三处分别补齐解析、统一改用 `is_observer()` /
+  `effective_timeout_secs()`、让 stdin 写入与等待子进程共享同一 deadline。
+- WASM 扩展重复注册仍报告 `Loaded`：检查 `register_extension` 返回值，重复时
+  warn 并标记 `Failed`。
+
+**CLI 入口 / RPC**
+
+- RPC turn 跨整个执行期持 state 锁，`get_state` 阻塞 stdin 读循环导致 `abort` 失效：
+  turn 任务改用局部 `TurnState`，只在开始/结束短暂取锁。
+- 崩溃恢复快照 id 未回写 `session.session_id`，`--resume` 快照 id 必然对不上：
+  生成后立即回写。
+- `--output` 写文件失败仍 exit 0：改为向上返回错误。
+- JSONL 事件 `println!` 在下游管道提前关闭时 panic（退出码 101）：
+  改用 `writeln!` 并忽略 `io::Result`。
+
+**CLI 命令层**
+
+- `config set` 写入越界数值/非法枚举，会导致下次加载整段 agent 配置被静默重置：
+  新增 `parse_agent_bounded` / `validate_permission_mode`，范围与
+  `AgentLoopConfig::validate()` 对齐。
+- `session import` 同名 ID 直接覆盖已有会话：改为报错并提示 `--id`。
+- `session export` 未知格式静默回落 JSON：改为报错并列出支持的格式。
+- `provider` 的 `Active` scope 绕过工作区信任门：补上 `is_workspace_trusted` 校验。
+- provider 提示指向不存在的 `set-key-env` 子命令：改为提示在 `config.toml` 设置
+  `api_key_env`。
+
+**REPL / slash**
+
+- `/init` / `/init!` 写进程 cwd 而非会话项目根：改用 `session.project_dir`
+  （启动确认可改写项目根，但不切换进程 cwd）。
+- `/resume` 选择器把项目分组标题计入会话索引：编号/高亮/滚动整体错位；
+  改为会话索引与绘制行数分离，并按同一分组展平顺序构建列表，
+  确保回车载入的正是高亮那条。
+
+**GUI**
+
+- 切换会话时输入草稿串台（保存 effect 先于恢复 effect 执行）。
+- ChatPanel `reload-active-session` 与 Layout `config-reloaded` 监听在
+  `listen()` await 返回前卸载时无法注销，逐次泄漏。
+- 设置页是编辑器工具标签，切到文件预览后重挂会跳回「模型设置」：
+  记住并恢复上次停留的主标签与模型子标签（存储不可用/脏值静默降级）。
+
+**TUI**
+
+- `!` / `!!` 命令被拒绝（推理中 / Plan 模式）时输入与草稿已被清空：改为先确认
+  启动成功再清输入。
+- 两条本地命令并发时结果按「末条」串位：新增 `local_command_inflight` 闸门。
+
+验证：`cargo test -p sinocode-plugins --lib`（288 passed）、
+`cargo test -p sinocode-cli`（654 passed; 1 ignored）、
+`cargo clippy -p sinocode-cli -p sinocode-plugins --all-targets -- -D warnings`、
+`cargo fmt -p sinocode-cli -p sinocode-plugins -- --check`、
+`cd gui && npm run typecheck && npm run test`（713 passed; 1 skipped）。
+
 ## [1.0.625] — 2026-12-03
 
 ### 变更：生图/视频模型并入「模型设置」，官方插件目录移除三个连接器

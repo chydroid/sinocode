@@ -517,6 +517,26 @@ fn test_parse_single_hook() {
 }
 
 #[test]
+fn test_parse_single_hook_honors_if_timeout_and_async() {
+    let manager = HookManager::new();
+    let value = serde_json::json!({
+        "name": "audit",
+        "type": "command",
+        "command": "echo ok",
+        "if": "Bash(git push *)",
+        "timeout": 5,
+        "async": true
+    });
+
+    let hook = manager
+        .parse_single_hook(HookEvent::PostToolUse, &value)
+        .unwrap();
+    assert_eq!(hook.if_condition.as_deref(), Some("Bash(git push *)"));
+    assert_eq!(hook.timeout, Some(5));
+    assert!(hook.async_run);
+}
+
+#[test]
 fn test_parse_hook_with_agent_config() {
     let manager = HookManager::new();
 
@@ -1939,6 +1959,28 @@ async fn fold_tool_result_chains_handlers_in_registration_order() {
         "第二个 handler 必须看到第一个改写后的结果（非批处理快照）"
     );
     assert_eq!(folded["is_error"], false);
+}
+
+#[test]
+fn tool_result_observer_mode_is_not_foldable() {
+    let mut hm = HookManager::new();
+    let hook = Hook {
+        name: "observer".to_string(),
+        event: HookEvent::ToolResult,
+        hook_type: HookType::Command,
+        command: Some("echo ok".to_string()),
+        prompt: None,
+        agent_config: None,
+        matcher: None,
+        if_condition: None,
+        enabled: true,
+        status_message: None,
+        timeout: None,
+        async_run: false,
+        mode: Some(HookMode::Observer),
+    };
+    let _ = hm.register(hook);
+    assert!(!hm.tool_result_configured());
 }
 
 #[tokio::test]

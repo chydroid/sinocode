@@ -785,11 +785,9 @@ async fn main_inner() -> anyhow::Result<()> {
         if let Some(ref output_path) = cli.output {
             let output_json =
                 serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
-            if let Err(e) = std::fs::write(output_path, &output_json) {
-                eprintln!("[错误] 写入输出文件失败: {}", e);
-            } else {
-                println!("[输出已写入] {}", output_path);
-            }
+            std::fs::write(output_path, &output_json)
+                .map_err(|e| anyhow::anyhow!("写入输出文件失败: {}", e))?;
+            println!("[输出已写入] {}", output_path);
         } else if render_text_output {
             // 正常显示结果（经 markdown 渲染，终端彩色 / 管道纯净文本）
             if !result.output.is_empty() {
@@ -1209,6 +1207,9 @@ async fn main_inner() -> anyhow::Result<()> {
             .session_id
             .clone()
             .unwrap_or_else(|| sinocode_core::generate_session_id(None));
+        // 快照与后续会话落盘必须使用同一个 id：新会话此前 session_id 为 None，
+        // 若只把生成的 sid 写进快照，落盘时会再生成一个 id，--resume 快照 id 必失败。
+        session.session_id = Some(sid.clone());
         let display_name = session.messages.first().and_then(|m| match &m.content {
             sinocode_models::types::MessageContent::Text(t) => {
                 Some(t.chars().take(80).collect::<String>())
@@ -1265,11 +1266,9 @@ async fn main_inner() -> anyhow::Result<()> {
                 .rfind(|m| m.role == "assistant")
                 .map(|m| m.content.as_text())
                 .unwrap_or_default();
-            if let Err(e) = std::fs::write(output_path, output_text) {
-                eprintln!("[错误] 写入输出文件失败: {}", e);
-            } else {
-                println!("[输出已写入] {}", output_path);
-            }
+            std::fs::write(output_path, output_text)
+                .map_err(|e| anyhow::anyhow!("写入输出文件失败: {}", e))?;
+            println!("[输出已写入] {}", output_path);
         }
 
         return Ok(());

@@ -52,6 +52,12 @@ import {
   type EditorThemeId,
 } from "../utils/editorThemes";
 import { parseOutputStyle } from "../utils/settingsParsers";
+import {
+  SETTINGS_LAST_MODEL_SUBTAB_STORAGE_KEY,
+  SETTINGS_LAST_TAB_STORAGE_KEY,
+  loadStoredTab,
+  storeTab,
+} from "../utils/settingsTabState";
 import { buildSelectModelGroups } from "../utils/modelGroups";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
 import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
@@ -412,8 +418,26 @@ export default function Settings({ onClose }: SettingsProps) {
   const [reloadKey, setReloadKey] = useState(0);
   const [savingKey, setSavingKey] = useState<SettingKey | null>(null);
   const [savedKey, setSavedKey] = useState<SettingKey | null>(null);
-  const [activeTab, setActiveTab] = useState<TabId>("model");
-  const [modelSubTab, setModelSubTab] = useState<ModelSubTabId>("text");
+  // 设置页是编辑器工具标签：切到文件预览等其它标签会被卸载，切回来重新挂载。
+  // 因此初值从持久化恢复「上次停留的标签」，而不是每次都回到「模型设置」。
+  const [activeTab, setActiveTab] = useState<TabId>(() =>
+    loadStoredTab(SETTINGS_LAST_TAB_STORAGE_KEY, TABS.map((def) => def.id), "model")
+  );
+  const [modelSubTab, setModelSubTab] = useState<ModelSubTabId>(() =>
+    loadStoredTab(
+      SETTINGS_LAST_MODEL_SUBTAB_STORAGE_KEY,
+      MODEL_SUB_TABS.map((tab) => tab.id),
+      "text"
+    )
+  );
+  // 标签变化即写回持久化，供下一次挂载恢复。斜杠命令深链跳转（下面的 jump）同样
+  // 会经过这里，用户手动停留的位置与命令强制切换都保持一致。
+  useEffect(() => {
+    storeTab(SETTINGS_LAST_TAB_STORAGE_KEY, activeTab);
+  }, [activeTab]);
+  useEffect(() => {
+    storeTab(SETTINGS_LAST_MODEL_SUBTAB_STORAGE_KEY, modelSubTab);
+  }, [modelSubTab]);
   // 斜杠命令要求停在某个标签：挂载时消费 Layout 记下的待切标签，面板已经开着时走
   // 事件当场切。名单外的标签 id 一律忽略——后端拼错常量最多是「停在当前标签」，
   // 不会跳到一个不存在的标签上。

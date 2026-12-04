@@ -156,7 +156,15 @@ impl ResourceSource {
 /// 那样会把同源路径误判成 `Unknown`，静默退回旧行为，比报错更难查。
 /// 返回 `None` 表示 `child` 不在 `base` 之下；`Some(vec)` 为剩余段（小写化）。
 fn strip_lexical(base: &Path, child: &Path) -> Option<Vec<String>> {
+    // 保留 Prefix/RootDir：若只比较 Normal 段，Windows 的 `C:\proj` 与
+    // `D:\proj`、Unix 的 `/a/proj` 与 `/b/proj` 会被误判为同源。
+    // `.`/`..` 仍按词法忽略（调用方传入的路径来自扫描结果，不含这些段）。
     let norm = |c: Component<'_>| match c {
+        Component::Prefix(p) => Some(format!(
+            "prefix:{}",
+            p.as_os_str().to_string_lossy().to_lowercase()
+        )),
+        Component::RootDir => Some("root".to_string()),
         Component::Normal(s) => s.to_str().map(|t| t.to_lowercase()),
         _ => None,
     };

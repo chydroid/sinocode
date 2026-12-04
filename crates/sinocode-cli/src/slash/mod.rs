@@ -1668,8 +1668,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
         }
         "/init" => {
             // 生成 SINOCODE.md 初稿
-            let project_root =
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let project_root = session.project_dir.clone();
             match sinocode_core::generate_init_instructions(&project_root) {
                 Ok(content) => {
                     let target = project_root.join("SINOCODE.md");
@@ -1690,8 +1689,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
         }
         "/init!" => {
             // 强制覆盖生成 SINOCODE.md
-            let project_root =
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let project_root = session.project_dir.clone();
             match sinocode_core::generate_init_instructions(&project_root) {
                 Ok(content) => {
                     let target = project_root.join("SINOCODE.md");
@@ -2222,6 +2220,13 @@ async fn resume_session_picker(session: &mut ReplSession) -> std::io::Result<()>
         return Ok(());
     }
     list.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+    // 选择器按项目分组绘制，分组会把同一项目的会话聚到一起（A1,B1,A2 → A1,A2,B1）。
+    // 编号、高亮与回车载入都按 list 下标取值，所以必须先按同一顺序展平，
+    // 否则会话交错时回车会载入列表里另一条会话。
+    let list: Vec<_> = sinocode_core::session_store::group_sessions_by_project(&list)
+        .into_iter()
+        .flat_map(|group| group.sessions)
+        .collect();
 
     let list_for_thread = list.clone();
     let joined =
@@ -2274,6 +2279,7 @@ fn pick_session_interactively(
     let mut num: u32 = 0;
     let mut scroll: usize = 0;
     let mut drawn = false;
+    let mut last_block_lines = 0usize;
 
     crossterm::terminal::enable_raw_mode()?;
     let _guard = RawModeGuard;
@@ -2294,11 +2300,11 @@ fn pick_session_interactively(
             queue!(
                 out,
                 cursor::MoveToColumn(0),
-                cursor::MoveUp((rows + 4) as u16),
+                cursor::MoveUp(last_block_lines as u16),
                 Clear(ClearType::FromCursorDown)
             )?;
         }
-        draw_session_picker(&mut out, list, cursor, scroll, rows)?;
+        last_block_lines = draw_session_picker(&mut out, list, cursor, scroll, rows)?;
         drawn = true;
 
         match event::read()? {
@@ -2360,7 +2366,7 @@ fn pick_session_interactively(
     queue!(
         out,
         cursor::MoveToColumn(0),
-        cursor::MoveUp((rows + 4) as u16),
+        cursor::MoveUp(last_block_lines as u16),
         Clear(ClearType::FromCursorDown)
     )?;
     out.flush()?;
@@ -2369,64 +2375,77 @@ fn pick_session_interactively(
 
 /// 选择器单帧绘制：标题 + 分隔线 + 列表窗口 + 提示，选中行反显
 ///
-/// 调用前光标须位于块首行行首；返回时光标停在块下一行行首，下一帧
-/// `MoveUp(rows + 4)` 正好回到块首。
+/// 调用前光标须位于块首行行首；返回本帧实际绘制的行数，
+/// 外层用它把光标移回块首行重绘或清屏。
 fn draw_session_picker(
     out: &mut impl std::io::Write,
     list: &[sinocode_core::session_store::SessionMetadata],
     cursor: usize,
     scroll: usize,
     rows: usize,
-) -> std::io::Result<()> {
+) -> std::io::Result<usize> {
     use crossterm::queue;
     use crossterm::style::{Attribute, SetAttribute};
 
+    let mut lines = 0usize;
     write!(out, "📂 恢复会话（{} 个）：\r\n", list.len())?;
+    lines += 1;
     write!(out, "{}\r\n", "─".repeat(72))?;
-    let mut rendered = 0usize;
+    lines += 1;
+
+    // `cursor` / `scroll` / `rows` 都以「会话」为单位；分组标题只影响绘制行数，
+    // 不能计入会话索引（旧实现把标题算进 rendered，导致第二条之后的编号/高亮错位）。
+    let mut session_idx = 0usize;
     for group in sinocode_core::session_store::group_sessions_by_project(list) {
-        let folder = group
-            .label
-            .rsplit(['/', '\\'])
-            .find(|seg| !seg.is_empty())
-            .unwrap_or(&group.label)
-            .to_string();
-        if rendered >= scroll && rendered < scroll.saturating_add(rows) {
+        let group_start = session_idx;
+        let group_end = group_start + group.sessions.len();
+        let visible_start = group_start.max(scroll);
+        let visible_end = group_end.min(scroll.saturating_add(rows));
+        if visible_start < visible_end {
+            let folder = group
+                .label
+                .rsplit(['/', '\\'])
+                .find(|seg| !seg.is_empty())
+                .unwrap_or(&group.label)
+                .to_string();
             write!(out, "📁 {}\r\n", folder)?;
+            lines += 1;
+            for (offset, m) in group.sessions.iter().enumerate() {
+                let i = group_start + offset;
+                if i < scroll || i >= scroll.saturating_add(rows) {
+                    continue;
+                }
+                let title = m.title.as_deref().unwrap_or("(无标题)");
+                let time = m.updated_at.format("%m-%d %H:%M");
+                let id: String = m.id.chars().take(8).collect();
+                let marker = if i == cursor { "▸ " } else { "  " };
+                let idx = format!("{:>3}", i + 1);
+                let title_clip = truncate_str(title, 34);
+                if i == cursor {
+                    queue!(out, SetAttribute(Attribute::Reverse))?;
+                }
+                write!(
+                    out,
+                    "{marker}{idx}  {}  {}  [{:>3} 条]  {}\r\n",
+                    id, time, m.message_count, title_clip
+                )?;
+                if i == cursor {
+                    queue!(out, SetAttribute(Attribute::Reset))?;
+                }
+                lines += 1;
+            }
         }
-        rendered += 1;
-        for m in group.sessions.iter() {
-            if rendered < scroll || rendered >= scroll.saturating_add(rows) {
-                rendered += 1;
-                continue;
-            }
-            let i = rendered - 1;
-            let title = m.title.as_deref().unwrap_or("(无标题)");
-            let time = m.updated_at.format("%m-%d %H:%M");
-            let id: String = m.id.chars().take(8).collect();
-            let marker = if i == cursor { "▸ " } else { "  " };
-            let idx = format!("{:>3}", i + 1);
-            let title_clip = truncate_str(title, 34);
-            if i == cursor {
-                queue!(out, SetAttribute(Attribute::Reverse))?;
-            }
-            write!(
-                out,
-                "{marker}{idx}  {}  {}  [{:>3} 条]  {}\r\n",
-                id, time, m.message_count, title_clip
-            )?;
-            if i == cursor {
-                queue!(out, SetAttribute(Attribute::Reset))?;
-            }
-            rendered += 1;
-        }
+        session_idx = group_end;
     }
     write!(out, "{}\r\n", "─".repeat(72))?;
+    lines += 1;
     write!(
         out,
         " ↑↓/PgUp/PgDn:移动 · 数字:跳选 · 回车:载入 · Esc:取消\r\n"
     )?;
-    out.flush()
+    lines += 1;
+    out.flush()?;
+    Ok(lines)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2469,7 +2488,9 @@ async fn run_compact_hook(
 
 #[cfg(test)]
 mod tests {
-    use super::ambient_objective;
+    use super::{ambient_objective, draw_session_picker};
+    use sinocode_core::session_store::SessionMetadata;
+    use sinocode_core::SessionStatus;
 
     /// 回归：`/ambient start <目标>` 的子命令不能被当成目标的一部分，
     /// 否则泵每轮注入的提示词都是「目标：start ...」。
@@ -2479,5 +2500,41 @@ mod tests {
         assert_eq!(ambient_objective("s 盯日志", "s"), "盯日志");
         assert_eq!(ambient_objective("start", "start"), "继续当前任务");
         assert_eq!(ambient_objective("start   ", "start"), "继续当前任务");
+    }
+
+    /// 回归：分组标题不是会话，不能占用 `cursor` 的会话索引。
+    #[test]
+    fn draw_session_picker_numbers_sessions_across_project_groups() {
+        let now = chrono::Utc::now();
+        let meta =
+            |id: &str, root: &str, updated_at: chrono::DateTime<chrono::Utc>| SessionMetadata {
+                id: id.to_string(),
+                title: Some(id.to_string()),
+                created_at: now,
+                updated_at,
+                status: SessionStatus::Completed,
+                message_count: 1,
+                model: "test-model".to_string(),
+                parent_session_id: None,
+                project_root: Some(root.to_string()),
+            };
+        let list = vec![
+            meta("a", "C:/proj-a", now),
+            meta("b", "C:/proj-a", now - chrono::Duration::seconds(1)),
+            meta("c", "C:/proj-b", now - chrono::Duration::seconds(2)),
+        ];
+
+        let mut out = Vec::new();
+        let lines = draw_session_picker(&mut out, &list, 2, 0, 10).expect("绘制选择器失败");
+        let text = String::from_utf8(out).expect("选择器输出应为 UTF-8");
+
+        // 第三条第 3 号，且只有 c 被反显标记；旧实现会把它画成第 4 号。
+        assert!(
+            text.contains("▸   3  c"),
+            "第三条应被高亮且编号为 3: {text}"
+        );
+        assert!(!text.contains("  4  c"), "第三条不应被编号为 4: {text}");
+        // 标题 1 + 分隔 1 + 两个分组标题 2 + 三条会话 3 + 分隔 1 + 提示 1
+        assert_eq!(lines, 9, "绘制行数应包含分组标题，供外层正确上移清屏");
     }
 }

@@ -826,6 +826,15 @@ impl HookManager {
             .get("status_message")
             .and_then(|v| v.as_str())
             .map(String::from);
+        // settings.json 的 hook 同样允许 if/timeout/async，此前硬编码为
+        // None/false，导致这些字段被静默忽略。
+        let if_condition = value.get("if").and_then(|v| v.as_str()).map(String::from);
+        let timeout = value.get("timeout").and_then(|v| v.as_u64());
+        let async_run = value
+            .get("async_run")
+            .or_else(|| value.get("async"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         // 解析 agent_config
         let agent_config = value.get("agent_config").map(|ac| AgentHookConfig {
@@ -855,7 +864,7 @@ impl HookManager {
         });
 
         Ok(Hook {
-            if_condition: None,
+            if_condition,
             name,
             event,
             hook_type,
@@ -865,8 +874,8 @@ impl HookManager {
             matcher,
             enabled,
             status_message,
-            timeout: None,
-            async_run: false,
+            timeout,
+            async_run,
             mode,
         })
     }
@@ -964,7 +973,7 @@ impl HookManager {
             }
 
             // async hook: fire-and-forget，不阻塞主流程，不参与 proceed 判定
-            if hook.async_run && hook.hook_type == HookType::Command {
+            if hook.is_observer() && hook.hook_type == HookType::Command {
                 if let Some(ref command_str) = hook.command {
                     let command_str = command_str.clone();
                     let hook_name = hook.name.clone();
@@ -983,7 +992,7 @@ impl HookManager {
                         }
                     };
                     let project_root = self.project_root.clone();
-                    let timeout_secs = hook.timeout.unwrap_or(30);
+                    let timeout_secs = hook.effective_timeout_secs();
                     // R2.3f: 用 spawn + 单独监控 task 检测 panic
                     // tokio::JoinHandle await 返回 Err(JoinError) 表示 panic
                     let handle: tokio::task::JoinHandle<()> = tokio::spawn(async move {
@@ -1060,7 +1069,7 @@ impl HookManager {
         for hook in self
             .hooks
             .iter()
-            .filter(|h| h.event == HookEvent::ToolResult && h.enabled && !h.async_run)
+            .filter(|h| h.event == HookEvent::ToolResult && h.enabled && !h.is_observer())
         {
             if let Some(ref matcher) = hook.matcher {
                 if !self.match_tool_name(matcher, tool_name) {
@@ -1146,7 +1155,7 @@ impl HookManager {
         }
         self.hooks
             .iter()
-            .any(|h| h.event == HookEvent::ToolResult && h.enabled && !h.async_run)
+            .any(|h| h.event == HookEvent::ToolResult && h.enabled && !h.is_observer())
             || !self.extensions.is_empty()
     }
 
@@ -1215,7 +1224,7 @@ impl HookManager {
             .hooks
             .iter()
             .filter(|h| {
-                h.event == event && h.enabled && h.async_run && h.hook_type == HookType::Command
+                h.event == event && h.enabled && h.is_observer() && h.hook_type == HookType::Command
             })
             .cloned()
             .collect();
@@ -1244,7 +1253,7 @@ impl HookManager {
                             "{}".to_string()
                         }
                     };
-                    let timeout_secs = hook.timeout.unwrap_or(30);
+                    let timeout_secs = hook.effective_timeout_secs();
 
                     let temp_manager = HookManager {
                         hooks: Vec::new(),
@@ -1315,7 +1324,7 @@ impl HookManager {
 
         // 执行命令
         let result = self
-            .run_hook_command(&command_str, &context_str, hook.timeout.unwrap_or(30))
+            .run_hook_command(&command_str, &context_str, hook.effective_timeout_secs())
             .await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -1859,20 +1868,30 @@ impl HookManager {
             }
         };
 
+        // 总超时预算从命令启动后开始计时，stdin 写入也必须在预算内完成：
+        // 命令可能压根不读 stdin（如 `echo ok`），输入超过管道缓冲区时
+        // 无保护的 write_all 会永久阻塞，导致 hook 超时形同虚设。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+
         // 写入 stdin。降级路径下 child.stdin 为 None，此处自然跳过。
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
-            // 写入失败不应让整个 hook 失败：命令可能压根不读 stdin
-            // （如 `echo ok`）。故只警告不返回错误。
-            if let Err(e) = stdin.write_all(stdin_data.as_bytes()).await {
-                warn!("Command Hook 写入 stdin 失败(命令可能不读 stdin): {}", e);
+            // 写入失败不应让整个 hook 失败：命令可能压根不读 stdin。
+            match tokio::time::timeout_at(deadline, stdin.write_all(stdin_data.as_bytes())).await {
+                Ok(Err(e)) => {
+                    warn!("Command Hook 写入 stdin 失败(命令可能不读 stdin): {}", e)
+                }
+                Err(_) => warn!(
+                    "Command Hook 写入 stdin 超时(命令可能不读 stdin): {}",
+                    command_str
+                ),
+                Ok(Ok(())) => {}
             }
             drop(stdin);
         }
 
-        // 等待命令完成，设置超时防止永久阻塞
-        let timeout_duration = std::time::Duration::from_secs(timeout_secs);
-        let result = tokio::time::timeout(timeout_duration, child.wait_with_output()).await;
+        // 等待命令完成，与 stdin 写入共享同一超时预算
+        let result = tokio::time::timeout_at(deadline, child.wait_with_output()).await;
 
         match result {
             Ok(Ok(output)) => {

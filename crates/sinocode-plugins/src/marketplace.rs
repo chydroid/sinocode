@@ -687,8 +687,10 @@ impl MarketplaceConfig {
             }
         };
 
-        // R16-DEEP-029: 自动迁移旧版配置，如有变更则保存
-        if config.migrate_legacy().await {
+        // R16-DEEP-029: 自动迁移旧版配置，如有变更则保存。
+        // migrate_legacy 会补齐默认源；若每次加载都无条件执行，用户 remove 掉的
+        // 默认源会在下次启动被加回。仅当配置仍含旧版遗留源时执行迁移。
+        if config.needs_legacy_migration() && config.migrate_legacy().await {
             if let Err(e) = config.save().await {
                 warn!("保存迁移后的市场配置失败: {}", e);
             }
@@ -729,6 +731,17 @@ impl MarketplaceConfig {
             ],
             manifest_cache: std::collections::HashMap::new(),
         }
+    }
+
+    /// 是否含需要迁移的旧版市场源标记。
+    ///
+    /// 迁移是升级期的一次性动作；已迁移配置（包括用户主动删除默认源后的状态）
+    /// 不得再次触发默认源补回。
+    fn needs_legacy_migration(&self) -> bool {
+        self.marketplaces.iter().any(|m| {
+            m.source == "sinocode-community/sinocode-skills-official"
+                || (m.name == "claude-official" && m.source == "anthropics/claude-plugins-official")
+        })
     }
 
     /// 迁移旧版市场配置
@@ -2781,6 +2794,26 @@ mod tests {
         assert!(config.find("anthropic-claude-code").is_some());
         assert!(config.find("wshobson-agents").is_some());
         assert!(config.find("nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_needs_legacy_migration_only_for_legacy_markers() {
+        // 回归：已迁移配置（含用户主动删除默认源后的状态）不得再次触发迁移。
+        let mut config = MarketplaceConfig::with_defaults();
+        assert!(!config.needs_legacy_migration());
+        config.remove("anthropic-official");
+        assert!(!config.needs_legacy_migration());
+
+        config.marketplaces.push(MarketplaceSource {
+            name: "claude-official".to_string(),
+            source_type: "github".to_string(),
+            source: "anthropics/claude-plugins-official".to_string(),
+            url: "https://github.com/anthropics/claude-plugins-official".to_string(),
+            branch: "main".to_string(),
+            added_at: "2026-01-01T00:00:00Z".to_string(),
+            last_updated: "2026-01-01T00:00:00Z".to_string(),
+        });
+        assert!(config.needs_legacy_migration());
     }
 
     #[tokio::test]

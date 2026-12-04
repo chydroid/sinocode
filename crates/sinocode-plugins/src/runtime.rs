@@ -257,7 +257,16 @@ impl PluginRuntime {
             };
             match crate::sdk_wasm::WasmExtension::from_path(&d.package, &path) {
                 Ok(ext) => {
-                    hook_manager.register_extension(std::sync::Arc::new(ext));
+                    if !hook_manager.register_extension(std::sync::Arc::new(ext)) {
+                        warn!(
+                            "WASM 扩展 '{}' 与已加载扩展 ID 重复，已跳过（{}）",
+                            d.package,
+                            d.scope.label()
+                        );
+                        return WasmExtensionState::Failed(
+                            "扩展 ID 与已加载扩展重复，已跳过".to_string(),
+                        );
+                    }
                     info!("WASM 扩展 '{}' 已注册（{}）", d.package, d.scope.label());
                     WasmExtensionState::Loaded
                 }
