@@ -978,6 +978,53 @@ pub(super) fn resolve_bundled_ripgrep() -> Option<PathBuf> {
         .clone()
 }
 
+/// 解析随包 `sinocode.exe` 的绝对路径（给「旧版 CLI 缺少 schedule 子命令」的
+/// 补救提示用）。
+///
+/// 与 [`resolve_bundled_ripgrep`] 同一套布局约定，只是文件名不同：
+/// 1. 环境变量 `SINOCODE_CLI_PATH` 显式覆盖；
+/// 2. 可执行文件同级 `sinocode[.exe]`（CLI 自身）；
+/// 3. 向上 6 层祖先目录内的 `resources/bin/sinocode[.exe]`
+///    （Tauri 安装布局；GUI 侧 `install_bundled_cli_on_path` 也按此落点查找）。
+///
+/// 结果缓存；找不到时返回 None，调用方只能提示用户升级。
+pub(crate) fn bundled_cli_path() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    static RESOLVED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            let exe_name = if cfg!(windows) { "sinocode.exe" } else { "sinocode" };
+
+            if let Ok(p) = std::env::var("SINOCODE_CLI_PATH") {
+                let pb = PathBuf::from(p);
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+
+            let exe = std::env::current_exe().ok()?;
+            let exe_dir = exe.parent()?;
+            // 2. 自己就是 CLI：同级同名文件（相当于「就是当前这个进程」）
+            let own = exe_dir.join(exe_name);
+            if own.is_file() {
+                return Some(own);
+            }
+
+            // 3. 向上查找 resources/bin/
+            let mut ancestor: Option<&Path> = Some(exe_dir);
+            for _ in 0..6 {
+                let dir = ancestor?;
+                let candidate = dir.join("resources").join("bin").join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                ancestor = dir.parent();
+            }
+            None
+        })
+        .clone()
+}
+
 /// 检查 ripgrep 是否可用（内置 15.2.0 优先，PATH 中的系统 rg 兜底）
 ///
 /// 优先使用内置/系统安装的 rg 进行搜索，性能远超逐文件读取匹配。

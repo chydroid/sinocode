@@ -1,12 +1,13 @@
 {
   "name": "sinocode-gui",
-  "version": "1.0.626",
+  "version": "1.0.627",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "build:watchdog": "node scripts/build-watchdog.mjs",
+    "build:cli-sidecar": "node scripts/build-cli-sidecar.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run --no-file-parallelism",

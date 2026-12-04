@@ -114,6 +114,17 @@ pub struct AgentCore {
     pub plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>>,
     /// 会话 ID（rpc 持久会话用；core 的 steering / 缓存键依赖它）
     pub session_id: String,
+    /// Skills 元数据（与 GUI/REPL/TUI 同源：`skill_metadata_summary()`）。
+    ///
+    /// 此前 headless/RPC 不注入，模型在无人值守会话里看不到内置 `scheduled-tasks`
+    /// 等 Skill，遇到「建个定时任务」只能自己编近似方案。装配点补上后与交互端一致。
+    pub skills_metadata: Option<String>,
+    /// 用户级定时任务表（与 REPL/TUI/GUI 共享同一份
+    /// `~/.sinocode/scheduled_tasks.json`）。
+    ///
+    /// 本进程不负责 `tick`（headless/RPC 没有常驻宿主循环），但注入后模型
+    /// 登记的任务会落到共享表，由当前持有触发宿主锁的 GUI/TUI/REPL 到点执行。
+    pub scheduler: Option<sinocode_core::scheduler::SharedTaskScheduler>,
 }
 
 impl AgentCore {
@@ -240,6 +251,14 @@ impl AgentCore {
         // rpc 持久会话用进程级稳定 id；单轮 headless 也用它拿到稳定缓存键。
         let session_id = format!("headless-{}", std::process::id());
 
+        // Skills 元数据：与 GUI `chat.rs` / REPL `setup.rs` / TUI `main.rs` 同一来源。
+        // `plugin_runtime` 已在上方装配（含 `PluginRuntime::empty()` 回退，回退运行时
+        // 也带内置 scheduled-tasks Skill，见 plugins/runtime.rs::insert_builtin_skill）。
+        let skills_metadata = {
+            let runtime = plugin_runtime.read().await;
+            (!runtime.list_skill_metadata().is_empty()).then(|| runtime.skill_metadata_summary())
+        };
+
         Ok(Self {
             router,
             executor,
@@ -251,6 +270,12 @@ impl AgentCore {
             hook_manager,
             plugin_runtime,
             session_id,
+            skills_metadata,
+            // 只做「登记端」：headless/RPC 无常驻 tick，到点执行仍归触发宿主。
+            // home 不可用时 `load_user` 退回纯内存，不会让装配失败。
+            scheduler: Some(Arc::new(std::sync::Mutex::new(
+                sinocode_core::scheduler::TaskScheduler::load_user(),
+            ))),
         })
     }
 }
@@ -323,6 +348,18 @@ pub async fn run_turn(
     .with_session_id(core.session_id.clone())
     .with_messages(state.messages.clone())
     .with_override_model(Some(core.model_name.clone()));
+    // 与交互端同源：Skills 元数据 + 用户级任务表（headless/RPC 只登记、不 tick）。
+    // 空串不注入：`add_skills_metadata("")` 会在系统提示里留一个空的 Skills 段。
+    let spec = match core.skills_metadata.as_deref() {
+        Some(metadata) if !metadata.trim().is_empty() => {
+            spec.with_skills_metadata(metadata.to_string())
+        }
+        _ => spec,
+    };
+    let spec = match core.scheduler.as_ref() {
+        Some(scheduler) => spec.with_scheduler(scheduler.clone()),
+        None => spec,
+    };
 
     // 保留 PluginRuntime 引用（hook 配置生命周期），避免被提前释放。
     let _runtime_guard = core.plugin_runtime.clone();

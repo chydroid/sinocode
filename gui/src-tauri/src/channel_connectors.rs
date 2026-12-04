@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 /// 渠道输入队列条目（消息 + 入队时刻，供消费端做新鲜度/顺序判断）。
-pub type ChannelInputItem = (String, std::time::SystemTime);
+pub type ChannelInputItem = (String, std::time::SystemTime, String);
 
 use dingtalk_stream::{
     AckMessage, CallbackHandler, ChatbotMessage, Credential, DingTalkStreamClient, MessageBody,
@@ -161,10 +161,11 @@ impl ConnectorManager {
         if !injected {
             // agent 不在等待态 → 进渠道输入队列，等待 process_channel_message 自动处理。
             // 无界队列，渠道消息低频（人工发消息），不丢弃。
-            self.channel_input
-                .write()
-                .await
-                .push((text.to_string(), std::time::SystemTime::now()));
+            self.channel_input.write().await.push((
+                text.to_string(),
+                std::time::SystemTime::now(),
+                channel.to_string(),
+            ));
             // 置 pending_channel 标志（对标 DSH）：同一时刻最多一条在途，
             // 避免并发触发 send_message 撞 send_lock。
             self.pending_channel
@@ -645,7 +646,7 @@ mod tests {
         // 直接读 channel_input，确认 forward 确实把消息排进了空闲队列。
         let queued = mgr.channel_input.read().await.clone();
         assert!(
-            queued.iter().any(|(t, _)| t == "msg-overflow"),
+            queued.iter().any(|(t, _, _)| t == "msg-overflow"),
             "满队列的消息未进 channel_input 队列（回归：消息丢失）"
         );
         mgr.set_user_input_tx(None).await;
@@ -664,7 +665,7 @@ mod tests {
         // 直接读 channel_input 校验入队。
         let queued = mgr.channel_input.read().await.clone();
         assert!(
-            queued.iter().any(|(t, _)| t == "hello"),
+            queued.iter().any(|(t, _, _)| t == "hello"),
             "无活动 agent 时消息未进 channel_input 队列（回归：消息丢失）"
         );
         assert!(mgr.has_channel_input().await);
@@ -672,7 +673,7 @@ mod tests {
         // 置位，不能让第一次消费自锁。这里直接复现真实时序。
         let taken = mgr.pop_channel_input().await;
         assert!(
-            taken.is_some_and(|(text, _)| text == "hello"),
+            taken.is_some_and(|(text, _, _)| text == "hello"),
             "消费入口清 pending 后应能取到队列消息"
         );
         assert!(!mgr.has_channel_input().await);
@@ -688,16 +689,25 @@ mod tests {
         {
             let mut queue = mgr.channel_input.write().await;
             queue.clear();
-            queue.push(("first".to_string(), std::time::SystemTime::now()));
-            queue.push(("second".to_string(), std::time::SystemTime::now()));
+            queue.push((
+                "first".to_string(),
+                std::time::SystemTime::now(),
+                "test".to_string(),
+            ));
+            queue.push((
+                "second".to_string(),
+                std::time::SystemTime::now(),
+                "test".to_string(),
+            ));
         }
         let first = mgr.pop_channel_input().await.expect("应取到队首");
         assert_eq!(first.0, "first");
         // 取走一条后新消息入队，必须排在旧消息之后。
-        mgr.channel_input
-            .write()
-            .await
-            .push(("third".to_string(), std::time::SystemTime::now()));
+        mgr.channel_input.write().await.push((
+            "third".to_string(),
+            std::time::SystemTime::now(),
+            "test".to_string(),
+        ));
         let second = mgr.pop_channel_input().await.expect("应取到第二条");
         assert_eq!(second.0, "second", "新入队消息不得插到旧消息前面");
         let third = mgr.pop_channel_input().await.expect("应取到第三条");

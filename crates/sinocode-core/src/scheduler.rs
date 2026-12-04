@@ -271,6 +271,20 @@ pub struct ScheduledTask {
     pub run_count: u32,
     /// 创建时间
     pub created_at: String,
+    /// 到点后是否在**新会话**里执行载荷（而不是接着当前会话跑）。
+    ///
+    /// 旧任务表没有这个键：`#[serde(default)]` 保证 1.0.627 之前写入的
+    /// `scheduled_tasks.json` 仍能加载，语义退化为 `false`（沿用旧行为，
+    /// 即「在当前会话里执行」），不会因为加字段而丢任务。
+    #[serde(default)]
+    pub new_session: bool,
+    /// 任务来源渠道（`None` = 交互端创建；`Some("feishu"/"dingtalk"/"wecom"/"qq"/"clawbot")`
+    /// = 由该渠道的入站消息创建）。
+    ///
+    /// 到点后宿主据此把结果回发到原渠道；交互端创建的任务留在 GUI 面板。
+    /// 与 `new_session` 一样带 `#[serde(default)]`，旧任务表按 `None` 加载。
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 /// 调度模式
@@ -300,7 +314,19 @@ pub enum ScheduleMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SchedulerEvent {
     /// 任务触发
-    TaskTriggered { task_id: String, command: String },
+    ///
+    /// `new_session` 为真表示「到点后应在新会话里执行载荷」。它随任务表持久化，
+    /// 由宿主（REPL 泵 / TUI watcher / GUI watcher）在投递时按自己的能力落地
+    /// （见各宿主的投递实现）；宿主的会话能力不因该标志而扩大。
+    TaskTriggered {
+        task_id: String,
+        command: String,
+        #[serde(default)]
+        new_session: bool,
+        /// 任务来源渠道（见 `ScheduledTask::channel`）；`None` = 交互端创建。
+        #[serde(default)]
+        channel: Option<String>,
+    },
     /// 任务完成
     TaskCompleted { task_id: String, success: bool },
     /// 任务错误
@@ -703,12 +729,27 @@ impl TaskScheduler {
     }
 
     /// 添加 cron 任务
+    ///
+    /// 旧签名保持 `new_session = false`（沿用「在当前会话执行」的历史语义），
+    /// 需要到点另起会话的调用方走 [`Self::add_cron_task_ex`]。
     pub fn add_cron_task(
         &mut self,
         name: String,
         expression: &str,
         command: String,
         args: Option<String>,
+    ) -> Result<String, String> {
+        self.add_cron_task_ex(name, expression, command, args, false)
+    }
+
+    /// 添加 cron 任务（可指定到点是否新建会话）
+    pub fn add_cron_task_ex(
+        &mut self,
+        name: String,
+        expression: &str,
+        command: String,
+        args: Option<String>,
+        new_session: bool,
     ) -> Result<String, String> {
         let schedule = parse_cron(expression)?;
         self.next_task_seq += 1;
@@ -730,6 +771,8 @@ impl TaskScheduler {
             next_run: next_run.map(|t| t.to_rfc3339()),
             run_count: 0,
             created_at: now.to_rfc3339(),
+            new_session,
+            channel: None,
         });
         self.persist();
 
@@ -737,12 +780,27 @@ impl TaskScheduler {
     }
 
     /// 添加间隔任务
+    ///
+    /// 旧签名保持 `new_session = false`；需要到点另起会话的调用方走
+    /// [`Self::add_interval_task_ex`]。
     pub fn add_interval_task(
         &mut self,
         name: String,
         interval: &str,
         command: String,
         args: Option<String>,
+    ) -> Result<String, String> {
+        self.add_interval_task_ex(name, interval, command, args, false)
+    }
+
+    /// 添加间隔任务（可指定到点是否新建会话）
+    pub fn add_interval_task_ex(
+        &mut self,
+        name: String,
+        interval: &str,
+        command: String,
+        args: Option<String>,
+        new_session: bool,
     ) -> Result<String, String> {
         let duration = parse_interval(interval)?;
         self.next_task_seq += 1;
@@ -765,6 +823,8 @@ impl TaskScheduler {
             next_run: Some(next_run.to_rfc3339()),
             run_count: 0,
             created_at: now.to_rfc3339(),
+            new_session,
+            channel: None,
         });
         self.persist();
 
@@ -772,12 +832,27 @@ impl TaskScheduler {
     }
 
     /// 添加一次性延迟任务（对标 DSH `schedule_create` 的 delay 形态）。
+    ///
+    /// 旧签名保持 `new_session = false`；需要到点另起会话的调用方走
+    /// [`Self::add_once_task_ex`]。
     pub fn add_once_task(
         &mut self,
         name: String,
         delay_seconds: u64,
         command: String,
         args: Option<String>,
+    ) -> Result<String, String> {
+        self.add_once_task_ex(name, delay_seconds, command, args, false)
+    }
+
+    /// 添加一次性延迟任务（可指定到点是否新建会话）
+    pub fn add_once_task_ex(
+        &mut self,
+        name: String,
+        delay_seconds: u64,
+        command: String,
+        args: Option<String>,
+        new_session: bool,
     ) -> Result<String, String> {
         if delay_seconds == 0 {
             return Err("delay_seconds 必须大于 0".to_string());
@@ -797,6 +872,8 @@ impl TaskScheduler {
             next_run: Some(next_run.to_rfc3339()),
             run_count: 0,
             created_at: now.to_rfc3339(),
+            new_session,
+            channel: None,
         });
         self.persist();
         Ok(id)
@@ -805,6 +882,20 @@ impl TaskScheduler {
     /// 列出所有任务
     pub fn list_tasks(&self) -> &[ScheduledTask] {
         &self.tasks
+    }
+
+    /// 标记任务的来源渠道（创建后调用；`None` 表示交互端创建）。
+    ///
+    /// 不并进 `add_*` 签名：三个创建方法已有 5 个调用面（CLI 子命令 / REPL / TUI /
+    /// GUI 面板 / 模型工具），逐个加参数会放大改动面且容易漏改；来源标记只在
+    /// 渠道回合创建任务时需要，用独立 setter 更稳。
+    pub fn set_task_channel(&mut self, id: &str, channel: Option<String>) -> bool {
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        task.channel = channel;
+        self.persist();
+        true
     }
 
     /// 就地更新任务的可改字段；返回是否命中。
@@ -872,6 +963,8 @@ impl TaskScheduler {
             events.push(SchedulerEvent::TaskTriggered {
                 task_id: task.id.clone(),
                 command: task.command.clone(),
+                new_session: task.new_session,
+                channel: task.channel.clone(),
             });
             task.last_run = Some(now.to_rfc3339());
             task.run_count += 1;
@@ -1393,7 +1486,9 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         match &events[0] {
-            SchedulerEvent::TaskTriggered { task_id, command } => {
+            SchedulerEvent::TaskTriggered {
+                task_id, command, ..
+            } => {
                 assert!(task_id.starts_with("interval_"));
                 assert_eq!(command, "/review");
             }
@@ -1773,5 +1868,68 @@ mod tests {
             triggered.iter().any(|c| c == "/dyn"),
             "动态循环应触发已到期任务: {triggered:?}"
         );
+    }
+
+    /// 新字段 `new_session` / `channel` 必须活过「落盘 → 重读 → 触发事件」全链路。
+    ///
+    /// 这是第 4 项修复的地基：宿主只认 `TaskTriggered` 里的这两个值，任何一环
+    /// （序列化丢键、tick 不拷贝、refresh 丢状态）断掉，到点新建会话/回渠道都会
+    /// 静默退化成旧行为，而任务表看起来「一切正常」。
+    #[test]
+    fn test_task_flags_survive_persist_and_tick() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-sched-flags-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled_tasks.json");
+
+        {
+            let mut scheduler = TaskScheduler::from_path(&path);
+            let id = scheduler
+                .add_once_task_ex(
+                    "新建会话任务".to_string(),
+                    1,
+                    "开发网页模板".to_string(),
+                    None,
+                    true,
+                )
+                .unwrap();
+            assert!(scheduler.set_task_channel(&id, Some("feishu".to_string())));
+
+            let mut scheduler = TaskScheduler::from_path(&path);
+            let past = (Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+            scheduler.list_tasks_mut()[0].next_run = Some(past);
+            let events = scheduler.tick(Utc::now());
+            match events.first() {
+                Some(SchedulerEvent::TaskTriggered {
+                    new_session,
+                    channel,
+                    ..
+                }) => {
+                    assert!(*new_session, "new_session 必须随触发事件传出");
+                    assert_eq!(
+                        channel.as_deref(),
+                        Some("feishu"),
+                        "channel 必须随触发事件传出"
+                    );
+                }
+                other => panic!("期望 TaskTriggered，实际: {other:?}"),
+            }
+        }
+
+        // 旧任务表（无这两个键）仍须能加载，语义退化为历史默认值。
+        std::fs::write(
+            &path,
+            r#"{"version":1,"tasks":[{"id":"cron_1","name":"旧任务","schedule":{"type":"cron","expression":"0 9 * * *"},"command":"/review","args":null,"enabled":true,"last_run":null,"next_run":null,"run_count":0,"created_at":"2026-01-01T00:00:00+00:00"}],"next_task_seq":1}"#,
+        )
+        .unwrap();
+        let legacy = TaskScheduler::from_path(&path);
+        assert_eq!(legacy.list_tasks().len(), 1, "旧任务不得因加字段被丢弃");
+        assert!(!legacy.list_tasks()[0].new_session);
+        assert!(legacy.list_tasks()[0].channel.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

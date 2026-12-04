@@ -29,6 +29,8 @@ pub struct ScheduledTaskView {
     pub next_run: Option<String>,
     pub run_count: u32,
     pub created_at: String,
+    /// 到点是否在新会话执行（前端展示用）
+    pub new_session: bool,
 }
 
 impl From<&sinocode_core::ScheduledTask> for ScheduledTaskView {
@@ -44,6 +46,7 @@ impl From<&sinocode_core::ScheduledTask> for ScheduledTaskView {
             next_run: task.next_run.clone(),
             run_count: task.run_count,
             created_at: task.created_at.clone(),
+            new_session: task.new_session,
         }
     }
 }
@@ -74,12 +77,19 @@ pub(crate) async fn create_cron_task(
     expression: String,
     command: String,
     args: Option<String>,
+    new_session: Option<bool>,
 ) -> Result<String, String> {
     let mut guard = state
         .scheduler
         .lock()
         .map_err(|e| format!("调度器锁中毒: {e}"))?;
-    guard.add_cron_task(name, &expression, command, args)
+    guard.add_cron_task_ex(
+        name,
+        &expression,
+        command,
+        args,
+        new_session.unwrap_or(false),
+    )
 }
 
 /// 新建固定间隔任务（interval 形如 "30s" / "5m" / "1h" / "1d"）。
@@ -90,12 +100,13 @@ pub(crate) async fn create_interval_task(
     interval: String,
     command: String,
     args: Option<String>,
+    new_session: Option<bool>,
 ) -> Result<String, String> {
     let mut guard = state
         .scheduler
         .lock()
         .map_err(|e| format!("调度器锁中毒: {e}"))?;
-    guard.add_interval_task(name, &interval, command, args)
+    guard.add_interval_task_ex(name, &interval, command, args, new_session.unwrap_or(false))
 }
 
 /// 新建一次性延迟任务（delay_seconds 须 > 0；到点触发后不再重排）。
@@ -106,12 +117,19 @@ pub(crate) async fn create_once_task(
     delay_seconds: u64,
     command: String,
     args: Option<String>,
+    new_session: Option<bool>,
 ) -> Result<String, String> {
     let mut guard = state
         .scheduler
         .lock()
         .map_err(|e| format!("调度器锁中毒: {e}"))?;
-    guard.add_once_task(name, delay_seconds, command, args)
+    guard.add_once_task_ex(
+        name,
+        delay_seconds,
+        command,
+        args,
+        new_session.unwrap_or(false),
+    )
 }
 
 /// 更新任务的可改字段（name / command / enabled；调度表达式创建后不可变）。

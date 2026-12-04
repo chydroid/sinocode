@@ -6150,6 +6150,7 @@ fn enqueue_triggered_task(
     tx: &mpsc::UnboundedSender<AppEvent>,
     task_id: &str,
     command: &str,
+    new_session: bool,
 ) {
     match crate::repl::pump::plan_payload(command, false) {
         crate::repl::pump::Payload::EndSession => {
@@ -6158,13 +6159,20 @@ fn enqueue_triggered_task(
             )));
         }
         _ => {
+            let mut queue = follow_ups.lock().unwrap_or_else(|e| e.into_inner());
+            // 「到点新建会话」：先入一条 `/new`，让 `drain_follow_up` 先走
+            // TUI 自己的 `/new`（清空对话 + 新 ID），再执行真正的载荷。
+            // 两条都进同一 FIFO，保证「新建会话 → 执行载荷」的先后顺序。
+            if new_session {
+                let _ = tx.send(AppEvent::CommandNotice(format!(
+                    "🆕 定时任务 {task_id}：将在新会话中执行载荷"
+                )));
+                queue.push_back("/new".to_string());
+            }
             let _ = tx.send(AppEvent::CommandNotice(format!(
                 "⏰ 定时任务 {task_id} 触发：{command}"
             )));
-            follow_ups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(command.to_string());
+            queue.push_back(command.to_string());
         }
     }
 }
@@ -6422,11 +6430,16 @@ pub async fn run_tui(
         // + 节流重抢，同一到期任务不会被多个宿主各触发一次（模型不会跑 N 遍）。
         let handle = runner
             .start_dynamic_hosted(move |event| {
-                let sinocode_core::SchedulerEvent::TaskTriggered { task_id, command } = event
+                let sinocode_core::SchedulerEvent::TaskTriggered {
+                    task_id,
+                    command,
+                    new_session,
+                    ..
+                } = event
                 else {
                     return;
                 };
-                enqueue_triggered_task(&follow_ups, &trigger_tx, &task_id, &command);
+                enqueue_triggered_task(&follow_ups, &trigger_tx, &task_id, &command, new_session);
             })
             .await;
         scheduler_handle = Some(handle);

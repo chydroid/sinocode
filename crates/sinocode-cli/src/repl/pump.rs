@@ -15,6 +15,7 @@
 // =============================================================================
 
 use super::*;
+use crate::slash::reset_conversation_for_new_session;
 use sinocode_core::ambient;
 use sinocode_core::scheduler::SchedulerEvent;
 
@@ -165,10 +166,26 @@ pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -
     let events = advance_scheduler(&session.scheduler, is_trigger_host, chrono::Utc::now());
     let count = events.len();
     for event in events {
-        let SchedulerEvent::TaskTriggered { task_id, command } = event else {
+        let SchedulerEvent::TaskTriggered {
+            task_id,
+            command,
+            new_session,
+            ..
+        } = event
+        else {
             continue;
         };
-        match plan_payload(&command, idle_wake) {
+        // 先判定载荷能否执行，再决定要不要重置会话：`/exit`、需要独占控制台的
+        // 载荷根本不会跑，此时先清会话等于白白丢掉用户当前上下文，还什么都没做。
+        let planned = plan_payload(&command, idle_wake);
+        let executable = !matches!(planned, Payload::EndSession | Payload::NeedsConsole);
+        // 「到点新建会话」：在执行前重置（等价 /new），让载荷落在干净上下文里。
+        // 只清本轮会话，不动磁盘上的历史会话文件。
+        if new_session && executable {
+            reset_conversation_for_new_session(session);
+            println!("🆕 定时任务 {task_id}：已新建会话，接下来在本会话执行载荷");
+        }
+        match planned {
             Payload::EndSession => println!(
                 "⚠ 定时任务 {task_id} 的载荷「{command}」会结束会话，不自动执行（本轮已跳过，下次到期仍会提示）"
             ),
@@ -484,6 +501,140 @@ mod tests {
         let before = session.plan_mode;
         assert_eq!(fire_due_tasks(&mut session, false).await, 0);
         assert_eq!(session.plan_mode, before, "未到点不应再动状态");
+    }
+
+    /// `new_session = true` 的任务：到点必须先清空当前会话，再执行载荷。
+    ///
+    /// 这是「帮我在 30 秒后新建一个会话」里唯一能被宿主保证的部分——载荷内容
+    /// 由模型决定，但「换一个干净会话」必须由泵自己做到，否则就是在一段旧上下文
+    /// 里继续跑，和用户说的完全不是一回事。
+    #[tokio::test]
+    async fn due_task_with_new_session_flag_resets_conversation_first() {
+        let mut session = offline_session("sched-new").await;
+        session.scheduler = Arc::new(std::sync::Mutex::new(
+            sinocode_core::scheduler::TaskScheduler::new(),
+        ));
+        // 预置一段旧对话：重置后应当消失
+        session
+            .messages
+            .push(sinocode_models::types::ChatMessage::user("上一轮的旧问题"));
+        session.session_id = Some("old-session-id".to_string());
+
+        let id = session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_interval_task_ex(
+                "新建会话后执行".to_string(),
+                "5s",
+                "/plan".to_string(),
+                None,
+                true,
+            )
+            .unwrap();
+        session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks_mut()
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .next_run = Some((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
+
+        assert_eq!(fire_due_tasks(&mut session, false).await, 1);
+        assert!(
+            session.session_id.is_none(),
+            "到点新建会话必须清掉旧会话 ID（下次保存生成新 ID）"
+        );
+        assert!(
+            !session
+                .messages
+                .iter()
+                .any(|m| m.content.as_text().contains("上一轮的旧问题")),
+            "到点新建会话必须先清空旧对话，否则等于在旧上下文里继续跑"
+        );
+        assert!(session.plan_mode, "清会话不影响载荷照常执行");
+    }
+
+    /// `new_session` + 不可执行的载荷（`/exit`）不得清空会话：什么都没跑，
+    /// 却把用户当前上下文擦掉，是最没道理的一种结果。
+    #[tokio::test]
+    async fn due_task_new_session_skips_reset_when_payload_cannot_run() {
+        let mut session = offline_session("sched-new-exit").await;
+        session.scheduler = Arc::new(std::sync::Mutex::new(
+            sinocode_core::scheduler::TaskScheduler::new(),
+        ));
+        session
+            .messages
+            .push(sinocode_models::types::ChatMessage::user("不该被清掉"));
+        session.session_id = Some("keep-on-skip".to_string());
+
+        let id = session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_interval_task_ex(
+                "会结束会话".to_string(),
+                "5s",
+                "/exit".to_string(),
+                None,
+                true,
+            )
+            .unwrap();
+        session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks_mut()
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .next_run = Some((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
+
+        // 事件仍算一次触发（任务已推进），但会话必须原样保留
+        assert_eq!(fire_due_tasks(&mut session, false).await, 1);
+        assert_eq!(session.session_id.as_deref(), Some("keep-on-skip"));
+        assert!(session
+            .messages
+            .iter()
+            .any(|m| m.content.as_text().contains("不该被清掉")));
+    }
+
+    /// 未带 `new_session` 的任务必须保持旧行为：不重置会话。
+    #[tokio::test]
+    async fn due_task_without_flag_keeps_conversation() {
+        let mut session = offline_session("sched-keep").await;
+        session.scheduler = Arc::new(std::sync::Mutex::new(
+            sinocode_core::scheduler::TaskScheduler::new(),
+        ));
+        session
+            .messages
+            .push(sinocode_models::types::ChatMessage::user("保留的老问题"));
+        session.session_id = Some("keep-session-id".to_string());
+
+        let id = session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_interval_task("照旧执行".to_string(), "5s", "/plan".to_string(), None)
+            .unwrap();
+        session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks_mut()
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .next_run = Some((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
+
+        assert_eq!(fire_due_tasks(&mut session, false).await, 1);
+        assert_eq!(session.session_id.as_deref(), Some("keep-session-id"));
+        assert!(session
+            .messages
+            .iter()
+            .any(|m| m.content.as_text().contains("保留的老问题")));
     }
 
     /// 非触发宿主只刷新、不推进：同一到期任务不能被多个宿主各触发一次。

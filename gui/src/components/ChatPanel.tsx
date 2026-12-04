@@ -762,6 +762,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             images?: { media_type: string; data: string }[] | null;
             model?: string | null;
             queue_remaining: number;
+            /// 定时任务「到点新建会话」：先建新会话再发载荷（缺省 false）
+            new_session?: boolean;
           }
         >("process-queued-message", (e) => {
           if (!active || !isMountedRef.current) return;
@@ -782,7 +784,21 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             // 无需也不应在此拦截发送。
             const images = e.payload?.images ?? null;
             const model = e.payload?.model ?? undefined;
-            agent.sendMessage(msg, model, images ?? []).catch(async (err) => {
+            // 定时任务要求「到点新建会话」：先真正建一个新会话（与 Ctrl+N 同一条
+            // 后端命令），再把载荷发进新会话。失败时不阻断发送——宁可在当前
+            // 会话执行，也不要让任务静默丢掉。
+            const deliver = async () => {
+              const needsNew = e.payload?.new_session === true;
+              if (needsNew) {
+                try {
+                  await handleNewSessionRef.current(true);
+                } catch (err) {
+                  console.error("定时任务新建会话失败，改在当前会话执行:", err);
+                }
+              }
+              await agent.sendMessage(msg, model, images ?? []);
+            };
+            deliver().catch(async (err) => {
               // Agent 仍运行中（连续消息场景）：sendMessage 会抛出
               // "正在处理上一个请求"，此时重新 invoke send_message 让后端
               // 再次入队，Agent 完成后会再次 emit process-queued-message。
@@ -3170,8 +3186,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, []);
 
   // 新建会话
-  const handleNewSession = async () => {
-    if (agent.isRunning) {
+  // `force` 供定时任务使用：用户点「新建会话」时若正在跑任务应当拒绝，
+  // 但到点任务的语义是「先在干净会话里执行」，让位给用户的手动操作会导致
+  // 整个任务静默跳过。后端 `new_session` 自己会 abort 当前 Agent 并落盘历史，
+  // 不存在数据丢失。
+  const handleNewSession = async (force = false) => {
+    if (agent.isRunning && !force) {
       toast("error", t("chat.session.create_running"));
       return;
     }
@@ -3204,7 +3224,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   handleNewSessionRef.current = handleNewSession;
   useEffect(() => {
     const handler = () => {
-      void handleNewSessionRef.current();
+      void handleNewSessionRef.current(false);
     };
     window.addEventListener("sinocode:new-session", handler);
     return () => window.removeEventListener("sinocode:new-session", handler);
@@ -3271,7 +3291,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           const { action, sessionId, title } = e.payload;
           const actions = slashUiActionsRef.current;
           if (action === "new-session") {
-            await handleNewSessionRef.current();
+            await handleNewSessionRef.current(false);
           } else if (action === "open-history") {
             void actions.loadHistory();
             setHistoryOpen(true);
@@ -3857,7 +3877,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           </div>
         ))}
         <button
-          onClick={handleNewSession}
+          onClick={() => void handleNewSession(false)}
           className="mx-1 rounded-md px-2.5 py-2 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           title={t("chat.new_session_short")}
         >

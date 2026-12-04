@@ -688,6 +688,22 @@ $contracts = @(
         note = '宿主感知常驻调度器：core 定义 + TUI watcher + GUI watcher；缺任一端则该宿主不再触发到点任务（此前被误删过一次，见 CHANGELOG 1.0.622）'
     },
     @{
+        id = 'schedule-new-session-flag'; needle = 'new_session: task.new_session'; minHits = 2
+        note = '定时任务「到点新建会话」：任务字段必须随 TaskTriggered 事件传出（core tick + 结构定义），缺则宿主永远看不到该标志，只能在旧会话里跑'
+    },
+    @{
+        id = 'schedule-new-session-host'; needle = 'reset_conversation_for_new_session'; minFiles = 2
+        note = 'REPL 泵必须真正重置会话（slash 定义 + repl/pump.rs 调用）；只把标志传下去不落地等于没实现'
+    },
+    @{
+        id = 'schedule-channel-host'; needle = 'run_channel_scheduled_task'; minFiles = 2
+        note = '渠道任务必须在渠道回合执行（session.rs 定义 + lib.rs watcher 调用）；缺则渠道建的定时任务跑到 GUI 窗口里，用户看不到'
+    },
+    @{
+        id = 'gui-bundled-cli-path'; needle = 'install_bundled_cli_on_path'; minFiles = 1
+        note = 'GUI 必须把随包 CLI 前置 PATH（否则 run_command 命中用户旧版 CLI，schedule 子命令报不存在）'
+    },
+    @{
         id = 'schedule-trigger-host'; needle = 'beat_or_retry'; minFiles = 2
         note = '跨进程触发权：REPL 空闲泵必须持有 TriggerHost 并在每拍 beat_or_retry（core 定义 + repl/pump.rs 调用）。缺则 REPL 与 TUI/GUI 并行时同一到期任务被多宿主各触发一次'
     },

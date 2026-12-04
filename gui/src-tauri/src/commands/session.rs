@@ -979,12 +979,12 @@ pub(crate) async fn process_channel_message(
     // 把并发到达的 A/B/C 串行成顺序处理，避免重复取队列与并发写
     // channel_session_id。锁范围刻意收窄到"决策"阶段；真正的 agent 任务
     // 与网络出站放在锁外，避免慢 I/O 阻塞后续渠道消息的排队。
-    let to_process: Option<(String, String)> = {
+    let to_process: Option<(String, String, String)> = {
         let _processing_guard = mgr.channel_processing_lock().lock().await;
 
         // 原子取队首一条（FIFO，其余不动）。旧实现「取全部再放回其余」会
         // 在取/放之间插入新消息时把它排到旧消息前面（乱序）。
-        let Some((text, _ts)) = mgr.pop_channel_input().await else {
+        let Some((text, _ts, channel)) = mgr.pop_channel_input().await else {
             return Ok(());
         };
 
@@ -1011,9 +1011,9 @@ pub(crate) async fn process_channel_message(
             new_id
         };
 
-        Some((text.clone(), session_id))
+        Some((text.clone(), session_id, channel))
     };
-    let Some((text, session_id)) = to_process else {
+    let Some((text, session_id, channel)) = to_process else {
         return Ok(());
     };
 
@@ -1031,7 +1031,9 @@ pub(crate) async fn process_channel_message(
     // 渠道专用独占入口：agent 忙（send_lock 被占）时不排队进前端 E4 队列，
     // 而是直接返回错误——此时把消息放回渠道队列头部，等 agent Done 钩子
     // 重新触发 process_channel_message（见 chat.rs Done 分支）。
-    let msg_text = format!("[渠道消息] {}", text);
+    // 把来源渠道写进载荷：模型据此把 `--channel <name>` 传给 `sinocode schedule`，
+    // 到点任务才会回到这个渠道执行（而不是写进用户正在看的 GUI 窗口）。
+    let msg_text = format!("[渠道消息·{channel}] {}", text);
     match crate::commands::chat::send_message_internal_exclusive(
         round_state,
         app_handle.clone(),
@@ -1047,7 +1049,7 @@ pub(crate) async fn process_channel_message(
             // agent 忙：本轮没有开始，把消息放回队列头部（保持顺序），
             // 等 agent 完成后重新触发。视图是独立副本，无需回滚任何指针。
             let mut guard = mgr.channel_input.write().await;
-            guard.insert(0, (text, std::time::SystemTime::now()));
+            guard.insert(0, (text, std::time::SystemTime::now(), channel.clone()));
             tracing::debug!("agent 忙，渠道消息留在队列等待下次触发");
         }
         Err(e) => {
@@ -1056,6 +1058,80 @@ pub(crate) async fn process_channel_message(
                 "❌ 渠道消息处理失败：{e}"
             ))
             .await;
+        }
+    }
+
+    Ok(())
+}
+
+/// 执行一条**由渠道创建**的到点定时任务。
+///
+/// 与 `process_channel_message` 的差别只在入口：任务载荷不是刚到的入站消息，
+/// 而是调度器早已登记、到点催发的载荷。共用同一套「渠道会话视图 + 独占发送」
+/// 语义，保证结果回到创建它的那个渠道会话，而不是写进用户正在看的 GUI 窗口。
+///
+/// - `channel`：任务来源渠道名（`feishu` / `dingtalk` / `wecom` / `qq` / `clawbot`）。
+/// - `new_session`：到点是否另起渠道会话（重置 `channel_session_id`，下条走新建）。
+pub(crate) async fn run_channel_scheduled_task(
+    state: Arc<AppState>,
+    app_handle: tauri::AppHandle,
+    channel: String,
+    new_session: bool,
+    command: String,
+) -> Result<(), String> {
+    let mgr = crate::channel_connectors::manager();
+
+    // 与入站消息共用同一把锁：避免与 process_channel_message 并发写
+    // channel_session_id / 并发触发 send_message 撞 send_lock。
+    let session_id = {
+        let _guard = mgr.channel_processing_lock().lock().await;
+        if new_session {
+            tracing::info!("渠道定时任务要求新建会话，重置渠道会话（来源 {channel}）");
+            mgr.set_channel_session_id(None).await;
+        }
+        match mgr.channel_session_id().await {
+            Some(existing) if !new_session => existing,
+            _ => {
+                let new_id = sinocode_core::generate_session_id(None);
+                mgr.set_channel_session_id(Some(new_id.clone())).await;
+                new_id
+            }
+        }
+    };
+
+    // 渠道回合独立视图：历史、事件、上下文都不与 GUI 窗口串台。
+    let round_state = Arc::new(state.channel_session_view());
+    hydrate_channel_session_view(round_state.as_ref(), &session_id).await;
+    *round_state.current_session_id.write().await = Some(session_id.clone());
+
+    // 载荷加来源标记，便于会话里区分「定时任务」与普通入站消息。
+    let msg_text = format!("[定时任务·{channel}] {command}");
+    match crate::commands::chat::send_message_internal_exclusive(
+        round_state,
+        app_handle.clone(),
+        msg_text,
+    )
+    .await
+    {
+        Ok(_) => {
+            crate::channel_connectors::notify_clawbot_outbound(&format!(
+                "⏰ 定时任务已到点，正在执行：{command}"
+            ))
+            .await;
+        }
+        Err(e) if e.contains("agent 忙") => {
+            // 忙时不丢：放回渠道队列，由 agent 完成后的重触发继续消费。
+            let mut guard = mgr.channel_input.write().await;
+            guard.insert(0, (command, std::time::SystemTime::now(), channel.clone()));
+            tracing::debug!("agent 忙，渠道定时任务留在队列等待下次触发");
+        }
+        Err(e) => {
+            tracing::warn!("渠道定时任务执行失败: {e}");
+            crate::channel_connectors::notify_clawbot_outbound(&format!(
+                "❌ 定时任务执行失败：{e}"
+            ))
+            .await;
+            return Err(e);
         }
     }
 

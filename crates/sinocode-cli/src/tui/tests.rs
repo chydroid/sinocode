@@ -6671,11 +6671,13 @@ fn triggered_task_enqueues_executable_payloads_and_blocks_quit() {
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
     // 斜杠命令：入队
-    enqueue_triggered_task(&follow_ups, &tx, "task-a", "/plan 整理本周发布说明");
+    enqueue_triggered_task(&follow_ups, &tx, "task-a", "/plan 整理本周发布说明", false);
     // 自然语言：入队
-    enqueue_triggered_task(&follow_ups, &tx, "task-b", "检查 CI 是否有失败任务");
+    enqueue_triggered_task(&follow_ups, &tx, "task-b", "检查 CI 是否有失败任务", false);
     // 结束会话：挡掉
-    enqueue_triggered_task(&follow_ups, &tx, "task-c", "/quit");
+    enqueue_triggered_task(&follow_ups, &tx, "task-c", "/quit", false);
+    // 到点新建会话：先入 `/new` 再入载荷（顺序即执行顺序）
+    enqueue_triggered_task(&follow_ups, &tx, "task-d", "开发网页模板", true);
 
     let queued: Vec<String> = follow_ups
         .lock()
@@ -6687,9 +6689,11 @@ fn triggered_task_enqueues_executable_payloads_and_blocks_quit() {
         queued,
         vec![
             "/plan 整理本周发布说明".to_string(),
-            "检查 CI 是否有失败任务".to_string()
+            "检查 CI 是否有失败任务".to_string(),
+            "/new".to_string(),
+            "开发网页模板".to_string(),
         ],
-        "/quit 不得入队（会被当作斜杠命令执行并结束会话）"
+        "/quit 不得入队；new_session=true 必须先入 /new 再入载荷"
     );
 
     let mut notices: Vec<String> = Vec::new();
@@ -6698,13 +6702,27 @@ fn triggered_task_enqueues_executable_payloads_and_blocks_quit() {
             notices.push(text);
         }
     }
-    assert_eq!(notices.len(), 3, "每条触发都应留下一条通知：{notices:?}");
+    assert_eq!(
+        notices.len(),
+        5,
+        "可执行载荷各一条「到点了」，task-d 额外一条「将在新会话执行」：{notices:?}"
+    );
     assert!(notices[0].contains("task-a") && notices[0].contains("/plan 整理本周发布说明"));
     assert!(notices[1].contains("task-b") && notices[1].contains("检查 CI 是否有失败任务"));
     assert!(
         notices[2].contains("task-c") && notices[2].contains("会结束会话"),
         "EndSession 必须给出「已跳过」的明确原因：{}",
         notices[2]
+    );
+    assert!(
+        notices[3].contains("task-d") && notices[3].contains("新会话"),
+        "new_session=true 必须提示将在新会话执行：{}",
+        notices[3]
+    );
+    assert!(
+        notices[4].contains("task-d") && notices[4].contains("开发网页模板"),
+        "载荷仍须入队并给出「到点了」：{}",
+        notices[4]
     );
 }
 

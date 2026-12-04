@@ -95,3 +95,6 @@ tests/session_*.json
 .box-agent-scratch/
 # Local Codex CLI tool state; not part of the source tree.
 __tool__settings
+
+# GUI 随包 CLI（构建时拷入，不入库；见 .sinocode/nsis_build.ps1）
+gui/src-tauri/cli-sidecar/

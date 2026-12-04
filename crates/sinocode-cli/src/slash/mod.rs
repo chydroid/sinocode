@@ -32,6 +32,46 @@ fn ambient_objective(args: &str, sub_cmd: &str) -> String {
         .to_string()
 }
 
+/// 清空当前会话上下文（`/clear` 与 `/new` 共用）。
+///
+/// 只清宿主镜像不够：真正送模型的是 AgentLoop 内部历史，下一轮 `run_single`
+/// 仍会带着旧上下文，且结束后会把旧历史写回镜像。因此必须同时清：
+/// AgentLoop 消息 + 压缩状态 + 条目树 + 上下文快照。
+pub(crate) async fn reset_conversation(session: &mut ReplSession) {
+    session.messages.clear();
+    if let Some(agent_loop) = session.agent_loop.as_mut() {
+        agent_loop.set_messages(Vec::new());
+        // `set_messages` 末尾的 rehydrate 会以 reinject_summary_envelope
+        // 收尾，把上一段对话的摘要重新写回 builder——不清就等于
+        // 「/clear 之后模型还记得被折叠的旧内容」。必须显式清空。
+        agent_loop.clear_compaction_state();
+        // P4：整体重置语义——分支与 context_edit 一并清空
+        agent_loop.reset_entry_tree();
+    }
+    *session.context_snapshot.write().await = None;
+    session.planned_steps.clear();
+    session.total_prompt_tokens = 0;
+    session.total_completion_tokens = 0;
+}
+
+/// 定时任务「到点新建会话」的同步重置入口。
+///
+/// 泵在 `&mut ReplSession` 上调用，不能 await；这里的重置项全部是同步操作，
+/// 与被 await 的 `reset_conversation` 共用同一份字段清单。
+pub(crate) fn reset_conversation_for_new_session(session: &mut ReplSession) {
+    session.messages.clear();
+    if let Some(agent_loop) = session.agent_loop.as_mut() {
+        agent_loop.set_messages(Vec::new());
+        agent_loop.clear_compaction_state();
+        agent_loop.reset_entry_tree();
+    }
+    session.planned_steps.clear();
+    session.total_prompt_tokens = 0;
+    session.total_completion_tokens = 0;
+    // 下次 /save 生成新 ID（与 TUI `/new` 同语义）
+    session.session_id = None;
+}
+
 pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
     let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
     let mut command = parts[0];
@@ -68,22 +108,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
     if let Some((slash_cmd, slash_args)) = SlashCommand::parse(cmd) {
         match slash_cmd {
             SlashCommand::Clear => {
-                // 只清宿主镜像不够：真正送模型的是 AgentLoop 内部历史，
-                // 下一轮 run_single 仍会带着旧上下文，且结束后会把旧历史写回镜像。
-                session.messages.clear();
-                if let Some(agent_loop) = session.agent_loop.as_mut() {
-                    agent_loop.set_messages(Vec::new());
-                    // `set_messages` 末尾的 rehydrate 会以 reinject_summary_envelope
-                    // 收尾，把上一段对话的摘要重新写回 builder——不清就等于
-                    // 「/clear 之后模型还记得被折叠的旧内容」。必须显式清空。
-                    agent_loop.clear_compaction_state();
-                    // P4：整体重置语义——分支与 context_edit 一并清空
-                    agent_loop.reset_entry_tree();
-                }
-                *session.context_snapshot.write().await = None;
-                session.planned_steps.clear();
-                session.total_prompt_tokens = 0;
-                session.total_completion_tokens = 0;
+                reset_conversation(session).await;
                 println!("对话历史已清空");
                 return true;
             }
@@ -655,6 +680,13 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 }
             }
             println!();
+        }
+        "/new" | "/fresh" => {
+            // 与 TUI `/new` 同语义：清空对话并开始新会话（下次 /save 生成新 ID）。
+            reset_conversation(session).await;
+            session.session_id = None;
+            println!("已开始新会话：对话历史已清空，下次 /save 会生成新的会话 ID。");
+            return true;
         }
         "/exit" | "/quit" | "/q" => {
             println!("再见！");

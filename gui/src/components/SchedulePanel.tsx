@@ -33,6 +33,8 @@ interface ScheduledTask {
   nextRun: string | null;
   runCount: number;
   createdAt: string;
+  /** 到点是否在新会话执行 */
+  newSession?: boolean;
 }
 
 interface SchedulerStatus {
@@ -82,6 +84,7 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
   const [showForm, setShowForm] = useState(false);
   const [formName, setFormName] = useState("");
   const [formKind, setFormKind] = useState<TaskKind>("interval");
+  const [formNewSession, setFormNewSession] = useState(false);
   const [formExpr, setFormExpr] = useState(""); // cron 表达式 / interval 串 / once 秒数
   const [formCommand, setFormCommand] = useState("");
 
@@ -156,6 +159,7 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
     setFormExpr("");
     setFormCommand("");
     setFormKind("interval");
+    setFormNewSession(false);
   };
 
   const submitCreate = async () => {
@@ -168,6 +172,7 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
           expression: formExpr,
           command: formCommand,
           args: null,
+          newSession: formNewSession,
         });
       } else if (formKind === "interval") {
         id = await invoke("create_interval_task", {
@@ -175,6 +180,7 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
           interval: formExpr,
           command: formCommand,
           args: null,
+          newSession: formNewSession,
         });
       } else {
         const seconds = Math.max(1, Number(formExpr) || 0);
@@ -183,6 +189,7 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
           delaySeconds: seconds,
           command: formCommand,
           args: null,
+          newSession: formNewSession,
         });
       }
       void id;
@@ -336,6 +343,15 @@ export default function SchedulePanel({ onClose }: SchedulePanelProps) {
             rows={2}
             className="w-full px-2 py-1 text-xs bg-surface border border-border rounded text-text placeholder:text-text-tertiary focus:outline-none focus:border-accent resize-none"
           />
+          <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+            <input
+              type="checkbox"
+              checked={formNewSession}
+              onChange={(e) => setFormNewSession(e.target.checked)}
+              className="accent-accent"
+            />
+            到点后新建会话再执行（不接着当前对话跑）
+          </label>
           <div className="flex justify-end gap-2">
             <button
               onClick={closeForm}

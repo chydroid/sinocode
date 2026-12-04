@@ -328,6 +328,12 @@ pub enum ScheduleAction {
         /// 到点载荷（斜杠命令或提示词）
         #[arg(long)]
         command: String,
+        /// 来源渠道（feishu/dingtalk/wecom/qq/clawbot）：到点结果回发该渠道
+        #[arg(long)]
+        channel: Option<String>,
+        /// 到点是否新建会话
+        #[arg(long)]
+        new_session: bool,
     },
     /// 添加固定间隔任务
     Loop {
@@ -338,6 +344,12 @@ pub enum ScheduleAction {
         interval: String,
         #[arg(long)]
         command: String,
+        /// 来源渠道（feishu/dingtalk/wecom/qq/clawbot）
+        #[arg(long)]
+        channel: Option<String>,
+        /// 到点是否新建会话
+        #[arg(long)]
+        new_session: bool,
     },
     /// 添加一次性延迟任务
     Once {
@@ -347,6 +359,12 @@ pub enum ScheduleAction {
         delay_secs: u64,
         #[arg(long)]
         command: String,
+        /// 来源渠道（feishu/dingtalk/wecom/qq/clawbot）
+        #[arg(long)]
+        channel: Option<String>,
+        /// 到点是否新建会话
+        #[arg(long)]
+        new_session: bool,
     },
     /// 列出任务
     List,

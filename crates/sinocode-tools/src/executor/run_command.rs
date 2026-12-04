@@ -128,6 +128,59 @@ async fn apply_inline_verify(
     Ok(res)
 }
 
+/// 命令里是否调用了 `sinocode schedule`（任意子命令）。
+///
+/// 只做字面识别，不试图解析 shell 语法：误判的代价是给一条多出来的提示，
+/// 漏判的代价是模型拿着「不认识 schedule 子命令」自行编近似方案。
+fn mentions_sinocode_schedule(command: &str) -> bool {
+    let lowered = command.to_ascii_lowercase();
+    if !lowered.contains("sinocode") || !lowered.contains("schedule") {
+        return false;
+    }
+    // 粗粒度定位：schedule 必须出现在 sinocode 之后（避免 "schedule ... sinocode" 之类
+    // 巧合命中，虽然这种写法本身也不合理）。
+    match lowered.find("sinocode") {
+        Some(pos) => lowered[pos..].contains("schedule"),
+        None => false,
+    }
+}
+
+/// 旧版 CLI（< 1.0.624）没有 `schedule` 子命令。模型此时最爱做的三件事——
+/// `Start-Sleep`、`schtasks`、后台进程——都无法持久化、不出现在任务面板，
+/// 用户会以为任务建好了，到点却什么都没有。这是实测过的真实走偏路径。
+///
+/// 因此这里不靠 Skill 文档的软约束，而是在**工具结果里直接给出可执行的补救**：
+/// 把随包 CLI 的绝对路径（若存在）和明确指令一起回给模型。工具结果一定被读到，
+/// 比「请先探测」这种前置建议可靠。
+fn schedule_cli_upgrade_hint(command: &str, stderr: &str, stdout: &str) -> Option<String> {
+    if !mentions_sinocode_schedule(command) {
+        return None;
+    }
+    // 只认「schedule 子命令不存在」这一种失败。其它失败（cron 表达式非法、
+    // 任务名重复等）重跑同一条也不会好，给升级提示只会把模型带偏。
+    let output = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    // `bash: sinocode: command not found` 只提程序名、不提 schedule，
+    // 因此这里不能再要求输出里出现 schedule —— 命令本身已经匹配过了。
+    let missing_subcommand = output.contains("unrecognized subcommand")
+        || output.contains("invalid subcommand")
+        || output.contains("command not found")
+        || output.contains("is not recognized as an internal or external command");
+    if !missing_subcommand {
+        return None;
+    }
+    let path_hint = crate::executor::bundled_cli_path()
+        .map(|p| format!("随包 CLI：{}", p.display()))
+        .unwrap_or_else(|| "随包 CLI：未找到（请让用户升级 CLI 或提供可执行文件路径）".to_string());
+    Some(format!(
+        "
+
+[定时任务提示] 若上一条输出包含 `unrecognized subcommand 'schedule'` 或 `command not found`，说明命中的是旧版 sinocode（< 1.0.624），定时任务**没有创建成功**。
+不要改用 Start-Sleep / schtasks / 后台进程等替代方案（它们不持久化、不出现在任务面板）。
+{path_hint}
+下一步：用上面给出的可执行文件绝对路径重跑同一条 `schedule` 命令；若没有该文件，如实告诉用户「当前 CLI 缺少 schedule 子命令，需要升级」，不要假装已创建。"
+    ))
+}
+
 /// 当 context.output_callback 可用时，使用流式输出模式（spawn + 逐行读取），
 /// 实时将 stdout/stderr 行通过回调发送；否则使用原来的 cmd.output() 等待全部输出。
 pub(super) async fn execute_run_command(
@@ -992,6 +1045,13 @@ pub(super) async fn execute_run_command_streaming(
         None
     };
 
+    // 补救提示必须先算：下面的格式化会把 stdout/stderr 移进 String。
+    // 只在命令真的失败时追加：成功时给这段等于噪音，还会误导模型以为需要重跑。
+    let schedule_hint = if exit_code != 0 {
+        schedule_cli_upgrade_hint(command, &stderr_rendered, &stdout_rendered)
+    } else {
+        None
+    };
     let result_content = if exit_code == 0 {
         if stderr_rendered.is_empty() {
             stdout_rendered
@@ -1004,7 +1064,11 @@ pub(super) async fn execute_run_command_streaming(
             exit_code, stdout_rendered, stderr_rendered
         )
     };
-    let result_content = with_command_form_hint(format!("{}{}", result_content, full_path_notes));
+    let mut result_content =
+        with_command_form_hint(format!("{}{}", result_content, full_path_notes));
+    if let Some(hint) = schedule_hint {
+        result_content.push_str(&hint);
+    }
 
     // 即使命令执行失败（非零退出码），也返回成功的结果，将错误信息包含在内容中
     Ok(attach_command_contract(
@@ -1196,5 +1260,66 @@ mod tests {
         }
         // 正常输出不追加噪声提示。
         assert!(command_form_hint("running 1 test\ntest result: ok. 1 passed").is_none());
+    }
+
+    /// 命令识别：只有 `sinocode` 之后出现 `schedule` 才算，避免误伤普通单词。
+    #[test]
+    fn schedule_mention_requires_sinocode_before_schedule() {
+        assert!(mentions_sinocode_schedule(
+            "sinocode schedule once --name x --delay-secs 30 --command y"
+        ));
+        assert!(mentions_sinocode_schedule(
+            "$env:PATH='C:/cli'; sinocode.exe schedule list"
+        ));
+        assert!(!mentions_sinocode_schedule("echo schedule"));
+        assert!(!mentions_sinocode_schedule("sinocode --version"));
+        // 顺序倒了不算（这种写法本身也不合理，但不能误判成创建动作）
+        assert!(!mentions_sinocode_schedule("schedule task then sinocode"));
+    }
+
+    /// 旧版 CLI 的真实报错必须触发补救提示，且提示里必须给出**不要用兜底方案**
+    /// 与**去哪找可执行文件**这两条可执行信息。
+    #[test]
+    fn upgrade_hint_only_for_missing_subcommand() {
+        let hinted = schedule_cli_upgrade_hint(
+            "sinocode schedule once --name x --delay-secs 30 --command y",
+            "error: unrecognized subcommand 'schedule'",
+            "",
+        )
+        .expect("旧版报错必须给提示");
+        assert!(
+            hinted.contains("没有创建成功"),
+            "必须明确否定成功: {hinted}"
+        );
+        assert!(
+            hinted.contains("Start-Sleep") && hinted.contains("schtasks"),
+            "必须点名禁止的兜底方案: {hinted}"
+        );
+        assert!(
+            hinted.contains("随包 CLI"),
+            "必须给出可执行文件线索: {hinted}"
+        );
+
+        // cron 表达式非法这类失败：重跑同一条也不会好，不该给升级提示
+        assert!(schedule_cli_upgrade_hint(
+            "sinocode schedule add --name x --cron bad --command y",
+            "错误：cron 表达式字段数不正确",
+            "",
+        )
+        .is_none());
+
+        // 命令根本没提到 sinocode schedule：绝不追加
+        assert!(schedule_cli_upgrade_hint("cargo test", "error: test failed", "").is_none());
+    }
+
+    /// `command not found` 也算旧版/缺失，必须在 stderr 或 stdout 任一位置都能识别。
+    #[test]
+    fn upgrade_hint_detects_command_not_found_in_stdout() {
+        let hinted = schedule_cli_upgrade_hint(
+            "sinocode schedule list",
+            "",
+            "bash: sinocode: command not found",
+        );
+        assert!(hinted.is_some(), "stdout 里的 command not found 也要认");
     }
 }

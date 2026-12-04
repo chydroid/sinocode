@@ -1,12 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/refs/heads/main/tauri/tauri.conf.schema.json",
   "productName": "SinoCode",
-  "version": "1.0.626",
+  "version": "1.0.627",
   "identifier": "com.sinocode.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build:watchdog && npm run build",
+    "beforeBuildCommand": "npm run build:watchdog && npm run build:cli-sidecar && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -39,7 +39,8 @@
     ],
     "resources": {
       "../../resources/bin/rg.exe": "resources/bin/rg.exe",
-      "watchdog/sinocode-watchdog.exe": "resources/bin/sinocode-watchdog.exe"
+      "watchdog/sinocode-watchdog.exe": "resources/bin/sinocode-watchdog.exe",
+      "cli-sidecar/sinocode.exe": "resources/bin/sinocode.exe"
     },
     "windows": {
       "nsis": {

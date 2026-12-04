@@ -9,6 +9,7 @@
 // =============================================================================
 
 use chrono::Datelike;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
 use tracing_subscriber::prelude::*;
@@ -283,6 +284,76 @@ fn install_panic_hook() {
     tracing::debug!("全局 panic hook 已安装");
 }
 
+/// 把安装包自带的 CLI 目录前置到本进程 PATH（仅 Windows 安装形态需要）。
+///
+/// Tauri `bundle.resources` 把 `cli-sidecar/sinocode.exe` 放到
+/// `<安装目录>/resources/bin/sinocode.exe`。子进程（Git Bash / PowerShell）继承
+/// 本进程环境，因此这里改一次 `PATH`，`run_command` 里的裸 `sinocode` 就会
+/// 解析到随包版本，而不是用户机器上碰巧存在的旧版。
+///
+/// 找不到随包 CLI（开发态 / 旧安装包）时静默跳过：此时行为与改动前一致，
+/// 不能因为缺文件让 GUI 起不来。
+///
+/// 纯函数：把 `bundled` 前置到 `current` 的 PATH。
+///
+/// 拆出来是为了可单测（`install_bundled_cli_on_path` 直接改进程环境，测试里
+/// 改全局 PATH 会污染同进程其它用例）。已在 PATH 中（忽略大小写与尾部分隔符）
+/// 时返回 `None`，避免每次启动叠加同一条、把 PATH 越滚越长。
+fn prefix_path_with_bundled(current: &str, bundled: &Path) -> Option<String> {
+    let needle = bundled.to_string_lossy().to_ascii_lowercase();
+    let trimmed = needle.trim_end_matches('\\');
+    let already = current
+        .split(';')
+        .any(|p| p.trim_end_matches('\\').to_ascii_lowercase() == trimmed);
+    if already {
+        return None;
+    }
+    Some(format!("{};{}", bundled.display(), current))
+}
+
+/// 在 `dir` 及其向上 4 层里找 `resources/bin/sinocode.exe`（Tauri bundle 落点）。
+fn find_bundled_cli(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("resources").join("bin");
+    if direct.join("sinocode.exe").is_file() {
+        return Some(direct);
+    }
+    let mut probe = dir.to_path_buf();
+    for _ in 0..4 {
+        let parent = probe.parent()?.to_path_buf();
+        probe = parent;
+        let candidate = probe.join("resources").join("bin");
+        if candidate.join("sinocode.exe").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn install_bundled_cli_on_path() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Some(bundled) = find_bundled_cli(dir) else {
+        tracing::debug!("未找到随包 CLI，run_command 沿用用户 PATH");
+        return;
+    };
+    let current = std::env::var("PATH").unwrap_or_default();
+    let Some(next) = prefix_path_with_bundled(&current, &bundled) else {
+        return;
+    };
+    // SAFETY 说明：Windows 下 set_var 在进程内单线程启动阶段被调用（setup 之前），
+    // 此时不存在并发读 PATH 的工具子进程。
+    std::env::set_var("PATH", next);
+    tracing::info!("随包 CLI 已前置到 PATH：{}", bundled.display());
+}
+
+#[cfg(not(target_os = "windows"))]
+fn install_bundled_cli_on_path() {}
+
 pub fn run() {
     // Tauri identifier 切换后的数据迁移，必须早于 `tauri::Builder`（WebView2 启动前）。
     identifier_migration::run();
@@ -301,6 +372,10 @@ pub fn run() {
     // 由它记录退出码。尽早拉起，覆盖后续全部启动阶段。
     crash_log::spawn_exit_watchdog();
     install_panic_hook();
+    // 随包 CLI 前置到 PATH：GUI 里的模型用 `run_command` 调 `sinocode schedule`
+    // 建定时任务时，必须命中与本 GUI 同版本的 CLI；否则命中用户 PATH 上的旧版
+    // 会报「不认识 schedule 子命令」，模型只能退回 Start-Sleep 这类假方案。
+    install_bundled_cli_on_path();
     // 上次运行残留的 active_pids 且 PID 已死 → 上次是异常退出（崩溃/被终止），
     // 而不是走过退出流程的正常关闭。
     for crashed in sinocode_core::crash_recovery::find_crashed_sessions() {
@@ -969,16 +1044,45 @@ Start-Sleep -Milliseconds 300
                     // 回调是 `Fn`（会被循环反复调用）：把 AppHandle 用 `Arc` 包起来共享给
                     // 每次 spawn 的子任务，避免「move 进 spawn」在第二次调用时报 E0507。
                     let shared_handle = std::sync::Arc::new(app_handle);
+                    // 渠道任务回渠道路径需要 AppState（复用渠道会话视图 + 出站回发）
+                    // 渠道回调需要 Arc<AppState>（与 Tauri manage 的同一份状态）；
+                    // `AppState` 内部字段都是 Arc，clone 是浅拷贝。
+                    let shared_state = std::sync::Arc::new(app_state_for_setup.clone());
                     tauri::async_runtime::spawn(async move {
                         let handle = runner
                             .start_dynamic_hosted(move |event| {
                                 let sinocode_core::SchedulerEvent::TaskTriggered {
                                     task_id,
                                     command,
+                                    new_session,
+                                    channel,
                                 } = event
                                 else {
                                     return;
                                 };
+                                // 渠道创建的任务：回渠道执行（否则会在 GUI 窗口里跑，
+                                // 用户根本看不到，且后续对话也被串到窗口会话）。
+                                if let Some(channel) = channel {
+                                    let shared_state = shared_state.clone();
+                                    let app_handle = shared_handle.clone();
+                                    drop(tauri::async_runtime::spawn(async move {
+                                        tracing::info!(
+                                            "定时任务 {task_id} 触发（来源渠道 {channel}）：{command}"
+                                        );
+                                        if let Err(e) = crate::commands::session::run_channel_scheduled_task(
+                                            shared_state,
+                                            (*app_handle).clone(),
+                                            channel,
+                                            new_session,
+                                            command,
+                                        )
+                                        .await
+                                        {
+                                            tracing::warn!("渠道定时任务执行失败: {e}");
+                                        }
+                                    }));
+                                    return;
+                                }
                                 let app_handle = shared_handle.clone();
                                 drop(tauri::async_runtime::spawn(async move {
                                     tracing::info!(
@@ -1002,6 +1106,9 @@ Start-Sleep -Milliseconds 300
                                             "images": serde_json::json!(null),
                                             "model": serde_json::json!(null),
                                             "queue_remaining": 0,
+                                            // 前端据此先调 `new_session` 再发载荷；
+                                            // 缺省（旧任务）为 false → 沿用当前会话。
+                                            "new_session": new_session,
                                         }),
                                     );
                                 }));
@@ -1910,5 +2017,73 @@ mod agent_event_data_tests {
             Some(200000)
         );
         assert!(flat.get("created_at").and_then(|v| v.as_str()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod bundled_cli_path_tests {
+    /// 随包 CLI 前置 PATH：首次插入到最前，重复插入返回 None（防 PATH 越滚越长）。
+    #[test]
+    fn prefix_path_prepends_once_and_ignores_case() {
+        let bundled = std::path::Path::new("D:/Program Files/SinoCode/resources/bin");
+        let base = "C:/Windows/system32;D:/other";
+
+        let next = crate::prefix_path_with_bundled(base, bundled).expect("首次应前置");
+        assert!(next.starts_with("D:/Program Files/SinoCode/resources/bin"));
+        assert!(next.ends_with(base), "原有 PATH 必须完整保留");
+
+        // 已在 PATH 中（大小写不同 + 尾部多一个分隔符）→ 不再重复插入
+        let with = format!("{}{}", bundled.display(), ";").to_lowercase();
+        assert!(
+            crate::prefix_path_with_bundled(&format!("{};{}", with, base), bundled).is_none(),
+            "同一目录不得重复前置（否则 PATH 会越来越长）"
+        );
+    }
+
+    /// 随包 CLI 的查找：同级 resources/bin 命中即止；都没有时返回 None（不阻塞启动）。
+    #[test]
+    fn find_bundled_cli_prefers_sibling_resources_bin() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-cli-lookup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("resources").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("sinocode.exe"), b"stub").unwrap();
+
+        assert_eq!(
+            crate::find_bundled_cli(&dir).as_deref(),
+            Some(bin.as_path())
+        );
+
+        // 子目录自身没有 resources/bin 时，按约定向上找（安装目录的常见布局）：
+        // Tauri 把 exe 放在 <安装目录>/，resources 与之同级。
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            crate::find_bundled_cli(&sub).as_deref(),
+            Some(bin.as_path()),
+            "子目录应向上命中父级的 resources/bin"
+        );
+
+        // 完全无关的目录（不含 resources/bin，也不在它下面）→ None，不阻塞启动
+        let unrelated = std::env::temp_dir().join(format!(
+            "sinocode-cli-none-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&unrelated).unwrap();
+        assert!(crate::find_bundled_cli(&unrelated).is_none());
+
+        let _ = std::fs::remove_dir_all(&unrelated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

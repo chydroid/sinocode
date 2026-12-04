@@ -463,6 +463,9 @@ mod tests {
             hook_manager,
             plugin_runtime,
             session_id: "rpc-test".to_string(),
+            // 测试核心走纯内存：Skills 元数据可为空，任务表不读用户真实文件
+            skills_metadata: None,
+            scheduler: None,
         };
         RpcSession::new(core)
     }
