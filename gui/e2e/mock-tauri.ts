@@ -13,8 +13,11 @@ import type { Page } from "@playwright/test";
  * 整个应用落到错误边界，4 个 e2e 用例全部超时失败。
  * 下面的字段形状对齐官方 `@tauri-apps/api/mocks` 的 `mockIPC` + `mockWindows`。
  */
-export async function mockTauriAPI(page: Page) {
-  await page.addInitScript(() => {
+export async function mockTauriAPI(
+  page: Page,
+  extraMocks: Record<string, unknown> = {}
+) {
+  await page.addInitScript((extras: Record<string, unknown>) => {
     const mocks: Record<string, unknown> = {
       list_sessions: [],
       get_dashboard_stats: {
@@ -128,6 +131,8 @@ export async function mockTauriAPI(page: Page) {
       update_success_status: null,
       update_failed_status: null,
     };
+    // 用例可覆盖/追加命令的返回值（如 read_file），避免每个用例重写整套替身。
+    Object.assign(mocks, extras);
 
     const callbacks = new Map<number, (data: unknown) => void>();
     let nextCallbackId = 1;
@@ -167,5 +172,5 @@ export async function mockTauriAPI(page: Page) {
         unregisterListener: () => {},
       },
     });
-  });
+  }, extraMocks);
 }

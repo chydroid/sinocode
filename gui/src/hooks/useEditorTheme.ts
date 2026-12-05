@@ -6,14 +6,15 @@
  */
 import { useSyncExternalStore } from "react";
 import {
+  CUSTOM_THEME_STORAGE_KEY,
   EDITOR_THEME_IDS,
+  loadPersistedCustomTheme,
   normalizeCustomThemeConfig,
   type CustomThemeConfig,
   type EditorThemeId,
 } from "../utils/editorThemes";
 
 const STORAGE_KEY = "sinocode-editor-theme";
-const CUSTOM_STORAGE_KEY = "sinocode-editor-custom-theme";
 
 function readStored(): EditorThemeId {
   try {
@@ -28,17 +29,7 @@ function readStored(): EditorThemeId {
 let current: EditorThemeId = readStored();
 const listeners = new Set<() => void>();
 
-function readCustomTheme(): CustomThemeConfig {
-  try {
-    const stored = localStorage.getItem(CUSTOM_STORAGE_KEY);
-    if (stored) {
-      return normalizeCustomThemeConfig(JSON.parse(stored));
-    }
-  } catch {}
-  return { base: "one-dark", overrides: {} };
-}
-
-let customTheme: CustomThemeConfig = readCustomTheme();
+let customTheme: CustomThemeConfig = loadPersistedCustomTheme();
 
 function notify(): void {
   for (const listener of listeners) listener();
@@ -59,7 +50,7 @@ export function setCustomTheme(config: CustomThemeConfig): void {
   const normalized = normalizeCustomThemeConfig(config);
   customTheme = normalized;
   try {
-    localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(normalized));
+    localStorage.setItem(CUSTOM_THEME_STORAGE_KEY, JSON.stringify(normalized));
   } catch {}
   notify();
 }

@@ -22,6 +22,12 @@ describe("设置页自定义主题取色器", () => {
     expect(block).toContain("preserveBaseAlpha(e.target.value, baseColor)");
   });
 
+  it("渲染内嵌实时预览并传入当前自定义配置", () => {
+    // 设置页是工具 Tab，打开时主编辑器已卸载；没有预览时改色看不到效果，
+    // 用户会误以为「缺一个保存并应用按钮」。预览必须与取色器同源。
+    expect(source).toContain("<EditorThemePreview config={customTheme} />");
+  });
+
   it("切到自定义时沿用当前基底，但只在没有覆盖项时自动改基底", () => {
     const selectStart = source.indexOf('aria-label={t("settings.appearance.editor_theme")}');
     expect(selectStart).toBeGreaterThan(-1);

@@ -250,3 +250,38 @@ test("已有自定义配色时不因切换主题被重置", async ({ page }) => 
   await page.getByRole("button", { name: "清除全部覆盖" }).click();
   await expect(background).toHaveValue("#272822");
 });
+
+// 回归：自定义主题必须在首个 Monaco 实例创建前注册。
+// 若只在 Editor onMount 里 defineTheme，@monaco-editor/react 在 create() 后、
+// onMount 前的首次 setTheme("sinocode-custom") 会回退到内置浅色 vs；
+// 之后补注册不会重绘（当前实际主题名已变成 vs），表现为启动首帧编辑器是浅色。
+test("启动即用自定义主题打开文件不会回退为浅色", async ({ page }) => {
+  // 覆盖 read_file，让「打开文件」能进入 Monaco 编辑器路径。
+  // 用 .rs（Monarch 主线程分词）而非 .ts：后者会拉起 ts.worker，
+  // 与本回归（首帧主题回退）无关，且 e2e 未配置 worker 会引入噪声。
+  await mockTauriAPI(page, { read_file: "fn main() { let answer: u32 = 42; }\n" });
+  await page.addInitScript(() => {
+    localStorage.setItem("sinocode-editor-theme", "custom");
+    localStorage.setItem(
+      "sinocode-editor-custom-theme",
+      JSON.stringify({ base: "github-dark", overrides: {} })
+    );
+  });
+
+  const errors = collectRuntimeErrors(page);
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new CustomEvent("open-file", { detail: "/tmp/theme-sample.rs" }));
+  });
+
+  const background = page.locator(".monaco-editor .monaco-editor-background").first();
+  await expect(background).toBeVisible({ timeout: 15_000 });
+  const color = await background.evaluate((el) => getComputedStyle(el).backgroundColor);
+  // GitHub Dark 的 editor.background = #0d1117；回退浅色 vs 时是 #ffffff。
+  expect(color).toBe("rgb(13, 17, 23)");
+  expect(errors, `自定义主题启动渲染错误:\n${errors.join("\n")}`).toEqual([]);
+});

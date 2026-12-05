@@ -64,6 +64,9 @@ export const EDITOR_THEME_MONACO_NAMES: Record<
 
 export const CUSTOM_THEME_MONACO_NAME = "sinocode-custom";
 
+/** localStorage 键：自定义编辑器主题配置（与应用主题 `sinocode-theme` 解耦）。 */
+export const CUSTOM_THEME_STORAGE_KEY = "sinocode-editor-custom-theme";
+
 /** 把「应用主题 + 编辑器主题选择」解析为最终传给 Monaco 的主题名。 */
 export function resolveMonacoTheme(appTheme: Theme, editorTheme: EditorThemeId): string {
   if (editorTheme === "follow") {
@@ -576,6 +579,20 @@ export function normalizeCustomThemeConfig(value: unknown): CustomThemeConfig {
   };
 }
 
+/**
+ * 从 localStorage 读取持久化的自定义主题配置。
+ *
+ * 非法/缺失时回退到 One Dark 基底。启动引导必须在任何 Monaco 实例创建前调用它，
+ * 否则自定义主题名在首次 `setTheme` 时尚未注册（见 `bootstrapEditorThemes`）。
+ */
+export function loadPersistedCustomTheme(): CustomThemeConfig {
+  try {
+    const stored = localStorage.getItem(CUSTOM_THEME_STORAGE_KEY);
+    if (stored) return normalizeCustomThemeConfig(JSON.parse(stored));
+  } catch {}
+  return { base: "one-dark", overrides: {} };
+}
+
 /** 以内置主题为基底叠加用户覆盖，生成可传给 Monaco 的完整主题数据。 */
 export function buildCustomTheme(config: CustomThemeConfig): editor.IStandaloneThemeData {
   const normalized = normalizeCustomThemeConfig(config);
@@ -608,4 +625,19 @@ export function registerEditorThemes(monaco: Monaco): void {
 /** 注册/重定义自定义主题，供设置页编辑后即时预览。 */
 export function registerCustomTheme(monaco: Monaco, config: CustomThemeConfig): void {
   monaco.editor.defineTheme(CUSTOM_THEME_MONACO_NAME, buildCustomTheme(config));
+}
+
+/**
+ * 启动引导：注册全部内置主题 + 持久化的自定义主题。
+ *
+ * 必须在任何 Monaco 实例创建**之前**完成（`main.tsx` 顶层）。原因：
+ * `@monaco-editor/react` 在 `create()` 之后会立即 `editor.setTheme(theme)`，
+ * 然后才回调 `onMount`。若此时 `sinocode-custom` 还未 `defineTheme`，Monaco 的
+ * `setTheme` 会回退到内置浅色 `vs`；由于当前实际主题名已变成 `vs`，之后在
+ * `onMount` 里补注册不会触发重绘，启动时自定义主题就显示为浅色，直到组件
+ * 第二次挂载（此时主题已在 knownThemes 里）才恢复。
+ */
+export function bootstrapEditorThemes(monaco: Monaco): void {
+  registerEditorThemes(monaco);
+  registerCustomTheme(monaco, loadPersistedCustomTheme());
 }

@@ -1,3 +1,39 @@
+## [1.0.628] — 2026-12-05
+
+### 修复：自定义编辑器主题启动首帧回退浅色；设置页补充实时预览
+
+**根因**：编辑器主题选择为 `custom` 时，`@monaco-editor/react` 在 `create()` 之后
+**立即**调用 `editor.setTheme("sinocode-custom")`，然后才回调 `onMount`；而自定义主题
+此前只在 `onMount` 的 `registerCustomTheme` 里 `defineTheme`。Monaco 的 `setTheme` 对
+未注册的主题名会回退到内置浅色 `vs`，且此后 `defineTheme` 不会重新应用（当前实际主题名
+已变成 `vs`）。于是启动首帧是浅色；打开设置再切回文件时 Monaco 组件重新挂载，此时主题
+已在 knownThemes 中，`setTheme` 才生效——与用户观察完全一致。
+
+**证据**：新增 e2e 用例「启动即用自定义主题打开文件不会回退为浅色」预置
+`base=github-dark` 后打开文件。负向验证（临时移除启动注册）读取编辑器背景为
+`rgb(255, 255, 254)`（`vs` 浅色）；修复后为 `rgb(13, 17, 23)`（GitHub Dark `#0d1117`）。
+
+**修复**：
+
+- `editorThemes.ts` 新增 `loadPersistedCustomTheme()` 与 `bootstrapEditorThemes()`；
+  `main.tsx` 在 `ReactDOM.createRoot` 之前注册全部内置主题 + 持久化的自定义主题，
+  保证任何 Monaco 实例的首次 `setTheme` 都能命中已注册主题名。
+- 自定义主题配置的 localStorage 键与读取逻辑收敛到 `editorThemes.ts`，
+  `useEditorTheme` 复用同一份归一化逻辑，避免启动引导与运行时读取分叉。
+
+**设置页体验**：自定义主题的修改本来就是「即时写入 localStorage + 广播给编辑器」，
+没有独立的后端保存动作，因此不需要新增「保存并应用」按钮；缺的是可见反馈——设置页是
+工具 Tab，打开时主编辑器已被替换卸载，改色后看不到任何变化。
+
+- 新增 `EditorThemePreview`：在自定义主题区域嵌入只读 Mini Monaco，颜色改动即时重定义
+  `sinocode-custom` 并重绘；示例代码用 Rust（Monarch 主线程分词），不额外拉起 ts.worker。
+- 新增 i18n 键 `settings.appearance.custom_theme_preview`（中英同步）。
+
+**验证**：`cd gui && npm run typecheck`、`npm run test`（717 passed / 1 skipped）、
+`npm run test:e2e`（12 passed，含新增启动主题回归与既有自定义主题用例）、
+`pwsh ./scripts/check-wiring.ps1`（156 条契约全通过）、
+`pwsh ./scripts/check-file-sizes.ps1`（785 文件无新增超限）。
+
 ## [1.0.627] — 2026-12-04
 
 ### 修复：纯思考停摆改为「进展感知 + 4..12 静默递进提醒」，第 13 轮才终止

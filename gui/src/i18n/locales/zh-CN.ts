@@ -347,6 +347,7 @@ const zhCN = {
   "settings.appearance.custom_theme_base_desc": "从一款内置主题继承全部语法高亮与未修改的颜色，再覆盖下面的元素",
   "settings.appearance.custom_theme_colors": "自定义元素颜色",
   "settings.appearance.custom_theme_colors_desc": "修改即时预览并自动保存；未修改项显示基底主题的对应颜色，点击 ✕ 可恢复该项为基底颜色",
+  "settings.appearance.custom_theme_preview": "实时预览",
   "settings.appearance.custom_theme_reset": "清除全部覆盖",
   "settings.appearance.custom_theme_clear": "恢复基底颜色",
   "settings.appearance.custom_theme_inherited": "继承",

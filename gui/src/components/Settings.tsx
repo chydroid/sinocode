@@ -66,6 +66,7 @@ import ToolBrowserTab from "./ToolBrowserTab";
 import { applyAccentColor, DEFAULT_ACCENT, normalizeAccent } from "../services/accentColor";
 import { ProviderKeyPool, AddKeyButton, keyPoolOf, withFirstKey } from "./ProviderKeyPool";
 import { HotkeysPanel } from "./HotkeysPanel";
+import { EditorThemePreview } from "./EditorThemePreview";
 import type { HotkeyBindings } from "../utils/hotkeys";
 
 interface SettingsProps {
@@ -3765,6 +3766,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     ))}
                   </select>
                 </SettingField>
+
+                <div>
+                  <p className="mb-2 text-sm font-medium text-text">
+                    {t("settings.appearance.custom_theme_preview")}
+                  </p>
+                  <EditorThemePreview config={customTheme} />
+                </div>
 
                 <div>
                   <div className="mb-2 flex items-center justify-between gap-3">

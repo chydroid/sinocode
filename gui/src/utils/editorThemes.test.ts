@@ -1,10 +1,14 @@
-import { describe, it, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import type { Monaco } from "@monaco-editor/react";
 import {
+  bootstrapEditorThemes,
   buildCustomTheme,
   CUSTOM_THEME_BASE_IDS,
   CUSTOM_THEME_COLOR_KEYS,
   CUSTOM_THEME_MONACO_NAME,
+  CUSTOM_THEME_STORAGE_KEY,
   EDITOR_THEME_IDS,
   EDITOR_THEME_MONACO_NAMES,
   isCustomThemeBaseId,
@@ -102,6 +106,58 @@ describe("registerEditorThemes", () => {
       expect(data!.rules.some((r) => r.token === "tag")).toBe(true);
       expect(data!.rules.some((r) => r.token === "attribute.name")).toBe(true);
     }
+  });
+});
+
+describe("bootstrapEditorThemes", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("启动时同时注册九款内置主题与持久化的自定义主题", () => {
+    localStorage.setItem(
+      CUSTOM_THEME_STORAGE_KEY,
+      JSON.stringify({
+        base: "github-dark",
+        overrides: { "editor.background": "#010203" },
+      })
+    );
+    const defineTheme = vi.fn();
+    bootstrapEditorThemes({ editor: { defineTheme } } as unknown as Monaco);
+
+    expect(defineTheme).toHaveBeenCalledTimes(10);
+    const names = defineTheme.mock.calls.map((call) => call[0]);
+    expect(names).toEqual([
+      ...Object.values(EDITOR_THEME_MONACO_NAMES),
+      CUSTOM_THEME_MONACO_NAME,
+    ]);
+
+    const custom = defineTheme.mock.calls.find(
+      (call) => call[0] === CUSTOM_THEME_MONACO_NAME
+    )?.[1] as { colors: Record<string, string> };
+    expect(custom.colors["editor.background"]).toBe("#010203");
+    // 未覆盖的语法色仍从基底继承
+    expect(custom.colors["editor.foreground"]).toBe("#c9d1d9");
+  });
+
+  it("没有持久化配置时也注册默认基底的 custom 主题", () => {
+    const defineTheme = vi.fn();
+    bootstrapEditorThemes({ editor: { defineTheme } } as unknown as Monaco);
+    const custom = defineTheme.mock.calls.find(
+      (call) => call[0] === CUSTOM_THEME_MONACO_NAME
+    )?.[1] as { colors: Record<string, string> };
+    expect(custom.colors["editor.background"]).toBe("#282c34");
+  });
+
+  it("main.tsx 在渲染 React 树之前完成注册（否则首帧 setTheme 会回退浅色）", () => {
+    // 回归：自定义主题只在 Editor onMount 里注册，而 @monaco-editor/react 在
+    // create() 后、onMount 前就调用 setTheme → 启动首帧回退成内置浅色 vs。
+    const source = readFileSync(join(__dirname, "../main.tsx"), "utf-8");
+    const bootstrapAt = source.indexOf("bootstrapEditorThemes(monaco)");
+    const renderAt = source.indexOf("ReactDOM.createRoot");
+    expect(bootstrapAt).toBeGreaterThan(-1);
+    expect(renderAt).toBeGreaterThan(-1);
+    expect(bootstrapAt).toBeLessThan(renderAt);
   });
 });
 

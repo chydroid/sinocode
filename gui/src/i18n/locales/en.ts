@@ -348,6 +348,7 @@ const en: TranslationDict = {
   "settings.appearance.custom_theme_base_desc": "Inherit all syntax colors and untouched elements from a built-in theme, then override the elements below",
   "settings.appearance.custom_theme_colors": "Custom element colors",
   "settings.appearance.custom_theme_colors_desc": "Changes preview immediately and save automatically; untouched elements show the base theme color, click ✕ to restore one element to the base theme",
+  "settings.appearance.custom_theme_preview": "Live preview",
   "settings.appearance.custom_theme_reset": "Clear all overrides",
   "settings.appearance.custom_theme_clear": "Restore base color",
   "settings.appearance.custom_theme_inherited": "inherited",
