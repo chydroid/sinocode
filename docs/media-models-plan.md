@@ -30,7 +30,8 @@
 
 ## 协议假设
 
-默认生图端点为 `/images/generations`，默认视频端点为 `/videos/generations`；
+默认生图端点为 `/images/generations`，默认视频端点为 `/videos`（OpenAI Videos 兼容，
+Agnes Video 2.5 亦为此路径）；
 都使用 OpenAI 兼容的 JSON 请求体：`model` + `prompt` + 可选 `size` / `negative_prompt`
 （视频另加 `duration`）。用户可在配置中覆盖端点，并用 `extra_body` 补供应商特有字段。
 `extra_body` 在配置、RPC 与请求体中始终是 JSON 对象，不由前端字符串化。
@@ -40,7 +41,8 @@
 
 - `data[].b64_json`
 - `data[].url`（data URL 或需 Bearer 鉴权的 HTTP URL）
-- 顶层 `id` / `task_id`（异步任务；本项目当前仅记录 id，不模拟轮询）
+- 顶层 `id` / `task_id`（异步任务）。**本项目当前不轮询**：创建任务后若响应没有
+  可直接下载的素材，会返回明确失败，测试连接也不会误报成功。
 
 请求体由 `media_generation::build_request_body` 统一构造：真实生成（`spawn_image` /
 `spawn_video`）与 GUI「测试连接」（`test_media_model`）共用同一函数，`extra_body`
@@ -50,6 +52,29 @@
 当供应商返回 400 且指明必填字段时（`data.param` / `error.param` / `message` 中的
 `<name> is required`），`missing_param_hint` 会在错误信息末尾追加「请在额外请求体补充
 `<name>`」的提示；该字段**不硬编码**进默认请求体，仍由用户按供应商文档填写。
+
+## Agnes Image / Video 2.5 Flash 官方契约对照
+
+依据 <https://www.agnes-ai.com/zh-Hans/docs/agnes-image-25-flash.md> 与
+<https://www.agnes-ai.com/zh-Hans/docs/agnes-video-25-flash.md> 核验（2026-12-05）：
+
+| 槽位 | 模型 | base_url | 端点 | 额外请求体（必填项优先） |
+| - | - | - | - | - |
+| 生图 | `agnes-image-2.5-flash` | `https://apihub.agnes-ai.com/v1` | `/images/generations` | `{"size":"2K","ratio":"16:9","extra_body":{"response_format":"url"}}` |
+| 视频 | `agnes-video-2.5-flash` | `https://apihub.agnes-ai.com/v1` | `/videos` | `{"mode":"text","seconds":"5","size":"720P","aspect_ratio":"16:9"}` |
+
+- 生图 `size` 为必填（`1K`/`2K`/`3K`/`4K` 或历史精确尺寸）；`response_format` **不能放顶层**，
+  必须在请求体 `extra_body.response_format` 内。GUI 的「额外请求体」会整体合并到请求体顶层，
+  因此这里需要写成嵌套的 `extra_body` 对象。`image`（图生图）也走该嵌套对象。
+- 视频 `mode` 必填且仅 `text` / `keyframe` / `reference`；`seconds` 是字符串（"4"–"12"），
+  `size` 仅 `720P`；本项目默认发送的 `duration` 是数字，Agnes 不识别，需用 `extra_body`
+  的 `seconds` 补充。`mode=reference` 时不要传 `videos`。
+- 视频创建任务只返回 `id` / `task_id` / `video_id`，需用 `video_id` 与 `model_name`
+  轮询 `https://apihub.agnes-ai.com/agnesapi`，完成后取顶层 `url`。当前版本**不支持轮询**，
+  所以视频槽位即使配置正确也无法真正产出素材：测试连接会返回「已接受任务但不可直接取素材」，
+  `spawn_video` 会返回 `NoMedia`。这是待实现的轮询适配器能力，不是配置错误。
+- 生图响应 `data[].url`（需 Bearer）或 `data[].b64_json` 均可被现有解析器处理；
+  官方建议客户端超时 `60s–360s`，本项目默认 300s 在范围内。
 
 ## 已知边界
 

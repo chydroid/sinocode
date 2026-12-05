@@ -23,7 +23,7 @@ interface TestResult {
 
 const DEFAULT_ENDPOINT = {
   image: "/images/generations",
-  video: "/videos/generations",
+  video: "/videos",
 };
 
 const normalize = (value: AppMediaModelConfig | undefined): AppMediaModelConfig => ({
@@ -191,7 +191,7 @@ export default function MediaModelSettings({
               className="input w-full"
               list={`media-models-${kind}`}
               value={draft.model}
-              placeholder={kind === "image" ? "如 gpt-image-1 / seedream-4" : "如 seedance-1.0 / kling-v1"}
+              placeholder={kind === "image" ? "如 agnes-image-2.5-flash / gpt-image-1" : "如 agnes-video-2.5-flash"}
               onChange={(event) => update("model", event.target.value)}
             />
             <datalist id={`media-models-${kind}`}>
@@ -235,7 +235,9 @@ export default function MediaModelSettings({
             <input
               className="input w-full font-mono"
               value={extraBodyText}
-              placeholder={kind === "video" ? '{"mode":"std"}' : '{"response_format":"b64_json"}'}
+              placeholder={kind === "video"
+                ? '{"mode":"text","seconds":"5","size":"720P","aspect_ratio":"16:9"}'
+                : '{"size":"2K","ratio":"16:9","extra_body":{"response_format":"url"}}'}
               onChange={(event) => {
                 setExtraBodyText(event.target.value);
                 setResult(null);
@@ -250,6 +252,11 @@ export default function MediaModelSettings({
         <p className="text-2xs text-text-tertiary">
           供应商要求但默认未发送的字段（如部分视频服务的 mode、resolution）请填在「额外请求体」，
           测试连接报错会指出缺少哪个字段。
+        </p>
+        <p className="text-2xs text-text-tertiary">
+          Agnes 2.5 Flash：生图 size 必填，response_format 必须写成嵌套的 extra_body.response_format；
+          视频 mode 仅 text / keyframe / reference，size 仅 720P，seconds 为字符串。视频创建任务后需轮询，
+          当前实现不支持轮询，测试连接会明确提示而不是误报成功。
         </p>
 
         {result && (

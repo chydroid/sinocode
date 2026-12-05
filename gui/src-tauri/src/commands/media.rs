@@ -8,7 +8,9 @@ use crate::dto::MediaModelTestResult;
 use crate::state::AppState;
 use sinocode_core::config::SinoCodeConfig;
 use sinocode_core::media::{MediaModelConfig, DEFAULT_IMAGE_ENDPOINT, DEFAULT_VIDEO_ENDPOINT};
-use sinocode_core::media_generation::{build_request_body, missing_param_hint};
+use sinocode_core::media_generation::{
+    async_task_hint, build_request_body, missing_param_hint, response_has_media,
+};
 use std::sync::Arc;
 
 /// 读取一个任务型模型槽位的配置。
@@ -168,6 +170,20 @@ pub(crate) async fn test_media_model(
             latency_ms,
             sample_path: None,
         });
+    }
+    // 端点可达不等于配置可用：Agnes Video 等异步服务创建任务时只返回 task id，
+    // 当前实现不会轮询，若报「测试成功」用户会误以为生成链路已打通。
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        if !response_has_media(&value) {
+            if let Some(hint) = async_task_hint(&value) {
+                return Ok(MediaModelTestResult {
+                    success: false,
+                    message: format!("生成端点已接受任务但不可直接取素材：{hint}"),
+                    latency_ms,
+                    sample_path: None,
+                });
+            }
+        }
     }
     Ok(MediaModelTestResult {
         success: true,

@@ -87,8 +87,8 @@ pub struct MediaGeneration {
 
 /// 生图默认端点（OpenAI 兼容）。
 pub const DEFAULT_IMAGE_ENDPOINT: &str = "/images/generations";
-/// 视频默认端点（常见 OpenAI 兼容异步任务接口）。
-pub const DEFAULT_VIDEO_ENDPOINT: &str = "/videos/generations";
+/// 视频默认端点（OpenAI Videos 兼容；Agnes Video 2.5 亦为 `/videos`）。
+pub const DEFAULT_VIDEO_ENDPOINT: &str = "/videos";
 
 /// 合并 provider 默认 base_url 与槽位显式 base_url。
 pub fn join_api_url(base_url: &str, endpoint: &str) -> String {

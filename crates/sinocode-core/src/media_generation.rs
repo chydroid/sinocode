@@ -179,6 +179,30 @@ fn remote_id(data: &Value) -> Option<String> {
     None
 }
 
+/// 判定响应是否已携带可直接落盘的素材（base64 / data URL / HTTP URL）。
+pub fn response_has_media(data: &Value) -> bool {
+    if find_media(data, "image").is_some() {
+        return true;
+    }
+    if data.get("url").and_then(Value::as_str).is_some() {
+        return true;
+    }
+    data.get("data")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .and_then(|item| item.get("url"))
+        .and_then(Value::as_str)
+        .is_some()
+}
+
+/// 响应只有异步任务 id 时的明确提示：本项目当前不轮询任务状态。
+pub fn async_task_hint(data: &Value) -> Option<String> {
+    let id = remote_id(data)?;
+    Some(format!(
+        "端点只返回异步任务 id `{id}`，当前版本不支持轮询；真实生成会失败，请改用响应中直接返回素材或 URL 的兼容端点"
+    ))
+}
+
 /// 构造生图 / 视频生成请求体。
 ///
 /// 真实生成与 GUI「测试连接」共用本函数，避免两条路径的字段口径漂移
@@ -412,13 +436,17 @@ async fn generate(
             if let Some(url) = url_value {
                 download_bytes(url, api_key.as_deref(), timeout).await?
             } else {
+                let hint = async_task_hint(&data)
+                    .map(|value| format!("（{value}）"))
+                    .unwrap_or_default();
                 return Err(MediaGenerationError::NoMedia(format!(
-                    "响应缺少 data[].b64_json / data[].url 字段：{}",
+                    "响应缺少 data[].b64_json / data[].url 字段：{}{}",
                     serde_json::to_string(&data)
                         .unwrap_or_default()
                         .chars()
                         .take(500)
-                        .collect::<String>()
+                        .collect::<String>(),
+                    hint
                 )));
             }
         }
@@ -505,6 +533,18 @@ mod tests {
         assert!(video.get("size").is_none());
         let overridden = build_request_body(&config, "video", "a wave", None, None, Some(5));
         assert_eq!(overridden["duration"], 5);
+    }
+
+    #[test]
+    fn async_task_only_response_gets_explicit_hint() {
+        let task = json!({"id": "task_123", "video_id": "v_1", "status": "queued"});
+        assert!(!response_has_media(&task));
+        let hint = async_task_hint(&task).expect("应识别异步任务");
+        assert!(hint.contains("task_123"), "{hint}");
+        assert!(hint.contains("不支持轮询"), "{hint}");
+
+        let completed = json!({"id": "task_123", "url": "https://example.com/v.mp4"});
+        assert!(response_has_media(&completed));
     }
 
     #[test]

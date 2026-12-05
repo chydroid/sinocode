@@ -41,7 +41,7 @@ describe("MediaModelSettings", () => {
     expect(screen.getByText("生图模型配置")).toBeInTheDocument();
     expect(screen.getByText("生图模型负责为网页、PPT、文档生成配图。文本推理模型会通过 spawn_image 工具调用它，并在生成后查看图片继续完成交付。")).toBeInTheDocument();
 
-    const extraInput = screen.getByPlaceholderText('{"response_format":"b64_json"}');
+    const extraInput = screen.getByPlaceholderText('{"size":"2K","ratio":"16:9","extra_body":{"response_format":"url"}}');
     fireEvent.change(extraInput, { target: { value: '{"quality":"high"}' } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
@@ -88,7 +88,7 @@ describe("MediaModelSettings", () => {
       const call = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "set_config");
       const args = call?.[1] as { key?: string; value?: string } | undefined;
       expect(args?.key).toBe("video_model");
-      expect(JSON.parse(args?.value ?? "{}").endpoint).toBe("/videos/generations");
+      expect(JSON.parse(args?.value ?? "{}").endpoint).toBe("/videos");
     });
   });
 });
