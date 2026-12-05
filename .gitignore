@@ -98,3 +98,15 @@ __tool__settings
 
 # GUI 随包 CLI（构建时拷入，不入库；见 .sinocode/nsis_build.ps1）
 gui/src-tauri/cli-sidecar/
+
+# 一次性审计/复盘/对标/验证文档：本地保留备查，不入库
+# （docs/ 下的契约文档 json/rpc/sdk/mcp-conformance/system-prompt-contract 等仍需跟踪）
+/docs/bug-audit-*.md
+/docs/compaction-benchmark-*.md
+/docs/message-channel-*-comparison.md
+/docs/openidea-editor-*.md
+/docs/repeat-reasoning-governance.md
+/docs/scheduled-task-nl-verification-*.md
+/docs/security-constant-time-token-comparison.md
+/docs/session-analysis-*.md
+/docs/session-runtime-issues-*.md
