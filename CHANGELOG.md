@@ -1,3 +1,75 @@
+## [1.0.631] — 2026-12-05
+
+### 修复：任务已明确要求落盘，模型 40 分钟只读空转（三重重卫被同时绕过）
+
+**证据**：会话 `session_202612052124235790003`（21:26–22:06，任务：TUI 子代理
+等待提示应改为输出文案）。62 次请求、2,987,094 prompt tokens、166,076
+completion tokens、621,706 字符内部推理；search_files 50 次、read_file 68 次
+（同一 `tui.rs` 重读 38 次），**edit_file / run_command 均为 0**。22:06 换
+`agnes-3.0-flash` 后 22:07 首次 `edit_file`，22:13 完成。
+
+**根因**（三条守卫各自失效，叠加成完全不干预）：
+
+1. 用户 `~/.sinocode/config.toml` 持久化着旧默认 `max_low_output_iterations = 64`
+   （v1.0.352–v1.0.602）。serde `default` 只对缺失键生效，v1.0.603 起的新默认
+   16 无法覆盖显式旧值；该会话 61 个助手轮永远够不到 64，按 16 会在 21:29 触发。
+2. `todo_write`（`RiskLevel::Low`）同时被低产出判定与推理量累计当作「进展」，
+   模型 21:55 一次 `todo_write` 同时清零两条守卫，随后继续只读 20 多轮。
+3. 任何成功只读工具都会刷新 `last_wall_content_instant`，「读文件 → 思考 →
+   再读文件」因此永远不触发 `no_content_wall_clock_timeout_secs`。
+
+**修复**：
+
+- **配置迁移**：`AgentLoopConfig::migrate_legacy_low_output_threshold` 仅在值
+  **恰好为 64** 时按当前默认 16 生效（32/8 等显式选择保留）；`from_merged_value`
+  与 `load_from_file` 两条加载路径都执行并告警，只改内存、不改写用户文件。
+- **首次写操作墙钟守卫**：新增 `AgentLoopConfig::no_mutation_stall_secs`
+  （默认 600s，0=禁用，上限 3600s）。用户根目标有写意图、非 plan mode、非
+  解释型、且不是纯验证任务时，自本轮起若一直没有**成功写操作**：达到 1 倍
+  阈值注入一次 system 收敛提示 + Warning；达到 2 倍阈值先
+  `try_model_recovery`，无备用模型则止损。成功只读工具不刷新；>60s 长工具
+  执行与后台任务在飞期间暂停计时；异步子代理完成的写操作同样计入；出现首次
+  成功 `MUTATING_TOOL_NAMES` 后本次 run 内关闭；`Executing` /
+  `WaitingApproval` 期间不检查，避免打断待执行/待批准的写操作。
+- **`todo_write` 不再视为进展**：低产出轮与推理量累计都只认
+  `MUTATING_TOOL_NAMES`；计划动作只有在后续真正落笔时才算推进。
+- **验证型目标的写后续判定收紧**：`is_verification_task` 时要求「然后/并/再…」
+  连词后的同一分句含具体写动作且不是疑问/复核句。「检查问题出在哪里，然后修复」
+  仍启用守卫；「请检查并确认当前实现是否有问题」按纯验证排除；补齐「修复」
+  目标词与「应该是输出」「应改为」等 bug 报告式写意图。
+
+**验证**：`cargo test -p sinocode-core --lib`（2689 通过，含新增
+`test_mutation_stall_action_escalates`、`test_verification_has_write_followup`、
+`test_legacy_low_output_threshold_migrates_on_load` 等）；`cargo clippy
+-p sinocode-core --all-targets -- -D warnings` 通过；`check-wiring.ps1` 新增
+`mutation-stall-guard` 契约（heuristics 定义 + run_loop 真实调用）。
+
+### 修复：TUI 在子代理派发瞬间误显「已完成」，等待期无提示
+
+**根因**：core 对异步工具（`run_subagents_parallel` / 后台命令）先发
+`ToolExecuted { async_pending: true }` 占位，TUI 把它当成真实完成，将卡片标记
+完成并提前定格本轮「已完成」摘要。
+
+**修复**：占位改发 `AppEvent::AsyncToolDispatched`，卡片保持进行中并登记
+`async_inflight`；真实结果回填（`async_pending=false`）才发 `ToolCallResult`
+并收口本轮。状态栏/`/status` 显示「等待子代理返回结果…」，全部回填后才离开
+`WaitingAsync`。
+
+### 改进：TUI Ctrl+Enter 成为插话主键
+
+生成中按 Ctrl+Enter 立即以插话形式注入运行中任务（空闲时等价普通发送）；
+Ctrl+S / 裸 Enter 仍是发送，Ctrl+X → Ctrl+S 和弦保留为备选。
+
+### 修复：GUI 匿名更新兜底在「已装最新版」时误报未找到更新
+
+**根因**：`fetch_releases_via_atom` 预先把候选 tag 过滤成「比当前版本新」，
+已装最新版时列表为空，随后报 `No valid releases found`，而不是正常返回
+`update_available=false`。
+
+**修复**：兜底候选改为 `tags.atom` 降序前 10 个，不再预先按新旧过滤，交给
+`pick_latest_installable_release` 选出本平台最高可安装版本；空列表错误文案
+改为可操作的中文说明。
+
 ## [1.0.630] — 2026-12-05
 
 ### 修复：TUI 思考内容流式结束后即消失，只剩工具卡片

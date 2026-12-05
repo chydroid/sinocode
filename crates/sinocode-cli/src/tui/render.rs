@@ -435,6 +435,7 @@ fn status_cell(app: &App) -> BarCell {
         AppStatus::ToolCalling => ("工具调用中...", Color::Yellow),
         AppStatus::AwaitingApproval => ("等待审批...", Color::LightRed),
         AppStatus::Error => ("错误", Color::Red),
+        AppStatus::WaitingAsync => ("等待子代理返回结果...", Color::Yellow),
     };
     BarCell::new(status_str, Style::default().fg(status_color), 99)
 }
@@ -1481,6 +1482,8 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
             "{sep}排队 {} 条，空输入时 Esc 取回 ",
             app.queue_len()
         ));
+        // 排队 ≠ 只能等：提示用户生成中还有插话这条快路（对齐 Claude Code）
+        title.push_str("· 按 Ctrl+Enter 立即以插话形式发送 ");
     }
     // 插话和弦已按下第一键：在输入框标题上明确「Ctrl+S 生效」，
     // 否则用户看不到前缀态，会觉得 Ctrl+X 没反应（它本来是无选区的空操作）。

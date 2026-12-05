@@ -856,6 +856,7 @@ impl App {
             AppStatus::ToolCalling => "工具调用中",
             AppStatus::AwaitingApproval => "等待审批",
             AppStatus::Error => "错误",
+            AppStatus::WaitingAsync => "等待子代理返回结果",
         };
         format!(
             "会话状态：\n  模型：{}\n  推理强度：{}\n  模式：{}\n  状态：{}\n  消息数：{}\n  工具数：{}\n  上下文窗口：{}\n  已用 token：{}（输入 {} / 输出 {}）\n  会话：{}",

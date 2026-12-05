@@ -1340,6 +1340,22 @@ impl SinoCodeConfig {
         report
     }
 
+    /// 应用历史配置值的兼容迁移（仅内存，不回写文件）。
+    ///
+    /// 与 `migrate_auto_select_models` 同口径：迁移只影响本次运行；用户下次
+    /// 保存配置时自然落盘新值。`max_low_output_iterations = 64` 是 v1.0.352–
+    /// v1.0.602 的默认值，若继续按显式值生效，会让 v1.0.603 起的低产出硬停
+    /// 重新退化成「永不触发」（2026-12-05 21:26 会话 40 分钟零写操作实证）。
+    fn apply_legacy_agent_migrations(config: &mut SinoCodeConfig) {
+        if config.agent.migrate_legacy_low_output_threshold() {
+            warn!(
+                "检测到历史默认 max_low_output_iterations=64，已按当前默认 {} 生效\
+                 （仅本次运行内存迁移，未改写配置文件）",
+                config.agent.max_low_output_iterations
+            );
+        }
+    }
+
     /// 合并后的统一后处理：反序列化、环境变量覆盖、api_keys 规范化、
     /// 迁移清洗与参数校验。
     fn from_merged_value(value: toml::Value) -> Self {
@@ -1371,6 +1387,9 @@ impl SinoCodeConfig {
         if config.migrate_auto_select_models() {
             debug!("已迁移/规范化自动选择模型顺序链");
         }
+
+        // 历史默认 max_low_output_iterations=64 → 当前默认（仅内存迁移）
+        Self::apply_legacy_agent_migrations(&mut config);
 
         // P7.3b: 配置加载后验证关键参数范围，防止非法值（如 max_iterations=0）
         // 导致 Agent 立即退出或即时超时。验证失败时回退到默认值并记录警告。
@@ -1435,7 +1454,7 @@ impl SinoCodeConfig {
         if let Ok(raw) = toml::from_str::<toml::Value>(&content) {
             warn_unknown_config_keys(path, &raw);
         }
-        let config: SinoCodeConfig = toml::from_str(&content).map_err(|e| {
+        let mut config: SinoCodeConfig = toml::from_str(&content).map_err(|e| {
             // R9-F14: 配置解析失败时备份损坏文件，便于用户恢复
             let backup =
                 path.with_extension(format!("toml.corrupt-{}", chrono::Utc::now().timestamp()));
@@ -1446,6 +1465,7 @@ impl SinoCodeConfig {
             }
             ConfigError::ParseError(format!("{}（已备份至 {:?}）", e, backup))
         })?;
+        Self::apply_legacy_agent_migrations(&mut config);
         info!("成功加载配置文件: {:?}", path);
         Ok(config)
     }
@@ -3049,6 +3069,41 @@ mod tests {
             loaded.api_keys.get("deepseek").unwrap().first(),
             Some("sk-ds-test")
         );
+    }
+
+    /// v1.0.631：历史默认值 64 在加载时迁移到当前默认 16（仅内存）。
+    ///
+    /// 2026-12-05 21:26 会话以显式 64 运行，60 轮只读空转都没到硬停；
+    /// serde 默认 16 对显式旧值不生效，必须在加载层迁移。
+    #[test]
+    fn test_legacy_low_output_threshold_migrates_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agent]\nmax_low_output_iterations = 64\n").unwrap();
+
+        let config = SinoCodeConfig::load_scope_file(&path);
+        assert_eq!(
+            config.agent.max_low_output_iterations,
+            AgentLoopConfig::default().max_low_output_iterations
+        );
+
+        // 完整落盘 → 严格解析路径也走同一迁移
+        let mut config = SinoCodeConfig::default();
+        config.agent.max_low_output_iterations = 64;
+        config.save_to_file(&path).unwrap();
+        let loaded = SinoCodeConfig::load_from_file(&path).unwrap();
+        assert_eq!(loaded.agent.max_low_output_iterations, 16);
+    }
+
+    /// 用户显式选择的非历史默认值（32/8 等）必须保留，不能被迁移误改。
+    #[test]
+    fn test_deliberate_low_output_threshold_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agent]\nmax_low_output_iterations = 32\n").unwrap();
+
+        let config = SinoCodeConfig::load_scope_file(&path);
+        assert_eq!(config.agent.max_low_output_iterations, 32);
     }
 
     /// 测试配置目录自动创建

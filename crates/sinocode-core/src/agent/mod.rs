@@ -1974,6 +1974,21 @@ pub struct AgentLoopConfig {
     #[serde(default = "default_no_content_wall_clock_timeout_secs")]
     pub no_content_wall_clock_timeout_secs: u64,
 
+    /// 「首次写操作」停滞墙钟（秒）：用户目标明确要求落盘（修改/实现/修复等）
+    /// 且不是验证型任务时，自本轮开始若超过该时长仍**一次成功写操作都没有**，
+    /// 先注入一次可见警告；达到两倍时长仍未落笔则尝试切换备用模型，失败止损。
+    ///
+    /// 与 `no_content_wall_clock_timeout_secs` 的区别：后者的基准会被任何成功
+    /// 的只读工具刷新，因此「读文件→思考→再读文件」的空转永远不会触发它。
+    /// 本字段只认 `MUTATING_TOOL_NAMES` 的成功落盘——2026-12-05 21:26 会话
+    /// 40 分钟内 0 次写操作、118 次只读，既有守卫全部被只读成功与 `todo_write`
+    /// 绕开。任务一旦出现首次写操作，本守卫在本次 run 内永久关闭，避免对
+    /// 「改一点、再读一点」的正常节奏误报。
+    ///
+    /// 默认 600 秒；0 表示禁用（仅依赖低产出硬停与总超时）。
+    #[serde(default = "default_no_mutation_stall_secs")]
+    pub no_mutation_stall_secs: u64,
+
     /// 命令"空闲超时"（秒）：仅当连续 N 秒无任何输出且进程仍存活时才判定为
     /// "卡死/静默"，此时 run_command 自动转入后台执行（不硬杀）。默认 180，合法区间 60..=900。
     #[serde(default = "default_command_idle_timeout_secs")]
@@ -2190,6 +2205,7 @@ impl Default for AgentLoopConfig {
             max_consecutive_no_content_iterations: default_max_consecutive_no_content_iterations(),
             max_low_output_iterations: default_max_low_output_iterations(),
             no_content_wall_clock_timeout_secs: default_no_content_wall_clock_timeout_secs(),
+            no_mutation_stall_secs: default_no_mutation_stall_secs(),
             command_idle_timeout_secs: default_command_idle_timeout_secs(),
             default_shell: default_shell_kind(),
             auto_review: false,
@@ -2207,6 +2223,24 @@ impl Default for AgentLoopConfig {
 }
 
 impl AgentLoopConfig {
+    /// 把历史版本持久化下来的 `max_low_output_iterations = 64` 迁移到当前默认值。
+    ///
+    /// v1.0.352–v1.0.602 的默认值是 64，用户配置一旦被 GUI 整份写回，就会显式
+    /// 留下这一行；serde 的 `default` 只对缺失键生效，因此新默认 16 永远无法
+    /// 覆盖它。2026-12-05 21:26 会话正是以 64 运行，60 轮只读空转都没到硬停。
+    ///
+    /// **只改内存，不直接改写用户文件**：调用方（`SinoCodeConfig::from_merged_value`
+    /// / `load_from_file`）负责记录警告；用户下次保存配置时自然落盘新值。
+    /// 返回是否发生了迁移，供调用方决定是否告警。
+    pub fn migrate_legacy_low_output_threshold(&mut self) -> bool {
+        if self.max_low_output_iterations == LEGACY_MAX_LOW_OUTPUT_ITERATIONS {
+            self.max_low_output_iterations = default_max_low_output_iterations();
+            true
+        } else {
+            false
+        }
+    }
+
     /// 校验配置字段的边界合法性
     ///
     /// 在配置加载后调用，防止用户通过 TOML 配置非法值导致 Agent 行为异常：
@@ -2324,6 +2358,14 @@ impl AgentLoopConfig {
             return Err(ContextError(format!(
                 "AgentLoopConfig.no_content_wall_clock_timeout_secs 过大（{}s），最大允许 3600s（1小时）",
                 self.no_content_wall_clock_timeout_secs
+            )));
+        }
+        // no_mutation_stall_secs 校验（0 表示禁用，允许；两倍阈值会触发恢复，
+        // 因此上限与单次墙钟一致，避免配置出 2 小时以上的无写死等）
+        if self.no_mutation_stall_secs > 3600 {
+            return Err(ContextError(format!(
+                "AgentLoopConfig.no_mutation_stall_secs 过大（{}s），最大允许 3600s（1小时）",
+                self.no_mutation_stall_secs
             )));
         }
         // command_idle_timeout_secs 校验：必须落在 60..=900，否则警告。

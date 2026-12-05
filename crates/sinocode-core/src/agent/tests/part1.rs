@@ -896,9 +896,9 @@ fn test_is_low_output_iteration_with_readonly_probe() {
         0,
         &[0]
     ));
-    // todo_write → 有实质产出
-    assert!(!is_low_output_iteration_with(
-        &[("run_command", false), ("todo_write", false)],
+    // todo_write 只外化计划、不改变工作区 → 仍算低产出（v1.0.631 起不再豁免）
+    assert!(is_low_output_iteration_with(
+        &[("run_command", false), ("todo_write", true)],
         0,
         &[0]
     ));
@@ -912,6 +912,90 @@ fn test_default_max_low_output_iterations_is_actionable() {
     // stage-0 提示应在第 8 轮出现（而不是 32 轮）
     assert_eq!(low_output_nudge_checkpoint(max, 0), Some(8));
     assert_eq!(low_output_nudge_checkpoint(max, 1), Some(12));
+}
+
+/// 首次写操作停滞守卫：先警告、两倍阈值才恢复，0 表示禁用。
+#[test]
+fn test_mutation_stall_action_escalates() {
+    assert_eq!(default_no_mutation_stall_secs(), 600);
+    assert_eq!(
+        mutation_stall_action(599, 600, false),
+        MutationStallAction::None
+    );
+    assert_eq!(
+        mutation_stall_action(600, 600, false),
+        MutationStallAction::Advise
+    );
+    // 已经警告过：阈值到两倍之间不再重复提醒
+    assert_eq!(
+        mutation_stall_action(900, 600, true),
+        MutationStallAction::None
+    );
+    assert_eq!(
+        mutation_stall_action(1200, 600, true),
+        MutationStallAction::Recover
+    );
+    // 0 = 用户显式禁用
+    assert_eq!(
+        mutation_stall_action(99_999, 0, false),
+        MutationStallAction::None
+    );
+}
+
+/// 守卫提示必须给出「立即落笔 / 最小补读后落笔 / 说明阻碍收尾」三条出路。
+#[test]
+fn test_build_mutation_stall_reminder_is_actionable() {
+    let msg = build_mutation_stall_reminder(612, 18);
+    assert!(msg.contains("612"));
+    assert!(msg.contains("18"));
+    assert!(msg.contains("edit_file"));
+    assert!(msg.contains("write_file"));
+    assert!(msg.contains("不要重复读取"));
+}
+
+/// 验证型目标里若带「然后/并/再…」的后续动作，仍是写任务，不能被纯验证
+/// 判定从首次写操作守卫中排除。
+#[test]
+fn test_verification_has_write_followup() {
+    assert!(is_verification_task("你检查问题出在哪里，然后修复"));
+    assert!(verification_has_write_followup(
+        "你检查问题出在哪里，然后修复"
+    ));
+    assert!(is_verification_task("验证修复是否生效"));
+    assert!(!verification_has_write_followup("验证修复是否生效"));
+    assert!(!verification_has_write_followup("检查代码有没有问题"));
+    // 连词后必须是具体写动作，不能把纯复核句（含「并」但只问「是否有问题」）判成写任务
+    assert!(verification_has_write_followup("检查并修复这个问题"));
+    assert!(!verification_has_write_followup(
+        "请检查并确认当前实现是否有问题"
+    ));
+    assert!(!verification_has_write_followup("请复核并核对改动是否正确"));
+    // 英文同口径：连词后是写动作才算，纯复核（whether/confirm）不算
+    assert!(verification_has_write_followup(
+        "Check the issue and fix it"
+    ));
+    assert!(!verification_has_write_followup(
+        "Check and confirm whether the implementation is correct"
+    ));
+
+    // 2026-12-05 21:26 会话首条任务：没有「修复/修改」字眼，但「应该是输出」
+    // 明确表达了要改输出文案，必须被识别为写意图。
+    assert!(AgentLoop::goal_has_write_intent(
+        "TUI 派出子代理后会在等待开始时输出「已完成」，这样会误导，\
+         应该是输出：正在等待子代理返回结果……"
+    ));
+}
+
+/// 解释型目标不能因为「实现」等名词被 `goal_has_write_intent` 误判为写任务。
+#[test]
+fn test_is_explanatory_task() {
+    assert!(is_explanatory_task("解释一下这个实现"));
+    assert!(is_explanatory_task("说明一下缓存的工作原理"));
+    assert!(is_explanatory_task("Why does the router drop the prefix?"));
+    assert!(!is_explanatory_task(
+        "TUI 派出子代理后误显已完成，应该改成等待子代理返回结果"
+    ));
+    assert!(!is_explanatory_task("修复登录失败的问题"));
 }
 
 /// 回归测试：低产出（只读空转）判定——与工具调用参数签名无关。
@@ -933,8 +1017,9 @@ fn test_is_low_output_iteration() {
     ));
     // 出现文件改动工具 → 有实质产出
     assert!(!is_low_output_iteration(&[("edit_file", false)], 0));
-    // 更新任务清单 → 有实质产出
-    assert!(!is_low_output_iteration(&[("todo_write", false)], 0));
+    // 只更新任务清单、没有落盘 → 仍是低产出（计划不是进展；
+    // todo_write 注册为 RiskLevel::Low，生产路径传 readonly=true）
+    assert!(is_low_output_iteration(&[("todo_write", true)], 0));
     // 只读 + 非只读混合（如边读边跑命令）→ 不算"只读空转"
     assert!(!is_low_output_iteration(
         &[("read_file", true), ("run_command", false)],
@@ -7052,10 +7137,13 @@ fn test_reasoning_volume_since_progress_stops_at_progress() {
     assert_eq!(chars, r.chars().count() * 4);
     assert!(reasoning_volume_exceeds(chars, rounds));
 
-    // todo_write 表示计划已外化，是推进点：不再统计它之前的轮次。
+    // todo_write 只外化计划、不改变工作区：不再视为推进点，推理量继续累计。
+    // 2026-12-05 21:26 会话里模型正是用一次 todo_write 同时清零两条守卫。
     let mut with_todo = msgs.clone();
     with_todo.push(reasoning_tool_msg(&r, "todo_write", r#"{"todos":[]}"#));
-    assert_eq!(reasoning_volume_since_progress(&with_todo), (0, 0));
+    let (todo_chars, todo_rounds) = reasoning_volume_since_progress(&with_todo);
+    assert_eq!(todo_rounds, 5);
+    assert_eq!(todo_chars, r.chars().count() * 5);
 
     // 文件改动同样是推进点。
     let mut with_edit = msgs.clone();

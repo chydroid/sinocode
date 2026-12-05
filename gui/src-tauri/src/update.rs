@@ -390,14 +390,18 @@ fn release_json_from_sums(tag: &str, sums: &str) -> serde_json::Value {
     })
 }
 
-/// 匿名兜底最多尝试的候选版本数（均为比当前版本新的 tag，降序）。
+/// 匿名兜底最多尝试的候选版本数（取 `tags.atom` 降序前 N 个）。
 const ANON_FALLBACK_MAX_TAGS: usize = 10;
 
 /// 匿名兜底：`tags.atom` 取候选版本 → 逐个拉 `SHA256SUMS.txt`（匿名 302→200）
 /// 还原附件清单，返回可参与既有版本选择/平台过滤的 release JSON 列表。
+///
+/// 候选集不预先按“比当前版本更新”过滤：兜底路径必须让
+/// `pick_latest_installable_release` 能选出本平台**最高可安装**版本（含与当前
+/// 相等的最新版）。若只保留更新 tag，已装最新版时列表会为空，被误报成
+/// `No valid releases found`，而不是 `update_available=false`（已是最新）。
 async fn fetch_releases_via_atom(
     client: &reqwest::Client,
-    current_version: &str,
 ) -> Result<Vec<serde_json::Value>, String> {
     let resp = client
         .get(tags_atom_url())
@@ -412,7 +416,6 @@ async fn fetch_releases_via_atom(
     let mut out = Vec::new();
     for tag in parse_versions_from_atom(&xml)
         .into_iter()
-        .filter(|tag| is_newer(current_version, tag))
         .take(ANON_FALLBACK_MAX_TAGS)
     {
         let sums_url = format!(
@@ -449,7 +452,7 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
             // API 不可用（匿名限流 / 网络故障）：改走 tags.atom + SHA256SUMS 兜底。
             // 旧实现直接返回 Err → GUI 只在手动检查时弹「检查更新失败」，
             // 自动更新流程静默跳过；没有 GITEE_TOKEN 的用户永远收不到更新。
-            fetch_releases_via_atom(&client, current_version)
+            fetch_releases_via_atom(&client)
                 .await
                 .map_err(|fallback_err| {
                     // 不再把 "HTTP 403" 原文甩给用户：说明是限流 + 给出可操作建议
@@ -458,7 +461,15 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         }
     };
     if releases.is_empty() {
-        return Err("No valid releases found".to_string());
+        // 走到这里说明 Gitee 上确实没有任何带 release 附件的版本（API 返回空，
+        // 或匿名兜底没拉到任何 SHA256SUMS）。注意与另一种情况区分：releases
+        // 非空但都不带本平台安装器（macOS/Linux 首版前是常态）由下方
+        // decide_update_for_os 的 None 分支返回「已是最新」，不是错误。
+        // 这里给可操作的中文文案，别再把英文原文甩给用户。
+        return Err(
+            "未找到可安装的更新版本：Gitee 上没有带 release 附件的版本。可稍后重试，或设置 GITEE_TOKEN 环境变量后重启"
+                .to_string(),
+        );
     }
 
     // 取「版本号最高 + 带本平台 GUI 安装器」的 release，并判断它是否比当前版本新。
@@ -1480,9 +1491,9 @@ mod tests {
         assert_eq!(info["tag_name"].as_str().unwrap(), "v1.0.585");
     }
 
-    /// 兜底候选过滤：只保留比当前版本新的（降序 + 上限）。
+    /// 兜底候选取前 N：不能预先只保留“比当前版本新”的 tag，否则已装最新版时列表为空并误报。
     #[test]
-    fn test_anon_fallback_candidate_filter() {
+    fn test_anon_fallback_candidate_limit() {
         let xml = r#"<feed>
   <title>Releases&amp;Tags from sinocode</title>
   <entry><title>v1.0.590</title></entry>
@@ -1491,10 +1502,9 @@ mod tests {
 </feed>"#;
         let candidates: Vec<String> = parse_versions_from_atom(xml)
             .into_iter()
-            .filter(|tag| is_newer("1.0.583", tag))
             .take(ANON_FALLBACK_MAX_TAGS)
             .collect();
-        assert_eq!(candidates, vec!["v1.0.590", "v1.0.585"]);
+        assert_eq!(candidates, vec!["v1.0.590", "v1.0.585", "v1.0.583"]);
     }
 
     #[test]

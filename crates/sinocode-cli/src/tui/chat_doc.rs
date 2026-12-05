@@ -403,12 +403,16 @@ fn live_status_meta(app: &App) -> Option<String> {
         parts.push(token_metrics(prompt, completion));
     }
     parts.push(
-        match app.status {
-            AppStatus::AwaitingApproval => "等待确认",
-            AppStatus::ToolCalling => "执行工具中",
-            AppStatus::Generating if !app.current_output.is_empty() => "生成回答中",
-            AppStatus::Generating if !app.current_thinking.is_empty() => "深度思考中",
-            _ => "推理中",
+        if !app.async_inflight.is_empty() {
+            "等待子代理返回结果…"
+        } else {
+            match app.status {
+                AppStatus::AwaitingApproval => "等待确认",
+                AppStatus::ToolCalling => "执行工具中",
+                AppStatus::Generating if !app.current_output.is_empty() => "生成回答中",
+                AppStatus::Generating if !app.current_thinking.is_empty() => "深度思考中",
+                _ => "推理中",
+            }
         }
         .to_string(),
     );

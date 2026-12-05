@@ -358,7 +358,7 @@ $contracts = @(
         note = 'CLI/TUI check_for_updates 在 API 失败时必须落到 tags.atom 匿名兜底；删掉它 = 无 token 用户永远收不到更新'
     },
     @{
-        id = 'update-gui-anon-fallback'; needle = 'fetch_releases_via_atom(&client, current_version)'; minFiles = 1
+        id = 'update-gui-anon-fallback'; needle = 'fetch_releases_via_atom(&client)'; minFiles = 1
         note = 'GUI check_update 在 API 失败时必须落到 tags.atom 匿名兜底；删掉它 = GUI 自动更新静默失效'
     },
     @{
@@ -793,6 +793,12 @@ $contracts = @(
         # R3：cd 前缀必须从命令族剥掉，否则 cd X; git status 与 git status 不同族
         id = 'readonly-probe-full-command'; needle = 'is_readonly_probe_command('; minFiles = 2
         note = 'heuristics 定义 + run_loop 用完整命令判定（不是命令族）；按命令族判定会把 git branch -D / git diff --output 误判为只读，允许模型用带副作用的命令刷掉低产出计数'
+    },
+    @{
+        # v1.0.631：任务明确要求落盘、却迟迟没有第一次成功写操作时，必须按墙钟升级，
+        # 不能只依赖会被只读成功/todo_write 稀释的轮数计数（2026-12-05 21:26 40 分钟 0 写实证）
+        id = 'mutation-stall-guard'; needle = 'mutation_stall_action('; minFiles = 2
+        note = 'heuristics 阈值决策 + run_loop 真实调用；缺则首次写操作停滞重新退化成「只提示、不升级」'
     },
     @{
         # R1：摘要「本区间末尾进展」必须只取实质陈述

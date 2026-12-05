@@ -66,6 +66,8 @@ pub(crate) enum TuiAction {
     ToggleCardExpand,
     // ── Editing ──
     Send,
+    /// 插话（Ctrl+Enter）：生成中立即注入运行中任务，空闲时等价发送
+    Interject,
     InsertNewline,
     /// 光标到当前逻辑行行首（Home）
     LineStart,
@@ -112,6 +114,7 @@ impl TuiAction {
             FocusPrevCard => "focus_prev_card",
             ToggleCardExpand => "toggle_card_expand",
             Send => "send",
+            Interject => "interject",
             InsertNewline => "insert_newline",
             LineStart => "line_start",
             LineEnd => "line_end",
@@ -143,7 +146,7 @@ impl TuiAction {
             ScrollUp | ScrollDown | HalfPageUp | HalfPageDown | JumpPrevPrompt | JumpNextPrompt
             | SearchNext | SearchPrev | Quit | EnterEdit | FocusNextCard | FocusPrevCard
             | ToggleCardExpand | ToggleDiffFull => ModeSet::Normal,
-            Send | InsertNewline | LineStart | LineEnd | MoveLineUp | MoveLineDown
+            Send | Interject | InsertNewline | LineStart | LineEnd | MoveLineUp | MoveLineDown
             | QuitEditing | WordLeft | WordRight | DeleteWord | KillToEnd | KillToStart | Yank
             | Undo | ExternalEditor => ModeSet::Editing,
         }
@@ -176,6 +179,7 @@ impl TuiAction {
             FocusPrevCard,
             ToggleCardExpand,
             Send,
+            Interject,
             InsertNewline,
             LineStart,
             LineEnd,
@@ -219,6 +223,7 @@ impl TuiAction {
             FocusPrevCard => "聚焦上一张工具卡片",
             ToggleCardExpand => "展开/收起聚焦的卡片",
             Send => "发送消息（生成中排队）",
+            Interject => "插话（Ctrl+Enter：生成中立即注入运行中任务，空闲时发送）",
             InsertNewline => "插入换行（多行输入）",
             LineStart => "光标到行首",
             LineEnd => "光标到行尾",
@@ -534,19 +539,11 @@ impl Keymap {
             TuiAction::ToggleCardExpand,
             vec![solo(Enter), solo(BindingCode::Space)],
         );
-        set(
-            TuiAction::Send,
-            vec![
-                solo(Enter),
-                KeyBinding {
-                    code: Enter,
-                    ctrl: true,
-                    alt: false,
-                    shift: false,
-                },
-                ctrl('s'),
-            ],
-        );
+        set(TuiAction::Send, vec![solo(Enter), ctrl('s')]);
+        // 插话主键（对齐 Claude Code）：Ctrl+Enter 单键直发——生成中立即
+        // 注入运行中任务，空闲时与普通发送等价。Ctrl+X → Ctrl+S 和弦保留
+        // 为备选（有选区时 Ctrl+X 仍是剪切，见 handle_editing_mode）。
+        set(TuiAction::Interject, vec![ctrl_code(Enter)]);
         // 换行：Alt+Enter / Ctrl+J 全平台可用；Shift+Enter 在开启 kitty
         // keyboard protocol 的终端（Windows Terminal ≥1.22 / WezTerm /
         // Alacritty / kitty / ghostty）也可区分——不支持的终端投递裸
@@ -724,13 +721,12 @@ impl Keymap {
         );
         out.push_str("  编辑态 Esc：有输入选区清选区 → 空输入取回排队消息 → 回普通态\n");
         out.push_str("  审批条 Esc：拒绝本次调用（等同 n）；会话/模型选择器 Esc：取消\n");
-        // 插话是「前缀键 + 确认键」的组合，不是单键动作，故不进上面的键位表
-        // （键位表按「动作 → 绑定」一对多建模，表达不了 chord）。但它必须
-        // 在这里可查——否则用户只知道 Ctrl+S 会发送，不知道还能立即注入。
+        // 插话主键 Ctrl+Enter 已在键位表（Interject）；和弦备选也须可查——
+        // 否则用户只知道 Ctrl+S 会发送，不知道还能立即注入。
         out.push_str(
-            "  编辑态 Ctrl+X → Ctrl+S：插话（任务执行中立即注入，不打断正在跑的工具）；\n",
+            "  编辑态 Ctrl+Enter：插话（任务执行中立即注入，不打断正在跑的工具；空闲时发送）；\n",
         );
-        out.push_str("    有输入选区时 Ctrl+X 仍是剪切；中间按其它键即取消插话前缀\n");
+        out.push_str("    备选 Ctrl+X → Ctrl+S 同样插话；有输入选区时 Ctrl+X 仍是剪切\n");
         out
     }
 
@@ -918,7 +914,7 @@ mod tests {
         ));
         // Editing 键位抽查
         assert!(map.is(&key(KeyCode::Enter, false, false), TuiAction::Send));
-        assert!(map.is(&key(KeyCode::Enter, true, false), TuiAction::Send));
+        assert!(map.is(&key(KeyCode::Enter, true, false), TuiAction::Interject));
         assert!(map.is(&key(KeyCode::Char('s'), true, false), TuiAction::Send));
         assert!(map.is(&key(KeyCode::Char('w'), true, false), TuiAction::DeleteWord));
         // 词移动的 ctrl/alt 双形态
@@ -1171,9 +1167,27 @@ mod tests {
         // 裸 Enter（不支持 kitty 的终端投递）→ 原有语义不变
         assert!(map.is(&key(KeyCode::Enter, false, false), TuiAction::Send));
         assert!(!map.is(&key(KeyCode::Enter, false, false), TuiAction::InsertNewline));
-        // Ctrl+Enter 仍发送；Ctrl+J 仍换行
-        assert!(map.is(&key(KeyCode::Enter, true, false), TuiAction::Send));
+        // Ctrl+Enter 归插话（不再发送）；Ctrl+J 仍换行
+        assert!(map.is(&key(KeyCode::Enter, true, false), TuiAction::Interject));
         assert!(map.is(&key(KeyCode::Char('j'), true, false), TuiAction::InsertNewline));
+    }
+
+    #[test]
+    fn ctrl_enter_is_interject_not_send() {
+        let map = Keymap::default_map();
+        let ctrl_enter = key(KeyCode::Enter, true, false);
+        assert!(map.is(&ctrl_enter, TuiAction::Interject));
+        assert!(
+            !map.is(&ctrl_enter, TuiAction::Send),
+            "Ctrl+Enter 不能让给发送，否则生成中永远排队"
+        );
+        // 裸 Enter / Ctrl+S 仍是发送
+        assert!(map.is(&key(KeyCode::Enter, false, false), TuiAction::Send));
+        assert!(map.is(&key(KeyCode::Char('s'), true, false), TuiAction::Send));
+        // 默认表自身无冲突（Interject 与 Send 同模式，撞键会被冲突检测摘掉）
+        let mut clean = Keymap::default_map();
+        clean.detect_conflicts();
+        assert!(clean.diagnostics.is_empty(), "{:?}", clean.diagnostics);
     }
 
     #[rustfmt::skip]

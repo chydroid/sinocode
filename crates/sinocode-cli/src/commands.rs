@@ -300,6 +300,11 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                             anyhow::anyhow!("no_content_wall_clock_timeout_secs 必须是正整数")
                         })?;
                 }
+                "agent.no_mutation_stall_secs" => {
+                    config.agent.no_mutation_stall_secs = value
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("no_mutation_stall_secs 必须是正整数"))?;
+                }
                 "agent.command_idle_timeout_secs" => {
                     config.agent.command_idle_timeout_secs = value
                         .parse()
@@ -513,6 +518,7 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                          agent.auto_test_after_edit, agent.auto_fix_after_edit\n  \
                          agent.auto_commit_after_task, agent.stream_idle_timeout_secs\n  \
                          agent.thinking_only_timeout_secs, agent.no_content_wall_clock_timeout_secs\n  \
+                         agent.no_mutation_stall_secs\n  \
                          agent.command_idle_timeout_secs, agent.default_shell, agent.trusted_tools\n  \
                          agent.tool_permissions\n  \
                          agent.agent_effort_level, agent.output_style\n  \

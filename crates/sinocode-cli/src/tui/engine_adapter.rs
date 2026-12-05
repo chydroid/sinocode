@@ -366,6 +366,7 @@ async fn handle_event(
             tool_name,
             result,
             is_error,
+            async_pending,
             ..
         } => {
             // B5 全量复查：异步/占位路径没有 ToolCallResult。旧实现用空
@@ -376,13 +377,24 @@ async fn handle_event(
             } else {
                 pending_calls.remove(0).0
             };
-            let _ = tx.send(AppEvent::ToolCallResult {
-                call_id,
-                tool_name,
-                success: !is_error,
-                content: result,
-                duration_ms: 0,
-            });
+            if async_pending {
+                // 占位结果不代表执行完成（子代理批次/后台命令刚转入后台）：
+                // 发 AsyncToolDispatched，TUI 保持卡片进行中并推迟本轮收尾；
+                // 真实结果回填时（async_pending=false）才发 ToolCallResult。
+                let _ = tx.send(AppEvent::AsyncToolDispatched {
+                    call_id,
+                    tool_name,
+                    placeholder: result,
+                });
+            } else {
+                let _ = tx.send(AppEvent::ToolCallResult {
+                    call_id,
+                    tool_name,
+                    success: !is_error,
+                    content: result,
+                    duration_ms: 0,
+                });
+            }
         }
         AgentStreamEvent::CommandOutput { stream_type, line } => {
             let _ = tx.send(AppEvent::ToolOutputDelta { stream_type, line });
@@ -1267,12 +1279,93 @@ mod tests {
             &mut pending_calls,
         )
         .await;
-        let mut events2 = Vec::new();
+        let mut events = Vec::new();
         while let Ok(ev) = rx2.try_recv() {
-            events2.push(ev);
+            events.push(ev);
         }
-        assert!(events2
+        assert!(events
             .iter()
             .any(|e| matches!(e, AppEvent::InferenceComplete { .. })));
+    }
+
+    /// 子代理批次/后台命令派发瞬间 core 发的是**占位** ToolExecuted
+    /// （`async_pending=true`）：不得映射成 ToolCallResult（会让 TUI 误标
+    /// 「执行完成」并提前定格「已完成」轮次），须改发 AsyncToolDispatched；
+    /// 真实结果回填（`async_pending=false`）才走 ToolCallResult。
+    #[tokio::test]
+    async fn tool_executed_splits_async_placeholder_from_backfill() {
+        let cancel = CancellationToken::new();
+        let mut pending_calls: Vec<(String, String)> =
+            vec![("call-1".into(), "run_subagents_parallel".into())];
+        let mut streamed = false;
+        let mut history = Vec::new();
+        let mut pending = None;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        handle_event(
+            AgentStreamEvent::ToolExecuted {
+                tool_name: "run_subagents_parallel".into(),
+                result: "已派出 2 个子代理并行执行".into(),
+                is_error: false,
+                async_pending: true,
+                details: None,
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        let ev = rx.try_recv().expect("占位应发 AsyncToolDispatched");
+        match &ev {
+            AppEvent::AsyncToolDispatched {
+                call_id,
+                tool_name,
+                placeholder,
+            } => {
+                assert_eq!(call_id, "call-1");
+                assert_eq!(tool_name, "run_subagents_parallel");
+                assert!(placeholder.contains("子代理"));
+            }
+            _ => panic!("占位应只发 AsyncToolDispatched，不应发其他事件"),
+        }
+        assert!(rx.try_recv().is_err(), "占位只应发一个事件");
+        assert!(pending_calls.is_empty(), "占位应消耗 FIFO 队列里的 call_id");
+
+        // 回填：真实结果（队列已空 → call_id 为空串，卡片按 call_id 匹配不到也不误标）
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<AppEvent>();
+        handle_event(
+            AgentStreamEvent::ToolExecuted {
+                tool_name: "run_subagents_parallel".into(),
+                result: "子代理结果".into(),
+                is_error: false,
+                async_pending: false,
+                details: None,
+            },
+            &tx2,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        let ev = rx2.try_recv().expect("回填应发 ToolCallResult");
+        match ev {
+            AppEvent::ToolCallResult {
+                ref tool_name,
+                ref content,
+                ..
+            } => {
+                assert_eq!(tool_name, "run_subagents_parallel");
+                assert_eq!(content, "子代理结果");
+            }
+            _ => panic!("回填应发 ToolCallResult，不应发其他事件"),
+        }
+        assert!(rx2.try_recv().is_err(), "回填只应发一个事件");
     }
 }

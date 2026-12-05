@@ -89,7 +89,7 @@ Tier1 前缀、影响 prompt cache。
 | `test_repeat_tool_advisory_reaches_model_in_full_permission_mode` | `step_decide` full 分支：13 次相同调用，模型可见 3 条提示且配额封顶 |
 | `test_repeat_tool_advisory_reaches_model_on_executor_doom_path` | `run_loop` WaitingApproval 分支：保留执行器阈值 3，第 3 次拒绝后预置批准，仍必须先注入提示 |
 | `test_low_output_nudge_includes_task_plan_anchor` | `run_loop` 低产出注入携带 `todo_write` 清单 |
-| `test_reasoning_volume_since_progress_stops_at_progress` | 推理量累计在写文件 / `todo_write` / 可见正文 / 用户消息处清零 |
+| `test_reasoning_volume_since_progress_stops_at_progress` | 推理量累计在写文件 / 可见正文 / 用户消息处清零；`todo_write` 自 v1.0.631 起**不再**清零（计划不是落盘） |
 | `test_reasoning_volume_advisory_reaches_model` | 4 个只读工具轮各 ~9k 推理后，模型只收到 1 条推理量提示 |
 | `test_build_repeat_tool_reminder_escalates` / `test_build_task_plan_anchor_renders_statuses` | 纯函数单测 |
 | `test_goal_gate_blocks_plan_only_stop_without_mutation` | 规则 3.7：无成功写操作 + 方案式收尾首次拦截、第二次放行 |
@@ -137,7 +137,8 @@ core lib。）
 
 - `heuristics.rs:1816 reasoning_volume_since_progress`：从尾部向前累计
   「带工具、无可见正文」的 assistant 推理字符与轮数；遇到以下任一即停：
-  用户消息、`MUTATING_TOOL_NAMES`、`todo_write`、可见正文。
+  用户消息、`MUTATING_TOOL_NAMES`、可见正文。
+  （v1.0.631 起 `todo_write` 不再算停点：计划外化不等于落盘，详见 §8。）
 - 阈值：`REASONING_VOLUME_ADVISORY_CHARS = 32_000` 字符且
   ≥ `REASONING_VOLUME_MIN_ROUNDS = 4` 轮。单轮过度分析交给纯思考守卫，
   跨轮重复交给本守卫。
@@ -236,3 +237,109 @@ files — first explain conclusion and decision, next round act.” 与 §2 的 
 - **不自动结束 turn**：advisory 只提示；结束权仍由现有权限/硬停/用户决定。
 - 已知边界：完全相同签名的重复依赖 `normalize_tool_identity`；只读 churn 依赖
   `is_readonly_tool` 分类。两者都有独立回归，但都不是语义级「同一意图」检测。
+
+## 8. 四次复盘：40 分钟只读空转，配置迁移 + 首次写操作墙钟
+
+### 8.1 现象与证据
+
+会话 `session_202612052124235790003`（21:26:38 开始，任务：TUI 派出子代理后
+误显「已完成」，应改为等待提示）：
+
+| 指标 | 旧模型 `xing10/Xing4.1-Preview`（21:26–22:06） | 新模型 `agnes-3.0-flash`（22:06–22:13） |
+|---|---|---|
+| 请求数 | 62 | 57 |
+| prompt / completion tokens | 2,987,094 / **166,076** | 4,625,676 / **16,878** |
+| search_files / read_file | 50 / 68 | 4 / 18 |
+| edit_file / run_command | **0 / 0** | **22 / 14** |
+| 内部推理 | **621,706 字符** | 0 |
+| 同一文件重读 | `tui.rs` **38 次**、`engine_adapter.rs` 16 次 | — |
+
+关键时间点：
+
+- 21:55:37 模型用 53,093 字符推理写完了根因与修复方案，结尾是
+  `"Writing edits now. Go."`，实际工具调用却是 `todo_write`。
+- 21:56:04 自动压缩；21:56:13 用户第一次中断；其后 21:57、22:03、22:04
+  三次明确要求「直接写代码」，模型仍继续只读。
+- 22:06:47 换 `agnes-3.0-flash`；22:07:16 第一次 `edit_file`，22:13:58 完成。
+
+### 8.2 为什么既有守卫全部放行
+
+1. **配置覆盖了新默认**：`~/.sinocode/config.toml` 显式保留
+   `max_low_output_iterations = 64`（v1.0.352–v1.0.602 的旧默认）。serde 的
+   `default` 只对缺失键生效，v1.0.603 起的新默认 16 无法覆盖它。该会话只有
+   61 个助手轮，永远够不到 64 的硬停；若按 16 运行，第 16 轮在 **21:29:21**
+   就到了。
+2. **`todo_write` 被当成进展**：低产出判定对 `todo_write` 直接豁免
+   （`is_low_output_iteration_with`），推理量累计也遇到 `todo_write` 就停止
+   回溯（`reasoning_volume_since_progress`）。模型在 21:55 用一次
+   `todo_write` 同时清零了两条守卫。
+3. **只读成功刷新了卡死墙钟**：任何成功工具都会刷新
+   `last_wall_content_instant`（`run_loop.rs` Executing 成功分支），因此
+   「读文件 → 思考 → 再读文件」永远不会触发 `no_content_wall_clock_timeout_secs`
+   与 `try_model_recovery`。
+4. **反过度思考守卫只覆盖无工具轮**：`is_thinking_only_round` 要求
+   `tool_call_count == 0`；唯一覆盖工具轮的推理量守卫是「每 run 一次」的
+   纯 advisory，不升级、不禁用工具。
+5. **用户中断重置预算**：每次 `run_turn` 都清空本轮计数；用户 4 次中断
+   让模型拿到 4 次新预算。这一点本次未改（中断是用户显式给的新机会）。
+
+### 8.3 落地：配置迁移（P0）
+
+- `AgentLoopConfig::migrate_legacy_low_output_threshold`：仅当值**恰好等于**
+  历史默认 64 时迁移到当前默认 16；32/8 等显式选择保持不变。
+- `SinoCodeConfig::from_merged_value` 与 `load_from_file` 都调用该迁移，
+  并记录警告；**只改内存，不直接改写用户文件**，用户下次保存配置时自然落盘。
+- CLI `config set agent.no_mutation_stall_secs` 与帮助列表同步。
+
+### 8.4 落地：首次写操作停滞守卫（P1）
+
+- 新增 `AgentLoopConfig::no_mutation_stall_secs`，默认 600s，0=禁用。
+- 启用条件（全部满足）：
+  - 非 plan mode；
+  - 用户根目标 `goal_has_write_intent`（修改/实现/修复/应改成/应该输出等
+    落盘动词；本次补齐了「应改为」「换成」「修正」「应该是输出」等 bug
+    报告式措辞）；
+  - 不是纯验证任务：`is_verification_task` 时，要求「然后/并/再/之后/接着」
+    连词后的**同一分句**出现具体写动作（修复/修改/改掉/替换…），且该分句不是
+    疑问/复核句（是否/有没有/确认/核对…）。因此「检查问题出在哪里，然后修复」
+    「检查并修复这个问题」按写任务启用，而「请检查并确认当前实现是否有问题」
+    「请复核并核对改动是否正确」仍按纯验证排除；
+  - 不是 `is_explanatory_task`（解释/说明/原理类，避免「解释这个实现」被
+    「实现」误判）。
+- 墙钟自本轮用户消息起算；**成功只读工具不刷新**。超过 60s 的长工具执行
+  （编译/安装/全量测试）从墙钟中扣除，合法长任务不会误报。
+- 达到阈值：注入一次 system 提示（要求立即落最小改动 / 只补读最小片段后
+  动手 / 说明证据收尾），并发送 Warning；达到两倍阈值：先
+  `try_model_recovery`，无备用模型则止损。
+- 出现首次成功写操作（`task_mutation_observed`，只在
+  `MUTATING_TOOL_NAMES` 成功时置位）后，本次 run 内永久关闭该守卫，避免对
+  「改一点、再读一点」的正常交替误报。
+- `todo_write` 不再豁免低产出轮，也不再中断推理量累计：计划动作只有在后续
+  真正落笔时才视为进展。
+
+### 8.5 回归契约
+
+| 测试 | 证明的接线 |
+|---|---|
+| `test_mutation_stall_action_escalates` | 阈值边界：先 Advise、两倍 Recover、0=禁用；默认 600s |
+| `test_build_mutation_stall_reminder_is_actionable` | 提示含时长/轮数与三条出路 |
+| `test_is_explanatory_task` | 解释型目标不被写意图误判，真实实现任务不被排除 |
+| `test_verification_has_write_followup` | 「检查…然后修复」不被纯验证判定排除；「验证修复是否生效」被排除；「应该是输出」算写意图 |
+| `test_is_low_output_iteration` / `test_is_low_output_iteration_with_readonly_probe` | `todo_write` 单轮计入低产出 |
+| `test_reasoning_volume_since_progress_stops_at_progress` | `todo_write` 不再清零推理量 |
+| `test_legacy_low_output_threshold_migrates_on_load` | 64 → 16（合并加载与严格 `load_from_file` 两条路径） |
+| `test_deliberate_low_output_threshold_is_preserved` | 32 等显式值不被误迁 |
+| `check-wiring.ps1` 契约 `mutation-stall-guard` | heuristics 定义 + run_loop 真实调用 |
+
+### 8.6 边界
+
+- 首次写操作守卫只拦截「任务要求落盘却完全没开始写」；一旦写过一次，后续
+  是否继续推进仍由低产出硬停、只读 churn、推理量提示与用户判断共同兜底。
+- 混合任务（如「检查并修复」「分析并实现」）按根目标分类，宁可保守不启用，
+  也不在纯咨询任务上反复催促落笔。
+- 后台任务在飞（并行子代理/后台命令）时墙钟暂停，回收进度后重新计时；
+  异步子代理完成的写操作同样计入「首次写操作」；长工具执行从墙钟扣除。
+- 处于 `Executing` / `WaitingApproval` 时不检查该守卫：待执行的工具或待批准的
+  写操作不能被判定为「不落笔」而中断。
+- 用户主动中断仍会给模型一轮新的墙钟预算；这是显式人工干预，未纳入自动
+  累计。若后续证明中断被当成规避手段，再评估跨 run 继承。

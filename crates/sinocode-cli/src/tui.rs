@@ -128,6 +128,16 @@ pub(crate) enum AppEvent {
     /// 显示输出尾部（Pi `tool-execution.ts` 的 partial 结果）。命令工具执行
     /// 时是**串行**的，故路由到「当前未完成」那张卡即可。
     ToolOutputDelta { stream_type: String, line: String },
+    /// 异步工具（并行子代理批次 / 后台命令）刚派发，结果稍后回填
+    ///
+    /// core 的 `ToolExecuted` 带 `async_pending=true` 是**占位**而非执行完成：
+    /// TUI 不得把卡片标成完成、也不得提前定格「已完成」轮次摘要。
+    /// 真实结果回填时走 `ToolCallResult`（同 call_id），到那时再收口本轮。
+    AsyncToolDispatched {
+        call_id: String,
+        tool_name: String,
+        placeholder: String,
+    },
     /// 非流式推理完成
     InferenceComplete {
         content: String,
@@ -929,6 +939,10 @@ pub struct App {
     /// `task_steps` 跨轮保留，只能反映「当前清单」。若不区分本轮有没有动过
     /// 清单，历史任务的待办进度会挂到之后每一轮的完成摘要上（假进度）。
     turn_saw_task_steps: bool,
+    /// 在飞的后台异步任务 call_id（`AsyncToolDispatched` 入、`ToolCallResult`
+    /// 回填出）。非空时本轮不收尾、状态显示「等待子代理返回结果」（与 REPL
+    /// 的「[⏳ 已转入后台]…完成后自动回填结果」同口径）。
+    async_inflight: Vec<String>,
 
     /// `/resume`（无参）会话选择器：Some 时按键被选择器拦截，回车载入/ Esc 取消
     session_picker: Option<SessionPicker>,
@@ -1045,6 +1059,11 @@ pub enum AppStatus {
     AwaitingApproval,
     /// 错误
     Error,
+    /// 后台任务（并行子代理批次等）在飞，等待结果回填
+    ///
+    /// 与 `ToolCalling`（同步执行中）区分：派发占位已到、真实结果未回，
+    /// 此时定格「已完成」会误导用户以为本轮结束（2026-12-05 用户反馈）。
+    WaitingAsync,
 }
 
 /// 一轮运行结束后的定格度量（耗时 / 用量 / 结束原因 / 本轮做了什么）
@@ -1308,6 +1327,7 @@ impl App {
             turn_tool_failures: 0,
             turn_files: crate::turn_metrics::TurnFileChanges::default(),
             turn_saw_task_steps: false,
+            async_inflight: Vec::new(),
             session_picker: None,
             session_tree: None,
             model_picker: None,
@@ -4263,7 +4283,17 @@ impl App {
             self.interject_armed = false;
         }
 
-        if self.keymap.is(&key, TuiAction::Send) {
+        if self.keymap.is(&key, TuiAction::Interject) {
+            // 插话主键（Ctrl+Enter）：生成中立即注入运行中任务，空闲时
+            // 退回普通发送（不假装「已插话」）。
+            self.invalidate_completion();
+            if self.is_generating {
+                self.interject_message(tx.clone());
+            } else {
+                self.status_flash = Some("当前无运行中的任务，已按普通消息发送".to_string());
+                self.send_message(tx.clone());
+            }
+        } else if self.keymap.is(&key, TuiAction::Send) {
             self.invalidate_completion();
             self.send_message(tx.clone());
         } else if self.keymap.is(&key, TuiAction::InsertNewline) {
@@ -4956,6 +4986,14 @@ impl App {
                     tc.result_full = content;
                     tc.duration_ms = duration_ms;
                 }
+                // 后台异步任务（子代理批次）真实结果回填：从在飞清单移除；
+                // 全部回填完，状态才离开 WaitingAsync。
+                if self.async_inflight.iter().any(|id| id == &call_id) {
+                    self.async_inflight.retain(|id| id != &call_id);
+                    if self.async_inflight.is_empty() && self.status == AppStatus::WaitingAsync {
+                        self.status = AppStatus::ToolCalling;
+                    }
+                }
             }
             AppEvent::ToolOutputDelta { stream_type, line } => {
                 // 命令类工具串行执行，输出归属「当前未完成」那张卡；
@@ -4967,11 +5005,39 @@ impl App {
                     }
                 }
             }
+            AppEvent::AsyncToolDispatched {
+                call_id,
+                tool_name,
+                placeholder,
+            } => {
+                // 占位结果不代表完成：卡片保持进行中，call_id 记入在飞清单；
+                // 真实结果回填（ToolCallResult 同 call_id）时才移除，本轮才收尾。
+                self.async_inflight.push(call_id.clone());
+                if let Some(tc) = self
+                    .tool_calls
+                    .iter_mut()
+                    .rev()
+                    .find(|tc| tc.call_id == call_id)
+                {
+                    tc.output_tail
+                        .push_back(("system".to_string(), placeholder.clone()));
+                    while tc.output_tail.len() > OUTPUT_TAIL_MAX {
+                        tc.output_tail.pop_front();
+                    }
+                }
+                self.status = AppStatus::WaitingAsync;
+                self.push_notice(&format!("⏳ 已派出 {tool_name}，正在等待子代理返回结果……"));
+            }
             AppEvent::InferenceComplete {
                 content,
                 tool_calls,
             } => {
-                self.finish_turn("已完成", true);
+                // 后台异步任务（子代理批次）在飞时，本轮尚未真正结束：不提前
+                // 定格「已完成」，等结果回填后的下一个 InferenceComplete 才收尾。
+                let was_inflight = !self.async_inflight.is_empty();
+                if !was_inflight {
+                    self.finish_turn("已完成", true);
+                }
                 // 与 StreamDone 同口径：思考随消息留存，不能直接丢。
                 // 非流式回退路径的 Thinking 事件同样会累进 `current_thinking`。
                 let reasoning = std::mem::take(&mut self.current_thinking);
@@ -4990,8 +5056,14 @@ impl App {
                     self.messages.push(assistant_msg);
                 }
                 self.current_output.clear();
-                self.is_generating = false;
-                self.status = AppStatus::Idle;
+                if was_inflight {
+                    // 挂起态：在飞任务未回填完，保持 WaitingAsync，本轮不收尾；
+                    // is_generating 保持 true（后台批还在跑，用户不应发新消息）
+                    self.status = AppStatus::WaitingAsync;
+                } else {
+                    self.is_generating = false;
+                    self.status = AppStatus::Idle;
+                }
             }
             AppEvent::SessionAutoTitled { session_id, title } => {
                 self.auto_title_inflight = false;
@@ -5997,7 +6069,7 @@ fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
 fn osc_sequences_for(status: AppStatus) -> (&'static str, &'static str, &'static str) {
     match status {
         AppStatus::Idle => ("idle", "\x1b]9;4;0;0\x07", "\x1b]7501;state=idle\x1b\\"),
-        AppStatus::Generating | AppStatus::ToolCalling => (
+        AppStatus::Generating | AppStatus::ToolCalling | AppStatus::WaitingAsync => (
             "working",
             "\x1b]9;4;3;0\x07",
             "\x1b]7501;state=working\x1b\\",

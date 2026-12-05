@@ -568,6 +568,99 @@ fn card_event_result(call_id: &str, success: bool, content: &str) -> AppEvent {
     }
 }
 
+fn card_event_async_dispatched(call_id: &str, tool_name: &str, placeholder: &str) -> AppEvent {
+    AppEvent::AsyncToolDispatched {
+        call_id: call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        placeholder: placeholder.to_string(),
+    }
+}
+
+/// 异步工具（子代理批次）派发占位：本轮不收尾（不定格「已完成」摘要）、
+/// 状态挂在 WaitingAsync；真实结果回填后才移出在飞清单，下一次
+/// InferenceComplete 才允许收尾。回归：2026-12-05 用户反馈派出子代理
+/// 后等待期间界面误显「已完成」。
+#[test]
+fn async_tool_dispatch_suspends_turn_until_backfill() {
+    let mut app = test_app();
+    app.is_generating = true;
+    app.status = AppStatus::ToolCalling;
+    app.turn_started_at = Some(std::time::Instant::now());
+
+    app.handle_app_event(card_event_start(
+        "a1:0",
+        "run_subagents_parallel",
+        r#"{"tasks":2}"#,
+    ));
+    // 占位：派发瞬间的 ToolExecuted(async_pending=true)
+    app.handle_app_event(card_event_async_dispatched(
+        "a1:0",
+        "run_subagents_parallel",
+        "已派出 2 个子代理并行执行",
+    ));
+    assert_eq!(app.async_inflight, vec!["a1:0".to_string()]);
+    assert_eq!(app.status, AppStatus::WaitingAsync);
+
+    // 派发后的推理收尾（工具轮）：在飞清单非空 → 不得定格「已完成」
+    app.handle_app_event(AppEvent::InferenceComplete {
+        content: String::new(),
+        tool_calls: Vec::new(),
+    });
+    assert!(
+        app.turn_summary.is_none(),
+        "在飞任务未回填前不得定格轮次摘要"
+    );
+    assert_eq!(app.status, AppStatus::WaitingAsync);
+
+    // 真实结果回填（同 call_id）：移出在飞清单
+    app.handle_app_event(card_event_result("a1:0", true, "子代理结果"));
+    assert!(app.async_inflight.is_empty());
+    let card = app
+        .tool_calls
+        .iter()
+        .find(|tc| tc.call_id == "a1:0")
+        .unwrap();
+    assert!(card.completed && card.success, "回填后卡片才标完成");
+
+    // 回填完成后的收尾轮：在飞清单已空 → 正常定格「已完成」
+    app.handle_app_event(AppEvent::InferenceComplete {
+        content: String::new(),
+        tool_calls: Vec::new(),
+    });
+    assert!(
+        app.turn_summary.is_some(),
+        "在飞任务全部回填后，收尾轮必须定格摘要"
+    );
+}
+
+/// 占位事件把 placeholder 文本挂到卡片输出尾部（卡片渲染层可见
+/// 「已派出…正在后台运行」，而不是空白或「执行完成」）。
+#[test]
+fn async_tool_dispatch_shows_placeholder_in_card_output() {
+    let mut app = test_app();
+    app.handle_app_event(card_event_start(
+        "a2:0",
+        "run_subagents_parallel",
+        r#"{"tasks":3}"#,
+    ));
+    app.handle_app_event(card_event_async_dispatched(
+        "a2:0",
+        "run_subagents_parallel",
+        "已派出 3 个子代理并行执行",
+    ));
+    let card = app
+        .tool_calls
+        .iter()
+        .find(|tc| tc.call_id == "a2:0")
+        .unwrap();
+    let tail: Vec<String> = card.output_tail.iter().map(|(_, l)| l.clone()).collect();
+    assert!(
+        tail.iter().any(|line| line.contains("已派出 3 个子代理")),
+        "卡片输出尾部应显示占位文案: {tail:?}"
+    );
+    assert!(!card.completed, "占位不是完成，卡片不得提前标完成");
+}
+
 /// 卡片按 `call_id` 各归各卡：同名工具连续两次调用不会把结果记到第一条上
 /// （旧版按「名字 + 未完成」倒查就会串）。
 #[test]
@@ -6228,6 +6321,34 @@ async fn interject_chord_enqueues_soft_interrupt_while_generating() {
         sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
         "插话必须按用户消息来源注入"
     );
+    assert!(app.is_generating, "插话不得打断当前任务");
+    assert!(!app.interjections.is_empty(), "本端应回显插话原话");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 主键 Ctrl+Enter：生成中单键直发插话（不排队、不打断当前任务）
+#[tokio::test]
+async fn ctrl_enter_interjects_while_generating() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("ctrl-enter");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.input = "别用 bash，用 PowerShell".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert!(app.input.is_empty(), "插话后输入框应清空");
+    assert_eq!(app.queue_len(), 0, "插话不是排队，不进 follow-up");
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        1,
+        "Ctrl+Enter 必须进入 soft_interrupt 队列"
+    );
+    let taken = sinocode_core::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+    assert_eq!(taken[0].content, "别用 bash，用 PowerShell");
     assert!(app.is_generating, "插话不得打断当前任务");
     assert!(!app.interjections.is_empty(), "本端应回显插话原话");
     sinocode_core::soft_interrupt::clear_session(&sid);

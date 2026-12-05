@@ -883,6 +883,22 @@ impl AgentLoop {
         let max_low_output_enabled = max_low_output_iterations > 0;
         let mut low_output_iterations: u64 = 0;
         let mut low_output_nudge_stage: u8 = 0;
+        // ── 首次写操作停滞守卫（v1.0.631）──────────────────────────────────
+        // 低产出守卫按「轮数」计数，仍可被成功只读工具、todo_write 和长工具执行
+        // 稀释；本守卫改按墙钟判定「任务要求落盘，却迟迟没有第一次成功写操作」。
+        // 只对明确写意图且非验证型任务启用；一旦出现首次写操作，本次 run 内
+        // 永久关闭，避免对「改一点、再读一点」的正常交替误报。
+        let mutation_stall_secs = self.config.no_mutation_stall_secs;
+        let mutation_stall_goal = self.effective_task_goal();
+        let mutation_stall_applicable = mutation_stall_secs > 0
+            && !self.config.plan_mode
+            && Self::goal_has_write_intent(&mutation_stall_goal)
+            && !super::heuristics::is_explanatory_task(&mutation_stall_goal)
+            && (!super::heuristics::is_verification_task(&mutation_stall_goal)
+                || super::heuristics::verification_has_write_followup(&mutation_stall_goal));
+        let mut mutation_stall_started = std::time::Instant::now();
+        let mut mutation_stall_advisory_sent = false;
+        let mut first_mutation_seen = self.task_mutation_observed;
         // §9-5：轮次边界触发标志。true 表示当前迭代的工具结果已落地，
         // 进入 BuildingPrompt 时须触发一次 PrepareNextTurn（对齐 Pi `lastCompletedTurn`
         // 语义：assistant+工具结果之后、下一次 provider 请求前），触发后清零。
@@ -918,6 +934,15 @@ impl AgentLoop {
                 // 同步刷新 run 级墙钟，避免长批次/长编译被误判为模型卡死而切模型。
                 last_wall_content_instant = std::time::Instant::now();
                 wall_tool_blocked = std::time::Duration::ZERO;
+                // 后台子代理可能已经完成过写操作（apply_async_completion →
+                // impl_finalize 置位 task_mutation_observed），这里必须同步，否则
+                // 主循环仍以为「没落笔」，会在后台任务结束后误报停滞。
+                if self.task_mutation_observed {
+                    first_mutation_seen = true;
+                }
+                // 后台任务完成是有效推进：重新计时，避免把等待/轮询时长算成空转。
+                mutation_stall_started = std::time::Instant::now();
+                mutation_stall_advisory_sent = false;
             }
             // 是否有在飞的后台任务：等待期间模型反复轮询（同样的 check_command /
             // read_tool_result 调用）属于正常行为，不应计入"病态循环/空转"的
@@ -933,6 +958,98 @@ impl AgentLoop {
                 adaptive_nudge_count = 0;
                 low_output_iterations = 0;
                 low_output_nudge_stage = 0;
+                // 后台任务在飞期间不计入「首次写操作」墙钟：等待长编译/子代理是
+                // 真实工作，不能让守卫在等待结束后立刻按两倍阈值切模型。
+                mutation_stall_started = std::time::Instant::now();
+                mutation_stall_advisory_sent = false;
+            }
+
+            // ── 首次写操作停滞守卫（墙钟）──────────────────────────────────
+            // 只在「明确要求落盘 + 非验证/解释型任务 + 尚无成功写操作」时生效。
+            // 达到阈值先提醒一次；两倍阈值仍无写操作则尝试切备用模型，失败止损。
+            //
+            // 即将执行工具或等待审批时跳过：这两步可能正是写操作（edit_file 待
+            // 执行/待用户批准），此时止损会打断正在落地的修改；墙钟包含用户审批
+            // 等待时长，也不应据此判定模型空转。
+            let about_to_write = matches!(
+                self.state.state,
+                AgentState::Executing | AgentState::WaitingApproval
+            );
+            if mutation_stall_applicable
+                && !first_mutation_seen
+                && !awaiting_background_work
+                && !about_to_write
+            {
+                let elapsed = mutation_stall_started.elapsed().as_secs();
+                match super::heuristics::mutation_stall_action(
+                    elapsed,
+                    mutation_stall_secs,
+                    mutation_stall_advisory_sent,
+                ) {
+                    super::heuristics::MutationStallAction::None => {}
+                    super::heuristics::MutationStallAction::Advise => {
+                        mutation_stall_advisory_sent = true;
+                        let rounds = self.state.iteration as u64;
+                        let mut nudge =
+                            super::heuristics::build_mutation_stall_reminder(elapsed, rounds);
+                        if let Some(anchor) = build_task_plan_anchor(
+                            &self.state.task_steps,
+                            &self.state.task_step_statuses,
+                            self.state.task_current,
+                        ) {
+                            nudge.push_str(&anchor);
+                        }
+                        warn!(
+                            "首次写操作停滞守卫：{}s / {} 轮仍无成功写操作，注入收敛提示",
+                            elapsed, rounds
+                        );
+                        self.messages.push(ChatMessage::system(&nudge));
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!(
+                                "任务要求修改文件，但已连续约 {}s、{} 轮只读探索仍无落笔，已注入收敛提示（要求立即执行最小改动或说明阻碍）。",
+                                elapsed, rounds
+                            )))
+                            .await;
+                    }
+                    super::heuristics::MutationStallAction::Recover => {
+                        let reason = format!(
+                            "任务要求落盘，但连续 {}s 只读探索、尚未修改任何文件",
+                            elapsed
+                        );
+                        if self.try_model_recovery(&reason).await {
+                            mutation_stall_started = std::time::Instant::now();
+                            mutation_stall_advisory_sent = false;
+                            consecutive_no_content_iterations = 0;
+                            last_no_content_tool_signature = None;
+                            continue;
+                        }
+                        warn!(
+                            "首次写操作停滞守卫：{}，终止推理循环（阈值 {}s）",
+                            reason, mutation_stall_secs
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Warning(format!(
+                                "{}。已给出收敛提示仍无落笔，任务已自动停止。请缩小任务或更换模型后重试。",
+                                reason
+                            )))
+                            .await;
+                        let _ = self
+                            .event_tx
+                            .send(AgentStreamEvent::Error(format!(
+                                "任务已自动停止：{}",
+                                reason
+                            )))
+                            .await;
+                        self.settle_all_async_tools("任务已停止，不再等待后台任务")
+                            .await;
+                        return Ok((
+                            AgentOutput::Error(format!("{}，已自动停止。", reason)),
+                            self.messages.clone(),
+                        ));
+                    }
+                }
             }
 
             // QueuedMessages: 迭代边界消费用户补充消息（steering），
@@ -1536,7 +1653,7 @@ impl AgentLoop {
                         // 硬停：已给过一次收敛提示仍连续只读空转 → 判定为打转
                         if low_output_iterations >= max_low_output_iterations {
                             let reason = format!(
-                                "连续 {} 轮只读探索且无实质产出（未修改任何文件、未更新任务清单、正文过短）",
+                                "连续 {} 轮只读探索且无实质产出（未修改任何文件，正文过短）",
                                 low_output_iterations
                             );
                             // 先尝试切换备用模型（排障兜底），失败才真正止损
@@ -1741,7 +1858,15 @@ impl AgentLoop {
                             self.state.state = AgentState::BuildingPrompt;
                         }
                     }
-                    wall_tool_blocked += exec_start.elapsed();
+                    let exec_elapsed = exec_start.elapsed();
+                    wall_tool_blocked += exec_elapsed;
+                    // 长时间工具执行（编译/安装/全量测试）是真实工作，不是模型
+                    // 只读空转；把它从「首次写操作」墙钟中扣除，避免合法长任务
+                    // 在首次落笔前就被判停滞。小工具（读文件/grep）不扣，保持
+                    // 对「读一点、想一会」空转的敏感度。
+                    if exec_elapsed >= std::time::Duration::from_secs(60) {
+                        mutation_stall_started += exec_elapsed;
+                    }
                     // 产出感知总超时的滚动基准同步重置：有工具执行即视为有产出，
                     // 持续推进的长任务（打包/编译/安装等长工具）不会因固定墙钟被误杀停。
                     last_activity_instant = std::time::Instant::now();
@@ -1754,6 +1879,12 @@ impl AgentLoop {
                     {
                         last_wall_content_instant = std::time::Instant::now();
                         wall_tool_blocked = std::time::Duration::ZERO;
+                    }
+                    // 首次成功写操作出现后，本次 run 内不再启用「迟迟不落笔」守卫。
+                    // `task_mutation_observed` 只在 MUTATING_TOOL_NAMES 成功时置位
+                    // （impl_finalize.rs），与权限/审批结果一致。
+                    if self.task_mutation_observed {
+                        first_mutation_seen = true;
                     }
                     info!("Executing 步骤完成，当前状态={:?}", self.state.state);
                 }

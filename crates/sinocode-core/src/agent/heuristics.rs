@@ -528,6 +528,25 @@ pub(super) fn default_max_low_output_iterations() -> u64 {
     16
 }
 
+/// v1.0.352–v1.0.602 期间 `max_low_output_iterations` 的默认值。
+///
+/// 用户 `config.toml` 里显式写下的 64 多半是旧版默认被持久化的结果，会覆盖
+/// v1.0.603 起的新默认 16。配置加载时据此做一次内存迁移（见
+/// `AgentLoopConfig::migrate_legacy_low_output_threshold`），避免旧配置让
+/// 低产出硬停重新退化成「永不触发」。
+pub(super) const LEGACY_MAX_LOW_OUTPUT_ITERATIONS: u64 = 64;
+
+/// `no_mutation_stall_secs` 的默认值（供 serde 属性使用）。
+///
+/// 「任务要求落盘、但一直只读探索」的墙钟阈值。2026-12-05 21:26 会话实证：
+/// 模型在 40 分钟内读了 118 次文件（同一文件 38 次）、0 次写操作，期间既有
+/// 只读成功工具刷新墙钟，又有 `todo_write` 清零计数，所有停滞守卫都被绕开。
+/// 取 10 分钟：正常实现任务在首次落笔前不会连续只读这么久；达到阈值先注入
+/// 一次可见警告，达到两倍再走模型恢复/止损。
+pub(super) fn default_no_mutation_stall_secs() -> u64 {
+    600
+}
+
 /// `no_content_wall_clock_timeout_secs` 的默认值（供 serde 属性使用）
 pub(super) fn default_no_content_wall_clock_timeout_secs() -> u64 {
     600
@@ -1692,6 +1711,7 @@ pub(super) fn is_verification_task(user_message: &str) -> bool {
         "实现",
         "改动",
         "修改",
+        "修复",
         "问题",
         "bug",
         "是否正确",
@@ -1704,6 +1724,119 @@ pub(super) fn is_verification_task(user_message: &str) -> bool {
     ];
     let msg = user_message.to_lowercase();
     VERIFY_VERBS.iter().any(|w| msg.contains(w)) && CODE_TARGETS.iter().any(|w| msg.contains(w))
+}
+
+/// 验证型目标是否同时带有「验证完成后要动手」的后续动作。
+///
+/// `is_verification_task` 只按「验证动词 + 代码目标」判类；「检查问题出在哪里，
+/// 然后修复」也会命中，但它显然是写任务。首次写操作守卫据此排除纯验证任务时，
+/// 必须保留带顺序连词的修复请求（然后/并/再/之后/接着/并且/同时）。
+///
+/// 不能只看向后连词：`请检查并确认当前实现是否有问题` 也含「并」，但只是
+/// 复核，不是写任务。这里要求连词后的**同一分句**里出现具体写动作，且该分句
+/// 不是疑问/复核句（是否 / 有没有 / 确认 / 核对 …），避免把纯检查误判为写。
+pub(super) fn verification_has_write_followup(goal: &str) -> bool {
+    const SEQUENCE_MARKERS: &[&str] = &[
+        "然后",
+        "并",
+        "再",
+        "之后",
+        "接着",
+        "并且",
+        "同时",
+        " then ",
+        " and ",
+        " after that ",
+    ];
+    const WRITE_ACTIONS: &[&str] = &[
+        "修复",
+        "修改",
+        "改掉",
+        "改成",
+        "改为",
+        "调整",
+        "替换",
+        "更新",
+        "删除",
+        "新增",
+        "添加",
+        "加上",
+        "去掉",
+        "重写",
+        "补齐",
+        "补上",
+        "修好",
+        "实现",
+        "fix",
+        "modify",
+        "change",
+        "implement",
+        "update",
+        "remove",
+        "add",
+        "rewrite",
+    ];
+    const INTERROGATIVE_MARKERS: &[&str] = &[
+        "是否",
+        "有没有",
+        "能否",
+        "确认",
+        "核对",
+        "检查",
+        "复核",
+        "审查",
+        "看一下",
+        "吗",
+        "whether",
+        "confirm",
+        "verify",
+        "review",
+        "check",
+    ];
+    const CLAUSE_BREAKS: &[char] = &['，', '。', '；', '！', '？', ',', '.', ';', '!', '?', '\n'];
+    // 英文按小写匹配；中文不受影响。
+    let goal = goal.to_lowercase();
+    SEQUENCE_MARKERS.iter().any(|marker| {
+        goal.match_indices(marker).any(|(idx, _)| {
+            let tail = &goal[idx + marker.len()..];
+            let clause = tail
+                .split(|c| CLAUSE_BREAKS.contains(&c))
+                .next()
+                .unwrap_or(tail);
+            WRITE_ACTIONS.iter().any(|w| clause.contains(w))
+                && !INTERROGATIVE_MARKERS.iter().any(|w| clause.contains(w))
+        })
+    })
+}
+
+/// 目标是否更像「解释/说明/分析」类只读请求。
+///
+/// `goal_has_write_intent` 只做动词包含匹配，「解释一下这个实现」会因「实现」
+/// 被误判为写任务。首次写操作停滞守卫会据此误报只读请求，因此额外排除显式
+/// 解释/原理类措辞；混合任务（如「分析并修复」）宁可保守不启用守卫，也不
+/// 在纯咨询任务上反复催促落笔。
+pub(super) fn is_explanatory_task(text: &str) -> bool {
+    const EXPLAIN_MARKERS: &[&str] = &[
+        "解释",
+        "说明",
+        "讲一下",
+        "讲讲",
+        "分析一下",
+        "为什么会",
+        "为什么",
+        "是什么",
+        "如何工作",
+        "怎么工作",
+        "工作原理",
+        "原理",
+        "explain",
+        "what is",
+        "why does",
+        "why is",
+        "how does",
+    ];
+    let lower = text.to_lowercase();
+    EXPLAIN_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 pub(super) fn is_broad_decomposable_task(user_message: &str) -> bool {
@@ -1743,9 +1876,14 @@ pub(super) fn is_broad_decomposable_task(user_message: &str) -> bool {
 
 /// 判断单轮迭代是否属于"只读空转轮"（纯函数，便于单元测试）。
 ///
-/// 只读空转 = 本轮至少发起了一次工具调用，且这些调用**全部**是只读工具
-/// （不含任何会改动工作区的工具与任务清单工具），同时向用户输出的正文
-/// 短于 [`LOW_OUTPUT_CONTENT_THRESHOLD`]。
+/// 只读空转 = 本轮至少发起了一次工具调用，且这些调用**全部**是只读工具、
+/// **不含任何会改动工作区的工具**，同时向用户输出的正文短于
+/// [`LOW_OUTPUT_CONTENT_THRESHOLD`]。
+///
+/// `todo_write` 自 v1.0.631 起不再豁免：它只是把计划写下来，不改变工作区。
+/// 2026-12-05 21:26 会话里模型正是用一次 `todo_write` 同时清零了低产出与
+/// 推理量两条守卫，随后又继续只读 20 多轮。计划动作只有在后续真正落笔时才
+/// 算进展。
 ///
 /// - `tools`：本轮全部工具调用，元素为 `(工具名, 是否只读工具)`。
 /// - `content_chars`：本轮正文（trim 后）字符数。
@@ -1778,12 +1916,11 @@ pub(super) fn is_low_output_iteration_with(
         return false;
     }
     let has_mutation = tools.iter().any(|(n, _)| MUTATING_TOOL_NAMES.contains(n));
-    let has_todo = tools.iter().any(|(n, _)| *n == "todo_write");
     let all_readonly = tools
         .iter()
         .enumerate()
         .all(|(i, (_, readonly))| *readonly || readonly_probes.contains(&i));
-    !has_mutation && !has_todo && all_readonly && content_chars < LOW_OUTPUT_CONTENT_THRESHOLD
+    !has_mutation && all_readonly && content_chars < LOW_OUTPUT_CONTENT_THRESHOLD
 }
 
 /// 触发「推理量」自纠偏的累计字符数（自最近一次写操作/任务清单更新/用户消息以来）。
@@ -1808,8 +1945,12 @@ pub(super) const REASONING_VOLUME_MIN_ROUNDS: usize = 4;
 /// 统计自最近一次实质推进以来，只读工具轮累计写出的推理字符数与轮数。
 ///
 /// 实质推进 = 用户消息 / 文件改动工具（[`MUTATING_TOOL_NAMES`]）/
-/// `todo_write`（计划已外化，后续应直接执行） / 带正文的最终回复。
-/// 遇到任一推进点即停止回溯；只统计带工具调用且这些调用都不是推进的助手轮。
+/// 带正文的最终回复。遇到任一推进点即停止回溯；只统计带工具调用且这些调用
+/// 都不是推进的助手轮。
+///
+/// `todo_write` **不再**是推进点（v1.0.631）：它只外化计划，不改变工作区，
+/// 却会被模型当成「已推进」的信号继续只读。2026-12-05 21:26 会话里一次
+/// `todo_write` 同时清零了低产出与推理量计数，之后又空转 20 多轮。
 ///
 /// 纯思考轮（无工具调用）不计入：它们由 `think_only_progress_signal` 的
 /// 4..12 递进提醒与第 13 轮上限单独管理，避免两条守卫重复计数。
@@ -1824,10 +1965,9 @@ pub(super) fn reasoning_volume_since_progress(messages: &[ChatMessage]) -> (usiz
                     // 无工具调用的回复（正文或纯思考）是推进点或另一条守卫的职责。
                     break;
                 };
-                let has_progress = tools.iter().any(|tc| {
-                    let name = tc.function.name.as_str();
-                    MUTATING_TOOL_NAMES.contains(&name) || name == "todo_write"
-                });
+                let has_progress = tools
+                    .iter()
+                    .any(|tc| MUTATING_TOOL_NAMES.contains(&tc.function.name.as_str()));
                 if has_progress {
                     break;
                 }
@@ -1859,6 +1999,54 @@ pub(super) fn build_reasoning_volume_reminder(chars: usize, rounds: usize) -> St
          不要再重新评估已排除的选项；立即用 `todo_write` 记录 1–3 步并开始 `edit_file`/`write_file`，\
          或直接输出最终结论与阻碍。",
         chars / 1000
+    )
+}
+
+/// 「任务要求落盘、但首次写操作迟迟没有发生」的守卫动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MutationStallAction {
+    /// 未到阈值，或本轮无需动作。
+    None,
+    /// 到达阈值：注入一次可见警告，要求立即落笔或说明阻碍。
+    Advise,
+    /// 到达两倍阈值：先尝试切换备用模型，失败则止损。
+    Recover,
+}
+
+/// 根据已流逝墙钟与阈值决定首次写操作停滞守卫的动作（纯函数）。
+///
+/// - `threshold_secs == 0` 表示用户禁用该守卫；
+/// - 先警告、再恢复：与低产出守卫「先提示后硬停」的升级节奏一致；
+/// - 达到 `2 * threshold_secs` 时不再重复警告，直接走模型恢复。
+pub(super) fn mutation_stall_action(
+    elapsed_secs: u64,
+    threshold_secs: u64,
+    advisory_sent: bool,
+) -> MutationStallAction {
+    if threshold_secs == 0 {
+        return MutationStallAction::None;
+    }
+    if elapsed_secs >= threshold_secs.saturating_mul(2) {
+        MutationStallAction::Recover
+    } else if elapsed_secs >= threshold_secs && !advisory_sent {
+        MutationStallAction::Advise
+    } else {
+        MutationStallAction::None
+    }
+}
+
+/// 生成「任务要求落盘、却一直只读」的守卫提示（纯函数，便于单元测试）。
+///
+/// 明确给出三条出路（立即落最小改动 / 只补读最小片段后动手 / 说明证据并收尾），
+/// 避免模型把它理解成「继续分析」的新指令。文案不结束 turn、不改权限。
+pub(super) fn build_mutation_stall_reminder(elapsed_secs: u64, rounds: u64) -> String {
+    format!(
+        "（系统守卫提示，不是用户的新任务）任务要求修改代码，但已连续约 {elapsed_secs} 秒、\
+         {rounds} 轮只读探索，尚未成功修改任何文件。现在停止扩大调查范围：\
+         ① 若已能确认至少一处改动，立即用 edit_file / write_file 落地最小改动；\
+         ② 若还缺关键信息，只补读决定下一步所必需的最小片段，然后立即动手；\
+         ③ 若确认无需改动，直接说明已读证据与结论并收尾。\
+         不要重复读取已有结果，也不要把方案继续写在思考里。"
     )
 }
 
