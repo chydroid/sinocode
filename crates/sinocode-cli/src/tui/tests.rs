@@ -5254,11 +5254,11 @@ fn update_install_failed_sets_available_notice() {
     assert!(app.update_installed.is_none(), "安装失败不应置「已装」");
 }
 
-/// 空正文增量（GLM 伴随工具调用发的 `content: ""`）不清空思考区；
-/// 非空正文 token 才表示思考阶段结束（2026-11-08 用户实测：一上来全是
-/// 工具调用、思考内容一闪即逝——空增量触发清空的根因）。
+/// 思考内容要活到轮次结束：正文 token 不再清空思考区，`StreamDone`
+/// 把思考转正到 assistant 消息的 `reasoning_content`（用户实测：流式一结束
+/// 思考就消失，只剩工具卡片）。
 #[test]
-fn empty_stream_token_preserves_thinking() {
+fn stream_done_persists_thinking_into_message() {
     let mut app = test_app();
     app.is_generating = true;
 
@@ -5270,10 +5270,42 @@ fn empty_stream_token_preserves_thinking() {
     assert_eq!(app.current_thinking, "先想一下步骤", "空增量不清思考");
     assert_eq!(app.current_output, "", "空增量不产生正文");
 
-    // 非空正文：思考阶段结束（既有语义）
+    // 非空正文：思考仍保留（结束后要随消息落库，中途清掉就永远丢了）
     app.handle_app_event(AppEvent::StreamToken("开始干活".to_string()));
-    assert!(app.current_thinking.is_empty(), "正文开始清思考");
+    assert_eq!(app.current_thinking, "先想一下步骤", "正文开始不清思考");
     assert_eq!(app.current_output, "开始干活");
+
+    // 流式结束：思考转正到消息历史，缓冲清空
+    app.handle_app_event(AppEvent::StreamDone);
+    assert!(app.current_thinking.is_empty(), "转正后清缓冲");
+    let last = app.messages.last().expect("应入列 assistant 消息");
+    assert_eq!(last.role, "assistant");
+    assert_eq!(
+        last.reasoning_content.as_deref(),
+        Some("先想一下步骤"),
+        "思考必须随消息留存"
+    );
+}
+
+/// 历史消息里的思考要渲染进对话区（`MessagesSynced` 回来的是 core 权威
+/// 历史，其中 `reasoning_content` 由 `step_infer` 写入）。
+#[test]
+fn synced_history_reasoning_is_rendered() {
+    let mut app = test_app();
+    let mut msg = ChatMessage::assistant("结论");
+    msg.reasoning_content = Some("先读后端路由文件，再核对 schema".to_string());
+    app.handle_app_event(AppEvent::MessagesSynced(vec![msg]));
+
+    let width = crate::tui::render::chat_area_width(60, app.side_panel);
+    let doc = crate::tui::chat_doc::build_live_history(&app, width as usize, 0);
+    let text: String = doc
+        .rows
+        .iter()
+        .flat_map(|r| r.spans.iter().map(|s| s.text.as_ref()))
+        .collect();
+    assert!(text.contains("🧠 思考"), "思考标题行缺失: {text}");
+    assert!(text.contains("先读后端路由文件"), "思考正文缺失: {text}");
+    assert!(text.contains("结论"), "正文仍要渲染");
 }
 
 /// `/model` 无参打开模型选择器（Claude Code 同款）：↑↓/数字/Enter 切换

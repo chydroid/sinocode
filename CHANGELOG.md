@@ -1,3 +1,35 @@
+## [1.0.630] — 2026-12-05
+
+### 修复：TUI 思考内容流式结束后即消失，只剩工具卡片
+
+**根因**（三处叠加，缺一处都表现为「思考留不下来」）：
+
+1. `tui.rs` 的 `AppEvent::StreamToken` 在首个非空正文 token 到达时清空
+   `current_thinking`——思考阶段一结束（模型开始写正文）缓冲就没了。
+2. `AppEvent::StreamDone` / `InferenceComplete` 同样无条件清空缓冲，且组装
+   assistant 消息时用 `ChatMessage::assistant(...)`，**从未把思考写进
+   `reasoning_content`**。于是思考只存在于流式尾部那几帧。
+3. `tui/chat_doc.rs::push_message_rows` 的 assistant 分支只渲染 `msg.content`，
+   即使 core（`agent/step_infer.rs` 已把 `last_inference_reasoning` 落到
+   assistant 消息）经 `MessagesSynced` 回灌了权威历史，TUI 也不显示。
+
+**修复**：
+
+- 正文 token 不再清思考区；思考与正文在尾部本就分段渲染，同时可见是正确形态。
+- `StreamDone` 与 `InferenceComplete` 改为 `std::mem::take` 取走思考并写入新
+  assistant 消息的 `reasoning_content`（非空才写），既保证 `MessagesSynced`
+  之前界面不丢，也让 TUI 自己持久化的历史带上思考。
+- `chat_doc` 新增 `push_reasoning_rows`：历史 assistant 消息的思考以
+  「🧠 思考」标题 + 暗色斜体渲染，逐行限 600 字符（与流式尾部同口径）。不跟随
+  `general.reasoning_preview_len`——那是 GUI 的折叠预览配置，TUI 没有展开交互，
+  按它折叠等于再次看不到。
+- `App::message_sig` 的字节摘要并入 `reasoning_content` 长度（`reasoning_len`）：
+  思考只改该字段、不改正文长度，漏掉会让「同一条消息先无思考、后有思考」的
+  替换命中旧签名，思考行永远画不出来。
+
+**验证**：`cargo test -p sinocode-cli`（660 通过，含新增
+`stream_done_persists_thinking_into_message`、`synced_history_reasoning_is_rendered`）。
+
 ## [1.0.629] — 2026-12-05
 
 ### 修复：低产出收敛提示不再打断执行，并消除长配置下的干预空窗

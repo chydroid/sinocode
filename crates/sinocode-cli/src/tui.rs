@@ -515,6 +515,14 @@ fn extract_change_stats(name: &str, content: &str, diff: &[DiffLine]) -> Option<
 
 type CardSignature = (usize, usize, usize, usize, usize, usize, u64, usize, usize);
 
+/// 消息的思考内容长度：`message_sig` 的字节摘要必须包含它。
+///
+/// 思考只经 `reasoning_content` 进历史（正文长度不变），漏掉就会让
+/// 「同一轮先无思考、后有思考」的替换命中旧签名，思考行永远画不出来。
+fn reasoning_len(msg: &ChatMessage) -> usize {
+    msg.reasoning_content.as_deref().map_or(0, str::len)
+}
+
 fn card_signature(cards: &[ToolCallStatus]) -> CardSignature {
     let mut sig: CardSignature = (cards.len(), 0, 0, 0, 0, 0, 0, 0, 0);
     for c in cards {
@@ -3540,7 +3548,7 @@ impl App {
         let last_len = self
             .messages
             .last()
-            .map(|m| m.content.text_len())
+            .map(|m| m.content.text_len() + reasoning_len(m))
             .unwrap_or(0);
         let mut memo = self.sig_memo.borrow_mut();
         if !memo.valid
@@ -3550,7 +3558,11 @@ impl App {
         {
             memo.valid = true;
             memo.count = count;
-            memo.live_bytes = self.messages.iter().map(|m| m.content.text_len()).sum();
+            memo.live_bytes = self
+                .messages
+                .iter()
+                .map(|m| m.content.text_len() + reasoning_len(m))
+                .sum();
             memo.last_role = last_role;
             memo.last_len = last_len;
         }
@@ -3566,7 +3578,7 @@ impl App {
         let last = self
             .messages
             .last()
-            .map(|m| (m.role.clone(), m.content.text_len()))
+            .map(|m| (m.role.clone(), m.content.text_len() + reasoning_len(m)))
             .or(archived_last);
         (
             self.archived_messages.len() + memo.count,
@@ -4745,12 +4757,10 @@ impl App {
         self.adopt_bottom_if_at_bottom();
         match event {
             AppEvent::StreamToken(token) => {
-                // 首个**非空**正文 token 到达表示思考阶段结束，清空 thinking
-                // 区块。空串增量不是正文开始（GLM 等会伴随工具调用发
-                // `content: ""`），不清——否则思考内容一闪即逝。
-                if !token.is_empty() && !self.current_thinking.is_empty() {
-                    self.current_thinking.clear();
-                }
+                // 正文 token 不再清空思考区：思考要留到 StreamDone 时随
+                // assistant 消息落进历史，中途清掉就永远丢了（用户实测：
+                // 一结束只剩工具卡片，思考全消失）。思考行与正文行在尾部
+                // 本来就分段渲染，同时可见是正确的展示形态。
                 self.current_output.push_str(&token);
             }
             AppEvent::StreamThinking(thinking) => {
@@ -4803,7 +4813,11 @@ impl App {
                 }
             }
             AppEvent::StreamDone => {
-                self.current_thinking.clear();
+                // 思考内容转正：随本轮 assistant 消息落进展示历史。此前这里直接
+                // 清空，思考只在流式阶段可见、结束时即消失（只有工具卡片留下）。
+                // 权威历史里的 reasoning_content 由 core 另行写入；这里保证
+                // `MessagesSynced` 之前界面也不丢。
+                let reasoning = std::mem::take(&mut self.current_thinking);
                 // 流式输出完成，将当前输出添加到消息历史
                 if !self.current_output.is_empty()
                     || self
@@ -4828,7 +4842,7 @@ impl App {
                         })
                         .collect();
 
-                    let assistant_msg = if completed_tool_calls.is_empty() {
+                    let mut assistant_msg = if completed_tool_calls.is_empty() {
                         ChatMessage::assistant(&self.current_output)
                     } else {
                         ChatMessage::assistant_with_tools(
@@ -4836,6 +4850,9 @@ impl App {
                             completed_tool_calls.clone(),
                         )
                     };
+                    if !reasoning.trim().is_empty() {
+                        assistant_msg.reasoning_content = Some(reasoning);
+                    }
                     self.messages.push(assistant_msg);
 
                     // 如果有工具调用，需要执行工具并继续推理
@@ -4955,16 +4972,21 @@ impl App {
                 tool_calls,
             } => {
                 self.finish_turn("已完成", true);
-                self.current_thinking.clear();
+                // 与 StreamDone 同口径：思考随消息留存，不能直接丢。
+                // 非流式回退路径的 Thinking 事件同样会累进 `current_thinking`。
+                let reasoning = std::mem::take(&mut self.current_thinking);
                 // 非流式推理完成
                 // 流式路径（StreamDone）已组装 assistant 消息，此处会收到空的 InferenceComplete，
                 // 跳过空内容避免重复推入空气泡
                 if !content.is_empty() || !tool_calls.is_empty() {
-                    let assistant_msg = if tool_calls.is_empty() {
+                    let mut assistant_msg = if tool_calls.is_empty() {
                         ChatMessage::assistant(&content)
                     } else {
                         ChatMessage::assistant_with_tools(&content, tool_calls)
                     };
+                    if !reasoning.trim().is_empty() {
+                        assistant_msg.reasoning_content = Some(reasoning);
+                    }
                     self.messages.push(assistant_msg);
                 }
                 self.current_output.clear();

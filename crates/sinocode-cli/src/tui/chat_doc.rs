@@ -577,6 +577,11 @@ fn push_message_rows(
             lines.push(CachedRow::empty()); // 空行分隔
         }
         "assistant" => {
+            // 思考内容先于正文：流式阶段结束后 `current_thinking` 会清空，
+            // 历史里的 reasoning_content 是它唯一的留存形态。
+            if let Some(reasoning) = msg.reasoning_content.as_deref() {
+                push_reasoning_rows(lines, reasoning, &t);
+            }
             // 简单 Markdown 渲染：代码块高亮 + 管道表格
             push_markdown_lines(lines, &msg.content.as_text_cow(), &t, width);
             lines.push(CachedRow::empty()); // 空行分隔
@@ -646,6 +651,34 @@ fn finish_document(
         rows,
         card_rows,
         prompt_rows,
+    }
+}
+
+/// 历史 assistant 消息的思考内容：暗色斜体，逐行限制到 600 字符（与流式
+/// 尾部的 `current_thinking` 同口径），避免超长思考吃掉整屏。
+///
+/// 不跟随 `general.reasoning_preview_len`：那是 GUI 的折叠预览配置，TUI
+/// 没有展开交互，按它折叠等于再次「思考看不到」。
+fn push_reasoning_rows(lines: &mut Vec<CachedRow>, reasoning: &str, t: &Theme) {
+    let text = textutil::strip_ansi(reasoning);
+    if text.trim().is_empty() {
+        return;
+    }
+    lines.push(CachedRow::styled(
+        Style::default()
+            .fg(t.muted)
+            .add_modifier(Modifier::ITALIC | Modifier::BOLD),
+        "  🧠 思考",
+    ));
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let trimmed: String = line.chars().take(600).collect();
+        lines.push(CachedRow::styled(
+            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+            format!("  {trimmed}"),
+        ));
     }
 }
 
