@@ -1,3 +1,223 @@
+## [1.0.629] — 2026-12-05
+
+### 修复：低产出收敛提示不再打断执行，并消除长配置下的干预空窗
+
+**根因**：2026-12-05 11:50 会话（TUI `/model` 跨 Provider 选择，`max_low_output_iterations=64`）
+中，模型在 16 轮只读探索后于 11:54 收到第 1 阶段收敛提示。提示内容为
+「本轮不要修改文件——先把结论和决定讲清楚，下一步再按决定行动」，与同一请求里的
+「任务进行中，继续推进」提醒直接冲突。模型随后用一整轮 **14204 字符**反复权衡这
+两条指令，之后又继续只读探索 16 轮才在 11:58 开始写文件——整段推理累计约 14.2 万
+字符，其中同一套路由/`fork_router` 设计被重复推导 6 次以上。
+
+**证据**：会话 `session_202612051139187270000` 的 `events[313]` 为该 Warning，
+`IterationProgress.current=16` 紧随其后；下一轮 assistant 的 `reasoning_content`
+明确写道 “The host message explicitly says don't modify this turn. Hmm — conflicting”。
+旧口径 stage-0 在 16 轮、stage-1 在 `3/4=48` 轮，16→48 之间 32 轮零干预；
+模型实际在第 32 轮左右才开始 `edit_file`。
+
+**修复**：
+
+- `build_low_output_nudge` stage 0：移除「本轮不要修改文件」，改为要求
+  「①结论+证据（file:line）②明确决定 ③用 `todo_write` 把 1–3 项改动落成清单，
+  并在**同一轮内**开始 `edit_file`/`write_file`」，同时声明「不是用户的新任务」。
+  `todo_write` 会被低产出判定视为实质产出，计数随即归零，也避免后续每轮重新推导。
+- `low_output_nudge_checkpoint`：stage-0 仍为 `min(max/2, 16)`；stage n≥1 改为
+  按 `gap = max(stage0/2, 2)` 固定步长递进（`max=64` → 16/24/32/40/48/56），
+  直至硬停阈值，消除旧 `3/4` 口径造成的大段零干预空窗。默认 `max=16` 的
+  8/12 行为不变。
+- 用户可见 Warning 文案同步为「要求先给结论与决策，并立即按决策执行」。
+
+**验证**：`cargo test -p sinocode-core --lib agent::tests::part1`（含新增
+`max=64 → 16/24/32/…/56` 与「stage 0 不得再出现『本轮不要修改文件』」断言）。
+
+### 改造：重复推理治理对齐 ZCode / DSH / Pi
+
+**对标结论**（源码与设计文档实读）：
+
+- **Pi**（`D:\develop\pi\packages\agent`、`coding-agent`）：agent loop 只有
+  `beforeToolCall`/`afterToolCall` 钩子与 steering/followUp 队列，**没有**重复调用或
+  停滞守卫；重复治理完全交给宿主/用户。属于最小内核，无可移植的自动守卫。
+- **ZCode**（`apps/zcode-cli/docs/design/v2/loop/model-anomaly-fallbacks.md`、
+  `runtime/helpers/model-anomaly.ts`、`runtime/methods/turn-tool-warnings.ts`）：
+  明确「tool call 数量不设硬上限」，重复治理是 **advisory**——按
+  `toolName + stableJson(input)` 连续计数，默认阈值 3，首次跨过阈值才注入
+  `<system-reminder>`，`maxBudgetWarningsPerTurn`（默认 3）封顶；新用户输入或新 turn
+  重置 streak；事件分类 `repeated_tool_call`，**不禁用工具、不结束 turn**。
+- **DSH**（`packages/guard/repeat-tool-reminder`）：同一思路的可组合插件，
+  阈值 `[3,5,8]` 梯度、跨过最高阈值后静默；提示文案要求「用已有结果换下一步、
+  说明阻碍或询问用户」；另有 `todo-reminder` 按固定步长把未完成任务清单重投影回
+  `<system-reminder>`，直接减少「每轮重新推导计划」。
+
+**本项目已有且强于对标项**（不重复立项）：执行器 `check_doom_loop` 已做
+「输出指纹变化 / 主动轮询间隔 / 后台进程日志轮询」三重进展豁免，避免把合法轮询误杀；
+Agent 层另有只读 churn（不同 offset 聚合到同一目标）、重复读区间提示与低产出硬停，
+这些是三个对标项目都不具备的。
+
+**本次补齐的两个真实缺口**：
+
+- **重复调用缺少模型可见信号**：Agent 层 doom_loop 在 `full` 权限下静默
+  `clear()` 后继续，非全权模式也只弹用户权限框，模型本身拿不到「你在原样重复」。
+  新增 `build_repeat_tool_reminder` 三档递进提示（用已有结果 / 换明确不同的下一步 /
+  说明阻碍收尾），在权限判定前注入 system 消息并发送 Warning 事件；
+  `MAX_REPEAT_TOOL_ADVISORIES=3` 封顶（对齐 ZCode `maxBudgetWarningsPerTurn` 与
+  DSH 跨最高阈值静默），`run_turn` 开始归零（对齐「新用户输入重置 streak」）。
+  原有权限/硬停逻辑不变，不削弱审批与安全边界。
+- **收敛提示缺少计划锚点**：新增 `build_task_plan_anchor`，当 `todo_write` 已有清单时，
+  把前 12 项与真实状态（`[x]/[>]/[ ]`）附在低产出收敛提示尾部，并要求
+  「直接按未完成项执行，不要重新规划」（对齐 DSH `todo-reminder`）。
+
+**接线与回归**：`heuristics.rs` 纯函数 → 两个生产调用点：
+① `step_decide.rs` 的 `full` 权限自动批准分支（全权模式不走 WaitingApproval，
+这是唯一注入时机）；② `run_loop.rs` 的 `pending_doom_loop` WaitingApproval 分支
+（执行器在第三次相同调用即拒绝，这是普通权限下的真实主路径，提示在等待用户
+审批前送达）；计数均由 `repeat_tool_advisory_count` 承担。`run_loop.rs` 的低产出
+提示另接 `build_task_plan_anchor`。新增四条回归：
+`test_repeat_tool_advisory_reaches_model_in_full_permission_mode`（全权模式
+13 次相同调用只注入 3 条，验证模型可见与配额封顶）、
+`test_repeat_tool_advisory_reaches_model_on_executor_doom_path`（保留执行器
+阈值 3，第 3 次拒绝进入 WaitingApproval，预置一次批准后仍必须先注入提示）、
+`test_low_output_nudge_includes_task_plan_anchor`（todo_write 后 4 轮只读触发
+stage-0，提示必须携带清单）及两个纯函数单测。验证：
+`cargo check/clippy -p sinocode-core --all-targets` 零告警；
+`cargo test -p sinocode-core --lib` 2674 passed；
+`pwsh ./scripts/check-wiring.ps1` 156 条契约 0 失败；`cargo metadata --locked` 通过。
+完整对照、取舍与未采用项见 `docs/repeat-reasoning-governance.md`。
+
+### 再治理：只读工具轮累计推理量守卫（跨轮重复推导）
+
+**二次复盘结论**：上一轮修复解决了「提示自相矛盾」和「重复调用无模型可见信号」，
+但该会话真正的成本大头不在提示文案，而在**带工具调用的轮次里跨轮重推同一方案**。
+旧守卫全部漏过这一形态：纯思考守卫只看「无工具调用」轮；重复调用守卫按
+`toolName + 参数` 判同，而这次每轮换一个文件/区间读取，签名各不相同；低产出守卫
+只按轮数给定性提示，没有把「已经烧掉多少推理」告诉模型。
+
+**证据**（`session_202612051139187270000`，128 条消息 / 998 事件 / 53 次推理）：
+
+- 全会话内部推理 **145,293 字符**，模型可见正文仅 **1,921 字符**（约 76:1）；
+  首次 `edit_file` 出现在 msg78（11:58:02），此前 29 个工具轮已累计
+  **111,814 字符推理（77%）**。
+- msg45–71 连续 7 个只读工具轮各输出 5,146–23,509 字符推理，合计 **85,602 字符
+  （59%）**，内容反复重推同一套「重绑 provider / 限定名路由」设计；其中 4 轮
+  零可见正文、合计 17,171 completion tokens，占全会话 50,993 的 **33.7%**。
+- prompt tokens 从 11,811 涨到 121,554，全会话 **4,110,707**（cache read 3,812,800）。
+- 另发现注入型系统消息会打断一次 prompt cache：11:54:12 注入收敛提示后，下一轮
+  51,856 prompt 中仅 29,952 命中缓存，约 2.2 万 token 重新计费——提示不是零成本，
+  因此本守卫按 run 只注入一次，且避开与 stage-0 收敛提示同轮叠加。
+
+**实现**：
+
+- `heuristics.rs:1816 reasoning_volume_since_progress`：从尾部向前累计
+  「带工具调用、无可见正文」的 assistant 消息推理字符与轮数，遇到用户消息、
+  `edit_file`/`write_file`/`delete_file`/`move_file`、`todo_write` 或可见正文即停；
+  `REASONING_VOLUME_ADVISORY_CHARS = 32_000`、`REASONING_VOLUME_MIN_ROUNDS = 4`
+  （`heuristics.rs:1800`）。单轮过度分析仍由纯思考守卫负责，避免两套阈值重叠。
+- `step_decide.rs:487`：只读 churn 未触发、非 plan mode、且本 run 未提示过时，
+  注入 `build_reasoning_volume_reminder`（要求停止重推已排除选项，立即
+  `todo_write` + 写文件，或直接给结论与阻碍），并发一条用户可见 Warning。
+- `reasoning_volume_advisory_sent` 在 `run_loop.rs:597` 每次 run 开始归零
+  （对齐「新用户输入重置」）；advisory **不结束 turn、不禁用工具、不改权限/硬停**。
+- 阈值 32k 是按该会话校准的：msg45 之后累计 30.2k，若阈值 ≤30k 会与 11:54 的
+  stage-0 收敛提示同轮叠加；32k 在 msg50 后触发，正好在 16k / 23.5k 两轮之前。
+
+**回归**：`test_reasoning_volume_since_progress_stops_at_progress`（纯函数：4 轮
+>8k 触发；`todo_write`、写文件、可见正文、跨用户消息均清零）与
+`test_reasoning_volume_advisory_reaches_model`（4 个只读轮各带 ~9k 推理，断言模型
+收到且只收到 1 条含「个只读工具轮已累计输出约」的 system 消息）。验证：
+`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警；
+`cargo test -p sinocode-core --lib` **2676 passed**；`check-wiring.ps1` 156 条契约
+0 失败；`cargo metadata --locked` 通过。完整复盘见
+`docs/repeat-reasoning-governance.md` §5。
+
+### 三次复盘：13:18 会话停在「方案」上——Goal Gate 补确定性执行兜底
+
+**证据**（`session_202612051312264290001`，任务为「会话标题改由后端统一生成」）：
+
+- 首轮（13:18:47–13:21）共 **16 轮迭代 / 29 次工具调用**，全部为只读探索；
+  输入 549,271 / 输出 8,630 tokens。13:19:46 触发低产出第 1 阶段收敛提示。
+- 第 16 次推理产出 **9,045 字符内部推理 + 1,579 字符正文**，无工具调用，正文以
+  「## 结论（基于已读代码，未改动文件）」开头、以「决定 **立即修改**（下一步执行）」
+  结束，turn 直接完成——**任务没有落地就停下**。
+- 该轮 `reasoning_content` 明确写道：“the system reminder says this round: don't
+  modify files — first explain conclusion and decision, next round act. … So I need
+  to write a concise conclusion with evidence file:line … and state decision to modify.”
+  与上一节 stage-0 矛盾文案同源；本次运行的是旧构建，修复尚未生效。
+- 用户被迫于 13:22:23 再发「好的，按计划落实」，第二轮 13:32:20 才完成。
+  全会话 prompt **4,461,621**（cache read 4,118,528）/ completion **58,467**，
+  13:29:16 还发生一次 `messages_before=46, messages_after=0, summary=null` 的压缩。
+- 既有 Goal Gate 为何放行：调用过工具（规则 7 不适用）；正文是带标题/列表的
+  结构化总结，`looks_structured_summary` 让规则 7.6 通过；未使用 todo（规则 7.8
+  不适用）——三条都不覆盖「本轮一次文件都没改，却说要下一步再改」。
+
+**实现（规则 3.7，`goal_gate.rs`）**：收尾时若同时满足
+
+1. `!task_mutation_observed`——本轮没有任何 `MUTATING_TOOL_NAMES` 成功落盘
+   （该标记在 `impl_finalize.rs:620` 成功分支置位、`run_loop.rs:675` 每轮归零）；
+2. `goal_has_write_intent(effective_task_goal)`——目标含修改/实现/修复/重构等
+   强写动词（有意不复用含「检查/分析」的 `request_needs_tools`）；
+3. `looks_like_plan_only_stop(content)`——正文出现「未改动文件 / 仅给出方案 /
+   下一步执行 / 先交付结论」等方案式收尾短语；
+4. 非 plan mode、正文不含问号（问号 = 在等用户拍板，属正常停点）；
+
+则返回 `NeedsMoreWork`，要求立即 `edit_file`/`write_file` 落地并验证，或明确
+解释「为什么无需改动」。`plan_only_stop_blocked` 每 run 只拦一次
+（`run_loop.rs` 归零）：模型坚持不改并给出理由时，同样形态第二次放行，避免把
+拒绝执行变成新的死循环。该规则是**确定性兜底**，与低产出/推理量/重复调用三条
+软提示互补——即使提示文案被旧构建或模型忽略，也不会再让「只给方案」静默收尾。
+
+**回归**：`test_goal_gate_blocks_plan_only_stop_without_mutation`（复刻该轮正文：
+首次 `NeedsMoreWork` 且提示含 `edit_file`/`write_file`，第二次 `Completed`）、
+`test_goal_gate_allows_plan_only_stop_boundaries`（本轮已成功改文件、或结尾
+征询用户意见时均放行）、`test_plan_only_stop_helpers`（写意图/方案短语纯函数
+口径）。验证：`cargo check/clippy -p sinocode-core --all-targets` 零告警；
+`cargo test -p sinocode-core --lib` **2679 passed**；`check-wiring.ps1` 156 条
+契约 0 失败；`cargo metadata --locked` 通过。完整复盘见
+`docs/repeat-reasoning-governance.md` §6。
+
+### 改进：TUI `/model` 选择器支持跨 Provider，同名模型可区分
+
+**根因**：选择器候选只取启动时绑定 provider 的 `available_models`，`/model` 无参
+文本清单也只展示该 provider 并在 40 条处整体截断。跨 provider 切换必须手动输入
+`provider/model`；不同 provider 的同名模型在选择器里无法区分，✔ 还会标错条目。
+
+**修复**：
+
+- 新增 `App::model_picker_candidates`：汇总全部已注册 provider 的
+  `available_models ∪ default_model`（provider 按名称排序，模型保持声明顺序），
+  候选以 `(provider, model)` 二元组保存。
+- 规范化限定名 `provider/model`：`qualified_model` 对已带前缀的模型不重复添加；
+  `qualified_current_model` 以 `router.resolve_agent_provider_name()` 解析实际
+  绑定 provider，标题栏、选择器 ✔ 与持久化共用同一口径。
+- 选择器回车改走 `apply_picked_model(provider, model)` 按限定名切换；每行追加
+  `· provider` 标签，同名模型只标中实际选中的那条。
+- `/model` 文本清单按 provider 分组（每组最多 20 条，超出提示 `sinocode models`），
+  不再整体截断；候选为空时提示可直接 `/model <模型名>` 指定。
+
+**验证**：`cargo test -p sinocode-cli tui`（426 passed，含新增
+`model_picker_lists_and_switches_models_across_providers` 及数字选择/越界/ESC
+回归）；`check-wiring.ps1` 156 条契约 0 失败。
+
+### 改进：新会话标签即时显示首条消息摘要；AI 概括名可回填默认标签
+
+**根因**：空白标签在用户发出首条消息后仍显示「新对话」，要等后端
+`title_from_messages` 生成标题才更新；且默认标签在后端首条消息时才获得真实会话
+id，`rename-session` 事件（AI 概括名）携带真实 id，旧逻辑按 `s.id === sessionId`
+匹配不到 `default` 标签，标题更新被直接丢弃。
+
+**修复**：
+
+- 新增 `gui/src/utils/sessionTitle.ts::deriveSessionTitle`：空白折叠为单空格，
+  按显示宽度截断（CJK/全角 2 单位、其余 1 单位，共 40 单位 = 20 汉字或
+  40 英文字母），超出补省略号。ChatPanel 发送首条消息时即时更新标签；落盘标题
+  仍由后端生成，AI 概括名后续覆盖。
+- `ChatPanel` 新增 `defaultTabBackendSessionIdRef`：首条消息返回真实会话 id 后
+  记录；`rename-session` 在 `sessions` 中无匹配 id 时回退更新 `default` 标签；
+  默认标签关闭/替换后清空映射，避免误匹配。
+- `useAgent.sendMessage` 返回后端会话 id（含 slash 命令分支），供上述映射使用。
+
+**验证**：`npm run typecheck` 通过；`npm run test`（726 passed / 1 skipped，含
+`sessionTitle.test.ts` 的中英文截断口径与 `ChatPanel.windowTitle.test.tsx` 的
+「首条消息立即换摘要」「rename-session 回填默认标签」用例）。
+
 ## [1.0.628] — 2026-12-05
 
 ### 修复：自定义编辑器主题启动首帧回退浅色；设置页补充实时预览
