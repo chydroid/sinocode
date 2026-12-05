@@ -94,6 +94,10 @@ export default function MediaModelSettings({
       toast("error", `请先填写${title}名称`, 3000);
       return;
     }
+    if (!payload.provider) {
+      toast("error", "请选择所属提供商：未指定提供商时无法解析 API Key", 4000);
+      return;
+    }
     setSaving(true);
     try {
       await invoke("set_config", {
@@ -117,6 +121,11 @@ export default function MediaModelSettings({
       const payload = buildPayload();
       if (!payload) {
         setTesting(false);
+        return;
+      }
+      if (!payload.provider) {
+        setTesting(false);
+        toast("error", "请选择所属提供商：未指定提供商时无法解析 API Key", 4000);
         return;
       }
       const response = await invoke<TestResult>("test_media_model", {
@@ -214,7 +223,11 @@ export default function MediaModelSettings({
               type="number"
               min={0}
               value={draft.timeout_secs}
-              onChange={(event) => update("timeout_secs", Number(event.target.value) || 0)}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                // 负数会被后端 u64 反序列化拒绝，这里直接归零（0 = 使用默认超时）。
+                update("timeout_secs", Number.isFinite(next) && next > 0 ? Math.floor(next) : 0);
+              }}
             />
           </div>
           <div>
@@ -222,7 +235,7 @@ export default function MediaModelSettings({
             <input
               className="input w-full font-mono"
               value={extraBodyText}
-              placeholder='{"response_format":"b64_json"}'
+              placeholder={kind === "video" ? '{"mode":"std"}' : '{"response_format":"b64_json"}'}
               onChange={(event) => {
                 setExtraBodyText(event.target.value);
                 setResult(null);
@@ -233,6 +246,10 @@ export default function MediaModelSettings({
 
         <p className="text-2xs text-text-tertiary">
           凭据复用所选提供商已配置的 API Key（同样支持密钥池与环境变量）。会把生成素材保存到当前项目目录。
+        </p>
+        <p className="text-2xs text-text-tertiary">
+          供应商要求但默认未发送的字段（如部分视频服务的 mode、resolution）请填在「额外请求体」，
+          测试连接报错会指出缺少哪个字段。
         </p>
 
         {result && (

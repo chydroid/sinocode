@@ -1901,6 +1901,26 @@ pub(crate) async fn set_config_impl(
         state.rebuild_router().await;
     }
 
+    // 媒体槽位保存后立即重注册工具：文件 watcher 是异步的，若用户在保存后
+    // 马上发起对话，spawn_image / spawn_video 仍会拿着旧配置（旧端点/旧密钥）。
+    if matches!(key.as_str(), "image_model" | "video_model") {
+        let config = state.config.read().await.clone();
+        let media_config = sinocode_core::media_tools::MediaToolConfig::from_config(&config);
+        let root = state.project_root.read().await.clone();
+        let working_dir = if root.is_empty() || root == "." || root == "./" {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            std::path::PathBuf::from(root)
+        };
+        if let Err(e) = sinocode_core::media_tools::refresh_media_tools(
+            state.executor.registry(),
+            media_config,
+            working_dir,
+        ) {
+            return Err(format!("媒体工具重注册失败：{}", e));
+        }
+    }
+
     Ok(())
 }
 

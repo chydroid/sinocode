@@ -31,16 +31,35 @@ pub struct MediaToolConfig {
 
 impl MediaToolConfig {
     /// 从全局配置构建快照。凭据只取已配置的 provider，避免任意环境变量读取。
+    ///
+    /// 两个与「保存成功但生成失败」直接相关的口径在这里收口：
+    /// - 凭据表按**小写** provider 名建索引，避免用户填 `OpenAI` 而条目叫 `openai` 时静默拿空 key；
+    /// - 槽位 `base_url` 留空时用所属 provider 的 base_url 补齐，与 GUI「测试连接」同口径。
     pub fn from_config(config: &SinoCodeConfig) -> Self {
         let mut api_keys = std::collections::HashMap::new();
         let mut api_key_envs = std::collections::HashMap::new();
         for entry in &config.general.providers {
-            api_keys.insert(entry.name.clone(), config.get_api_keys(&entry.name));
-            api_key_envs.insert(entry.name.clone(), entry.env_var_names());
+            let slot = entry.name.trim().to_lowercase();
+            api_keys.insert(slot.clone(), config.get_api_keys(&entry.name));
+            api_key_envs.insert(slot, entry.env_var_names());
+        }
+        let mut image = config.image_model.clone();
+        let mut video = config.video_model.clone();
+        for slot in [&mut image, &mut video] {
+            if slot.base_url.trim().is_empty() {
+                if let Some(provider) = config
+                    .general
+                    .providers
+                    .iter()
+                    .find(|entry| entry.name.eq_ignore_ascii_case(slot.provider.trim()))
+                {
+                    slot.base_url = provider.base_url.clone().unwrap_or_default();
+                }
+            }
         }
         Self {
-            image: config.image_model.clone(),
-            video: config.video_model.clone(),
+            image,
+            video,
             api_keys,
             api_key_envs,
         }
@@ -85,14 +104,16 @@ impl ToolHandler for MediaToolHandler {
         } else {
             &self.config.video
         };
-        let slot = if config.provider.trim().is_empty() {
-            ""
-        } else {
-            config.provider.trim()
-        };
+        let slot = config.provider.trim().to_lowercase();
+        if slot.is_empty() {
+            return Ok(ToolExecutionResult::failure(
+                tool_name,
+                "未指定所属提供商：请在设置页为该槽位选择提供商，否则无法解析 API Key",
+            ));
+        }
         let empty: Vec<String> = Vec::new();
-        let keys = self.config.api_keys.get(slot).unwrap_or(&empty);
-        let envs = self.config.api_key_envs.get(slot).unwrap_or(&empty);
+        let keys = self.config.api_keys.get(&slot).unwrap_or(&empty);
+        let envs = self.config.api_key_envs.get(&slot).unwrap_or(&empty);
         let prompt = string_arg(args, "prompt").unwrap_or("").trim().to_string();
         if prompt.is_empty() {
             return Ok(ToolExecutionResult::failure(tool_name, "prompt 不能为空"));
@@ -250,5 +271,44 @@ mod tests {
         assert_eq!(video.risk_level, RiskLevel::Medium);
         assert_eq!(video.permission_policy, PermissionPolicy::Confirm);
         assert!(video.requires_approval);
+    }
+
+    /// 「保存成功但生成失败」的两个根因回归：provider 大小写、槽位 base_url 留空。
+    #[test]
+    fn from_config_normalizes_provider_slot_and_inherits_base_url() {
+        let mut config = SinoCodeConfig::default();
+        config.general.providers.push(crate::config::ProviderEntry {
+            name: "OpenAI".into(),
+            provider_type: "openai".into(),
+            api: None,
+            model: "gpt-4o".into(),
+            available_models: Vec::new(),
+            api_key_env: Some("SINOCODE_TEST_IMAGE_KEY".into()),
+            api_key_envs: Vec::new(),
+            base_url: Some("https://api.example.com/v1".into()),
+            secret_key_env: None,
+            send_stream_options: false,
+            cache_ttl: None,
+            compat: std::collections::BTreeMap::new(),
+            cache_routing_key: None,
+            extra_body: None,
+            adapter_profile: None,
+        });
+        config.image_model = MediaModelConfig {
+            provider: "openai".into(),
+            base_url: String::new(),
+            model: "gpt-image-1".into(),
+            ..Default::default()
+        };
+        let snapshot = MediaToolConfig::from_config(&config);
+        // 小写槽位能命中大写 provider 名建的表
+        assert!(snapshot.api_key_envs.contains_key("openai"));
+        assert_eq!(
+            snapshot.api_key_envs["openai"],
+            vec!["SINOCODE_TEST_IMAGE_KEY".to_string()]
+        );
+        // 槽位 base_url 留空时继承 provider 的 base_url，运行期不再报「未配置」
+        assert_eq!(snapshot.image.base_url, "https://api.example.com/v1");
+        assert!(snapshot.image.is_configured());
     }
 }

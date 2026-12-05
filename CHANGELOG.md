@@ -30,6 +30,40 @@
 **验证**：`cargo test -p sinocode-cli`（660 通过，含新增
 `stream_done_persists_thinking_into_message`、`synced_history_reasoning_is_rendered`）。
 
+### 修复：生图 / 视频「测试连接能过、真实生成失败」与错误信息不可用
+
+**根因**（四处不一致）：
+
+1. `test_media_model` 自己拼请求体，生图提示词写死 `1x1`，视频也复用生图端点与提示词——
+   测试通过不代表 `spawn_image` / `spawn_video` 的请求成立。
+2. `resolve_api_key` 遇到任一非法环境变量名直接报错，明文密钥池里有可用 key 也生成不了；
+   无 key 时仍发空的 `Authorization: Bearer `，供应商回 401 却看不出原因。
+3. `MediaToolConfig::from_config` 以 provider 原始大小写建凭据索引；槽位 `base_url`
+   留空时不继承 provider 的 base_url，运行期报「未配置」。
+4. 保存 `image_model` / `video_model` 后只依赖异步文件 watcher 重注册工具，保存后
+   立刻发起对话仍拿着旧端点/旧密钥。
+
+**修复**：
+
+- `media_generation::build_request_body` 统一构造请求体，真实生成与「测试连接」共用；
+  `extra_body` 在两条路径上都是最后合并、可覆盖默认字段。
+- 新增 `missing_param_hint`：供应商返回 400 且指明必填字段（`data.param` /
+  `error.param` / `message` 中的 `<name> is required`）时，在错误信息末尾提示
+  「请在额外请求体补充 `<name>`」；该字段不硬编码进默认请求体。
+- `resolve_api_key` 改为跳过非法环境变量名而非中止并返回 `Option`；无 key 时不发空
+  `Bearer`，401/403 时提示检查对应提供商的密钥配置。
+- `MediaToolConfig::from_config` 按小写 provider 名建索引，槽位 `base_url` 为空时继承
+  provider 的 base_url；`resolve_provider` 不再在槽位未指定 provider 时借用列表第一个。
+- GUI 保存媒体槽位后立即 `refresh_media_tools` 重注册；超时输入非法值归零，视频
+  `extra_body` 占位符改为 `{"mode":"std"}`，并补一条必填字段填写提示。
+
+**验证**：`cargo test -p sinocode-core --lib media`（14 通过，含
+`missing_param_hint_reads_vendor_shapes`、
+`from_config_normalizes_provider_slot_and_inherits_base_url`）；
+`cargo check -p sinocode-gui --all-targets` 与
+`cargo clippy -p sinocode-core -p sinocode-gui --all-targets` 零告警，
+`npm run typecheck` 通过。
+
 ## [1.0.629] — 2026-12-05
 
 ### 修复：低产出收敛提示不再打断执行，并消除长配置下的干预空窗

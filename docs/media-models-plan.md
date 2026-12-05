@@ -42,6 +42,15 @@
 - `data[].url`（data URL 或需 Bearer 鉴权的 HTTP URL）
 - 顶层 `id` / `task_id`（异步任务；本项目当前仅记录 id，不模拟轮询）
 
+请求体由 `media_generation::build_request_body` 统一构造：真实生成（`spawn_image` /
+`spawn_video`）与 GUI「测试连接」（`test_media_model`）共用同一函数，`extra_body`
+在两条路径上都是最后合并、可覆盖默认字段。视频测试连接使用视频端点与视频提示词，
+不再复用生图的 `1x1` 提示。
+
+当供应商返回 400 且指明必填字段时（`data.param` / `error.param` / `message` 中的
+`<name> is required`），`missing_param_hint` 会在错误信息末尾追加「请在额外请求体补充
+`<name>`」的提示；该字段**不硬编码**进默认请求体，仍由用户按供应商文档填写。
+
 ## 已知边界
 
 - 不硬编码任何厂商特定路径；非兼容服务需用户填写完整端点与 `extra_body`。

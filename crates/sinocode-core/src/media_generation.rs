@@ -64,28 +64,24 @@ fn first_nonempty(values: &[String]) -> Option<&str> {
         .find(|value| !value.is_empty())
 }
 
-fn resolve_api_key(request: &GenerateRequest<'_>) -> Result<String, MediaGenerationError> {
+fn resolve_api_key(request: &GenerateRequest<'_>) -> Option<String> {
     for env_name in request.api_key_envs {
         let env_name = env_name.trim();
         if env_name.is_empty() {
             continue;
         }
+        // 非法环境变量名只跳过该条，不阻断生成：明文密钥池里可能仍有可用 key。
         if !env_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err(MediaGenerationError::InvalidConfig(format!(
-                "环境变量名非法：{}",
-                env_name
-            )));
+            tracing::debug!(env = %env_name, "跳过非法的环境变量名");
+            continue;
         }
         if let Some(value) = crate::config::SinoCodeConfig::env_var_current(env_name) {
             if !value.trim().is_empty() {
-                return Ok(value.trim().to_string());
+                return Some(value.trim().to_string());
             }
         }
     }
-    if let Some(key) = first_nonempty(request.api_keys) {
-        return Ok(key.to_string());
-    }
-    Ok(String::new())
+    first_nonempty(request.api_keys).map(str::to_string)
 }
 
 fn resolve_output_path(working_dir: &Path, requested: Option<&str>, extension: &str) -> PathBuf {
@@ -183,9 +179,68 @@ fn remote_id(data: &Value) -> Option<String> {
     None
 }
 
+/// 构造生图 / 视频生成请求体。
+///
+/// 真实生成与 GUI「测试连接」共用本函数，避免两条路径的字段口径漂移
+/// （供应商要求的厂商特有字段统一走 `extra_body` 覆盖）。
+pub fn build_request_body(
+    config: &MediaModelConfig,
+    kind: &str,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+    size: Option<&str>,
+    duration_secs: Option<u32>,
+) -> Value {
+    let mut body = json!({
+        "model": config.model,
+        "prompt": prompt,
+    });
+    if let Some(size) = size.filter(|value| !value.trim().is_empty()) {
+        body["size"] = json!(size);
+    }
+    if let Some(negative) = negative_prompt.filter(|value| !value.trim().is_empty()) {
+        body["negative_prompt"] = json!(negative);
+    }
+    if kind == "video" {
+        if let Some(duration) = duration_secs {
+            body["duration"] = json!(duration);
+        }
+    }
+    config.merged_body(body)
+}
+
+/// 识别供应商「缺少必填字段」的 400 响应，返回指向「额外请求体」的修复提示。
+///
+/// 兼容 `{"data":{"param":"mode"}}` / `{"error":{"param":"mode"}}`，
+/// 以及只在 message 里给出 `mode is required` 的形态。
+pub fn missing_param_hint(status: u16, body: &str) -> Option<String> {
+    if status != 400 {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    let param = value
+        .pointer("/data/param")
+        .or_else(|| value.pointer("/error/param"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|param| !param.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let message = value.get("message").and_then(Value::as_str)?;
+            let (name, _) = message.split_once(" is required")?;
+            let name = name.trim();
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .then(|| name.to_string())
+        })?;
+    Some(format!(
+        "供应商要求必填字段 `{}`：请在「额外请求体」中补充，例如 {{\"{}\": \"<取值>\"}}",
+        param, param
+    ))
+}
+
 async fn request_json(
     url: &str,
-    api_key: &str,
+    api_key: Option<&str>,
     body: &Value,
     timeout: std::time::Duration,
 ) -> Result<Value, MediaGenerationError> {
@@ -194,11 +249,15 @@ async fn request_json(
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
-    let response = client
+    let mut request = client
         .post(url)
-        .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")
-        .json(body)
+        .json(body);
+    // 无可用密钥时不发空 `Bearer `（本地兼容服务可直接用），由服务端 401 兜底并给出提示。
+    if let Some(key) = api_key {
+        request = request.header("Authorization", format!("Bearer {}", key));
+    }
+    let response = request
         .send()
         .await
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
@@ -208,9 +267,19 @@ async fn request_json(
         .await
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
     if !status.is_success() {
+        let status_code = status.as_u16();
+        let mut body_text: String = text.chars().take(2000).collect();
+        if let Some(hint) = missing_param_hint(status_code, &text) {
+            body_text.push_str(&format!("（{}）", hint));
+        }
+        if api_key.is_none() && matches!(status_code, 401 | 403) {
+            body_text.push_str(
+                "（未找到可用 API Key：请确认所属提供商已配置密钥，或在「额外请求体」之外的配置里补齐提供商）",
+            );
+        }
         return Err(MediaGenerationError::Http {
-            status: status.as_u16(),
-            body: text.chars().take(2000).collect(),
+            status: status_code,
+            body: body_text,
         });
     }
     serde_json::from_str(&text)
@@ -219,7 +288,7 @@ async fn request_json(
 
 async fn download_bytes(
     url: &str,
-    api_key: &str,
+    api_key: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<(String, Vec<u8>), MediaGenerationError> {
     let client = reqwest::Client::builder()
@@ -227,9 +296,11 @@ async fn download_bytes(
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
-    let response = client
-        .get(url)
-        .header("Authorization", format!("Bearer {}", api_key))
+    let mut request = client.get(url);
+    if let Some(key) = api_key {
+        request = request.header("Authorization", format!("Bearer {}", key));
+    }
+    let response = request
         .send()
         .await
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
@@ -303,37 +374,21 @@ async fn generate(
     if !config.is_configured() {
         return Err(MediaGenerationError::NotConfigured(kind));
     }
-    let api_key = resolve_api_key(&request)?;
+    let api_key = resolve_api_key(&request);
     let endpoint = config.resolved_endpoint(default_endpoint);
     let base_url = config
         .resolved_base_url()
         .ok_or_else(|| MediaGenerationError::InvalidConfig("base_url 为空".into()))?;
     let url = join_api_url(base_url, endpoint);
 
-    let mut body = json!({
-        "model": config.model,
-        "prompt": request.prompt,
-    });
-    if let Some(size) = request
-        .size
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        body["size"] = json!(size);
-    }
-    if let Some(negative) = request
-        .negative_prompt
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        body["negative_prompt"] = json!(negative);
-    }
-    if kind == "video" {
-        if let Some(duration) = request.duration_secs {
-            body["duration"] = json!(duration);
-        }
-    }
-    let body = config.merged_body(body);
+    let body = build_request_body(
+        config,
+        kind,
+        &request.prompt,
+        request.negative_prompt.as_deref(),
+        request.size.as_deref(),
+        request.duration_secs,
+    );
     let timeout = resolve_timeout(
         config,
         if kind == "video" {
@@ -343,7 +398,7 @@ async fn generate(
         },
     );
 
-    let data = request_json(&url, &api_key, &body, timeout).await?;
+    let data = request_json(&url, api_key.as_deref(), &body, timeout).await?;
     let (mime, bytes) = match find_media(&data, kind) {
         Some(media) => media,
         None => {
@@ -355,7 +410,7 @@ async fn generate(
                 .and_then(Value::as_str)
                 .or_else(|| data.get("url").and_then(Value::as_str));
             if let Some(url) = url_value {
-                download_bytes(url, &api_key, timeout).await?
+                download_bytes(url, api_key.as_deref(), timeout).await?
             } else {
                 return Err(MediaGenerationError::NoMedia(format!(
                     "响应缺少 data[].b64_json / data[].url 字段：{}",
@@ -427,6 +482,50 @@ mod tests {
         }
         assert_eq!(body["model"], "seedream-4");
         assert_eq!(body["response_format"], "b64_json");
+    }
+
+    #[test]
+    fn build_request_body_merges_extra_and_video_fields() {
+        let config = MediaModelConfig {
+            model: "kling-v1".into(),
+            extra_body: Some(json!({"mode": "std"})),
+            ..Default::default()
+        };
+        let image = build_request_body(&config, "image", "a cat", None, Some("1024x1024"), Some(9));
+        assert_eq!(image["model"], "kling-v1");
+        assert_eq!(image["prompt"], "a cat");
+        assert_eq!(image["size"], "1024x1024");
+        assert!(image.get("duration").is_none(), "生图不带 duration");
+
+        let video = build_request_body(&config, "video", "a wave", Some("blur"), None, Some(5));
+        assert_eq!(video["negative_prompt"], "blur");
+        assert_eq!(video["duration"], 5);
+        // extra_body 后合并，可覆盖默认字段
+        assert_eq!(video["mode"], "std");
+        assert!(video.get("size").is_none());
+        let overridden = build_request_body(&config, "video", "a wave", None, None, Some(5));
+        assert_eq!(overridden["duration"], 5);
+    }
+
+    #[test]
+    fn missing_param_hint_reads_vendor_shapes() {
+        let body = r#"{"code":"invalid_request","message":"mode is required (request id: x)","data":{"param":"mode"}}"#;
+        let hint = missing_param_hint(400, body).expect("应识别必填字段");
+        assert!(hint.contains("`mode`"), "{hint}");
+        assert!(hint.contains("额外请求体"), "{hint}");
+
+        let nested = r#"{"error":{"param":"resolution"}}"#;
+        assert!(missing_param_hint(400, nested)
+            .expect("应识别 error.param")
+            .contains("resolution"));
+        let message_only = r#"{"message":"duration is required"}"#;
+        assert!(missing_param_hint(400, message_only)
+            .expect("应识别 message 形态")
+            .contains("duration"));
+        // 非 400 / 非必填 / 非 JSON 一律不给提示
+        assert!(missing_param_hint(500, body).is_none());
+        assert!(missing_param_hint(400, r#"{"message":"quota exceeded"}"#).is_none());
+        assert!(missing_param_hint(400, "not json").is_none());
     }
 
     #[test]
