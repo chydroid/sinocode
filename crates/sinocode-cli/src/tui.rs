@@ -1122,9 +1122,11 @@ struct SearchOverlay {
 /// `/model`（无参）模型选择器（Claude Code 同款交互）：↑↓/数字/Enter 切换
 #[derive(Debug, Clone)]
 struct ModelPicker {
-    /// 候选模型（provider 配置的 available_models，声明顺序）
+    /// 候选模型名（各 provider 声明顺序，provider 名排序）
     models: Vec<String>,
-    /// 当前模型（列表内标记 ✔）
+    /// 与 `models` 一一对应的提供商注册名（支持跨 provider 选择）
+    providers: Vec<String>,
+    /// 当前模型的规范化限定名 `provider/model`（列表内标记 ✔）
     current: String,
     /// 光标下标
     cursor: usize,
@@ -4081,8 +4083,9 @@ impl App {
                     picker.cursor
                 };
                 let model = picker.models[idx].clone();
+                let provider = picker.providers.get(idx).cloned().unwrap_or_default();
                 self.model_picker = None;
-                self.apply_model_choice(&model);
+                self.apply_picked_model(&provider, &model);
             }
             KeyCode::Esc => {
                 self.model_picker = None;

@@ -2858,7 +2858,8 @@ fn model_picker_renders_numbered_list_with_current_marker() {
     let mut app = app();
     app.model_picker = Some(ModelPicker {
         models: vec!["m-a".to_string(), "m-b".to_string(), "m-c".to_string()],
-        current: "m-b".to_string(),
+        providers: vec!["p1".to_string(), "p1".to_string(), "p2".to_string()],
+        current: "p1/m-b".to_string(),
         cursor: 1,
         num: 0,
     });
@@ -2867,6 +2868,8 @@ fn model_picker_renders_numbered_list_with_current_marker() {
     assert!(joined.contains("1. m-a"), "编号列表应渲染: {joined}");
     assert!(joined.contains("2. m-b"), "编号列表应渲染: {joined}");
     assert!(joined.contains("3. m-c"), "编号列表应渲染: {joined}");
+    assert!(joined.contains("· p1"), "应标注模型所属提供商: {joined}");
+    assert!(joined.contains("· p2"), "应标注模型所属提供商: {joined}");
     assert!(joined.contains("✔"), "当前模型应有 ✔ 标记: {joined}");
     // 标题含 CJK 宽字符（buffer 有填充空格），用 squeezed 断言
     let all = squeezed(&lines.join(""));

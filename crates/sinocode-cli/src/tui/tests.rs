@@ -5291,7 +5291,12 @@ fn model_picker_opens_navigates_and_switches() {
             "glm-5.3-flash".to_string(),
             "deepseek-v4".to_string(),
         ],
-        current: "glm-5.3".to_string(),
+        providers: vec![
+            "zhipu".to_string(),
+            "zhipu".to_string(),
+            "deepseek".to_string(),
+        ],
+        current: "zhipu/glm-5.3".to_string(),
         cursor: 0,
         num: 0,
     });
@@ -5307,7 +5312,72 @@ fn model_picker_opens_navigates_and_switches() {
     // Enter：切换到第 3 项并关闭选择器
     app.handle_key_event(key(KeyCode::Enter), &tx);
     assert!(app.model_picker.is_none(), "Enter 后选择器关闭");
-    assert_eq!(app.model_name, "deepseek-v4", "应切换到选中模型");
+    assert_eq!(
+        app.model_name, "deepseek/deepseek-v4",
+        "应切换到选中模型并带上提供商限定名"
+    );
+}
+
+/// `/model` 无参候选必须覆盖**全部已配置提供商**，而不只是启动时绑定的那个：
+/// 跨提供商选中后模型名规范化为 `provider/model`，路由器 override 同步钉住该提供商。
+#[test]
+fn model_picker_lists_and_switches_models_across_providers() {
+    let mut app = test_app();
+    let mut cfg = ProviderConfig::openai("static-key");
+    cfg.default_model = "deepseek-v4-pro".to_string();
+    cfg.available_models = vec![
+        "deepseek-v4-pro".to_string(),
+        "deepseek-v4-flash".to_string(),
+    ];
+    app.router
+        .add_provider("deepseek", Arc::new(StaticModelsProvider(cfg)), None);
+    // 启动绑定的 "tui" provider 未声明模型目录，旧逻辑下选择器会直接回退成文本提示
+    app.model_name = "fake-model".to_string();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_tui_slash("/model", &tx);
+    let (cursor, model_at_cursor) = {
+        let picker = app
+            .model_picker
+            .as_ref()
+            .expect("有其它 provider 的模型时应打开选择器");
+        assert!(
+            picker.providers.iter().any(|p| p == "deepseek"),
+            "候选必须包含其它提供商的模型: {:?}",
+            picker.providers
+        );
+        assert!(picker.models.iter().any(|m| m == "deepseek-v4-flash"));
+        (picker.cursor, picker.models[picker.cursor].clone())
+    };
+
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.model_picker.is_none(), "Enter 后选择器关闭");
+    assert_eq!(app.model_name, format!("deepseek/{model_at_cursor}"));
+    assert_eq!(app.router.user_override(), Some(app.model_name.clone()));
+    let _ = cursor;
+}
+
+/// 固定模型目录的假 provider：用于验证 `/model` 跨提供商候选聚合
+struct StaticModelsProvider(ProviderConfig);
+
+#[async_trait::async_trait]
+impl ModelProvider for StaticModelsProvider {
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+    fn config(&self) -> &ProviderConfig {
+        &self.0
+    }
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(ModelError::UnsupportedFeature("测试用".to_string()))
+    }
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        Err(ModelError::UnsupportedFeature("测试用".to_string()))
+    }
 }
 
 #[test]
@@ -5316,7 +5386,8 @@ fn model_picker_esc_cancels_without_switching() {
     app.model_name = "a".to_string();
     app.model_picker = Some(super::ModelPicker {
         models: vec!["a".to_string(), "b".to_string()],
-        current: "a".to_string(),
+        providers: vec!["p".to_string(), "p".to_string()],
+        current: "p/a".to_string(),
         cursor: 1,
         num: 0,
     });
@@ -5340,7 +5411,8 @@ fn model_picker_opens_from_cmd_model_and_falls_back_without_models() {
     // （cmd_model 的 position 逻辑；provider 配置在测试里不可变，直接构造）
     app.model_picker = Some(super::ModelPicker {
         models: vec!["m-one".to_string(), "m-two".to_string()],
-        current: "m-two".to_string(),
+        providers: vec!["p".to_string(), "p".to_string()],
+        current: "p/m-two".to_string(),
         cursor: 1,
         num: 0,
     });
@@ -5353,7 +5425,8 @@ fn model_picker_number_out_of_range_keeps_cursor() {
     let mut app = test_app();
     app.model_picker = Some(super::ModelPicker {
         models: vec!["a".to_string(), "b".to_string()],
-        current: "a".to_string(),
+        providers: vec!["p".to_string(), "p".to_string()],
+        current: "p/a".to_string(),
         cursor: 0,
         num: 0,
     });

@@ -2310,7 +2310,23 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
 
     let mut lines: Vec<Line> = Vec::with_capacity(total.saturating_sub(scroll_top));
     for (i, model) in models.iter().enumerate().skip(scroll_top) {
-        let marker = if model == &picker.current { " ✔" } else { "" };
+        let provider = picker.providers.get(i).map(String::as_str).unwrap_or("");
+        // 当前模型按规范化限定名比对：同名模型分属不同提供商时只标实际选中的那条
+        let qualified = if provider.is_empty() || model.starts_with(&format!("{provider}/")) {
+            model.clone()
+        } else {
+            format!("{provider}/{model}")
+        };
+        let marker = if qualified == picker.current {
+            " ✔"
+        } else {
+            ""
+        };
+        let provider_label = if provider.is_empty() {
+            String::new()
+        } else {
+            format!("  · {provider}")
+        };
         let num_label = format!("{:>3}. ", i + 1);
         let selected = i == cursor;
         let style = if selected {
@@ -2322,7 +2338,7 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::White)
         };
         lines.push(Line::from(Span::styled(
-            format!("{}{}{}", num_label, model, marker),
+            format!("{}{}{}{}", num_label, model, marker, provider_label),
             style,
         )));
     }

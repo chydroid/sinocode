@@ -910,19 +910,22 @@ impl App {
         let name = args.trim();
         if name.is_empty() {
             // 无参数：打开交互式模型选择器（Claude Code 同款，↑↓/数字/Enter）；
-            // provider 未声明可用模型时回退静态清单提示
-            let models = self.provider.config().available_models.clone();
-            if models.is_empty() {
+            // 候选来自**全部已注册提供商**（静态 available_models ∪ default_model），
+            // 不再只看启动时绑定的 provider——用户可跨提供商切换。
+            let candidates = self.model_picker_candidates();
+            if candidates.is_empty() {
                 self.push_notice(&self.models_text());
                 return;
             }
-            let cursor = models
+            let current = self.qualified_current_model();
+            let cursor = candidates
                 .iter()
-                .position(|m| m == &self.model_name)
+                .position(|(provider, model)| self.qualified_model(provider, model) == current)
                 .unwrap_or(0);
             self.model_picker = Some(super::ModelPicker {
-                models,
-                current: self.model_name.clone(),
+                providers: candidates.iter().map(|(p, _)| p.clone()).collect(),
+                models: candidates.into_iter().map(|(_, m)| m).collect(),
+                current,
                 cursor,
                 num: 0,
             });
@@ -931,18 +934,94 @@ impl App {
         self.apply_model_choice(name);
     }
 
+    /// 全部已配置提供商的模型候选：provider 名排序 → 各 provider 声明顺序，
+    /// 并补上 `default_model`（CLI/配置指定但未写进 available_models 的模型）。
+    fn model_picker_candidates(&self) -> Vec<(String, String)> {
+        let mut names = self.router.list_providers();
+        names.sort_unstable();
+        let mut out = Vec::new();
+        for name in names {
+            let Some(provider) = self.router.get_provider(name) else {
+                continue;
+            };
+            let mut declared = self
+                .router
+                .list_models(name)
+                .map(|models| models.to_vec())
+                .unwrap_or_default();
+            let default_model = provider.default_model().to_string();
+            let default_qualified = self.qualified_model(name, &default_model);
+            if !default_model.is_empty()
+                && !declared
+                    .iter()
+                    .any(|model| self.qualified_model(name, model) == default_qualified)
+            {
+                declared.push(default_model);
+            }
+            for model in declared {
+                out.push((name.to_string(), model));
+            }
+        }
+        out
+    }
+
+    /// 规范化的 `provider/model` 限定名：模型本身已带该 provider 前缀时不重复添加。
+    fn qualified_model(&self, provider: &str, model: &str) -> String {
+        if model.starts_with(&format!("{provider}/")) {
+            model.to_string()
+        } else {
+            format!("{provider}/{model}")
+        }
+    }
+
+    /// 当前模型的规范化限定名（标题栏/选择器/持久化都按这个口径对齐）。
+    fn qualified_current_model(&self) -> String {
+        let provider = self
+            .router
+            .resolve_agent_provider_name()
+            .unwrap_or_else(|| self.provider_name.clone());
+        self.qualified_model(&provider, &self.model_name)
+    }
+
+    /// 选择器选区：`(provider, model)` → 规范化 `provider/model` 后切换
+    pub(super) fn apply_picked_model(&mut self, provider: &str, model: &str) {
+        if provider.is_empty() {
+            self.apply_model_choice(model);
+            return;
+        }
+        let name = self.qualified_model(provider, model);
+        self.apply_model_choice(&name);
+    }
+
     /// 应用模型切换（`/model <名>` 与选择器 Enter 共用）：切换 + 推理强度提示
     pub(super) fn apply_model_choice(&mut self, name: &str) {
         self.model_name = name.to_string();
         self.sync_router_model_override();
-        // v1.0.588：静态目录 ∪ 网关动态能力声明（与 core 的 effective_reasoning_effort 同口径）
-        let dynamic = self
+        // 能力提示按「实际承接该模型的提供商」判定（跨提供商切换后才准确）；
+        // 静态目录 ∪ 网关动态能力声明（与 core 的 effective_reasoning_effort 同口径）。
+        let provider_name = self
             .router
             .resolve_agent_provider_name()
-            .map(|p| self.router.provider_supports_reasoning(&p, name))
-            .unwrap_or(false);
-        let note = if self.provider.supports_reasoning_effort()
-            && (sinocode_models::model_catalog::supports_reasoning(name) || dynamic)
+            .unwrap_or_else(|| self.provider_name.clone());
+        let bare = name
+            .strip_prefix(&format!("{provider_name}/"))
+            .filter(|bare| !bare.is_empty())
+            .unwrap_or(name);
+        let supports_effort = self
+            .router
+            .get_provider(&provider_name)
+            .map(|provider| provider.supports_reasoning_effort())
+            .unwrap_or_else(|| self.provider.supports_reasoning_effort());
+        let dynamic = self
+            .router
+            .provider_supports_reasoning(&provider_name, bare)
+            || self
+                .router
+                .provider_supports_reasoning(&provider_name, name);
+        let note = if supports_effort
+            && (sinocode_models::model_catalog::supports_reasoning(bare)
+                || sinocode_models::model_catalog::supports_reasoning(name)
+                || dynamic)
         {
             "（该模型支持推理强度，可用 /think 调整）"
         } else {
@@ -967,31 +1046,63 @@ impl App {
     }
 
     fn models_text(&self) -> String {
-        let config = self.provider.config();
+        let provider_label = if self.provider_name.is_empty() {
+            "（未绑定）".to_string()
+        } else {
+            self.provider_name.clone()
+        };
         let mut s = format!(
-            "当前模型：{}\nProvider：{:?}\n",
-            self.model_name,
-            self.provider.provider_type()
+            "当前模型：{}\n绑定提供商：{provider_label}\n",
+            self.model_name
         );
-        if config.available_models.is_empty() {
+        let current = self.qualified_current_model();
+        let mut names = self.router.list_providers();
+        names.sort_unstable();
+        if names.is_empty() {
             s.push_str("可用模型：未在 provider 配置中声明（可直接 /model <模型名> 指定）。");
         } else {
-            s.push_str(&format!(
-                "可用模型（{}）：\n",
-                config.available_models.len()
-            ));
-            for model in config.available_models.iter().take(40) {
-                let marker = if model == &self.model_name { " *" } else { "" };
-                s.push_str(&format!("  - {model}{marker}\n"));
+            s.push_str(&format!("已配置模型（{} 个提供商）：\n", names.len()));
+            let mut total = 0usize;
+            for name in names {
+                let Some(provider) = self.router.get_provider(name) else {
+                    continue;
+                };
+                let models = self.router.list_models(name).unwrap_or(&[]);
+                let default_model = provider.default_model();
+                let default_qualified = self.qualified_model(name, default_model);
+                let mut entries: Vec<&str> = models.iter().map(|model| model.as_str()).collect();
+                if !default_model.is_empty()
+                    && !entries
+                        .iter()
+                        .any(|model| self.qualified_model(name, model) == default_qualified)
+                {
+                    entries.push(default_model);
+                }
+                total += entries.len();
+                s.push_str(&format!("  [{name}]（{} 个）\n", entries.len()));
+                if entries.is_empty() {
+                    s.push_str("    （未声明可用模型）\n");
+                }
+                for model in entries.iter().take(20) {
+                    let marker = if self.qualified_model(name, model) == current {
+                        " *"
+                    } else {
+                        ""
+                    };
+                    s.push_str(&format!("    - {model}{marker}\n"));
+                }
+                if entries.len() > 20 {
+                    s.push_str(&format!(
+                        "    … 还有 {} 个（完整目录：`sinocode models`）\n",
+                        entries.len() - 20
+                    ));
+                }
             }
-            if config.available_models.len() > 40 {
-                s.push_str(&format!(
-                    "  … 还有 {} 个，完整目录请用 `sinocode models`。\n",
-                    config.available_models.len() - 40
-                ));
+            if total == 0 {
+                s.push_str("可用模型：均未声明（可直接 /model <模型名> 指定）。\n");
             }
         }
-        s.push_str("切换：/model <模型名>；推理强度：/think low|medium|high|xhigh|max");
+        s.push_str("切换：/model 打开选择器，或 /model <模型名>；推理强度：/think low|medium|high|xhigh|max");
         s
     }
 
