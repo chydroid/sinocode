@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { listen } from "@tauri-apps/api/event";
 import ChatPanel from "./ChatPanel";
 import { I18nProvider } from "../i18n";
 import { mockInvoke } from "../test/setup";
@@ -170,5 +171,104 @@ describe("ChatPanel 任务栏窗口名 = 当前会话名", () => {
     });
     // 占位名「新对话」不是会话名：不得触发窗口标题写入
     expect(setTitleMock).not.toHaveBeenCalled();
+  });
+
+  it("新会话首条消息发出后，标签立即换成输入摘要", async () => {
+    await renderPanel();
+    fireEvent.click(screen.getByTitle("新建会话"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("新对话")).toBeTruthy();
+    });
+    const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
+    expect(textarea).toBeTruthy();
+    const longText = "请帮我修复登录接口在并发场景下偶发的空指针崩溃问题";
+    fireEvent.change(textarea, { target: { value: longText } });
+    fireEvent.click(screen.getByLabelText("发送消息"));
+    // 20 汉字封顶，第 21 个字起截断并补省略号
+    const expected = `${longText.slice(0, 20)}…`;
+    await waitFor(() => {
+      expect(screen.getAllByText(expected).length).toBeGreaterThan(0);
+    });
+    // 会话名一旦不再是占位名，任务栏窗口名也同步
+    await waitFor(() => {
+      expect(setTitleMock).toHaveBeenCalledWith(expected);
+    });
+  });
+
+  it("后端更准确的会话名经 rename-session 到达时，标签同步更新", async () => {
+    await renderPanel();
+    await waitFor(() => {
+      const call = vi
+        .mocked(listen)
+        .mock.calls.find(([event]) => event === "slash-ui");
+      expect(call).toBeTruthy();
+    });
+    const call = vi
+      .mocked(listen)
+      .mock.calls.find(([event]) => event === "slash-ui")!;
+    const handler = call[1] as (e: {
+      payload: { action: string; sessionId?: string; title?: string };
+    }) => Promise<void>;
+    await act(async () => {
+      await handler({
+        payload: {
+          action: "rename-session",
+          sessionId: SESSION_A,
+          title: "更准确的会话名",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText("更准确的会话名").length).toBeGreaterThan(0);
+    });
+  });
+
+  it("默认空白标签首条消息后，后端更准确的会话名仍能落到该标签", async () => {
+    // 首次启动/清空项目后没有已打开的标签，前端持有 id="default" 的空白标签；
+    // 后端首条消息才生成真实会话 id，改名事件带真实 id，需要兜底匹配。
+    localStorage.removeItem("sinocode:openSessions");
+    const agent = makeAgent({ sendMessage: vi.fn(async () => "backend-real") });
+    render(
+      <I18nProvider>
+        <ChatPanel agent={agent} loadedSession={null} onSessionLoaded={vi.fn()} />
+      </I18nProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("新对话")).toBeTruthy();
+      expect((screen.getByLabelText("选择模型") as HTMLButtonElement).disabled).toBe(false);
+    });
+    const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "默认标签的首条消息" } });
+    fireEvent.click(screen.getByLabelText("发送消息"));
+    await waitFor(() => {
+      expect(agent.sendMessage).toHaveBeenCalled();
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText("默认标签的首条消息").length).toBeGreaterThan(0);
+    });
+    await waitFor(() => {
+      const call = vi
+        .mocked(listen)
+        .mock.calls.find(([event]) => event === "slash-ui");
+      expect(call).toBeTruthy();
+    });
+    const call = vi
+      .mocked(listen)
+      .mock.calls.find(([event]) => event === "slash-ui")!;
+    const handler = call[1] as (e: {
+      payload: { action: string; sessionId?: string; title?: string };
+    }) => Promise<void>;
+    await act(async () => {
+      await handler({
+        payload: {
+          action: "rename-session",
+          sessionId: "backend-real",
+          title: "默认标签的准确名字",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText("默认标签的准确名字").length).toBeGreaterThan(0);
+    });
   });
 });

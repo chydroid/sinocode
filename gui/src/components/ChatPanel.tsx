@@ -72,6 +72,7 @@ import {
   flushInputDrafts,
 } from "../utils/inputDrafts";
 import { resolveWindowSessionTitle } from "../utils/windowTitle";
+import { deriveSessionTitle } from "../utils/sessionTitle";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // 供既有测试与外部使用方从 ChatPanel 导入。
@@ -285,7 +286,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   // 隐藏的"选择图片上传"文件输入：点击工具栏图片图标时触发，实现从本地选择图片
   const imageInputRef = useRef<HTMLInputElement>(null);
   const runningSessionIdRef = useRef<string | null>(null);
+  // 默认空白标签（id="default"）在后端首条消息时才生成真实会话 id；记下来，
+  // 供 rename-session（AI 概括名）兜底匹配。
+  const defaultTabBackendSessionIdRef = useRef<string | null>(null);
   const processedEventCountRef = useRef(0);
+  // 默认空白标签被关闭或替换后，清掉它对应的后端会话 id，避免后续改名事件误匹配。
+  useEffect(() => {
+    if (!sessions.some((s) => s.id === "default")) {
+      defaultTabBackendSessionIdRef.current = null;
+    }
+  }, [sessions]);
   const toolCallIndexRef = useRef<Map<string, number>>(new Map());
   // 已回答的 ask_user 提问（按 call_id 索引），用于禁用选项按钮避免重复回答
   const [answeredAskUserIds, setAnsweredAskUserIds] = useState<Set<string>>(new Set());
@@ -1577,6 +1587,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           agentRef.current.clearEvents();
           processedEventCountRef.current = 0;
           runningSessionIdRef.current = null;
+          defaultTabBackendSessionIdRef.current = null;
           sessionEventsRef.current.clear();
           setToolCallDecisions(new Map());
           console.log("[ChatPanel] 检测到项目根目录变更，已重置会话状态:", currentRoot);
@@ -2484,6 +2495,23 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const targetSessionId = activeSessionId;
     const imagesToSend = pastedImages.map(({ media_type, data }) => ({ media_type, data }));
 
+    // 新会话首条消息：标签名立即从占位「新对话」换成输入摘要（20 汉字 / 40 英文字母）。
+    // 只对仍是占位名的标签生效；后续 AI 概括出更准确的名字时，后端 rename-session
+    // 事件会覆盖这里（见下方 slash-ui 监听）。斜杠命令不当作任务描述。
+    if (trimmed && !trimmed.startsWith("/")) {
+      const derivedTitle = deriveSessionTitle(trimmed);
+      if (derivedTitle) {
+        const placeholder = t("chat.new_session");
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetSessionId && s.title === placeholder
+              ? { ...s, title: derivedTitle }
+              : s
+          )
+        );
+      }
+    }
+
     // 多模态能力检查：当前模型不支持图像输入时，给出明确提示并忽略图片（仅发送文本），
     // 避免图片被后端静默丢弃、用户误以为大模型已收到图片。
     if (imagesToSend.length > 0) {
@@ -2546,7 +2574,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     );
 
     try {
-      await agent.sendMessage(trimmed, selectedModel, imagesToSend);
+      const backendSessionId = await agent.sendMessage(trimmed, selectedModel, imagesToSend);
+      // 默认空白标签在后端首条消息时才生成真实会话 id；记下来供改名事件兜底匹配。
+      if (
+        targetSessionId === "default" &&
+        typeof backendSessionId === "string" &&
+        backendSessionId &&
+        !backendSessionId.startsWith("slash:")
+      ) {
+        defaultTabBackendSessionIdRef.current = backendSessionId;
+      }
     } catch (err) {
       if (!isMountedRef.current) return;
       console.error("发送消息失败:", err);
@@ -3298,9 +3335,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           } else if (action === "resume-session" && sessionId) {
             await loadSessionByIdRef.current(sessionId);
           } else if (action === "rename-session" && sessionId && title) {
-            setSessions((prev) =>
-              prev.map((s) => (s.id === sessionId ? { ...s, title } : s))
-            );
+            const defaultBackendId = defaultTabBackendSessionIdRef.current;
+            setSessions((prev) => {
+              if (prev.some((s) => s.id === sessionId)) {
+                return prev.map((s) => (s.id === sessionId ? { ...s, title } : s));
+              }
+              // 默认空白标签在后端首条消息时才生成真实会话 id；AI 概括名带的是
+              // 真实 id，用发送时记下的映射兜底，保证标签仍能更新。
+              if (defaultBackendId === sessionId) {
+                return prev.map((s) => (s.id === "default" ? { ...s, title } : s));
+              }
+              return prev;
+            });
           } else if (action === "open-model-menu") {
             actions.setModelDropdownOpen(true);
           } else if (action === "set-model" && title) {

@@ -631,7 +631,7 @@ export function useAgent() {
       if (typeof result === "string" && result.startsWith("slash:")) {
         isRunningRef.current = false;
         setIsRunning(false);
-        return;
+        return result;
       }
       // invoke 成功后启动"无事件超时"检测
       // 如果 30 秒内没有收到任何 agent-event，说明后端事件流可能异常
@@ -654,6 +654,7 @@ export function useAgent() {
           invoke("set_session_interrupt", { reason: "长时间未收到响应，任务已停止" }).catch(() => {});
         }
       }, NO_EVENT_TIMEOUT_MS);
+      return result;
     } catch (e) {
       push({ type: "error", content: String(e), session_id: "" } as AgentStreamEvent);
       isRunningRef.current = false;
