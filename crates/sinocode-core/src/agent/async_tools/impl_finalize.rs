@@ -868,12 +868,17 @@ impl AgentLoop {
         // 差一次没够阈值，模型直到第 8 次读取才自己说"停止重复读取"。
         // 这里用结果里的 `[FILE_READ_META: read_range=...]` 精确判重叠，第 3 次起
         // 在结果前加提示；不吞输出，合法分块读（区间不重叠）不会触发。
-        if success && tool_name == "read_file" {
-            let path_key = args
-                .get("file_path")
-                .or_else(|| args.get("path"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+        let read_path = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str());
+        // 后台命令日志是官方引导的进度查看对象（回执写明「read_file 读日志（实时追加）」），
+        // 它本来就会随进程推进而变化，不属于「静态源码重复读取」。2026-12-06 00:08
+        // 会话：轮询 `.sinocode/background/bg-1.log` 第 3 次即被重复读取提示打断。
+        let is_background_log =
+            read_path.is_some_and(crate::agent::heuristics::is_background_log_path);
+        if success && tool_name == "read_file" && !is_background_log {
+            let path_key = read_path.map(str::to_string);
             if let (Some(path), Some((start, end))) = (
                 path_key,
                 crate::agent::heuristics::parse_read_range(&result_content),

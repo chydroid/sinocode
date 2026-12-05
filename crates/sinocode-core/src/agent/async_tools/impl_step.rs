@@ -1088,7 +1088,7 @@ impl AgentLoop {
                 self.messages.push(ChatMessage::tool_result(
                     &tc.id,
                     format!(
-                        "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复，请直接使用。]",
+                        "{}\n[系统说明：该结果已从本地完整结果存储补齐，请直接使用。]",
                         content
                     ),
                 ));

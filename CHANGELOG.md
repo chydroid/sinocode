@@ -1,3 +1,42 @@
+## [Unreleased] — 弱模型切换后的守卫误伤收敛
+
+**证据**：会话 `session_202612052359410970000`（2026-12-06 00:01–00:09，任务：
+TUI 隐藏内部调度提示）。弱模型 `dots3/dots3-note-prev` 连续 16 轮只读搜索
+（结果多为 23–50 字符的 "no matches"）→ 低产出守卫按 8/12/16 逐级提示并自动
+切到 `agnes-3.0-flash`（00:02:42），新模型 7 分钟内完成修复。但切换后出现三类
+**误伤**：
+
+1. 新模型连续 8 轮各读到 1k–9k 字符真实源码，仍被判「无实质产出」注入第 1 阶段
+   收敛提示（00:02:53）。
+2. 轮询后台编译日志 `.sinocode/background/bg-1.log` 第 3 次即被「相同参数连续
+   重复」自纠偏提示打断（00:08）。
+3. 低产出/进度提示在推理后、工具执行前注入，消息顺序变成
+   `assistant(tool_calls) → system → tool`；历史修复的严格顺序检查把真实结果当
+   「孤立」删除，再从 `tool_result_store` 恢复，历史里反复出现
+   「结果曾被历史修复误删」。
+
+**修复**：
+
+- **低产出改为「重复探索」判定**：只有「本轮出现新调查目标（新文件/新查询/新命令族）
+  **且** 上一轮工具结果带回了新信息（非空、非 `no matches`、非重复占位）」才暂停累计；
+  重复目标或空结果仍计数。只暂停、不归零，持续空转仍会推过 16 轮阈值并换模型
+  （`readonly_call_target` + `recent_tool_results_are_informative`）。大型项目的
+  有效多轮探索不再因「没写正文/文件小」被 8/12 轮提示打断。
+- **后台日志轮询豁免**：`read_file` 读 `.sinocode/background/*.log` 不再计入
+  「重复读取提示」（`impl_finalize`），也不再触发 agent 级 doom_loop / churn /
+  重复工具自纠偏（`step_decide`）；混合批次（日志 + 源码）不豁免，避免只读循环
+  借日志逃逸。
+- **历史修复改为移动而非删除**：推理前先把夹在 `tool_calls` 与 `tool_result`
+  之间的 system 提示移到结果之后，并让 `system` 不再中断配对窗口；真实工具结果
+  不再被删后重建。恢复文案改为「已从本地完整结果存储补齐」，不再暗示曾被误删。
+
+**验证**：新增 `test_recent_tool_results_are_informative`、
+`test_readonly_call_target_normalizes_repeated_exploration`、
+`test_is_background_log_path`（含 `is_background_log_poll` 混合批次）、
+`test_repair_moves_system_note_after_tool_result`；`low_output` / `readonly_churn`
+/ `doom_loop` / `repeat_tool` 既有用例全绿；`cargo test --workspace --lib --bins`
+全通过。
+
 ## [1.0.631] — 2026-12-05
 
 ### 修复：任务已明确要求落盘，模型 40 分钟只读空转（三重重卫被同时绕过）

@@ -452,7 +452,17 @@ impl AgentLoop {
         // ② 不再用"窗口内出现过任何一个写工具就整体放弃检测"这种一刀切抑制，改为遇到写
         //    操作就清空计数：只惩罚"自最近一次改动之后"的重复只读，既能拦住打转，也不会
         //    把"改一点、读一点"的正常交替误判成打转。
-        let churn_fired = {
+        // 读取框架自己的后台命令日志（`.sinocode/background/bg-N.log`）是官方引导的
+        // 进度轮询，日志本身随进程推进而增长，不算「同一只读目标反复重读」或
+        // 「相同参数循环」。2026-12-06 00:08 会话：轮询 bg-1.log 第 3 次即触发
+        // 自纠偏提示（第 6 次还会撞 churn），而模型只是在等长编译完成。
+        let background_log_poll = self
+            .last_inference_tool_calls
+            .as_deref()
+            .is_some_and(is_background_log_poll);
+        let churn_fired = if background_log_poll {
+            false
+        } else {
             let signatures: Vec<String> =
                 self.state.recent_tool_signatures.iter().cloned().collect();
             let churn = find_readonly_churn(&signatures, |name| self.is_readonly_tool(name));
@@ -508,7 +518,9 @@ impl AgentLoop {
             }
         }
 
-        if self.state.recent_tool_signatures.len() >= self.state.loop_detection_threshold {
+        if !background_log_poll
+            && self.state.recent_tool_signatures.len() >= self.state.loop_detection_threshold
+        {
             let recent = &self.state.recent_tool_signatures;
             if let Some(last) = recent.back() {
                 let repeat_count = recent

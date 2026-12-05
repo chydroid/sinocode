@@ -904,6 +904,180 @@ fn test_is_low_output_iteration_with_readonly_probe() {
     ));
 }
 
+/// 只读轮读到新信息时暂停低产出累计；重复/空结果仍会累加。
+///
+/// 2026-12-06 00:02 会话：换到 agnes-3.0-flash 后连续读真实源码，
+/// 仍被判「无实质产出」并注入第 1 阶段提示；而弱模型的空转搜索只返回
+/// "no matches"。判定按「是否带来信息」而非字数，避免薄待小文件探索。
+#[test]
+fn test_recent_tool_results_are_informative() {
+    let current_turn = ChatMessage::assistant_with_tools(
+        "",
+        vec![ToolCall {
+            id: "next".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }],
+    );
+    // 上一轮读到真实内容（哪怕很短）→ 有信息量
+    let mut msgs = vec![
+        ChatMessage::user("修一下渲染"),
+        ChatMessage::tool_result("t1", "1 matches:\nsrc/a.rs:12: let x = 1;"),
+        current_turn.clone(),
+    ];
+    assert!(recent_tool_results_are_informative(&msgs));
+
+    // "no matches" 即使不短 → 无信息量
+    msgs[1] = ChatMessage::tool_result("t1", "no matches for 'ToolResultStore|tool_result_store'");
+    assert!(!recent_tool_results_are_informative(&msgs));
+
+    // 重复结果抑制不是新信息（即使文本很长）
+    let dup = format!(
+        "[重复工具结果已省略: 与本轮 tool_call_id=t0 的输出完全一致]\n{}",
+        "x".repeat(5000)
+    );
+    let msgs = vec![
+        ChatMessage::user("继续"),
+        ChatMessage::tool_result("t1", dup),
+        current_turn.clone(),
+    ];
+    assert!(!recent_tool_results_are_informative(&msgs));
+
+    // 后台运行占位不是新信息
+    let pending = ChatMessage::tool_result("t1", "⏳ 子代理运行中，结果尚未生成。");
+    let msgs = vec![ChatMessage::user("继续"), pending, current_turn.clone()];
+    assert!(!recent_tool_results_are_informative(&msgs));
+
+    // 多条结果里只要有一条有信息量即成立
+    let msgs = vec![
+        ChatMessage::user("继续"),
+        ChatMessage::tool_result("t1", "no matches for 'foo'"),
+        ChatMessage::tool_result("t2", "FILE_READ_META: file='a.rs'\nfn main() {}"),
+        current_turn.clone(),
+    ];
+    assert!(recent_tool_results_are_informative(&msgs));
+
+    // 上一轮没有工具结果 → 不能据此判定
+    let msgs = vec![ChatMessage::user("继续"), current_turn];
+    assert!(!recent_tool_results_are_informative(&msgs));
+}
+
+/// 只读目标键：翻页/旗标变体归一到同一目标，新文件/新查询才是新目标。
+#[test]
+fn test_readonly_call_target_normalizes_repeated_exploration() {
+    assert_eq!(
+        readonly_call_target("read_file", r#"{"file_path":"src/a.rs","offset":10}"#),
+        Some("read_file:src/a.rs".to_string())
+    );
+    // 同一文件不同页 → 同一目标（重复翻页应被识别为重复探索）
+    assert_eq!(
+        readonly_call_target("read_file", r#"{"file_path":"src/a.rs","offset":900}"#),
+        readonly_call_target("read_file", r#"{"file_path":"src/a.rs","offset":10}"#)
+    );
+    // 新文件 → 新目标
+    assert_ne!(
+        readonly_call_target("read_file", r#"{"file_path":"src/a.rs"}"#),
+        readonly_call_target("read_file", r#"{"file_path":"src/b.rs"}"#)
+    );
+    // 搜索：查询 + 根目录共同决定目标
+    assert_eq!(
+        readonly_call_target(
+            "search_files",
+            r#"{"content":"foo","path":"crates/sinocode-core"}"#
+        ),
+        Some("search_files:foo@crates/sinocode-core".to_string())
+    );
+    // run_command 旗标变体归一为命令族
+    assert_eq!(
+        readonly_call_target("run_command", r#"{"command":"git diff --stat"}"#),
+        readonly_call_target("run_command", r#"{"command":"git diff --name-only"}"#)
+    );
+    // 无法解析/未知工具不产生目标键（由结果信息量兜底）
+    assert_eq!(readonly_call_target("todo_write", r#"{"items":[]}"#), None);
+    assert_eq!(readonly_call_target("read_file", "not json"), None);
+}
+
+/// 后台命令日志轮询不应触发「相同参数重复读」提示。
+#[test]
+fn test_is_background_log_path() {
+    assert!(is_background_log_path(".sinocode/background/bg-1.log"));
+    assert!(is_background_log_path(
+        "D:\\develop\\sinocode\\.sinocode\\background\\bg-12.log"
+    ));
+    assert!(!is_background_log_path("src/main.rs"));
+    assert!(!is_background_log_path("notes.log"));
+    assert!(!is_background_log_path(".sinocode/background/notes.txt"));
+
+    let read = |path: &str| ToolCall {
+        id: "t".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_file".to_string(),
+            arguments: format!(r#"{{"file_path":"{path}"}}"#),
+        },
+    };
+    assert!(is_background_log_poll(&[read(
+        ".sinocode/background/bg-1.log"
+    )]));
+    // 混合批次（日志 + 源码）不算合法轮询，避免只读循环借日志逃逸
+    assert!(!is_background_log_poll(&[
+        read(".sinocode/background/bg-1.log"),
+        read("src/main.rs"),
+    ]));
+    assert!(!is_background_log_poll(&[read("src/main.rs")]));
+    assert!(!is_background_log_poll(&[]));
+}
+
+/// 历史修复：夹在 tool_calls 与 tool_result 之间的 system 提示应被移到结果之后，
+/// 而不是把真实结果当孤立消息删除。
+///
+/// 2026-12-06 00:0x 会话实证：低产出/进度提示在推理后、工具执行前注入，导致
+/// 顺序变成 assistant(tool_calls) → system → tool；修复脚本删除真实结果后再从
+/// tool_result_store 恢复，历史里反复出现「结果曾被历史修复误删」。
+#[tokio::test]
+async fn test_repair_moves_system_note_after_tool_result() {
+    let mut agent = create_default_test_agent();
+    let tc = ToolCall {
+        id: "tc1".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_file".to_string(),
+            arguments: r#"{"file_path":"src/main.rs"}"#.to_string(),
+        },
+    };
+    agent.messages = vec![
+        ChatMessage::user("修一下主流程"),
+        ChatMessage::assistant_with_tools("", vec![tc]),
+        ChatMessage::system("低产出收敛提示：先给结论再行动"),
+        ChatMessage::tool_result("tc1", "真实源码内容".repeat(100)),
+        // 真正的孤立结果：前面没有对应 tool_calls，仍应被移除
+        ChatMessage::tool_result("ghost", "孤立结果"),
+    ];
+
+    agent.repair_unpaired_tool_calls().await;
+
+    let roles: Vec<&str> = agent.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        vec!["user", "assistant", "tool", "system"],
+        "system 提示应移到 tool_result 之后，孤立结果应被移除"
+    );
+    let tool = &agent.messages[2];
+    assert_eq!(tool.tool_call_id.as_deref(), Some("tc1"));
+    assert!(
+        tool.content.as_text_cow().contains("真实源码内容"),
+        "真实结果必须保留"
+    );
+    assert!(
+        !tool.content.as_text_cow().contains("工具调用结果缺失")
+            && !tool.content.as_text_cow().contains("补齐"),
+        "不应走删除后恢复的路径"
+    );
+}
+
 /// v1.0.603 回归：默认阈值从 64 回调到 16（64 使 26 分钟空转零干预）。
 #[test]
 fn test_default_max_low_output_iterations_is_actionable() {
@@ -7257,8 +7431,9 @@ async fn test_reasoning_volume_advisory_reaches_model() {
 /// 端到端回归：低产出收敛提示必须携带 `todo_write` 已外化的任务清单。
 ///
 /// 对标 DSH `todo-reminder`：反复推理的常见原因是每轮重新推导计划；把清单
-/// 贴回提示能让模型按未完成项行动。构造 todo_write 后连续 4 轮只读（交替两个
-/// 文件，避开 churn/doom_loop），在 max=8 的 stage-0 检查点触发。
+/// 贴回提示能让模型按未完成项行动。构造 todo_write 后连续只读（交替两个文件，
+/// 避开 churn/doom_loop）；首次读到新目标不计入，重复目标计入，故用 6 轮
+/// 交替让计数到达 max=8 的 stage-0 检查点。
 #[tokio::test]
 async fn test_low_output_nudge_includes_task_plan_anchor() {
     use sinocode_models::types::{ChatResponse, Choice, Usage};
@@ -7318,7 +7493,7 @@ async fn test_low_output_nudge_includes_task_plan_anchor() {
         },
     ));
     let mut responses = vec![tool_resp("todo_write", &todo_args)];
-    for args in [&args_a, &args_b, &args_a, &args_b] {
+    for args in [&args_a, &args_b, &args_a, &args_b, &args_a, &args_b] {
         responses.push(tool_resp("read_file", args));
     }
     responses.push(MockQueueProvider::text_response("完成"));

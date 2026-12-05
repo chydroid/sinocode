@@ -1923,6 +1923,123 @@ pub(super) fn is_low_output_iteration_with(
     !has_mutation && all_readonly && content_chars < LOW_OUTPUT_CONTENT_THRESHOLD
 }
 
+/// 工具结果被视为「提供了信息」的最低长度（排除纯状态噪声/空行）。
+///
+/// 2026-12-06 00:02–00:09 会话实证：低产出守卫只数「轮次 + 只读工具 + 正文
+/// 字符数」，于是新模型（agnes-3.0-flash）切换后连续 8 轮读到了
+/// chat_doc.rs / render.rs / textutil.rs 等真实源码，仍被判为「无实质产出」
+/// 并注入第 1 阶段收敛提示。反观弱模型 dots3-note-prev 的空转轮，
+/// `search_files` 返回的多是 "no matches"（23–50 字符）。
+///
+/// 因此判定按「是否带来新信息」而不是「字数多少」：一次普通的
+/// `read_file`/`search_files` 命中就是有效探索。只有空结果、`no matches`、
+/// 重复结果抑制、后台运行占位才不算。
+pub(super) const MIN_INFORMATIVE_TOOL_RESULT_CHARS: usize = 24;
+
+/// 单条工具结果是否提供了新信息。
+pub(super) fn tool_result_is_informative(text: &str) -> bool {
+    let t = text.trim();
+    if t.chars().count() < MIN_INFORMATIVE_TOOL_RESULT_CHARS {
+        return false;
+    }
+    if t.starts_with("[重复工具结果已省略")
+        || t.starts_with("[重复轮询已抑制")
+        || t.starts_with("[工具调用结果缺失")
+        || t.contains("结果尚未生成")
+    {
+        return false;
+    }
+    let lower = t.to_lowercase();
+    !(lower.starts_with("no matches") || lower.starts_with("0 matches"))
+}
+
+/// 上一轮工具结果是否带来了新信息（纯函数，便于单元测试）。
+///
+/// 从历史尾部向前找紧邻的上一轮 tool 结果块（跳过当前轮刚写入的
+/// assistant(tool_calls)），只要其中任意一条结果通过
+/// [`tool_result_is_informative`] 即视为有信息量。
+pub(super) fn recent_tool_results_are_informative(messages: &[ChatMessage]) -> bool {
+    let mut i = messages.len();
+    // 跳过尾部消息直到遇到 tool 结果：正常情况下尾部是当前轮的
+    // assistant(tool_calls)；若遇到 user/system/非工具 assistant，说明上一轮
+    // 没有可判定的工具结果。
+    while i > 0 {
+        match messages[i - 1].role.as_str() {
+            "tool" => break,
+            "assistant" => i -= 1,
+            _ => return false,
+        }
+    }
+    if i == 0 {
+        return false;
+    }
+    while i > 0 && messages[i - 1].role == "tool" {
+        let text = messages[i - 1].content.as_text_cow();
+        if tool_result_is_informative(&text) {
+            return true;
+        }
+        i -= 1;
+    }
+    false
+}
+
+/// 框架自己写出、会持续追加的后台命令日志路径。
+///
+/// `read_file` 这类日志是官方引导的进度查看方式（回执里就写着「查看进度:
+/// read_file 读日志（实时追加）」），不能被「相同参数重复读」提示当成静态
+/// 源码的重复读取（2026-12-06 00:08 会话：轮询 `bg-1.log` 第 3 次即被提示）。
+pub(super) fn is_background_log_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized.contains(".sinocode/background/") && normalized.ends_with(".log")
+}
+
+/// 只读调用的「调查目标」键，用于区分有效多轮探索与重复探索。
+///
+/// - `read_file` / `list_directory`：文件或目录路径；
+/// - `search_files`：查询词 + 搜索根；
+/// - `run_command`：命令族（`git diff` 的旗标/路径变体归一）；
+/// - 其它只读工具返回 `None`（由调用方按"结果是否有实质信息"兜底）。
+///
+/// 键不含 offset/limit：同一文件翻页仍属同一目标，重复翻已读过的页应被识别为
+/// 重复探索；反过来，读到新文件/新查询才说明探索在推进。
+pub(super) fn readonly_call_target(tool_name: &str, args_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(args_json).ok()?;
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str());
+    match tool_name {
+        "read_file" | "list_directory" => get("file_path")
+            .or_else(|| get("path"))
+            .map(|p| format!("{tool_name}:{p}")),
+        "search_files" => {
+            let q = get("content")
+                .or_else(|| get("pattern"))
+                .or_else(|| get("query"))?;
+            let root = get("path").unwrap_or("");
+            Some(format!("search_files:{q}@{root}"))
+        }
+        "run_command" => get("command").map(|c| format!("run_command:{}", command_family(c))),
+        _ => None,
+    }
+}
+
+/// 当前批次是否只是在读框架自己的后台命令日志（合法的进度轮询）。
+pub(super) fn is_background_log_poll(tool_calls: &[ToolCall]) -> bool {
+    !tool_calls.is_empty()
+        && tool_calls.iter().all(|tc| {
+            if tc.function.name != "read_file" {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                .ok()
+                .and_then(|v| {
+                    v.get("file_path")
+                        .or_else(|| v.get("path"))
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                })
+                .is_some_and(|p| is_background_log_path(&p))
+        })
+}
+
 /// 触发「推理量」自纠偏的累计字符数（自最近一次写操作/任务清单更新/用户消息以来）。
 ///
 /// 2026-12-05 11:50 会话实测：52 轮迭代里 reasoning 共 145,293 字符，可见正文

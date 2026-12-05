@@ -70,6 +70,85 @@ impl AgentLoop {
             }
         }
 
+        // 第 1.5 步：把夹在 assistant(tool_calls) 与 tool_result 之间的 system 提示
+        // 移到该批次 tool_result 之后。
+        //
+        // 【为什么需要】低产出收敛提示、自适应进度检查等提示是在**推理完成后、
+        // 工具执行前** push 的，此时本轮 tool_calls 的结果还没落地，消息顺序会变成
+        // assistant(tool_calls) → system → tool。第 2 步的严格顺序检查会把真实的
+        // tool_result 判为「孤立」并删除，再靠 tool_result_store 恢复（2026-12-06
+        // 00:0x 会话的 `replace` 记录里反复出现「结果曾被历史修复误删」）。
+        // system 提示本来就是给下一次推理看的，移到 tool_result 之后语义不变，
+        // 既保住真实结果，又满足 API「tool_calls 后必须紧跟 tool」的校验。
+        // 先做零拷贝探测：只有确实存在「批次内既有 system 又有 tool」才重建，
+        // 避免每轮推理都整份克隆消息历史（长会话有上百条大结果）。
+        let needs_reorder = {
+            let mut i = 0usize;
+            let mut need = false;
+            while i < self.messages.len() {
+                let opens_tool_batch = self.messages[i].role == "assistant"
+                    && self.messages[i]
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|tcs| !tcs.is_empty());
+                if !opens_tool_batch {
+                    i += 1;
+                    continue;
+                }
+                let mut end = i + 1;
+                while end < self.messages.len()
+                    && matches!(self.messages[end].role.as_str(), "system" | "tool")
+                {
+                    end += 1;
+                }
+                let window = &self.messages[i + 1..end];
+                if window.iter().any(|m| m.role == "tool")
+                    && window.iter().any(|m| m.role == "system")
+                {
+                    need = true;
+                    break;
+                }
+                i = end;
+            }
+            need
+        };
+        if needs_reorder {
+            let mut normalized: Vec<ChatMessage> = Vec::with_capacity(self.messages.len());
+            let mut idx = 0usize;
+            while idx < self.messages.len() {
+                let opens_tool_batch = self.messages[idx].role == "assistant"
+                    && self.messages[idx]
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|tcs| !tcs.is_empty());
+                if !opens_tool_batch {
+                    normalized.push(self.messages[idx].clone());
+                    idx += 1;
+                    continue;
+                }
+                let mut end = idx + 1;
+                while end < self.messages.len()
+                    && matches!(self.messages[end].role.as_str(), "system" | "tool")
+                {
+                    end += 1;
+                }
+                let window = &self.messages[idx + 1..end];
+                let has_tool = window.iter().any(|m| m.role == "tool");
+                let has_system = window.iter().any(|m| m.role == "system");
+                normalized.push(self.messages[idx].clone());
+                if has_tool && has_system {
+                    normalized.extend(window.iter().filter(|m| m.role == "tool").cloned());
+                    normalized.extend(window.iter().filter(|m| m.role == "system").cloned());
+                } else {
+                    normalized.extend(window.iter().cloned());
+                }
+                idx = end;
+            }
+            self.messages = normalized;
+            changed = true;
+            warn!("历史修复：已将夹在 tool_calls 与 tool_result 之间的 system 提示移到结果之后");
+        }
+
         // 第 2 步：移除孤立的 tool_result
         // 严格顺序检查：tool_result 必须紧跟在 assistant(tool_calls) 或另一个合法的 tool_result 后面。
         // 使用"当前活跃的 tool_call_ids"集合，而非全局累积集合——
@@ -114,8 +193,13 @@ impl AgentLoop {
                         active_tool_call_ids.remove(tc_id);
                     }
                 }
+                "system" => {
+                    // 框架注入的 system 提示（收敛/进度检查）不是轮次边界。第 1.5 步
+                    // 已把夹在批次中间的提示移到结果之后，这里仍保持透明，避免历史
+                    // 里残留的夹层提示让真实 tool_result 被误删。
+                }
                 _ => {
-                    // user/system 等消息，清空活跃集合
+                    // user 等消息，清空活跃集合
                     active_tool_call_ids.clear();
                 }
             }
@@ -168,7 +252,7 @@ impl AgentLoop {
                                         ChatMessage::tool_result(
                                             id,
                                             format!(
-                                                "{}\n[系统说明：该结果曾被历史修复误删，已从本地完整结果存储恢复，可直接使用。]",
+                                                "{}\n[系统说明：该结果已从本地完整结果存储补齐，可直接使用。]",
                                                 content
                                             ),
                                         )

@@ -883,6 +883,11 @@ impl AgentLoop {
         let max_low_output_enabled = max_low_output_iterations > 0;
         let mut low_output_iterations: u64 = 0;
         let mut low_output_nudge_stage: u8 = 0;
+        // 本次低产出连续段内已经调查过的只读目标。用于区分「有效多轮探索」与
+        // 「重复探索」：只有读到新目标（且上一轮确有实质信息）才暂停累计；
+        // 反复探查同一批文件/查询（哪怕结果很大）仍按空转计数。
+        let mut low_output_seen_targets: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         // ── 首次写操作停滞守卫（v1.0.631）──────────────────────────────────
         // 低产出守卫按「轮数」计数，仍可被成功只读工具、todo_write 和长工具执行
         // 稀释；本守卫改按墙钟判定「任务要求落盘，却迟迟没有第一次成功写操作」。
@@ -958,6 +963,7 @@ impl AgentLoop {
                 adaptive_nudge_count = 0;
                 low_output_iterations = 0;
                 low_output_nudge_stage = 0;
+                low_output_seen_targets.clear();
                 // 后台任务在飞期间不计入「首次写操作」墙钟：等待长编译/子代理是
                 // 真实工作，不能让守卫在等待结束后立刻按两倍阈值切模型。
                 mutation_stall_started = std::time::Instant::now();
@@ -1639,15 +1645,48 @@ impl AgentLoop {
                         if iter_polling_only {
                             low_output_iterations = 0;
                             low_output_nudge_stage = 0;
+                            low_output_seen_targets.clear();
                         } else if is_low_output_iteration_with(
                             &iter_tools,
                             content_chars,
                             &readonly_probes,
                         ) {
-                            low_output_iterations += 1;
+                            // 判定「有效多轮探索」还是「重复探索」：
+                            // ① 本轮出现此前没探查过的目标（新文件/新查询）；
+                            // ② 上一轮工具结果确实带回了新信息（非空、非 no matches、
+                            //    非重复占位）。
+                            // 两者同时成立才暂停累计——大型项目的有效探索不应被
+                            // 打断；只满足其一的（重复目标，或结果为空/无命中）仍计数。
+                            // 只暂停、不归零：持续空转仍会推过阈值并触发换模型。
+                            let iter_targets: Vec<String> = self
+                                .last_inference_tool_calls
+                                .as_ref()
+                                .map(|tcs| {
+                                    tcs.iter()
+                                        .filter_map(|tc| {
+                                            super::heuristics::readonly_call_target(
+                                                &tc.function.name,
+                                                &tc.function.arguments,
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let novel_target = iter_targets
+                                .iter()
+                                .any(|t| !low_output_seen_targets.contains(t));
+                            let informative =
+                                super::heuristics::recent_tool_results_are_informative(
+                                    &self.messages,
+                                );
+                            if !(novel_target && informative) {
+                                low_output_iterations += 1;
+                            }
+                            low_output_seen_targets.extend(iter_targets);
                         } else {
                             low_output_iterations = 0;
                             low_output_nudge_stage = 0;
+                            low_output_seen_targets.clear();
                         }
 
                         // 硬停：已给过一次收敛提示仍连续只读空转 → 判定为打转
@@ -1660,6 +1699,7 @@ impl AgentLoop {
                             if self.try_model_recovery(&reason).await {
                                 low_output_iterations = 0;
                                 low_output_nudge_stage = 0;
+                                low_output_seen_targets.clear();
                                 continue;
                             }
                             warn!(
