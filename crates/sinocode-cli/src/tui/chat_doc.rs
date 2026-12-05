@@ -271,7 +271,10 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     // 恰恰是「用户干等」的场景，把 spinner 只挂在 thinking 块内会漏掉它。
     if app.is_generating || !app.current_thinking.is_empty() {
         lines.push(live_status_row(app));
-        for line in textutil::strip_ansi(&app.current_thinking).lines() {
+        for line in
+            textutil::strip_internal_scheduling(&textutil::strip_ansi(&app.current_thinking))
+                .lines()
+        {
             if line.trim().is_empty() {
                 continue;
             }
@@ -664,7 +667,7 @@ fn finish_document(
 /// 不跟随 `general.reasoning_preview_len`：那是 GUI 的折叠预览配置，TUI
 /// 没有展开交互，按它折叠等于再次「思考看不到」。
 fn push_reasoning_rows(lines: &mut Vec<CachedRow>, reasoning: &str, t: &Theme) {
-    let text = textutil::strip_ansi(reasoning);
+    let text = textutil::strip_internal_scheduling(&textutil::strip_ansi(reasoning));
     if text.trim().is_empty() {
         return;
     }

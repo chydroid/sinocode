@@ -163,7 +163,8 @@ fn slice_cols(row: &CachedRow, lo: usize, hi: usize) -> String {
 /// 为选区渲染高亮：选中行内按列切分 span，命中段加背景
 ///
 /// 未选中的行走零拷贝借用（`Cow::Borrowed`）；选中行重建 span（选区是瞬态，
-/// 重建开销可接受）。背景色用 `SELECTION_BG`，与搜索高亮区分。
+/// 重建开销可接受）。选中段用 `SELECTION_BG` 底 + `SELECTION_FG` 字，与搜索
+/// 高亮区分，且不与原文里的银灰色正文撞色。
 /// `rows` 是整份文档的**可见窗口**：`base` 是窗口首行在整份文档里的物理行号。
 ///
 /// 选区坐标始终是整份文档的绝对行号；渲染层只把可见窗口交给 ratatui
@@ -237,10 +238,15 @@ fn highlight_row(row: &CachedRow, cols: Option<(usize, usize)>) -> Line<'static>
     Line::from(spans)
 }
 
-/// 收尾一段：选中段加背景
+/// 收尾一段：选中段加背景 + **覆盖前景**
+///
+/// 只换背景不够：`muted` / `thinking` / `code_comment` / `code_border` 等正文色
+/// 本身就是 `SELECTION_BG`（DarkGray），沿用原文前景就是「银灰底 + 银灰字」，
+/// 选中的部分字会看不见。选中段统一改成 [`SELECTION_FG`]，保证任何原文颜色下
+/// 都能读清；`fg(...)` 只改前景，bold/italic 等 modifier 原样保留。
 fn finish_span(style: Style, text: String, selected: bool) -> Span<'static> {
     let style = if selected {
-        style.bg(SELECTION_BG)
+        style.fg(SELECTION_FG).bg(SELECTION_BG)
     } else {
         style
     };
@@ -249,6 +255,14 @@ fn finish_span(style: Style, text: String, selected: bool) -> Span<'static> {
 
 /// 选区高亮背景（与搜索高亮区分）
 pub(super) const SELECTION_BG: Color = Color::DarkGray;
+
+/// 选中文字的固定前景：绝不再沿用原文前景，避免与选区背景撞色。
+///
+/// 深色主题下 DarkGray 底 + White 字有足够对比；浅色主题下选区底经
+/// `theme::light_bg_override` 变成浅灰蓝、这里写的 White 经
+/// `theme::light_fg_override` 变成深色正文，同样清晰。两个 override 都在
+/// 整帧最后统一执行，所以同一个常量对两套主题都成立。
+pub(super) const SELECTION_FG: Color = Color::White;
 
 #[cfg(test)]
 mod tests {
@@ -361,5 +375,37 @@ mod tests {
         assert_eq!(lines[0].spans.len(), 3);
         assert!(lines[0].spans[1].style.bg.is_some(), "选中段有背景");
         assert!(lines[0].spans[0].style.bg.is_none(), "未选段无背景");
+    }
+
+    /// 回归：原文前景恰好等于选区背景（muted/thinking/注释等都是 DarkGray）
+    /// 时，选中后必须换成高对比前景，否则那几个字在选区里直接消失。
+    #[test]
+    fn selected_text_overrides_foreground_that_matches_selection_bg() {
+        use ratatui::style::Modifier;
+        let gray = Style::default()
+            .fg(SELECTION_BG)
+            .add_modifier(Modifier::ITALIC);
+        let rows = vec![CachedRow::styled(gray, "灰字")];
+        let sel = Selection::new(pos(0, 0), pos(0, 3));
+        let lines = highlighted_lines_at(&rows, &sel, 0);
+        assert_eq!(lines[0].spans.len(), 1);
+        let style = lines[0].spans[0].style;
+        assert_eq!(style.bg, Some(SELECTION_BG));
+        assert_eq!(style.fg, Some(SELECTION_FG), "选中灰字必须换成高对比前景");
+        assert_ne!(style.fg, style.bg, "前景不得与选区背景同色");
+        assert!(
+            style.add_modifier.contains(Modifier::ITALIC),
+            "只换颜色，保留原文 modifier"
+        );
+    }
+
+    #[test]
+    fn unselected_text_keeps_its_original_foreground() {
+        let green = Style::default().fg(Color::Green);
+        let rows = vec![CachedRow::styled(green, "abc")];
+        let sel = Selection::new(pos(0, 4), pos(0, 5));
+        let lines = highlighted_lines_at(&rows, &sel, 0);
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Green));
+        assert_eq!(lines[0].spans[0].style.bg, None);
     }
 }

@@ -6354,6 +6354,142 @@ async fn ctrl_enter_interjects_while_generating() {
     sinocode_core::soft_interrupt::clear_session(&sid);
 }
 
+// ── 排队指令「升级」为插话（空输入按 Ctrl+Enter / Ctrl+X → Ctrl+S）─────────
+// 输入框标题承诺「排队 N 条…按 Ctrl+Enter 立即以插话形式发送」，而按 Enter
+// 排队后输入框已清空。此前 interject_message 只读输入框并提前 return，用户
+// 实测两个快捷键都像没反应。这里钉住:队头升级、其余留队、不重复发送。
+
+fn queued_interject_app(sid: &str) -> App {
+    let mut app = test_app();
+    sinocode_core::soft_interrupt::clear_session(sid);
+    app.session_id = Some(sid.to_string());
+    app.is_generating = true;
+    app.queue_push("先插话：改用 TypeScript".to_string());
+    app.queue_push("后发：跑测试".to_string());
+    app
+}
+
+#[tokio::test]
+async fn ctrl_enter_interjects_oldest_queued_message_when_input_empty() {
+    let sid = interject_session("queued-ctrl-enter");
+    let mut app = queued_interject_app(&sid);
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert_eq!(
+        app.queue_len(),
+        1,
+        "只有队头升级为插话，其余仍在 follow-up 队列"
+    );
+    assert_eq!(app.queue_back().as_deref(), Some("后发：跑测试"));
+    assert_eq!(sinocode_core::soft_interrupt::pending_count(&sid), 1);
+    let taken = sinocode_core::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+    assert_eq!(taken[0].content, "先插话：改用 TypeScript");
+    assert_eq!(
+        taken[0].source,
+        sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage
+    );
+    assert!(
+        app.interjections
+            .iter()
+            .any(|s| s == "先插话：改用 TypeScript"),
+        "本端必须回显排队来源的插话原话"
+    );
+    assert!(app.is_generating, "插话不得打断当前任务");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+#[tokio::test]
+async fn interject_chord_interjects_oldest_queued_message_when_input_empty() {
+    let sid = interject_session("queued-chord");
+    let mut app = queued_interject_app(&sid);
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Char('x')), &tx);
+    assert!(app.interject_armed, "Ctrl+X 无选区应进入插话前缀态");
+    app.handle_key_event(ctrl(KeyCode::Char('s')), &tx);
+
+    assert!(!app.interject_armed, "和弦完成后前缀态应复位");
+    assert_eq!(app.queue_len(), 1, "只有队头升级为插话");
+    let taken = sinocode_core::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+    assert_eq!(taken[0].content, "先插话：改用 TypeScript");
+    assert!(app
+        .interjections
+        .iter()
+        .any(|s| s == "先插话：改用 TypeScript"));
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+#[tokio::test]
+async fn typed_input_takes_priority_over_queue_on_interject() {
+    let sid = interject_session("typed-priority");
+    let mut app = queued_interject_app(&sid);
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input = "临时改主意：用 Rust".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert_eq!(app.queue_len(), 2, "有输入时不能动排队");
+    let taken = sinocode_core::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+    assert_eq!(taken[0].content, "临时改主意：用 Rust");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+#[tokio::test]
+async fn empty_input_interject_is_noop_when_idle() {
+    let sid = interject_session("idle-queue");
+    let mut app = queued_interject_app(&sid);
+    app.is_generating = false; // 空闲队列由 drain_follow_up 在下一轮收口
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert_eq!(app.queue_len(), 2, "空闲时不该摘走排队消息");
+    assert_eq!(sinocode_core::soft_interrupt::pending_count(&sid), 0);
+    assert!(app.interjections.is_empty(), "没有注入就不能回显插话");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+#[tokio::test]
+async fn queued_command_is_not_interjected() {
+    let sid = interject_session("queued-command");
+    let mut app = test_app();
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.queue_push("!ls".to_string());
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert_eq!(app.queue_len(), 1, "命令类排队不能当聊天文本注入模型");
+    assert_eq!(sinocode_core::soft_interrupt::pending_count(&sid), 0);
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+#[tokio::test]
+async fn empty_input_interject_keeps_queue_without_session_id() {
+    let sid = interject_session("no-sid");
+    let mut app = test_app();
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = None;
+    app.is_generating = true;
+    app.queue_push("排队消息".to_string());
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert_eq!(
+        app.queue_len(),
+        1,
+        "无会话标识时 soft_interrupt 无人消费，排队原样保留"
+    );
+    assert_eq!(sinocode_core::soft_interrupt::pending_count(&sid), 0);
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
 // ── /resume 恢复会话时切换项目根 ──
 //
 // 会话文件里的历史属于它自己的项目；只换消息不换工作目录，后续工具调用

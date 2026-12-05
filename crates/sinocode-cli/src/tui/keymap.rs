@@ -223,7 +223,9 @@ impl TuiAction {
             FocusPrevCard => "聚焦上一张工具卡片",
             ToggleCardExpand => "展开/收起聚焦的卡片",
             Send => "发送消息（生成中排队）",
-            Interject => "插话（Ctrl+Enter：生成中立即注入运行中任务，空闲时发送）",
+            Interject => {
+                "插话（Ctrl+Enter：生成中注入运行中任务；空输入时注入排队最早一条，空闲时发送）"
+            }
             InsertNewline => "插入换行（多行输入）",
             LineStart => "光标到行首",
             LineEnd => "光标到行尾",
@@ -726,7 +728,8 @@ impl Keymap {
         out.push_str(
             "  编辑态 Ctrl+Enter：插话（任务执行中立即注入，不打断正在跑的工具；空闲时发送）；\n",
         );
-        out.push_str("    备选 Ctrl+X → Ctrl+S 同样插话；有输入选区时 Ctrl+X 仍是剪切\n");
+        out.push_str("    输入框为空时把排队中最早一条升级为插话；备选 Ctrl+X → Ctrl+S 同效\n");
+        out.push_str("    有输入选区时 Ctrl+X 仍是剪切\n");
         out
     }
 

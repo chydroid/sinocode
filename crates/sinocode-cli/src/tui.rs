@@ -1653,7 +1653,12 @@ impl App {
         self.submit_message(text, true, tx);
     }
 
-    /// 插话：把输入框内容**立即注入正在运行的任务**（Ctrl+X → Ctrl+S）。
+    /// 插话：把用户指令**立即注入正在运行的任务**（Ctrl+Enter / Ctrl+X → Ctrl+S）。
+    ///
+    /// 来源优先级：输入框有内容就插话它；**输入框为空时插话排队中最早的一条**。
+    /// 后者是输入框标题承诺的路径（「排队 N 条…按 Ctrl+Enter 立即以插话形式
+    /// 发送」）：用户按 Enter 排队后输入框已被清空，此前这里只读取输入框并
+    /// 提前 return，于是两个快捷键都表现为「没反应」。
     ///
     /// 与 [`Self::send_message`] 的区别只在「生成中」：默认发送是 `queue_push`
     /// 等本轮结束再发一条新消息；插话走 core 的 soft_interrupt 队列，Agent 在
@@ -1665,34 +1670,67 @@ impl App {
     /// 按命令执行。
     fn interject_message(&mut self, tx: mpsc::UnboundedSender<AppEvent>) {
         let expanded = self.pasted.expand(&self.input);
-        let text = expanded.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
+        let typed = expanded.trim().to_string();
+        let from_queue = typed.is_empty();
 
-        // 斜杠命令 / 本地命令不能插话：交回默认发送路径（生成中 → 排队，
+        // 空输入时取排队队头「升级」为插话，不再等本轮结束才发。
+        // 空闲队列由 drain_follow_up 在下一轮收口，这里不能动它。
+        let text = if from_queue {
+            if !self.is_generating {
+                return;
+            }
+            let Some(head) = self.queue().front().cloned() else {
+                return;
+            };
+            let head = head.trim().to_string();
+            // 命令类条目不能当聊天文本喂给模型，留在队列按命令执行
+            if head.is_empty()
+                || head.starts_with('/')
+                || local_command::parse_local_command(&head).is_some()
+            {
+                self.status_flash =
+                    Some("排队的第一条是命令，不能插话；仍在本轮结束后执行".to_string());
+                return;
+            }
+            head
+        } else {
+            typed
+        };
+
+        // 键入的命令不能插话：交回默认发送路径（生成中 → 排队，
         // 空闲 → 立即执行），保证命令语义不被当成聊天文本。
-        if text.starts_with('/') || local_command::parse_local_command(&expanded).is_some() {
+        if !from_queue
+            && (text.starts_with('/') || local_command::parse_local_command(&expanded).is_some())
+        {
             self.send_message(tx);
             return;
         }
 
-        // 空闲时没有「运行中任务」可注入：与普通发送完全一致
+        // 空闲 + 有输入：没有可注入的任务，按普通发送处理
         if !self.is_generating {
+            self.status_flash = Some("当前无运行中的任务，已按普通消息发送".to_string());
             self.send_message(tx);
             return;
         }
 
         self.clear_input_after_send();
-        self.remember_history(&text);
 
         // 会话 ID 缺失时 core 的迭代边界不会消费队列（与旧行为一致：无会话
-        // 存储时零开销），此时退化为排队，避免消息静默丢失。
+        // 存储时零开销），此时退化为排队，避免消息静默丢失。排队来源不摘队头，
+        // 免得改写相对顺序或被重复发送。
         let Some(sid) = self.session_id.clone() else {
-            self.queue_push(text.clone());
+            if !from_queue {
+                self.queue_push(text);
+            }
             self.status_flash = Some("插话已排队（当前无会话标识，本轮结束后发送）".to_string());
             return;
         };
+
+        if from_queue {
+            // 从队头摘除：这条已被注入运行中任务，本轮结束后不能再发一次
+            self.queue().pop_front();
+        }
+        self.remember_history(&text);
 
         sinocode_core::soft_interrupt::queue_soft_interrupt(
             &sid,
@@ -1702,7 +1740,11 @@ impl App {
         );
         // 本端回显：插话者的原话必须看得见（权威历史里只是给模型的包装协议文本）
         self.interjections.push(text);
-        self.status_flash = Some("已插话：将在下一个安全点注入当前任务".to_string());
+        self.status_flash = Some(if from_queue {
+            "已将排队指令插话：将在下一个安全点注入当前任务".to_string()
+        } else {
+            "已插话：将在下一个安全点注入当前任务".to_string()
+        });
         self.follow_to_bottom();
     }
 
@@ -4259,8 +4301,9 @@ impl App {
             self.cut_input_selection();
             return true;
         }
-        // 插话和弦的第二键：Ctrl+S。仅在 Ctrl+X 之后、且本轮正在跑时成立——
-        // 否则 Ctrl+S 保持既有「发送」语义（编辑态主发送键之一）。
+        // 插话和弦的第二键：Ctrl+S。仅在 Ctrl+X 之后成立——否则 Ctrl+S 保持
+        // 既有「发送」语义（编辑态主发送键之一）。生成中 / 空闲、输入 / 排队
+        // 四种情况统一交给 interject_message，避免两条分支语义漂移。
         if self.interject_armed
             && key.code == KeyCode::Char('s')
             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4268,14 +4311,7 @@ impl App {
         {
             self.interject_armed = false;
             self.invalidate_completion();
-            if self.is_generating {
-                self.interject_message(tx.clone());
-            } else {
-                // 空闲没有可注入的任务：明确提示并退回普通发送，
-                // 不假装「已插话」（那会让用户以为消息发给了某个运行中进程）。
-                self.status_flash = Some("当前无运行中的任务，已按普通消息发送".to_string());
-                self.send_message(tx.clone());
-            }
+            self.interject_message(tx.clone());
             return true;
         }
         // 前缀态是「一键有效」：任何其它按键都撤销它，恢复到普通编辑行为。
@@ -4284,15 +4320,10 @@ impl App {
         }
 
         if self.keymap.is(&key, TuiAction::Interject) {
-            // 插话主键（Ctrl+Enter）：生成中立即注入运行中任务，空闲时
-            // 退回普通发送（不假装「已插话」）。
+            // 插话主键（Ctrl+Enter）：生成中立即注入运行中任务（输入空时取队头
+            // 排队指令），空闲时退回普通发送——语义统一在 interject_message。
             self.invalidate_completion();
-            if self.is_generating {
-                self.interject_message(tx.clone());
-            } else {
-                self.status_flash = Some("当前无运行中的任务，已按普通消息发送".to_string());
-                self.send_message(tx.clone());
-            }
+            self.interject_message(tx.clone());
         } else if self.keymap.is(&key, TuiAction::Send) {
             self.invalidate_completion();
             self.send_message(tx.clone());

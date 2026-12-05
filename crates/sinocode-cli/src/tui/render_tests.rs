@@ -1081,6 +1081,11 @@ fn selection_highlight_shows_in_chat_area() {
         for x in 0..40 {
             if buf[(x, y)].symbol() == "h" && buf[(x, y)].bg == Color::DarkGray {
                 highlighted += 1;
+                assert_eq!(
+                    buf[(x, y)].fg,
+                    super::selection::SELECTION_FG,
+                    "选中的 h 必须用高对比前景（原文是用户绿，不能被银灰底吞掉）"
+                );
             }
         }
     }
@@ -2500,6 +2505,11 @@ fn input_selection_highlights_selected_characters() {
             buffer[(x + i, y)].bg,
             selection::SELECTION_BG,
             "第 {i} 个字符必须带选区背景"
+        );
+        assert_eq!(
+            buffer[(x + i, y)].fg,
+            selection::SELECTION_FG,
+            "第 {i} 个字符必须用高对比选中前景，不能沿用原文色"
         );
     }
     assert_ne!(

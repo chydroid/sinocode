@@ -1,4 +1,6 @@
-## [Unreleased] — 弱模型切换后的守卫误伤收敛
+## [1.0.632] — 2026-12-06
+
+### 修复：弱模型切换后的守卫误伤收敛
 
 **证据**：会话 `session_202612052359410970000`（2026-12-06 00:01–00:09，任务：
 TUI 隐藏内部调度提示）。弱模型 `dots3/dots3-note-prev` 连续 16 轮只读搜索
@@ -36,6 +38,34 @@ TUI 隐藏内部调度提示）。弱模型 `dots3/dots3-note-prev` 连续 16 �
 `test_repair_moves_system_note_after_tool_result`；`low_output` / `readonly_churn`
 / `doom_loop` / `repeat_tool` 既有用例全绿；`cargo test --workspace --lib --bins`
 全通过。
+
+### 修复：TUI 空输入按 Ctrl+Enter / Ctrl+X → Ctrl+S 没反应（排队指令未升级为插话）
+
+**现象**：生成中把指令按 Enter 排队后，输入框被清空；此时按 Ctrl+Enter（以及
+备选和弦 Ctrl+X → Ctrl+S）毫无反应，排队指令只能干等本轮结束。输入框标题
+「排队 N 条…按 Ctrl+Enter 立即以插话形式发送」给了明确承诺却兑现不了。
+
+**根因**：`tui.rs::interject_message` 只读取 `self.input`，`text.is_empty()`
+时直接 `return`。排队后输入已清空，两个快捷键都走进这个早退分支；队头那条
+一直躺在 `follow_ups` 里，没有任何路径把它转成 soft_interrupt。调度层还各自
+重复了一遍 `is_generating` 判断，空闲 + 空输入会闪「已按普通消息发送」却什么
+也没发。
+
+**修复**：
+
+- 空输入且正在生成时，把 `follow_ups` 队头那条「升级」为插话：摘出队头、
+  写进 core 的 soft_interrupt 队列、本端回显原话并提示注入点；其余排队条目
+  顺序不变，本轮结束后不会重复发送。
+- 有输入时行为不变（键入内容优先于排队）；空闲时不摘队列，由 `drain_follow_up`
+  收口；无 `session_id` 时排队原样保留；斜杠 / `!` 本地命令留在队列按命令执行，
+  不当聊天文本喂给模型。
+- Ctrl+Enter 与 Ctrl+X → Ctrl+S 两条分发统一收口到 `interject_message`，消除
+  「空闲空输入闪发送成功」的假提示。
+- 输入框标题与 `/hotkeys` 文案同步为「空输入时注入排队最早一条」。
+
+**验证**：新增 6 项 TUI 回归——队头升级（主键 / 和弦各一）、键入优先、空闲不摘
+队列、命令类不插话、无会话标识留队；既有用例 `ctrl_enter_interjects_while_generating`
+/ `interject_chord_enqueues_soft_interrupt_while_generating` 保持通过。
 
 ## [1.0.631] — 2026-12-05
 

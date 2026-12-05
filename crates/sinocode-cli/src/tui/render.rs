@@ -1344,7 +1344,11 @@ fn input_row(
         let mut cell_style = if in_mark { label_style } else { style };
         if let Some(sel) = selection {
             if raw >= sel.start && raw < sel.end {
-                cell_style = cell_style.bg(selection::SELECTION_BG);
+                // 前景一并覆盖：输入框里的占位符/标记色可能与选区底色同色，
+                // 只换背景会让选中的那几个字消失（与聊天区选区同一口径）。
+                cell_style = cell_style
+                    .fg(selection::SELECTION_FG)
+                    .bg(selection::SELECTION_BG);
             }
         }
         match spans.last_mut() {
@@ -1482,8 +1486,9 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
             "{sep}排队 {} 条，空输入时 Esc 取回 ",
             app.queue_len()
         ));
-        // 排队 ≠ 只能等：提示用户生成中还有插话这条快路（对齐 Claude Code）
-        title.push_str("· 按 Ctrl+Enter 立即以插话形式发送 ");
+        // 排队 ≠ 只能等：空输入按 Ctrl+Enter 把队头那条升级为插话，立即注入
+        // 当前任务（此前只读取输入框，排队后输入为空 → 快捷键无反应）。
+        title.push_str("· 空输入 Ctrl+Enter 立即插话最早一条 ");
     }
     // 插话和弦已按下第一键：在输入框标题上明确「Ctrl+S 生效」，
     // 否则用户看不到前缀态，会觉得 Ctrl+X 没反应（它本来是无选区的空操作）。
