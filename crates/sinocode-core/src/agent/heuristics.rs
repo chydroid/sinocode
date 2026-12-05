@@ -1786,6 +1786,82 @@ pub(super) fn is_low_output_iteration_with(
     !has_mutation && !has_todo && all_readonly && content_chars < LOW_OUTPUT_CONTENT_THRESHOLD
 }
 
+/// 触发「推理量」自纠偏的累计字符数（自最近一次写操作/任务清单更新/用户消息以来）。
+///
+/// 2026-12-05 11:50 会话实测：52 轮迭代里 reasoning 共 145,293 字符，可见正文
+/// 只有 1,921 字符；其中 11:53–11:58 连续 6 轮各 5k–23.5k 字符，反复重推
+/// 「是否重绑 provider / 是否把限定名传给 fork_router」这同一组方案，累计
+/// 约 8.6 万字符，占全部推理的 59%。现有守卫只数「轮次/工具签名」，对工具轮
+/// 内部的推理量完全无感：`think_only_progress_signal` 只覆盖**无工具调用**的
+/// 纯思考轮，而上述 6 轮都带只读工具调用，因此全程沉默。
+///
+/// 取 32k（约 8k token）：正常任务在落地前通常不会在工具轮里累计这么多推理；
+/// 达到时模型已具备足够信息，继续分析只会重复评估已排除的选项。
+pub(super) const REASONING_VOLUME_ADVISORY_CHARS: usize = 32_000;
+
+/// 判定「跨轮方案复述」所需的最少只读工具轮数。
+///
+/// 单轮超长推理可能是在写完整实现草案（已有纯思考守卫处理）；只有跨至少
+/// 4 个工具轮、每轮读一点又想一遍，才说明模型在多轮之间重新推导同一方案。
+pub(super) const REASONING_VOLUME_MIN_ROUNDS: usize = 4;
+
+/// 统计自最近一次实质推进以来，只读工具轮累计写出的推理字符数与轮数。
+///
+/// 实质推进 = 用户消息 / 文件改动工具（[`MUTATING_TOOL_NAMES`]）/
+/// `todo_write`（计划已外化，后续应直接执行） / 带正文的最终回复。
+/// 遇到任一推进点即停止回溯；只统计带工具调用且这些调用都不是推进的助手轮。
+///
+/// 纯思考轮（无工具调用）不计入：它们由 `think_only_progress_signal` 的
+/// 4..12 递进提醒与第 13 轮上限单独管理，避免两条守卫重复计数。
+pub(super) fn reasoning_volume_since_progress(messages: &[ChatMessage]) -> (usize, usize) {
+    let mut chars = 0usize;
+    let mut rounds = 0usize;
+    for m in messages.iter().rev() {
+        match m.role.as_str() {
+            "user" => break,
+            "assistant" => {
+                let Some(tools) = m.tool_calls.as_ref().filter(|t| !t.is_empty()) else {
+                    // 无工具调用的回复（正文或纯思考）是推进点或另一条守卫的职责。
+                    break;
+                };
+                let has_progress = tools.iter().any(|tc| {
+                    let name = tc.function.name.as_str();
+                    MUTATING_TOOL_NAMES.contains(&name) || name == "todo_write"
+                });
+                if has_progress {
+                    break;
+                }
+                rounds += 1;
+                chars += m
+                    .reasoning_content
+                    .as_deref()
+                    .map(|r| r.chars().count())
+                    .unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    (chars, rounds)
+}
+
+/// 推理量是否已达到自纠偏阈值（纯函数，便于单元测试）。
+pub(super) fn reasoning_volume_exceeds(chars: usize, rounds: usize) -> bool {
+    chars >= REASONING_VOLUME_ADVISORY_CHARS && rounds >= REASONING_VOLUME_MIN_ROUNDS
+}
+
+/// 生成跨工具轮「推理量超预算」的自纠偏提示（纯函数，便于单元测试）。
+///
+/// 只提醒、不结束 turn、不禁用工具；配额由调用方按 run 封顶一次。
+pub(super) fn build_reasoning_volume_reminder(chars: usize, rounds: usize) -> String {
+    format!(
+        "（系统守卫提示，不是用户的新任务）你在最近 {rounds} 个只读工具轮已累计输出约 {} 千字符内部推理，\
+         仍未修改任何文件。这通常意味着你在多轮之间反复重推同一方案。此前的收敛要求继续有效：\
+         不要再重新评估已排除的选项；立即用 `todo_write` 记录 1–3 步并开始 `edit_file`/`write_file`，\
+         或直接输出最终结论与阻碍。",
+        chars / 1000
+    )
+}
+
 /// 从"最近工具签名"窗口中找出只读重读打转的目标（纯函数，便于单元测试）。
 ///
 /// 计数口径：自最近一次文件改动工具出现以来，同一【只读目标】（签名中 `:` 之后的
@@ -1886,51 +1962,139 @@ pub(super) fn adaptive_stall_nudge_should_fire(
 /// 单一 nudge 的缺陷（2026-11-20 18:01 GUI 会话实证）：旧文案在同一句里并列
 /// "先列出结论" / "直接开始修改" / "给出最终结论" 三个指令，没有强制顺序与
 /// 决策门。模型可以直接挑"改代码"执行——该会话在 18:23 试修 B1，18:38 又回滚，
-/// 多耗约 15 分钟。分两阶段把"交付结论并明确决策"与"按决策行动"拆开：
+/// 多耗约 15 分钟。分阶段把"交付结论并明确决策"与"按决策行动"拆开。
 ///
 /// - stage 0：**最多 16 轮**（旧口径是硬停阈值的一半，历史配置里 `max=64` 时
 ///   要等到第 32 轮才提示；2026-11-29 15:50 会话前 10 轮重复搜索零干预，
 ///   第 32 轮才出第一条提醒，太晚）。取 `min(max/2, 16)`：默认 `max=16` 仍是
 ///   第 8 轮，历史配置 `max=64` 提前到第 16 轮。
-/// - stage 1：硬停阈值的 3/4（默认 48 轮）——要求按已声明的决策立即行动或收尾，
-///   不再重新探查；
-/// - stage >= 2：不再提示，交给硬停兜底。
+/// - stage n≥1：`stage0 + n * gap`，`gap = max(stage0/2, 2)`，直至硬停阈值。
 ///
-/// 返回 `Some(轮数)` 表示该阶段应触发；`None` 表示阈值过小或阶段已用尽。
+/// 2026-12-05 11:50 会话补充：旧口径 stage-1 恒为硬停阈值的 3/4，历史配置
+/// `max=64` 时 stage-0（16 轮）到 stage-1（48 轮）之间有 **32 轮干预空窗**；
+/// 该会话模型收到 stage-0 后仍继续只读探索了 16 轮才开始改文件。现将后续
+/// 提示改为固定步长递进（`max=64` → 16/24/32/40/48/56），任何一轮仍空转都能
+/// 在 8 轮内再收到一次可执行的收敛要求，而不是干等到硬停。
+///
+/// 返回 `Some(轮数)` 表示该阶段应触发；`None` 表示阈值过小或已无早于硬停的检查点。
 pub(super) fn low_output_nudge_checkpoint(max_consecutive: u64, stage: u8) -> Option<u64> {
     if max_consecutive < 2 {
         return None;
     }
-    match stage {
-        0 => Some((max_consecutive / 2).clamp(1, 16)),
-        1 => Some((max_consecutive * 3 / 4).max(1)),
-        _ => None,
+    let stage0 = (max_consecutive / 2).clamp(1, 16);
+    let gap = (stage0 / 2).max(2);
+    let at = stage0.saturating_add(u64::from(stage).saturating_mul(gap));
+    if at < max_consecutive {
+        Some(at)
+    } else {
+        None
     }
 }
 
 /// 生成低产出空转的分阶段收敛提示正文（纯函数，便于单元测试）。
 ///
-/// stage 0 建立决策门：先写可核验结论 + 明确"立即修"还是"交付报告"，本轮禁止改文件。
-/// stage 1 要求兑现决策：按上一条声明的方案行动或收尾，禁止回到只读探查。
+/// stage 0 建立决策门并**要求同轮开始执行**：先写可核验结论 + 明确"立即修"还是
+/// "交付报告"，再用 todo_write 把决策落成任务清单并立即动手。
+///
+/// 2026-12-05 11:54 会话实证：旧文案末尾的「本轮不要修改文件——先把结论和决定
+/// 讲清楚，下一步再按决定行动」与"继续推进任务"的运行时提醒直接冲突。模型在
+/// 收到提示后花了一整轮 14k 字符反复权衡两条指令，随后又继续只读探索 16 轮
+/// 才动笔。新版把「说明结论/决定」与「立即执行」放进同一轮，并明确本条不是
+/// 用户的新任务；同时要求用 todo_write 外化计划，既能让守卫计数归零，也避免
+/// 后续每轮重新推导同一方案。
+///
+/// stage 1+ 要求兑现决策：按上一条声明的清单行动或收尾，禁止回到只读探查。
 pub(super) fn build_low_output_nudge(stage: u8, rounds: u64) -> String {
     match stage {
         0 => format!(
-            "（系统提示）你已连续 {rounds} 轮只做只读探查，既未改动任何文件，也未向用户交付实质结论。\
-             本轮请先停止探查，按以下顺序完成后再结束本轮：\
-             ① 把已确认的结论一次性写给用户，每条附 file:line / 命令 / 指标等可核验证据；\
-             ② 明确区分「已确认」与「未确认/待验证」，不得把猜测写成结论；\
-             ③ 明确声明你的决定：是「基于现有证据立即修改某个已确认问题」，\
-             还是「分析已完成，直接交付最终报告」。\
-             本轮不要修改文件——先把结论和决定讲清楚，下一步再按决定行动。"
+            "（系统守卫提示，不是用户的新任务）你已连续 {rounds} 轮只读探查，尚未产生任何文件改动。\
+             现在停止扩大探查范围，按以下顺序执行，不要再复述已知事实（正文控制在 10 行内）：\
+             ① 用可核验证据（file:line / 命令输出）列出已确认结论，并单独标出未确认项；\
+             ② 明确决定：立即修改某个已确认问题，还是分析已完成、直接交付最终报告；\
+             ③ 若决定修改：先用 todo_write 把 1–3 个具体改动写成任务清单，\
+             然后在同一轮内开始 edit_file / write_file 执行第一项；\
+             ④ 不要重复读取已经读过的文件；只补读决定下一步所必需的最小片段。"
         ),
         _ => format!(
-            "（系统提示）你已连续 {rounds} 轮没有实质推进，且此前已要求你交付结论并做出决定。\
-             现在不要再重新读取文件或重新推导：\
-             若已决定修改，就按上一条消息里声明的方案立即动手，只做已确认的改动；\
-             若已决定结束，就直接输出最终报告并停止。\
-             两者只能选其一，不得回到只读探查。"
+            "（系统守卫提示）你已连续 {rounds} 轮没有实质推进，且此前已要求你交付结论并做出决定。\
+             现在不要再读取文件或复述方案：按上一条消息声明的任务清单立即执行下一个未完成项，\
+             只做已确认的改动；若确实无法推进，用一句话说明阻碍并输出最终报告。\
+             不得回到只读探查。"
         ),
     }
+}
+
+/// 单次 run 内最多注入多少次「完全相同工具调用」自纠偏提示。
+///
+/// 对标 ZCode `ModelAnomalyGuardConfig.maxBudgetWarningsPerTurn`（默认 3）与
+/// DSH `repeat-tool-reminder` 的 `[3, 5, 8]` 梯度：提示是给模型的自纠偏信号，
+/// 不是无限复读的日志。超过次数后不再注入，避免守卫本身把上下文变成噪音。
+pub(super) const MAX_REPEAT_TOOL_ADVISORIES: usize = 3;
+
+/// 生成「完全相同的工具调用连续重复」提示正文（纯函数，便于单元测试）。
+///
+/// 对标 ZCode `buildRepeatedToolCallReminderBody` 与 DSH `repeat-tool-reminder`：
+/// 重复调用首先是**模型自纠偏**信号，提示必须给出三条出路——使用已有结果、
+/// 换一个明确不同的下一步、说明阻碍并收尾；同时明确「不是用户的新任务」，
+/// 防止模型把它当成新的用户指令重新规划。
+///
+/// `stage` 从 0 递增，前两次逐步收紧，第 3 次是最后提示；之后由
+/// [`MAX_REPEAT_TOOL_ADVISORIES`] 静默。与 DSH「跨过最高阈值后不再提醒」一致。
+pub(super) fn build_repeat_tool_reminder(
+    stage: u8,
+    tool_name: &str,
+    repeat_count: usize,
+) -> String {
+    let head = format!(
+        "（系统守卫提示，不是用户的新任务）你刚以完全相同的参数连续调用 `{tool_name}` {repeat_count} 次。"
+    );
+    match stage {
+        0 => format!(
+            "{head}如果这几次的结果没有带来新信息，不要原样重试：\
+             ① 直接使用已有结果进入下一步；\
+             ② 只读工具换一个目标或参数，写入工具先核对上次结果是否已生效；\
+             ③ 若确实无法推进，用一句话说明阻碍并输出最终结论。"
+        ),
+        1 => format!(
+            "{head}重复仍在继续。停止原样重试，立即执行上一条提示中尚未完成的下一步；\
+             若已没有任何新信息可获取，现在就收尾，不要再用相同调用确认。"
+        ),
+        _ => format!(
+            "{head}这是最后一次自纠偏提示：下一步只允许二选一——\
+             ① 换一个明确不同的操作并立即执行；② 输出最终结论与阻碍。\
+             不得再次发起完全相同的调用。"
+        ),
+    }
+}
+
+/// 把 `todo_write` 维护的任务清单压缩成收敛提示的附录（纯函数）。
+///
+/// 对标 DSH `todo-reminder`：模型反复推理的常见原因之一是每轮重新推导计划。
+/// 把已经外化的清单直接贴回提示，能让它按未完成项行动，而不是重新权衡全局。
+/// 只列前 12 项，避免提示本身膨胀；状态优先取 `todo_write` 的真实状态，
+/// 缺失时退回 `task_current` 的口径。
+pub(super) fn build_task_plan_anchor(
+    steps: &[String],
+    statuses: &[String],
+    current: usize,
+) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut out = String::from("\n\n已外化的任务清单（直接按未完成项执行，不要重新规划）：");
+    for (i, step) in steps.iter().take(12).enumerate() {
+        let mark = match statuses.get(i).map(String::as_str) {
+            Some("completed") => "[x]",
+            Some("in_progress") => "[>]",
+            _ if i < current => "[x]",
+            _ => "[ ]",
+        };
+        out.push_str(&format!("\n{mark} {step}"));
+    }
+    if steps.len() > 12 {
+        out.push_str(&format!("\n… 另有 {} 项", steps.len() - 12));
+    }
+    Some(out)
 }
 
 /// 生成「进度检查」nudge 的正文（第 `nudge_no` 次注入，触发于连续 `rounds` 轮无正文）。

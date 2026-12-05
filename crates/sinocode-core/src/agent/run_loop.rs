@@ -589,6 +589,12 @@ impl AgentLoop {
 
         // 重置停止提醒标志（每次新对话轮次允许再次注入）
         self.stop_reminder_injected = false;
+        // 重复调用自纠偏提示按 run 计次：新用户输入后，上一次的重复串已被
+        // `recent_tool_signatures.clear()` 打断（对齐 ZCode「新用户输入重置 streak」），
+        // 提示配额也应同步归零，不能把用户显式续跑后的再次尝试当成同一轮。
+        self.repeat_tool_advisory_count = 0;
+        // 推理量自纠偏同样按 run 封顶；新用户输入后重新计量，旧提醒不再压制本轮。
+        self.reasoning_volume_advisory_sent = false;
 
         // 重置分类系统的重试计数器（新对话轮次开始）
         self.state.think_only_retries = 0;
@@ -667,6 +673,8 @@ impl AgentLoop {
         self.readonly_calls_without_parallel = 0;
         // v1.0.389：重置本轮"是否发生过写操作"标记，作为 auto_review 的触发门槛
         self.task_mutation_observed = false;
+        // 规则 3.7「只给方案不落地」的拦截配额按 run 归零：新用户输入后应重新允许拦一次。
+        self.plan_only_stop_blocked = false;
         // 未补回的改动失败按轮次结账：上一轮的失败不该拦住这一轮的新任务收尾。
         self.pending_failed_mutations.clear();
         // 模型故障恢复按任务重新计预算：新任务应有完整的 3 轮顺序链，不该沿用
@@ -868,8 +876,9 @@ impl AgentLoop {
         // consecutive_no_content_iterations 依赖"工具名+完整参数"签名，模型只要
         // 换文件/换行范围就被判为"正常进展"并清零计数；本守卫改判"本轮是否真的
         // 产生实质产出"，因此换参数的伪进展无法绕过。
-        // 分两阶段注入收敛提示（half=先交付结论+决策，3/4=按决策行动），计数继续
-        // 累积不复位，达阈值硬停。阶段推进由 low_output_nudge_checkpoint 决定。
+        // 分阶段注入收敛提示（首轮=先交付结论+决策并要求同轮开始执行，后续按固定
+        // 步长递进直至硬停），计数继续累积不复位，达阈值硬停。阶段推进由
+        // low_output_nudge_checkpoint 决定。
         let max_low_output_iterations = self.config.max_low_output_iterations;
         let max_low_output_enabled = max_low_output_iterations > 0;
         let mut low_output_iterations: u64 = 0;
@@ -1566,15 +1575,27 @@ impl AgentLoop {
                         // 分阶段收敛提示（2026-11-20 18:01 GUI 会话立项）：
                         // 旧文案把"列结论"和"直接改代码"并列，缺决策门，模型据此
                         // 在 18:23 试修 B1、18:38 又回滚，多耗约 15 分钟。现在
-                        // stage 0 只要求交付结论 + 明确决策（本轮禁止改文件），
-                        // stage 1 才要求按决策行动或收尾，两者不混在一条提示里。
+                        // stage 0 要求交付结论 + 明确决策，并**同轮用 todo_write
+                        // 落清单后立即执行**；stage 1+ 要求按清单行动或收尾。
+                        // 2026-12-05 11:54 会话：旧 stage 0 的"本轮不要修改文件"
+                        // 与任务提醒冲突，模型花整轮权衡后才继续探索，故已移除。
                         if let Some(nudge_at) = low_output_nudge_checkpoint(
                             max_low_output_iterations,
                             low_output_nudge_stage,
                         ) {
                             if low_output_iterations >= nudge_at {
                                 let stage = low_output_nudge_stage;
-                                let nudge = build_low_output_nudge(stage, nudge_at);
+                                let mut nudge = build_low_output_nudge(stage, nudge_at);
+                                // 对标 DSH todo-reminder：模型反复推理常因每轮重新
+                                // 推导计划。若已有 todo_write 清单，直接贴回提示，
+                                // 让它按未完成项行动，而不是再做一轮全局权衡。
+                                if let Some(anchor) = build_task_plan_anchor(
+                                    &self.state.task_steps,
+                                    &self.state.task_step_statuses,
+                                    self.state.task_current,
+                                ) {
+                                    nudge.push_str(&anchor);
+                                }
                                 // 以 system 角色注入：user 角色会被 resolve_root_task_goal
                                 // 当作"最近一条用户指令"回溯成继续包装器的目标（详见
                                 // 上方 adaptive 进度检查 nudge 的同款注释）。
@@ -1583,7 +1604,7 @@ impl AgentLoop {
                                 let _ = self
                                     .event_tx
                                     .send(AgentStreamEvent::Warning(format!(
-                                        "识别到模型连续 {} 轮只读探索且无实质产出，已注入第 {} 阶段收敛提示（先交付结论并决策，再按决策行动）。",
+                                        "识别到模型连续 {} 轮只读探索且无实质产出，已注入第 {} 阶段收敛提示（要求先给结论与决策，并立即按决策执行，不再重复探查）。",
                                         nudge_at,
                                         stage + 1
                                     )))
@@ -2055,6 +2076,40 @@ impl AgentLoop {
                     // ── doom_loop 专用处理分支 ──
                     // 对标 MiMo-Code permission.ask({permission: "doom_loop"})
                     if self.pending_doom_loop {
+                        // 执行器层 doom_loop 在第三次相同调用时就拒绝执行，Agent 层
+                        // `step_decide` 的同一检查通常还没看到 3 条签名。自纠偏提示
+                        // 必须在这条实际路径上补，否则模型只能看到用户审批结果、
+                        // 看不到「你在原样重复，请换下一步或收尾」的可读要求。
+                        let (repeat_tool, repeat_count) = {
+                            let recent = &self.state.recent_tool_signatures;
+                            match recent.back() {
+                                Some(last) => {
+                                    let count = recent
+                                        .iter()
+                                        .rev()
+                                        .take_while(|s| s.as_str() == last.as_str())
+                                        .count();
+                                    let name = last
+                                        .split_once(':')
+                                        .map(|(name, _)| name)
+                                        .unwrap_or(last.as_str())
+                                        .to_string();
+                                    (name, count)
+                                }
+                                None => (
+                                    self.pending_tool_calls
+                                        .first()
+                                        .map(|tc| tc.function.name.clone())
+                                        .unwrap_or_default(),
+                                    self.state.loop_detection_threshold,
+                                ),
+                            }
+                        };
+                        // 进入本分支即已判定 doom（执行器阈值可与 Agent 层不同），
+                        // 不再用 Agent 阈值二次过滤，否则执行器先触发时提示会被吞掉。
+                        self.emit_repeat_tool_advisory(&repeat_tool, repeat_count)
+                            .await;
+
                         let decision = if let Some(ref mut approval_rx) = self.approval_rx {
                             // 使用 select! 同时监听审批信号和取消令牌，
                             // 避免在 approval_rx.recv().await 上无限阻塞

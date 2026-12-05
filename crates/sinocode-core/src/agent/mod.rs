@@ -3274,6 +3274,20 @@ pub struct AgentLoop {
     /// 停止提醒是否已注入（防止无限循环）
     stop_reminder_injected: bool,
 
+    /// 本次 run 已注入多少次「完全相同工具调用」自纠偏提示。
+    ///
+    /// 对标 ZCode/DSH：重复调用先给模型自纠偏机会，但提示本身也要限次
+    /// （[`heuristics::MAX_REPEAT_TOOL_ADVISORIES`]），否则会变成新的上下文噪音。
+    /// 每次 `run_turn` 开始归零，与 `recent_tool_signatures` 的重置口径一致。
+    repeat_tool_advisory_count: usize,
+
+    /// 本次 run 是否已注入「只读工具轮推理量超预算」自纠偏提示。
+    ///
+    /// 与 [`Self::repeat_tool_advisory_count`] 同口径按 run 封顶一次：该提示
+    /// 针对的是跨轮方案复述（见 [`heuristics::REASONING_VOLUME_ADVISORY_CHARS`]），
+    /// 一旦给出就应让低产出/重复调用等既有阶梯继续接管，不能再叠一条系统消息。
+    reasoning_volume_advisory_sent: bool,
+
     /// v1.0.456：压缩摘要回显纠正是否已用过（每轮任务至多一次，防循环重试）。
     /// 实测 bug：任务收尾轮恰逢上下文折叠时，模型输入以刚注入的
     /// 「[历史消息摘要: …]」user 消息收尾，弱模型把摘要原文复述成"最终报告"，
@@ -3305,6 +3319,13 @@ pub struct AgentLoop {
     /// 项目的只读审查子代理，导致模型答完一句话后仍长时间空转（实测 4 分 42 秒）。
     /// 只有本轮真正改过文件时，代码审查才有意义。
     task_mutation_observed: bool,
+
+    /// 本轮是否已经用「只给方案/结论，下一步再改」形态拦截过一次收尾。
+    ///
+    /// 2026-12-05 13:18 会话实证：首轮 16 轮只读探索后，模型输出
+    /// 「结论（未改动文件）… 决定立即修改（下一步执行）」就停下，任务没收尾。
+    /// 规则 3.7 需要拦一次把它推回执行；只拦一次，避免模型反复写方案时死循环。
+    plan_only_stop_blocked: bool,
 
     /// 会话创建时间（用于在系统提示词中注入稳定的日期信息）
     ///

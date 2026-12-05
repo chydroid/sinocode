@@ -1009,7 +1009,8 @@ fn test_find_readonly_churn() {
 
 /// 回归（2026-11-20 18:01 GUI 会话）：模型在 12+ 个文件间轮换，同一文件
 /// step_infer.rs 累计被读 15 次，但任意 24 条窗口内最多只有 5 次——旧窗口
-/// 下 churn 检测全程沉默，直到 32 轮低产出 nudge 才被拦住。窗口扩到 48 后，
+/// 下 churn 检测全程沉默，直到 32 轮低产出 nudge（旧口径的 3/4 检查点）才被
+/// 拦住。窗口扩到 48 后，
 /// 跨度 36 条的 6 次重读必须能命中；仅取最后 24 条仍不命中（证明旧口径漏检）。
 #[test]
 fn test_find_readonly_churn_interleaved_rotation_wide_window() {
@@ -1080,29 +1081,96 @@ fn test_resolve_cache_observation_provider_uses_actual_route() {
 #[test]
 fn test_low_output_nudge_checkpoint_stages() {
     // 2026-11-29：历史配置 max=64 的 stage-0 从 32 轮提前到 16 轮。
+    // 2026-12-05：stage-1 不再等到 3/4（48 轮），改为按固定步长递进，
+    // 避免 16→48 之间 32 轮零干预（该会话模型因此又空转 16 轮）。
     assert_eq!(low_output_nudge_checkpoint(64, 0), Some(16));
-    assert_eq!(low_output_nudge_checkpoint(64, 1), Some(48));
-    assert_eq!(low_output_nudge_checkpoint(64, 2), None);
+    assert_eq!(low_output_nudge_checkpoint(64, 1), Some(24));
+    assert_eq!(low_output_nudge_checkpoint(64, 2), Some(32));
+    assert_eq!(low_output_nudge_checkpoint(64, 5), Some(56));
+    assert_eq!(low_output_nudge_checkpoint(64, 6), None);
     assert_eq!(low_output_nudge_checkpoint(32, 0), Some(16));
+    assert_eq!(low_output_nudge_checkpoint(32, 1), Some(24));
+    assert_eq!(low_output_nudge_checkpoint(32, 2), None);
+    assert_eq!(low_output_nudge_checkpoint(16, 0), Some(8));
+    assert_eq!(low_output_nudge_checkpoint(16, 1), Some(12));
+    assert_eq!(low_output_nudge_checkpoint(16, 2), None);
     assert_eq!(low_output_nudge_checkpoint(8, 0), Some(4));
     assert_eq!(low_output_nudge_checkpoint(8, 1), Some(6));
+    assert_eq!(low_output_nudge_checkpoint(8, 2), None);
     assert_eq!(low_output_nudge_checkpoint(1, 0), None);
 }
 
-/// 决策门文案：stage 0 必须先交付结论+明确决策且本轮禁止改文件；
-/// stage 1 才要求兑现决策，不得再回到只读探查。
+/// 决策门文案：stage 0 必须交付结论+明确决策，并**同轮开始执行**（旧文案的
+/// 「本轮不要修改文件」会与任务推进提醒冲突，2026-12-05 11:54 会话实证）；
+/// stage 1+ 要求兑现决策，不得再回到只读探查。
 #[test]
 fn test_build_low_output_nudge_has_decision_gate() {
-    let first = build_low_output_nudge(0, 32);
-    assert!(first.contains("本轮不要修改文件"));
-    assert!(first.contains("明确声明你的决定"));
+    let first = build_low_output_nudge(0, 16);
+    // 回归：不得再出现禁止本轮改文件的指令（模型会因此空耗一轮权衡）。
+    assert!(!first.contains("本轮不要修改文件"));
+    assert!(first.contains("不是用户的新任务"));
+    // 要求用 todo_write 外化计划，既重置低产出计数也避免重复推导。
+    assert!(first.contains("todo_write"));
     assert!(first.contains("已确认") && first.contains("未确认"));
     assert!(first.contains("file:line"));
+    assert!(first.contains("同一轮内开始"));
 
-    let second = build_low_output_nudge(1, 48);
-    assert!(second.contains("立即动手") || second.contains("输出最终报告并停止"));
+    let second = build_low_output_nudge(1, 24);
+    assert!(second.contains("任务清单"));
+    assert!(second.contains("最终报告"));
     assert!(second.contains("不得回到只读探查"));
     assert!(!second.contains("本轮不要修改文件"));
+}
+
+/// 重复调用自纠偏提示：三档必须递进，且每档都给出「用已有结果 / 换下一步 /
+/// 说明阻碍」的出路（对标 ZCode/DSH，不是单纯计数警告）。
+#[test]
+fn test_build_repeat_tool_reminder_escalates() {
+    let first = build_repeat_tool_reminder(0, "read_file", 3);
+    assert!(first.contains("不是用户的新任务"));
+    assert!(first.contains("read_file"));
+    assert!(first.contains("3 次"));
+    assert!(first.contains("已有结果"));
+    assert!(first.contains("换一个目标或参数"));
+    assert!(first.contains("说明阻碍"));
+
+    let second = build_repeat_tool_reminder(1, "run_command", 6);
+    assert!(second.contains("重复仍在继续"));
+    assert!(second.contains("收尾"));
+    assert!(!second.contains("读一个目标"));
+
+    let last = build_repeat_tool_reminder(2, "edit_file", 9);
+    assert!(last.contains("最后一次"));
+    assert!(last.contains("二选一"));
+    assert!(last.contains("不得再次发起完全相同的调用"));
+}
+
+/// 任务清单锚点：有清单时贴回未完成项并标注状态；无清单返回 None。
+#[test]
+fn test_build_task_plan_anchor_renders_statuses() {
+    let steps = vec![
+        "定位 /model 选择逻辑".to_string(),
+        "改为跨 Provider 收集模型".to_string(),
+        "补回归测试".to_string(),
+    ];
+    let statuses = vec![
+        "completed".to_string(),
+        "in_progress".to_string(),
+        "pending".to_string(),
+    ];
+    let anchor = build_task_plan_anchor(&steps, &statuses, 1).expect("有清单必须产出锚点");
+    assert!(anchor.contains("不要重新规划"));
+    assert!(anchor.contains("[x] 定位 /model 选择逻辑"));
+    assert!(anchor.contains("[>] 改为跨 Provider 收集模型"));
+    assert!(anchor.contains("[ ] 补回归测试"));
+
+    // 状态缺失时退回 task_current 口径（前 current 项视为已完成）
+    let anchor = build_task_plan_anchor(&steps, &[], 2).expect("缺状态也要能渲染");
+    assert!(anchor.contains("[x] 定位 /model 选择逻辑"));
+    assert!(anchor.contains("[x] 改为跨 Provider 收集模型"));
+    assert!(anchor.contains("[ ] 补回归测试"));
+
+    assert!(build_task_plan_anchor(&[], &[], 0).is_none());
 }
 
 /// 回归测试：run_command 旗标/路径变体轮换必须聚合到命令族（2026-11-16 01:01
@@ -4877,6 +4945,96 @@ async fn test_goal_gate_detects_strong_completion() {
     assert_eq!(verdict, GoalGateVerdict::Completed);
 }
 
+/// 规则 3.7 纯函数口径：写意图只认会落盘的动词，方案式收尾识别具体短语。
+#[test]
+fn test_plan_only_stop_helpers() {
+    // 写意图
+    assert!(AgentLoop::goal_has_write_intent("请修改 hello.py 并补测试"));
+    assert!(AgentLoop::goal_has_write_intent("修复这个 bug"));
+    assert!(AgentLoop::goal_has_write_intent(
+        "implement the retry logic"
+    ));
+    // 只读任务不算写意图，避免把分析型收尾误拦
+    assert!(!AgentLoop::goal_has_write_intent("请分析这个模块的设计"));
+    assert!(!AgentLoop::goal_has_write_intent("检查一下测试为什么失败"));
+    // 方案式收尾
+    assert!(AgentLoop::looks_like_plan_only_stop(
+        "## 结论（基于已读代码，未改动文件）\n决定 **立即修改**（下一步执行）"
+    ));
+    assert!(AgentLoop::looks_like_plan_only_stop(
+        "本轮仅给出方案，下一步再执行。"
+    ));
+    // 真正的完成总结不命中
+    assert!(!AgentLoop::looks_like_plan_only_stop(
+        "## 任务完成\n已修改 a.rs 与 b.rs，全部测试通过。"
+    ));
+}
+
+/// 2026-12-05 13:18 会话回归：首轮只读探索后用「结论未改动文件 / 下一步执行」
+/// 收尾，Goal Gate 必须拦一次，把模型推回执行；同一形态第二次放行。
+#[tokio::test]
+async fn test_goal_gate_blocks_plan_only_stop_without_mutation() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 16;
+    agent.state.tool_call_count = 29;
+    agent.messages.push(ChatMessage::user(
+        "把这个会话标题的生成逻辑改造成后端统一生成",
+    ));
+    // 本轮读了很多文件，但没有一次成功写操作
+    assert!(!agent.task_mutation_observed);
+
+    let plan_only = "## 结论（基于已读代码，未改动文件）\n\
+         - `sessionTitle.ts` 目前在前端拼接标题；\n\
+         - 后端 `session_store.rs` 已有持久化入口。\n\
+         决定 **立即修改**（下一步执行）：改后端生成并让前端读取。";
+    let verdict = agent.goal_gate_check(plan_only).await;
+    match verdict {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("【Goal Gate】"),
+                "提示应带 Goal Gate 前缀: {hint}"
+            );
+            assert!(hint.contains("edit_file") || hint.contains("write_file"));
+        }
+        other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
+    }
+    assert!(agent.plan_only_stop_blocked);
+    assert_eq!(agent.state.goal_gate_react_count, 1);
+
+    // 只拦一次：模型坚持不改时，下一次同样形态不再阻断
+    let again = agent.goal_gate_check(plan_only).await;
+    assert_eq!(again, GoalGateVerdict::Completed);
+}
+
+/// 规则 3.7 边界：本轮已有成功写操作，或收尾在征询用户意见时，不应拦截。
+#[tokio::test]
+async fn test_goal_gate_allows_plan_only_stop_boundaries() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 5;
+    agent.state.tool_call_count = 10;
+    agent.messages.push(ChatMessage::user("请修改路由并补测试"));
+
+    // 已成功改过文件：方案式措辞只是补充说明，放行
+    agent.task_mutation_observed = true;
+    let done = "## 结论（未改动文件）\n\
+        本轮改动已在上一步提交，下一步执行验证。\n\
+        - 路由分支已接入统一入口；\n\
+        - 回归测试已补齐并通过。";
+    assert_eq!(
+        agent.goal_gate_check(done).await,
+        GoalGateVerdict::Completed
+    );
+
+    // 未改文件，但在问用户是否按方案执行 → 等用户输入的正常停点
+    agent.task_mutation_observed = false;
+    let ask = "## 结论（未改动文件）\n建议修改 a.rs，下一步执行。\n你希望我现在开始改吗？";
+    assert_eq!(agent.goal_gate_check(ask).await, GoalGateVerdict::Completed);
+}
+
 // =============================================================================
 // v1.0.525：Goal Gate 收尾仲裁（启发式想放行时，让 LLM judge 复核一次）
 // =============================================================================
@@ -6664,6 +6822,434 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
             .iter()
             .any(|m| m.role == "system" && m.content.as_text().contains("你已连续多次只读")),
         "churn 收敛提示必须进入消息历史（模型可见）"
+    );
+}
+
+/// 端到端回归：全权模式下连续 3 次相同调用必须把「自纠偏提示」送到模型。
+///
+/// 旧行为：全权模式遇到 doom_loop 直接静默放行（`recent_tool_signatures.clear()`），
+/// 模型完全拿不到「你在原样重复」的信号，只能靠低产出硬停兜底。对标 ZCode
+/// `repeated_tool_call` / DSH `repeat-tool-reminder`，重复首先应是模型可见提示。
+///
+/// 执行器层的 doom 阈值调高，隔离出 Agent 层 `loop_detection_threshold=3` 这一条路径。
+#[tokio::test]
+async fn test_repeat_tool_advisory_reaches_model_in_full_permission_mode() {
+    use sinocode_models::types::{ChatResponse, Choice, Usage};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn tool_resp(name: &str, args: &str) -> ChatResponse {
+        static N: AtomicU32 = AtomicU32::new(0);
+        ChatResponse {
+            capture: Default::default(),
+            id: "m".into(),
+            model: "mm".into(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant_with_tools(
+                    "",
+                    vec![sinocode_models::types::ToolCall {
+                        id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
+                        call_type: "function".into(),
+                        function: sinocode_models::types::FunctionCall {
+                            name: name.into(),
+                            arguments: args.into(),
+                        },
+                    }],
+                ),
+                finish_reason: "tool_calls".into(),
+            }],
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                ..Default::default()
+            },
+            thinking: None,
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("repeat.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let args = serde_json::json!({ "file_path": file.to_string_lossy() }).to_string();
+
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            permission_mode: Arc::new(std::sync::RwLock::new("full".to_string())),
+            ..Default::default()
+        },
+    );
+    // 只验证 Agent 层守卫：执行器自身的 doom 检测会先拒绝，隔离掉它。
+    executor.set_doom_loop_threshold(99);
+    let executor = Arc::new(executor);
+
+    // 13 次相同调用：全权模式每 3 次触发一次 → 3/6/9/12 共 4 个候选点，
+    // 配额上限必须把第 4 次压住（对齐 ZCode maxBudgetWarningsPerTurn）。
+    let mut responses = Vec::new();
+    for _ in 0..13 {
+        responses.push(tool_resp("read_file", &args));
+    }
+    responses.push(MockQueueProvider::text_response("完成"));
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 30;
+    agent.config.max_low_output_iterations = 0; // 只测重复提示，关掉低产出守卫
+                                                // 纯工具轮没有正文，纯思考/无正文守卫会先于重复配额终止；隔离掉它。
+    agent.config.max_consecutive_no_content_iterations = 100;
+
+    let _ = agent.run_turn("读一下".to_string()).await;
+
+    let advisory_msgs = agent
+        .messages
+        .iter()
+        .filter(|m| {
+            m.role == "system"
+                && m.content
+                    .as_text()
+                    .contains("以完全相同的参数连续调用 `read_file`")
+        })
+        .count();
+    assert_eq!(
+        agent.repeat_tool_advisory_count, MAX_REPEAT_TOOL_ADVISORIES,
+        "自纠偏提示必须按 run 封顶"
+    );
+    assert_eq!(
+        advisory_msgs, MAX_REPEAT_TOOL_ADVISORIES,
+        "自纠偏提示必须进入模型可见历史，且不超过配额（全权模式此前是静默放行）"
+    );
+}
+
+/// 端到端回归：执行器层 doom_loop 拒绝 → WaitingApproval 这条真实路径，
+/// 也必须在用户审批前把自纠偏提示送到模型。
+///
+/// 生产环境里执行器在第三次相同调用时就会拒绝，Agent 层 `step_decide` 往往
+/// 还没看到 3 条签名；若只在 `step_decide` 注入，全权模式以外的大多数重复
+/// 仍然只有审批框、没有模型可读的纠偏要求。
+#[tokio::test]
+async fn test_repeat_tool_advisory_reaches_model_on_executor_doom_path() {
+    use sinocode_models::types::{ChatResponse, Choice, Usage};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn tool_resp(name: &str, args: &str) -> ChatResponse {
+        static N: AtomicU32 = AtomicU32::new(0);
+        ChatResponse {
+            capture: Default::default(),
+            id: "m".into(),
+            model: "mm".into(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant_with_tools(
+                    "",
+                    vec![sinocode_models::types::ToolCall {
+                        id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
+                        call_type: "function".into(),
+                        function: sinocode_models::types::FunctionCall {
+                            name: name.into(),
+                            arguments: args.into(),
+                        },
+                    }],
+                ),
+                finish_reason: "tool_calls".into(),
+            }],
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                ..Default::default()
+            },
+            thinking: None,
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("executor_repeat.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let args = serde_json::json!({ "file_path": file.to_string_lossy() }).to_string();
+
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    );
+    executor.set_doom_loop_threshold(3); // 保留执行器默认拦截，走真实路径
+    let executor = Arc::new(executor);
+
+    let mut responses = Vec::new();
+    for _ in 0..4 {
+        responses.push(tool_resp("read_file", &args));
+    }
+    responses.push(MockQueueProvider::text_response("完成"));
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 20;
+    agent.config.max_low_output_iterations = 0;
+    agent.config.max_consecutive_no_content_iterations = 100;
+    // 预置一次「允许」：第 3 次调用被执行器拒绝后，WaitingApproval 立即消费它。
+    agent
+        .approval_tx
+        .as_ref()
+        .expect("测试 agent 必须有审批通道")
+        .send(ApprovalDecision::Approved)
+        .await
+        .unwrap();
+
+    let _ = agent.run_turn("读一下".to_string()).await;
+
+    assert_eq!(
+        agent.repeat_tool_advisory_count, 1,
+        "执行器 doom 路径必须消耗一次自纠偏提示配额"
+    );
+    assert!(
+        agent.messages.iter().any(|m| {
+            m.role == "system"
+                && m.content
+                    .as_text()
+                    .contains("以完全相同的参数连续调用 `read_file`")
+        }),
+        "WaitingApproval 路径也必须把自纠偏提示送入模型可见历史"
+    );
+}
+
+fn reasoning_tool_msg(reasoning: &str, tool: &str, args: &str) -> ChatMessage {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let mut msg = ChatMessage::assistant_with_tools(
+        "",
+        vec![sinocode_models::types::ToolCall {
+            id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
+            call_type: "function".into(),
+            function: sinocode_models::types::FunctionCall {
+                name: tool.into(),
+                arguments: args.into(),
+            },
+        }],
+    );
+    msg.reasoning_content = Some(reasoning.to_string());
+    msg
+}
+
+/// 推理量统计只覆盖「自最近一次实质推进以来的只读工具轮」。
+#[test]
+fn test_reasoning_volume_since_progress_stops_at_progress() {
+    let r = "在多个方案之间反复比较，确认路由前缀与重绑逻辑。".repeat(400);
+    assert!(r.chars().count() > 8_000);
+
+    // 4 个只读轮 → 达标
+    let mut msgs = vec![ChatMessage::user("实现功能")];
+    for i in 0..4 {
+        msgs.push(reasoning_tool_msg(
+            &r,
+            "read_file",
+            &format!(r#"{{"file_path":"f{i}.rs"}}"#),
+        ));
+    }
+    let (chars, rounds) = reasoning_volume_since_progress(&msgs);
+    assert_eq!(rounds, 4);
+    assert_eq!(chars, r.chars().count() * 4);
+    assert!(reasoning_volume_exceeds(chars, rounds));
+
+    // todo_write 表示计划已外化，是推进点：不再统计它之前的轮次。
+    let mut with_todo = msgs.clone();
+    with_todo.push(reasoning_tool_msg(&r, "todo_write", r#"{"todos":[]}"#));
+    assert_eq!(reasoning_volume_since_progress(&with_todo), (0, 0));
+
+    // 文件改动同样是推进点。
+    let mut with_edit = msgs.clone();
+    with_edit.push(reasoning_tool_msg(
+        &r,
+        "edit_file",
+        r#"{"file_path":"f.rs","old_str":"a","new_str":"b"}"#,
+    ));
+    assert_eq!(reasoning_volume_since_progress(&with_edit), (0, 0));
+
+    // 带正文的最终回复是推进点。
+    let mut with_reply = msgs.clone();
+    with_reply.push(ChatMessage::assistant("实现完成"));
+    assert_eq!(reasoning_volume_since_progress(&with_reply), (0, 0));
+
+    // 用户消息是轮次边界，不把上一轮的推理算进来。
+    let mut across_turn = msgs.clone();
+    across_turn.push(ChatMessage::user("继续"));
+    across_turn.push(reasoning_tool_msg(
+        &r,
+        "read_file",
+        r#"{"file_path":"g.rs"}"#,
+    ));
+    let (c2, n2) = reasoning_volume_since_progress(&across_turn);
+    assert_eq!((c2, n2), (r.chars().count(), 1));
+}
+
+/// 端到端回归：只读工具轮累计推理超预算时，必须向模型注入一次自纠偏提示。
+///
+/// 2026-12-05 11:50 会话里 6 个工具轮各 5k–23.5k 字符推理、反复重推同一设计，
+/// 但纯思考守卫只覆盖无工具轮，全程未介入。这里用 4 个不同文件的只读轮复现。
+#[tokio::test]
+async fn test_reasoning_volume_advisory_reaches_model() {
+    use sinocode_models::types::{ChatResponse, Choice, Usage};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn tool_resp(args: &str, reasoning: &str) -> ChatResponse {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let mut msg = ChatMessage::assistant_with_tools(
+            "",
+            vec![sinocode_models::types::ToolCall {
+                id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
+                call_type: "function".into(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "read_file".into(),
+                    arguments: args.into(),
+                },
+            }],
+        );
+        msg.reasoning_content = Some(reasoning.to_string());
+        ChatResponse {
+            capture: Default::default(),
+            id: "m".into(),
+            model: "mm".into(),
+            choices: vec![Choice {
+                index: 0,
+                message: msg,
+                finish_reason: "tool_calls".into(),
+            }],
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                ..Default::default()
+            },
+            thinking: None,
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let long_reasoning =
+        "在方案 A 与方案 B 之间反复比较，重新推导路由前缀与 provider 重绑。".repeat(300);
+    assert!(long_reasoning.chars().count() > 9_000);
+
+    let mut responses = Vec::new();
+    for i in 0..4 {
+        let file = temp.path().join(format!("vol_{i}.rs"));
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let args = serde_json::json!({ "file_path": file.to_string_lossy() }).to_string();
+        responses.push(tool_resp(&args, &long_reasoning));
+    }
+    responses.push(MockQueueProvider::text_response("完成"));
+    let provider = MockQueueProvider::new(responses);
+    // 工作目录设为 temp：read_file 在沙箱内，避免审批等待阻塞用例。
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 20;
+    agent.config.max_low_output_iterations = 0; // 只测推理量守卫
+    agent.config.max_consecutive_no_content_iterations = 100;
+
+    let _ = agent.run_turn("读一下".to_string()).await;
+
+    assert!(
+        agent.reasoning_volume_advisory_sent,
+        "推理量超预算必须消耗一次自纠偏配额"
+    );
+    let advisories = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system" && m.content.as_text().contains("个只读工具轮已累计输出约"))
+        .count();
+    assert_eq!(advisories, 1, "提示必须进入模型可见历史且按 run 封顶一次");
+}
+
+/// 端到端回归：低产出收敛提示必须携带 `todo_write` 已外化的任务清单。
+///
+/// 对标 DSH `todo-reminder`：反复推理的常见原因是每轮重新推导计划；把清单
+/// 贴回提示能让模型按未完成项行动。构造 todo_write 后连续 4 轮只读（交替两个
+/// 文件，避开 churn/doom_loop），在 max=8 的 stage-0 检查点触发。
+#[tokio::test]
+async fn test_low_output_nudge_includes_task_plan_anchor() {
+    use sinocode_models::types::{ChatResponse, Choice, Usage};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn tool_resp(name: &str, args: &str) -> ChatResponse {
+        static N: AtomicU32 = AtomicU32::new(0);
+        ChatResponse {
+            capture: Default::default(),
+            id: "m".into(),
+            model: "mm".into(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant_with_tools(
+                    "",
+                    vec![sinocode_models::types::ToolCall {
+                        id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
+                        call_type: "function".into(),
+                        function: sinocode_models::types::FunctionCall {
+                            name: name.into(),
+                            arguments: args.into(),
+                        },
+                    }],
+                ),
+                finish_reason: "tool_calls".into(),
+            }],
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                ..Default::default()
+            },
+            thinking: None,
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a.rs");
+    let b = temp.path().join("b.rs");
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    let args_a = serde_json::json!({ "file_path": a.to_string_lossy() }).to_string();
+    let args_b = serde_json::json!({ "file_path": b.to_string_lossy() }).to_string();
+    let todo_args = serde_json::json!({
+        "todos": [
+            {"content": "定位 /model 选择逻辑", "status": "in_progress", "priority": "high"},
+            {"content": "改为跨 Provider 收集模型", "status": "pending", "priority": "high"}
+        ]
+    })
+    .to_string();
+
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    let mut responses = vec![tool_resp("todo_write", &todo_args)];
+    for args in [&args_a, &args_b, &args_a, &args_b] {
+        responses.push(tool_resp("read_file", args));
+    }
+    responses.push(MockQueueProvider::text_response("完成"));
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 20;
+    agent.config.max_low_output_iterations = 8;
+
+    let _ = agent.run_turn("改 /model".to_string()).await;
+
+    assert!(
+        agent.messages.iter().any(|m| {
+            m.role == "system"
+                && m.content
+                    .as_text()
+                    .contains("已外化的任务清单（直接按未完成项执行，不要重新规划）")
+                && m.content.as_text().contains("定位 /model 选择逻辑")
+        }),
+        "stage-0 收敛提示必须携带已外化的任务清单"
     );
 }
 

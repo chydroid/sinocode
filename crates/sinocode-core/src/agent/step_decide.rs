@@ -399,6 +399,35 @@ impl AgentLoop {
             .collect()
     }
 
+    /// 注入一条「完全相同工具调用连续重复」的模型可见自纠偏提示（限次）。
+    ///
+    /// 对标 ZCode `repeated_tool_call` 与 DSH `repeat-tool-reminder`：重复首先是
+    /// 发给模型的信号，而不是只弹给用户的审批框。全权模式下 Agent 层 doom_loop
+    /// 会静默放行，执行器层拒绝则走 WaitingApproval——两条路径都必须补这条提示，
+    /// 否则模型始终拿不到「你在原样重复」的可读信息。
+    ///
+    /// 配额由 [`MAX_REPEAT_TOOL_ADVISORIES`] 封顶、阶段由
+    /// `repeat_tool_advisory_count` 承载；`run_turn` 开始时归零（对齐
+    /// ZCode「新用户输入重置 streak」）。
+    pub(super) async fn emit_repeat_tool_advisory(&mut self, tool_name: &str, repeat_count: usize) {
+        if tool_name.is_empty() || self.repeat_tool_advisory_count >= MAX_REPEAT_TOOL_ADVISORIES {
+            return;
+        }
+        let stage = self.repeat_tool_advisory_count as u8;
+        let reminder = build_repeat_tool_reminder(stage, tool_name, repeat_count);
+        self.messages.push(ChatMessage::system(&reminder));
+        self.repeat_tool_advisory_count += 1;
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::Warning(format!(
+                "检测到工具 '{}' 以相同参数连续重复 {} 次，已注入第 {} 次自纠偏提示（要求换下一步或收尾，不再原样重试）。",
+                tool_name,
+                repeat_count,
+                self.repeat_tool_advisory_count
+            )))
+            .await;
+    }
+
     /// 解析模型输出，判断是工具调用还是最终回复。
     /// 如果工具需要审批，根据风险等级和配置决定是否进入 WaitingApproval 状态。
     ///
@@ -423,7 +452,7 @@ impl AgentLoop {
         // ② 不再用"窗口内出现过任何一个写工具就整体放弃检测"这种一刀切抑制，改为遇到写
         //    操作就清空计数：只惩罚"自最近一次改动之后"的重复只读，既能拦住打转，也不会
         //    把"改一点、读一点"的正常交替误判成打转。
-        {
+        let churn_fired = {
             let signatures: Vec<String> =
                 self.state.recent_tool_signatures.iter().cloned().collect();
             let churn = find_readonly_churn(&signatures, |name| self.is_readonly_tool(name));
@@ -444,6 +473,38 @@ impl AgentLoop {
                 self.messages.push(ChatMessage::system(&hint));
                 // 清空窗口，避免每轮都重复注入同一提示
                 self.state.recent_tool_signatures.clear();
+                true
+            } else {
+                false
+            }
+        };
+
+        // ── 只读工具轮推理量自纠偏 ──
+        // churn 只抓「同一目标被重复读」；跨文件的方案复述则是每个目标都只读
+        // 一两次、但每轮推理都在重推同一组设计（2026-12-05 11:50 会话 86k 字符
+        // 实证）。纯思考守卫不覆盖带工具调用的轮次，这里按累计推理量补一条
+        // 一次性提醒；churn 已提示时不再叠第二条。
+        if !churn_fired && !self.reasoning_volume_advisory_sent && !self.config.plan_mode {
+            let (reasoning_chars, rounds) = reasoning_volume_since_progress(&self.messages);
+            if reasoning_volume_exceeds(reasoning_chars, rounds) {
+                self.reasoning_volume_advisory_sent = true;
+                warn!(
+                    "只读工具轮累计推理 {} 字符 / {} 轮，仍未落地，注入推理量自纠偏提示",
+                    reasoning_chars, rounds
+                );
+                self.messages
+                    .push(ChatMessage::system(build_reasoning_volume_reminder(
+                        reasoning_chars,
+                        rounds,
+                    )));
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::Warning(format!(
+                        "检测到最近 {} 个只读工具轮累计约 {} 千字符内部推理且未修改文件，已注入一次自纠偏提示（停止重新论证，立即落笔或给出结论）。",
+                        rounds,
+                        reasoning_chars / 1000
+                    )))
+                    .await;
             }
         }
 
@@ -460,6 +521,11 @@ impl AgentLoop {
                         "检测到工具调用循环 (doom_loop): {} 重复 {} 次",
                         last, repeat_count
                     );
+                    let repeat_tool = last
+                        .split_once(':')
+                        .map(|(name, _)| name)
+                        .unwrap_or(last.as_str())
+                        .to_string();
 
                     // 取出当前工具调用，准备弹出权限对话框
                     let loop_tool_calls = self.last_inference_tool_calls.take().unwrap_or_default();
@@ -477,6 +543,10 @@ impl AgentLoop {
 
                         if is_full_permission_mode {
                             info!("全权模式下自动批准 doom_loop 继续");
+                            // 全权模式不会进入 run_loop 的 WaitingApproval 分支，
+                            // 这里是唯一能补「自纠偏提示」的时机（对标 ZCode/DSH）。
+                            self.emit_repeat_tool_advisory(&repeat_tool, repeat_count)
+                                .await;
                             self.state.recent_tool_signatures.clear();
                             self.state.loop_detection_count = 0;
                             self.state.failed_approaches.clear();

@@ -578,6 +578,40 @@ impl AgentLoop {
             }
         }
 
+        // 3.7 用户要落地修改，但本轮没改任何文件，收尾却说「结论…下一步执行」→ 拦一次
+        //
+        // 2026-12-05 13:18 会话实证：首轮 16 个只读工具轮、29 次工具调用后，模型
+        // 输出「## 结论（基于已读代码，未改动文件）」并以「决定 **立即修改**（下一步执行）」
+        // 收尾，turn 直接结束，任务未完成；用户只能再发「好的，按计划落实」才继续。
+        // 既有规则全放行：工具调用过（规则 7 不适用）、内容是结构化总结
+        // （`looks_structured_summary` 让 7.6 通过）、没有 todo（7.8 不适用）。
+        // `task_mutation_observed` 恰好提供「本轮有没有成功写文件」的确定性信号。
+        // 只拦一次：若模型坚持不改并给出理由，下一轮同样形态不再阻断。
+        let has_any_question_mark_now =
+            content_trimmed.contains('?') || content_trimmed.contains('？');
+        if !self.config.plan_mode
+            && !self.task_mutation_observed
+            && !self.plan_only_stop_blocked
+            && !has_any_question_mark_now
+            && Self::goal_has_write_intent(&current_goal)
+            && Self::looks_like_plan_only_stop(content_trimmed)
+        {
+            self.plan_only_stop_blocked = true;
+            self.state.goal_gate_react_count += 1;
+            warn!(
+                "Goal Gate：目标含写意图但本轮无成功写操作，收尾为『只给方案，下一步再改』形态（第 {}/{} 次反应），注入执行提示",
+                self.state.goal_gate_react_count, MAX_GOAL_REACT
+            );
+            return GoalGateVerdict::NeedsMoreWork(
+                "【Goal Gate】用户要求的是落地修改，但本轮没有成功修改任何文件，\
+                 收尾却停在『结论/方案，下一步执行』。不要停在方案上：现在就调用 \
+                 `edit_file` / `write_file`（或对应修改工具）完成修改并运行验证；\
+                 若确实无需改动，请在最终答复里明确说明原因——读过哪些文件、\
+                 为什么现有实现已满足要求，而不是笼统宣称『已完成』。"
+                    .to_string(),
+            );
+        }
+
         // 4. 完成信号处理
         // v1.0.188: 区分「强总结信号」和「弱完成信号」：
         //   - 强总结信号（<summary-start>、## 任务完成、## 总结 等）= 模型已显式生成完整总结，
@@ -1445,6 +1479,81 @@ impl AgentLoop {
         } else {
             Some(goal)
         }
+    }
+
+    /// 用户目标是否包含「必须落盘修改」的强写意图。
+    ///
+    /// 与 [`Self::request_needs_tools`] 有意区分：后者包含「检查/分析/测试」等
+    /// 只读动作，用于「完全没调工具」的粗判；本函数只认会改变文件的动词，
+    /// 供规则 3.7 判断「本轮没改文件 + 只给方案就收尾」是否属于未完成。
+    pub(super) fn goal_has_write_intent(goal: &str) -> bool {
+        const WRITE_INTENT: &[&str] = &[
+            "修改",
+            "实现",
+            "添加",
+            "新增",
+            "移除",
+            "删除",
+            "重构",
+            "修复",
+            "更新",
+            "改造",
+            "替换",
+            "落地",
+            "落实",
+            "编写",
+            "创建",
+            "写入",
+            "改成",
+            "加上",
+            "去掉",
+            "implement",
+            "modify",
+            "refactor",
+            "rewrite",
+            "remove",
+            "delete",
+            "update",
+        ];
+        let lower = goal.to_lowercase();
+        WRITE_INTENT.iter().any(|k| lower.contains(k))
+    }
+
+    /// 收尾是否呈现「只交付方案/结论，下一步再动手」的形态。
+    ///
+    /// 这些短语本身不是完成信号，反而说明模型把修改推到了「下一步」。仅在
+    /// 目标含写意图且本轮没有任何成功写操作时才据此拦截（规则 3.7）。
+    pub(super) fn looks_like_plan_only_stop(content: &str) -> bool {
+        const PLAN_ONLY: &[&str] = &[
+            "未改动文件",
+            "未修改文件",
+            "没有改动文件",
+            "没有修改文件",
+            "未修改任何文件",
+            "没有修改任何文件",
+            "尚未修改",
+            "还未修改",
+            "暂未修改",
+            "未开始修改",
+            "尚未开始修改",
+            "还未开始修改",
+            "仅给出方案",
+            "只给出方案",
+            "仅提供方案",
+            "只提供方案",
+            "仅给出结论",
+            "只给出结论",
+            "下一步执行",
+            "下一步再执行",
+            "接下来执行",
+            "下一步开始修改",
+            "准备开始修改",
+            "即将开始修改",
+            "先交付结论",
+            "先给结论",
+        ];
+        let lower = content.to_lowercase();
+        PLAN_ONLY.iter().any(|k| lower.contains(k))
     }
 
     /// 检查用户请求是否需要工具操作
