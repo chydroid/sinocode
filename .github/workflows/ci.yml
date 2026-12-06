@@ -3,6 +3,20 @@
 # =============================================================================
 # 自动化构建、测试、代码检查流程
 # 支持多平台构建：Linux、Windows、macOS
+#
+# 两条硬性约定（2026-12 修复 CI 全红后固化）：
+#   1. Linux job 一律 `--exclude sinocode-gui`：tauri 2.12 在 Linux 上需要
+#      webkit2gtk / GTK / librsvg 等系统开发包，装齐代价高且与产品形态无关
+#      （GUI 只发 Windows 安装包）。GUI 的 Rust 编译由 Windows 的 gui-build
+#      与 test(windows) 覆盖；前端由 gui-checks / gui-e2e 覆盖。
+#   2. 任何会编译 gui/src-tauri 的 job 必须先装 protoc：
+#      larksuite-oapi-sdk-rs 的 build script 经 prost-build 调 protoc。
+#   3. 任何会 cargo build/test gui/src-tauri 的 job 必须先准备好
+#      bundle.resources 指向的两个 sidecar（cli-sidecar/sinocode.exe、
+#      watchdog/sinocode-watchdog.exe，均不入库）：tauri-build 在 build
+#      script 里无条件校验并拷贝它们，缺文件直接报
+#      `resource path ... doesn't exist`。`tauri build` 由 beforeBuildCommand
+#      生成 release 版；test job 用 debug 产物补齐（测试不执行它们）。
 # =============================================================================
 
 name: CI
@@ -94,7 +108,7 @@ jobs:
       - name: Cargo.lock 与 manifests 一致（禁止 --no-deps）
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: 编译期不得改写锁文件
-        run: cargo check --locked --workspace --lib
+        run: cargo check --locked --workspace --lib --exclude sinocode-gui
 
   # ── 前端门禁：类型检查（含测试文件）+ 单元测试 ──
   # gui-build 只在 Windows 上跑 tauri build，既慢又不跑测试；这里独立快反馈。
@@ -163,7 +177,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --exclude sinocode-gui -- -D warnings
 
   # ── 安全审计 ──
   audit:
@@ -176,25 +190,24 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ── MSRV 检查 ──
+  # rust-toolchain.toml 的 channel 恒为 "stable"（rustup >= 1.28 拒绝带 host
+  # 三元组的 channel 名），不能再从它读 MSRV，必须在这里写死具体版本。
+  # 当前 MSRV = 1.91.0：core 用了 1.91 稳定的 str::floor_char_boundary /
+  # round_char_boundary（crates/sinocode-core/src/context/mod.rs、
+  # agent/async_tools/impl_step.rs）；1.88 / 1.90 实测 E0658。
   msrv:
-    name: MSRV (Minimum Supported Rust Version)
+    name: MSRV (1.91.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 从 rust-toolchain.toml 读取 MSRV
-        id: msrv
-        run: |
-          MSRV=$(grep 'channel' rust-toolchain.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-          echo "msrv=${MSRV:-stable}" >> "$GITHUB_OUTPUT"
-          echo "检测到 MSRV: ${MSRV:-stable}"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ steps.msrv.outputs.msrv }}
+          toolchain: "1.91.0"
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: msrv
-      - name: 检查编译
-        run: cargo check --workspace --lib
+      - name: 检查编译（Linux 排除 GUI，见文件头约定）
+        run: cargo check --locked --workspace --lib --exclude sinocode-gui
 
   # ── 单元测试 ──
   test:
@@ -203,15 +216,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          # Linux 排除 GUI（缺 webkit2gtk/GTK）；Windows 全量含 gui/src-tauri
+          - os: ubuntu-latest
+            exclude_gui: --exclude sinocode-gui
+          - os: windows-latest
+            exclude_gui: ""
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Windows 上 workspace 含 gui/src-tauri，其依赖 larksuite 需要 protoc
+      - name: 安装 protoc（GUI 依赖链需要）
+        if: runner.os == 'Windows'
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-${{ matrix.os }}
+      # gui/src-tauri/build.rs（tauri-build）无条件校验并拷贝 bundle.resources，
+      # 两个 sidecar 产物不入库：干净 checkout 上 cargo test --workspace 会因
+      # `resource path ... doesn't exist` 直接失败。测试不执行这两个文件，
+      # 用 debug 产物补齐即可（与随后的测试编译共享 dev profile）；
+      # release 打包仍由 tauri build 的 beforeBuildCommand 产出。
+      - name: 准备 GUI bundle.resources（Windows）
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --locked -p sinocode-cli -p sinocode-watchdog
+          mkdir -p gui/src-tauri/cli-sidecar gui/src-tauri/watchdog
+          cp target/debug/sinocode.exe gui/src-tauri/cli-sidecar/sinocode.exe
+          cp target/debug/sinocode-watchdog.exe gui/src-tauri/watchdog/sinocode-watchdog.exe
       - name: 运行测试
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --workspace ${{ matrix.exclude_gui }} --no-fail-fast
       # 单独跑一次并输出逐条 check：workspace 全量测试已覆盖它，这里让
       # 「协议一致性回归」在 CI 日志里有独立、可读的判定结果与报告产物。
       - name: MCP 协议一致性门禁（基线回归判定）
@@ -235,13 +272,11 @@ jobs:
   # 本机 Windows GNU 工具链缺 profiler runtime，基线在 WSL(Ubuntu) 测得：
   # sinocode-sandbox 行覆盖率 84.87%、sinocode-tools 72.66%（2026-11-24）。
   # 门槛分别设 80% / 70%，留出平台差异与小幅重构的余量。
-  # 必须显式覆盖仓库的 Windows 默认 target / crt-static RUSTFLAGS。
+  # 仓库不再在 .cargo/config.toml 里设全局 target / RUSTFLAGS（只保留
+  # [target.x86_64-pc-windows-gnu] 作用域的 crt-static），Linux runner 无需覆盖。
   coverage:
     name: Coverage (sandbox + tools)
     runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
-      RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -249,9 +284,9 @@ jobs:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: 行覆盖率门禁（sandbox >= 80%）
-        run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-sandbox --summary-only --fail-under-lines 80
+        run: cargo llvm-cov -p sinocode-sandbox --summary-only --fail-under-lines 80
       - name: 行覆盖率门禁（tools >= 70%）
-        run: cargo llvm-cov --target x86_64-unknown-linux-gnu -p sinocode-tools --summary-only --fail-under-lines 70
+        run: cargo llvm-cov -p sinocode-tools --summary-only --fail-under-lines 70
 
   # ── 性能预算（P1-3）：把既有 `#[ignore]` 基准接进 CI ──
   # 这些用例不是基准测试框架，而是带**硬上限**的回归护栏：50 并发 read_file、
@@ -262,8 +297,6 @@ jobs:
     name: Perf Budgets (tools)
     runs-on: ubuntu-latest
     env:
-      RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
-      RUSTFLAGS: ""
       SINOCODE_PERF_BUDGET_MULTIPLIER: "3"
     steps:
       - uses: actions/checkout@v4
@@ -272,7 +305,7 @@ jobs:
         with:
           shared-key: perf-tools
       - name: 并发与 10k 行性能预算
-        run: cargo test --target x86_64-unknown-linux-gnu -p sinocode-tools --test perf_concurrent --test perf_large_file -- --ignored --nocapture
+        run: cargo test -p sinocode-tools --test perf_concurrent --test perf_large_file -- --ignored --nocapture
 
   # ── Feature 组合构建（§7.8：extension-wasm 默认关，门控代码不在默认测试面里）──
   # 默认的 clippy/test job 永远不编译 extension-wasm 门控代码——feature 坏了
@@ -295,7 +328,7 @@ jobs:
       - name: 测试（含 WASM 沙箱验收）
         run: cargo test -p sinocode-plugins --features extension-wasm
       - name: 全 workspace 带 feature 编译（下游集成面）
-        run: cargo check --workspace --features sinocode-plugins/extension-wasm
+        run: cargo check --workspace --exclude sinocode-gui --features sinocode-plugins/extension-wasm
 
   # ── 离线评估门禁 ──
   evals:
@@ -371,12 +404,25 @@ jobs:
           path: target/release/${{ matrix.artifact_name }}
 
   # ── GUI 构建（Windows） ──
+  # windows-latest 自带 MSVC 工具链而无 MinGW，故 sidecar（watchdog / 随包 CLI）
+  # 通过 SINOCODE_SIDECAR_TARGET 切到 MSVC；本机默认仍走 GNU。
+  # 产物路径：tauri CLI 用 `cargo metadata` 的 target_directory 定位产物，
+  # 而 gui/src-tauri 是根 workspace 的成员，所以目录是 **workspace 根**
+  # 的 target/release/bundle/nsis/（打包目标只有 nsis），不是
+  # gui/src-tauri/target/…。本机之所以在 target-gnu-gui/ 下，是
+  # .sinocode/nsis_build.ps1 设了 CARGO_TARGET_DIR。
   gui-build:
     name: GUI Build (Windows)
     runs-on: windows-latest
+    env:
+      SINOCODE_SIDECAR_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: 安装 protoc（larksuite-oapi-sdk-rs → prost-build）
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: gui-build
@@ -387,5 +433,9 @@ jobs:
         run: cd gui && npm ci
       - name: 构建 Tauri 应用
         run: cd gui && npm run tauri build
-        env:
-          TAURI_SKIP_WINRES: true
+      - name: 上传安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: sinocode-gui-windows
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: warn

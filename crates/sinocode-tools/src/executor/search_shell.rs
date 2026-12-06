@@ -1152,6 +1152,9 @@ mod shell_selection_tests {
         // UTF-16LE base64 化，bash -c 收到的是乱码脚本。
         let raw = "echo $HOME && ls -la";
         assert_eq!(encoded_command_arg("bash.exe", raw), raw);
+        // PowerShell 的 -EncodedCommand 路径只在 Windows 上生效（函数内部是
+        // cfg!(windows) 编译期分支）；在 Linux/macOS 上断言 base64 必然失败。
+        #[cfg(windows)]
         assert_eq!(encoded_command_arg("powershell", raw), {
             use base64::Engine;
             let units: Vec<u16> = raw.encode_utf16().collect();

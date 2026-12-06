@@ -1,45 +1,40 @@
 # =============================================================================
-# 默认构建目标锁定 GNU（本机无 MSVC link.exe / 无管理员装 VS Build Tools）
+# 本机（Windows GNU）构建配置
+# =============================================================================
+# 背景：维护机没有 MSVC 的 link.exe / 无管理员装 VS Build Tools，本地开发走
+# x86_64-pc-windows-gnu。工具链的 host 选择由**机器本地**的 rustup override
+# 负责（见 rust-toolchain.toml 注释），这里只保留与平台无关、或只作用于
+# Windows GNU target 的配置——CI 的 Linux/macOS/Windows-MSVC job 必须能原样
+# 读取本文件，不能被 Windows 专属的全局设置带偏。
 #
-# 根因：rust-toolchain.toml 的 `targets` 字段只声明「要安装哪些 target」，
-# 不改变默认构建目标——默认目标由 toolchain 的 host（x86_64-pc-windows-msvc）
-# 决定。所以裸 `cargo build/check/test` 默认仍走 MSVC → 报 `link.exe not found`。
-#
-# 本配置从源头消除：
-#   1. [build] target = GNU —— 裸 cargo 默认走 x86_64-pc-windows-gnu
-#   2. [env] 自动带 WinLibs UCRT MinGW 的 CC/CXX/AR（编译 SQLite 等 C 依赖）
-#   3. RUSTFLAGS 静态链接 CRT（产物不依赖 MinGW 运行时 DLL）
-#   4. 独立 CARGO_TARGET_DIR（避免与 MSVC 主 target 缓存互相污染）
-#
-# 所有 [env] 项 force = false：已有同名环境变量优先（保留 .sinocode/*.ps1
-# 显式覆盖的能力，不破坏现有 GNU 构建脚本约定）。
-#
-# 需要 MSVC 的显式命令仍可用：cargo build --target x86_64-pc-windows-msvc
-# 或临时覆盖 RUSTUP_TOOLCHAIN（见 .sinocode/cli_gnu_build.ps1 的范式）。
+# 曾经的 `[build] target = "x86_64-pc-windows-gnu"`、全局 `RUSTFLAGS`、
+# `CARGO_TARGET_DIR`、`CC/CXX/AR` 都会在 GitHub runner 上生效并把构建目标
+# 锁到 Windows GNU，造成 CI 全红；现已按下述方式拆开：
+#   - 默认目标：由 host 决定；本机 host 已是 GNU（rustup override）
+#   - crt-static：放进 `[target.x86_64-pc-windows-gnu]`，只影响该 target
+#   - CC/CXX/AR：移除。cc crate 对 windows-gnu target 默认就用 PATH 上的
+#     gcc/g++/ar（本机为 WinLibs），对 MSVC/Linux/macOS 也各自有正确默认值。
+#   - CARGO_TARGET_DIR：移除。本地构建脚本（.sinocode/*.ps1）仍显式指定
+#     target-gnu-*；裸 cargo 与 CI 统一落到 `target/`，避免 CI 产物路径漂移。
+#   - PROTOC：移除。原值指向 gitignore 的 `.sinocode/protoc/bin/protoc.exe`
+#     且 force=true，在 GitHub runner 上会把不存在/非法的路径强行塞给
+#     prost-build，也会覆盖 runner 已安装的 protoc。现在统一走 PATH：
+#     本机 protoc 已在 PATH（.sinocode/*.ps1 仍会显式设置 PROTOC），
+#     CI 的 GUI job 用 arduino/setup-protoc 安装。
 # =============================================================================
 
 [build]
-target = "x86_64-pc-windows-gnu"
 # 并发上限：本机 32 核默认会起 32 个 rustc/clippy-driver，全 workspace
 # --all-targets 时内存被打爆（memory allocation failed + STATUS_STACK_BUFFER_OVERRUN），
 # 半写的 rmeta 进而级联出 E0786/E0463 假错。4 并发实测 clippy 全量 1m30s 可过。
 # 需要更高并发时显式覆盖：$env:CARGO_BUILD_JOBS=8（环境变量优先于本配置）。
 jobs = 4
 
-# WinLibs UCRT MinGW：指向裸 gcc/g++/ar，依赖系统 PATH 中已安装
-# （winget install BrentchSanders.WinLibs.POSIX.UCRT）；
-# force = false：若外部脚本已显式设置 CC/CXX/AR 则沿用其值，不强制覆盖。
-# 注：cargo 的 [env] 不支持自动探测 PATH，仅设置默认值；
-# 未安装 MinGW 的机器请手动设置 CC/CXX/AR 或安装 WinLibs。
-[env]
-CC = { value = "gcc", force = false }
-CXX = { value = "g++", force = false }
-AR = { value = "ar", force = false }
-RUSTFLAGS = { value = "-C target-feature=+crt-static", force = false }
-# 独立 target 目录（相对项目根，避免与 MSVC 主 target 缓存互相污染）
-CARGO_TARGET_DIR = { value = "target-gnu-cli", force = false }
-# GUI 侧 larksuite-oapi-sdk-rs 的 build script 经 prost-build 需要 protoc。
-# 使用项目自带二进制，relative=true 由 cargo 按 .cargo/ 所在目录解析，
-# 无论编译哪个子 crate 都能命中；force=true 保证不依赖（可能过期的）用户环境变量。
-# 该二进制随仓库分发，开发者/用户无需安装 protobuf，也不应把缺 protoc 当作环境问题。
-PROTOC = { value = ".sinocode/protoc/bin/protoc.exe", relative = true, force = true }
+# 注：只有 gui/src-tauri 依赖 larksuite（经 prost-build 需要 protoc）；
+# Linux CI 的 workspace job 排除该包，因此不需要在 Linux 上安装 protoc。
+# Windows 的 GUI 构建 job 用 arduino/setup-protoc 装到 PATH。
+
+[target.x86_64-pc-windows-gnu]
+# 静态链接 CRT（产物不依赖 MinGW 运行时 DLL）。
+# 放在 target 表里而不是全局 RUSTFLAGS：Linux/macOS/MSVC 构建不受影响。
+rustflags = ["-C", "target-feature=+crt-static"]

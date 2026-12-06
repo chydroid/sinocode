@@ -56,7 +56,7 @@ fn main() {
 }
 ```
 
-更多示例见 [`examples/`](examples/) 目录。
+更多示例见 `examples/` 目录（本仓库只保留补丁所需的 crate 源码，未随附上游 examples/docs）。
 
 ## 项目结构
 
@@ -74,9 +74,11 @@ src/
 
 ## 文档
 
-- [整体架构图](docs/architecture.md)
-- [连接生命周期时序图](docs/connection-lifecycle.md)
-- [卡片操作时序图](docs/card-operations.md)
+- 整体架构图：`docs/architecture.md`
+- 连接生命周期时序图：`docs/connection-lifecycle.md`
+- 卡片操作时序图：`docs/card-operations.md`
+
+（上述文档属于上游项目，本仓库只 vendor 补丁 crate，不包含这些文件。）
 
 ## 端到端测试
 

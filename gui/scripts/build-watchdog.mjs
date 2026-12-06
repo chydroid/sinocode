@@ -8,6 +8,11 @@
 // 用 cargo 的 JSON 输出定位产物，不猜测 CARGO_TARGET_DIR（各构建脚本取值不同）。
 // 独立 --target-dir：避免与 tauri 的构建产物共用 target 目录导致 feature 集合
 // 反复变化（会让 sinocode-core 在每次 tauri build 前白重编一遍）。
+//
+// target 可覆盖：本机（维护机无 MSVC 工具链）默认 x86_64-pc-windows-gnu；
+// GitHub windows-latest runner 自带 MSVC 而无 MinGW，CI 用
+// SINOCODE_SIDECAR_TARGET=x86_64-pc-windows-msvc。target-dir 名随 target 派生，
+// GNU 仍命中既有 target-gnu-* 缓存目录，避免无谓重编。
 
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
@@ -23,6 +28,9 @@ if (process.platform !== "win32") {
   process.exit(0);
 }
 
+const target = process.env.SINOCODE_SIDECAR_TARGET || "x86_64-pc-windows-gnu";
+const targetSlug = target.includes("windows-gnu") ? "gnu" : "msvc";
+
 const cargo = process.env.CARGO || "cargo";
 const result = spawnSync(
   cargo,
@@ -32,9 +40,9 @@ const result = spawnSync(
     "-p",
     "sinocode-watchdog",
     "--target",
-    "x86_64-pc-windows-gnu",
+    target,
     "--target-dir",
-    join(repoRoot, "target-gnu-watchdog"),
+    join(repoRoot, `target-${targetSlug}-watchdog`),
     "--message-format=json-render-diagnostics",
   ],
   {

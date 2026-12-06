@@ -1,16 +1,21 @@
 # Rust 工具链版本
 [toolchain]
-# 本机无 MSVC 的 link.exe / 无管理员装 VS Build Tools。
-# 故 channel 直接锁到 GNU 工具链（stable-x86_64-pc-windows-gnu）：
-#   - rustup 自身就用 GNU rustc，build script / 链接全程不碰 MSVC
-#   - 之前 channel=stable（默认 host=MSVC）+ targets 首位放 GNU 是错误认知：
-#     rust-toolchain.toml 的 `targets` 只声明「要安装哪些 target」，
-#     不改变默认构建目标，默认目标由 host(MSVC) 决定 → 裸 cargo 仍报 link.exe not found。
-#   - 配合 .cargo/config.toml（[build] target=GNU + [env] WinLibs MinGW CC/CXX/AR + crt-static），
-#     裸 `cargo build/check/test` 全程走 GNU 通路，构建噪音从源头消除。
+# channel 必须保持「可移植的发行版名」。
+#
+# 历史写法 `channel = "stable-x86_64-pc-windows-gnu"` 有两个致命问题：
+#   1. rustup ≥1.28 拒绝在 toolchain 文件的 channel 里出现 target tuple，
+#      在 Linux/macOS/GitHub runner 上直接报
+#      `error: target tuple in channel name 'stable-x86_64-pc-windows-gnu'`，
+#      所有 cargo/rustc 调用（含 tauri CLI 的 cargo metadata）全部失败；
+#   2. 它把「Windows GNU host」写死给所有平台，Linux/macOS 构建无从谈起。
+#
+# 本机（Windows、无 MSVC link.exe）仍使用 GNU host，但改为**机器本地**的
+# rustup override / RUSTUP_TOOLCHAIN 指定，不污染仓库：
+#   rustup override set stable-x86_64-pc-windows-gnu     # 一次即可，写入 ~/.rustup
+#   # 或临时：RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu cargo build
+# host 决定裸 cargo 的默认构建目标，因此 `.cargo/config.toml` 不再写死
+# `[build] target`；CI/其它平台各自用本机 host 构建。
+#
 # 需要 MSVC 的显式命令：RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc cargo build
-#   或 rustup override set stable-x86_64-pc-windows-msvc（临时）。
-# v1.0.468：channel 由 stable(MSVC) 改为 GNU，彻底解决 link.exe 缺失。
-channel = "stable-x86_64-pc-windows-gnu"
+channel = "stable"
 components = ["rustfmt", "clippy", "rust-docs"]
-targets = ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"]

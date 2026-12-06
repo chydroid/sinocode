@@ -1300,10 +1300,19 @@ impl ToolExecutor {
             // 宁可少命中也不返回陈旧内容
             if let Some(cache_key) = Self::compute_cache_key(tool_name, args, &self.context) {
                 if let Ok(mut cache) = self.result_cache.lock() {
+                    // 访问序号取「当前最大值 + 1」，而不是墙钟毫秒：同一毫秒内的
+                    // 连续访问会产生并列，淘汰时退化为 HashMap 迭代顺序（Linux 上
+                    // 64 次快速读取可落在 1ms 内 → LRU 用例随机失败）。
+                    let next_tick = cache
+                        .values()
+                        .map(|v| v.last_accessed)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
                     if let Some(cached) = cache.get_mut(&cache_key) {
                         if cached.result.success {
-                            // M3 修复：更新访问时间戳，实现真正的 LRU
-                            cached.last_accessed = current_time_millis();
+                            // M3 修复：更新访问序号，实现真正的 LRU
+                            cached.last_accessed = next_tick;
                             tracing::debug!("工具 '{}' 缓存命中", tool_name);
                             self.registry.record_usage(tool_name);
                             return Ok(cached.result.clone().with_duration(0));
@@ -1600,11 +1609,19 @@ impl ToolExecutor {
                             cache.remove(&oldest_key);
                         }
                     }
+                    // 与命中路径同一套「逻辑时钟」：淘汰后取当前最大值 + 1，
+                    // 保证新条目一定比所有现存条目新。
+                    let next_tick = cache
+                        .values()
+                        .map(|v| v.last_accessed)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
                     cache.insert(
                         cache_key,
                         CachedToolResult {
                             result: result.clone(),
-                            last_accessed: current_time_millis(),
+                            last_accessed: next_tick,
                         },
                     );
                 }

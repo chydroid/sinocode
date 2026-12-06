@@ -460,12 +460,12 @@ struct McpServerInfo {
 
 /// 缓存的工具结果（M3 LRU 修复）
 ///
-/// 包装原始结果和最后访问时间戳，用于 LRU 淘汰策略。
+/// 包装原始结果和最后访问序号（逻辑时钟），用于 LRU 淘汰策略。
 #[derive(Clone)]
 struct CachedToolResult {
     /// 工具执行结果
     result: ToolExecutionResult,
-    /// 最后访问时间（Unix 时间戳，毫秒）
+    /// 最后访问序号（逻辑时钟，单调递增；同毫秒内的访问也能严格排序）
     last_accessed: u64,
 }
 
@@ -573,7 +573,7 @@ pub struct ToolExecutor {
     /// 按参数哈希缓存结果，避免重复读取同一文件。写操作执行时自动清空。
     /// 使用 `std::sync::Mutex` 因为锁仅持有极短时间（HashMap 查找/插入），不跨 await。
     ///
-    /// M3 修复：改为 LRU 缓存，记录最后访问时间戳，淘汰最久未访问的条目，
+    /// M3 修复：改为 LRU 缓存，记录最后访问序号（逻辑时钟），淘汰最久未访问的条目，
     /// 而非随机淘汰（原 `cache.keys().next()` 是 HashMap 迭代顺序，近似随机）。
     result_cache: Arc<std::sync::Mutex<HashMap<String, CachedToolResult>>>,
 
@@ -859,21 +859,6 @@ fn normalize_path_for_identity(p: &str, working_dir: &str) -> String {
         }
     }
     joined.trim_end_matches('/').to_string()
-}
-
-/// 获取单调递增的时间戳（毫秒），用于 LRU 缓存的访问时间记录
-///
-/// R16-DEEP-040: 修复使用 SystemTime 导致的 LRU 缓存非单调问题。
-/// SystemTime 是壁钟时间，可能因 NTP 调整或手动改时钟而后退，
-/// 导致新写入的缓存条目 last_accessed 小于已有条目，
-/// LRU 淘汰时错误地选择最新条目而非最久未访问的条目。
-/// 改用 Instant（单调时钟）避免此问题。
-fn current_time_millis() -> u64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let epoch = EPOCH.get_or_init(Instant::now);
-    epoch.elapsed().as_millis() as u64
 }
 
 // =============================================================================

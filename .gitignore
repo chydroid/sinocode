@@ -2,6 +2,10 @@
 /target/
 # 本地 GNU 工具链交叉/无 MSVC 构建的独立 target 目录（v1.0.464）
 /target-gnu-*/
+# GUI sidecar 脚本按 target 派生的独立 target 目录（MSVC 分支）
+/target-msvc-*/
+# WSL 里跑 Linux 测试的独立 target 目录
+/target-linux-wsl/
 # 编辑器/检查器按需生成的临时构建缓存（cargo check 类）
 /target-check/
 **/*.rs.bk

@@ -146,6 +146,12 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
       expect(screen.getByLabelText("会话A")).toBeTruthy();
       expect(screen.getByLabelText("会话B")).toBeTruthy();
     });
+    // 模型列表是异步加载的。发送前必须等默认模型就位：否则 handleSend 会走
+    // 「无可用模型」分支直接 return，sendMessage 的调用次数为 0。本机快、
+    // CI 慢机器上首次发送恰好落在这个窗口里（Linux runner 实测稳定复现）。
+    await waitFor(() => {
+      expect(utils.container.querySelector('button[title="openai/gpt-4o"]')).not.toBeNull();
+    });
     return utils;
   }
 

@@ -75,12 +75,25 @@ jobs:
           if-no-files-found: ignore
 
   # ── 构建 GUI 安装包（Windows） ──
+  # windows-latest 自带 MSVC 而无 MinGW：sidecar（watchdog / 随包 CLI）用
+  # SINOCODE_SIDECAR_TARGET 切到 MSVC（本机默认仍走 GNU）。
+  # tauri.conf.json 的 bundle.targets 只有 ["nsis"]，不产出 msi。
+  # 产物路径：tauri CLI 用 `cargo metadata` 的 target_directory 定位产物，
+  # 而 gui/src-tauri 是根 workspace 的成员，所以目录是 **workspace 根** 的
+  # target/release/bundle/nsis/（本机在 target-gnu-gui/ 下是因为
+  # .sinocode/nsis_build.ps1 设了 CARGO_TARGET_DIR）。
   build-gui:
     name: Build GUI (Windows)
     runs-on: windows-latest
+    env:
+      SINOCODE_SIDECAR_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: 安装 protoc（larksuite-oapi-sdk-rs → prost-build）
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-gui
@@ -91,15 +104,11 @@ jobs:
         run: cd gui && npm ci
       - name: 构建 Tauri 应用
         run: cd gui && npm run tauri build
-        env:
-          TAURI_SKIP_WINRES: true
       - name: 上传 GUI 安装包
         uses: actions/upload-artifact@v4
         with:
           name: sinocode-gui-windows
-          path: |
-            gui/src-tauri/target/release/bundle/msi/*.msi
-            gui/src-tauri/target/release/bundle/nsis/*.exe
+          path: target/release/bundle/nsis/*.exe
 
   # ── 创建 GitHub Release ──
   release:
@@ -122,5 +131,4 @@ jobs:
           files: |
             release-assets/**/*.tar.gz
             release-assets/**/*.zip
-            release-assets/**/*.msi
             release-assets/**/*.exe

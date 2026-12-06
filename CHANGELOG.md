@@ -1,3 +1,74 @@
+## [Unreleased] — GitHub Actions 全红修复（工具链 channel / 平台假设 / GUI 打包）
+
+**根因**：仓库从 Gitee 同步到 GitHub 后首次跑 CI，13 个 job 失败，可归为五类：
+
+1. **工具链 channel 带 host 三元组**：`rust-toolchain.toml` 写成
+   `channel = "stable-x86_64-pc-windows-gnu"`，rustup ≥ 1.28 在所有平台直接报
+   `error: target tuple in channel name`，连带 `cargo metadata` 也失败——这是
+   绝大多数红项的同一根因。
+2. **`.cargo/config.toml` 带 Windows 专属全局设置**：`[build] target`、全局
+   `RUSTFLAGS`、`CC/CXX/AR`、`CARGO_TARGET_DIR` 会被 Linux/macOS/MSVC runner
+   原样读取，把构建目标锁死到 Windows GNU。
+3. **Linux 上编不过 GUI**：`sinocode-gui`（tauri 2.12）需要 webkit2gtk/GTK
+   系统开发包，Linux workspace job 从未排除它。
+4. **GUI 打包假设错误**：`.cargo/config.toml` 的 `PROTOC` 指向 gitignore 的
+   `.sinocode/protoc/bin/protoc.exe` 且 `force = true`（runner 上没有该文件，
+   还会覆盖 runner 自带的 protoc）；sidecar 脚本硬编码 MinGW target（runner
+   只有 MSVC）；release 产物 glob 指向不存在的 `bundle/msi/*.msi`。
+5. **Windows test job 缺 GUI sidecar 资源**：`tauri-build` 在 build script 里
+   无条件校验并拷贝 `bundle.resources`，而 `cli-sidecar/sinocode.exe` 与
+   `watchdog/sinocode-watchdog.exe` 都被 gitignore；干净 checkout 上
+   `cargo test --workspace`（Windows 含 `sinocode-gui`）必然报
+   `resource path ... doesn't exist`。
+
+另有三处**真实代码缺陷**被 Linux 首次执行暴露：`search_shell` 的 PowerShell
+`-EncodedCommand` 断言在非 Windows 上必然失败；executor 命中计数依赖墙钟
+导致 LRU 顺序不确定；GUI `ChatPanel.steer.test.tsx` 在模型列表异步渲染完成前
+就点击模型按钮。文档 job 另有 4 条 vendored README 坏链。
+
+**证据**：GitHub Actions 运行 `e0f0059`（release v1.0.633）的失败日志；
+`rustup show` 在本机 1.29.3 上同样拒绝该 channel；MSRV 实测 1.88 / 1.90
+报 `E0658 floor_char_boundary`（`crates/sinocode-core/src/context/mod.rs:2910`、
+`agent/async_tools/impl_step.rs:1673`），1.91.0 通过；WSL 下
+`cargo test -p sinocode-tools --lib` 复现上述两个测试失败；本机 GUI 单测复现
+点击竞态；把两个 gitignore 的 sidecar 产物移出工作树后
+`cargo check -p sinocode-gui` 复现
+`resource path 'watchdog\sinocode-watchdog.exe' doesn't exist`（exit 101），
+放回即通过。
+
+**修复**：
+
+- `rust-toolchain.toml`：`channel = "stable"`，host 改由**机器本地** rustup
+  override 决定（本机 `rustup override set stable-x86_64-pc-windows-gnu`）；
+  `targets` 表移除。
+- `.cargo/config.toml`：只保留平台无关项（`[build] jobs`）与
+  `[target.x86_64-pc-windows-gnu]` 作用域的 `crt-static`；移除全局 target /
+  RUSTFLAGS / CC / CARGO_TARGET_DIR / PROTOC，protoc 改走 PATH。
+- CI：MSRV job 写死 `1.91.0`（不再从 toolchain 文件解析）；Linux 的
+  deps/clippy/test/features/msrv 统一 `--exclude sinocode-gui`；Windows 的
+  test 与 gui-build 用 `arduino/setup-protoc`；`TAURI_SKIP_WINRES`（无消费者）
+  删除；gui-build 上传 NSIS 产物。
+- sidecar：`build-watchdog.mjs` / `build-cli-sidecar.mjs` 支持
+  `SINOCODE_SIDECAR_TARGET`（默认 GNU，CI 用 MSVC），target-dir 随 target 派生；
+  `clean-build-cache.ps1` 与 `.gitignore` 同步新目录名。
+- 两个 workflow 的 GUI 产物路径改为 `target/release/bundle/nsis/*.exe`
+  （bundle.targets 只有 nsis；tauri CLI 2.12.4 用 `cargo metadata` 的
+  `target_directory` 定位产物，`gui/src-tauri` 属根 workspace，故落在
+  **workspace 根** target/ 下），release 资产去掉 msi glob。
+- Windows test job 增加「准备 GUI bundle.resources」步骤：先
+  `cargo build --locked -p sinocode-cli -p sinocode-watchdog`（debug 产物，
+  与测试编译共享缓存），再拷入两个 gitignore 的 sidecar 路径；这样包含
+  `sinocode-gui` 的 `cargo test --workspace` 在干净 checkout 上可跑
+  （GUI 137 处测试未丢失）。
+- 代码：PowerShell 断言加 `#[cfg(windows)]`；executor 命中计数改逻辑时钟；
+  GUI 测试等模型按钮出现后再点击；vendored README 4 条链接改 code span。
+
+**验证**：`cargo check --locked --workspace --lib --exclude sinocode-gui` 在
+1.91.0 下通过；WSL `cargo test -p sinocode-tools --lib` 779 passed / 0 failed；
+`cargo clippy -p sinocode-tools --all-targets -- -D warnings` 通过；
+`cargo fmt --all -- --check` 通过；`npm run test` 122 passed；
+`check-docs.ps1` 82 链接全通；`check-wiring.ps1` 通过。
+
 ## [1.0.633] — 2026-12-06
 
 ### 重构：削减过度引导，去掉非必要黄字与历史中段 system 提示（保护 prompt cache）

@@ -83,8 +83,9 @@ function Assert-AllowedDeletePath {
 }
 
 # ── target 根目录清单 ────────────────────────────────────────────────────────
-# 本仓库同时在用 4 个 target 根：target（历史/裸命令）、target-gnu-cli、
-# target-gnu-gui、target-gnu-test（.sinocode/*.ps1 各自设 CARGO_TARGET_DIR）。
+# 本仓库同时在用多个 target 根：target（历史/裸命令）、target-gnu-cli、
+# target-gnu-gui、target-gnu-test（.sinocode/*.ps1 各自设 CARGO_TARGET_DIR），
+# 以及 gui/scripts/build-{watchdog,cli-sidecar}.mjs 的 target-{gnu,msvc}-{watchdog,cli-sidecar}。
 # 环境变量 CARGO_TARGET_DIR 若被外部脚本改写，也纳入清理范围。
 function Get-TargetRoots {
     param([string[]]$Override)
@@ -95,7 +96,11 @@ function Get-TargetRoots {
         }
         return @($list | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
     }
-    foreach ($n in @("target", "target-gnu-cli", "target-gnu-gui", "target-gnu-test")) {
+    foreach ($n in @(
+            "target", "target-gnu-cli", "target-gnu-gui", "target-gnu-test",
+            "target-gnu-watchdog", "target-msvc-watchdog",
+            "target-gnu-cli-sidecar", "target-msvc-cli-sidecar"
+        )) {
         $list += (Join-Path $projectRoot $n)
     }
     if ($env:CARGO_TARGET_DIR) {
