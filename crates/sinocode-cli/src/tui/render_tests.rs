@@ -381,15 +381,15 @@ fn user_message_is_framed_and_right_aligned() {
     // 正文可用宽 = 对话区内宽 - 1（最右列留给滚动条）
     let rule = "─".repeat(render::chat_area_width(40, a.side_panel) as usize - 1);
 
-    // 首条用户消息免顶线：会和聊天区的 Borders::TOP 贴成双线，只画底线
+    // 对话区已无顶边框：首条用户消息也完整地画上下两道框线
     let first = lines
         .iter()
         .position(|l| squeezed(l) == "短消息")
         .expect("用户消息可见");
-    assert_ne!(
+    assert_eq!(
         lines[first - 1].trim_end(),
         rule,
-        "首条消息上方不画横线（正上方就是区域顶框）"
+        "首条消息上方横线（不再有区域顶框，无需省掉）"
     );
     assert_eq!(lines[first + 1].trim_end(), rule, "用户消息下方横线");
     assert!(
@@ -1959,8 +1959,24 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
 }
 
 #[test]
+fn chat_content_starts_at_the_very_top_without_border() {
+    // 上边缘提示移除后，对话区那条无用的上边框也去掉了：正文从屏幕第 1 行
+    // 开始，不再被一条横线占位（此前渲染层画 Borders::TOP）。
+    let mut a = app();
+    a.messages.push(ChatMessage::assistant("第一行正文"));
+    let (lines, _) = render(&mut a, 80, 24);
+    assert_eq!(
+        squeezed(&lines[0]),
+        "第一行正文",
+        "对话区无上边框，内容应从第 1 行开始: {:?}",
+        lines[0]
+    );
+}
+
+#[test]
 fn status_bar_shows_single_line_after_title_bar_removed() {
-    // 顶栏不再独占首行：屏幕上第一行就是对话区上边框，状态栏在最底。
+    // 顶栏不再独占首行，对话区也不再画上边框：屏幕上第一行就是内容
+    // （这里是用户消息的顶部框线），状态栏在最底。
     let mut a = app();
     a.messages.push(ChatMessage::user("你好"));
     a.input_mode = InputMode::Editing;
@@ -1970,13 +1986,16 @@ fn status_bar_shows_single_line_after_title_bar_removed() {
     // 首行不该是状态栏——合并后状态栏是最后一行的活
     assert!(
         !lines[0].contains("SinoCode"),
-        "首行应是对话区边框而非状态栏: {:?}",
+        "首行应是对话内容而非状态栏: {:?}",
         lines[0]
     );
+    // 对话区无顶边框后，首行是首条用户消息的顶部框线（宽 = 区内宽 − 1，
+    // 最右列留给滚动条），不再是贯穿整区宽度的区域边框。
+    let user_rule = "─".repeat(render::chat_area_width(80, a.side_panel) as usize - 1);
     assert_eq!(
-        lines[0].chars().last(),
-        Some('─'),
-        "首行应是对话区顶边框: {:?}",
+        lines[0].trim_end(),
+        user_rule,
+        "首行应是用户消息框线: {:?}",
         lines[0]
     );
 }
@@ -2887,6 +2906,139 @@ fn model_picker_renders_numbered_list_with_current_marker() {
 }
 
 /// 搜索 overlay 浮动条：常驻 i/N 计数 + 查询词，不挡住背景高亮行
+/// `/tasks` 只读弹窗：已完成项画绿勾且正文压暗，未完成项画灰圈且正文保持
+/// 高对比——两类在真实渲染缓冲里必须可区分（不是只改了状态字段）。
+#[test]
+fn task_overlay_renders_completed_and_pending_with_distinct_styles() {
+    let mut a = app();
+    a.handle_app_event(AppEvent::TaskSteps {
+        steps: vec![
+            "读取代码".to_string(),
+            "实现弹窗".to_string(),
+            "补测试".to_string(),
+        ],
+        current: 1,
+    });
+    a.open_task_overlay();
+    // 打开弹窗不写会话历史：查看动作零副作用
+    assert!(a.messages.is_empty(), "任务清单弹窗不应写入任何消息");
+
+    a.sync_chat_cache(render::chat_area_width(80, a.side_panel));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|f| {
+            render::ui(f, &a);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let lines: Vec<String> = (0..24)
+        .map(|y| {
+            (0..80)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    let joined = squeezed(&lines.join("\n"));
+
+    assert!(joined.contains("任务清单"), "标题: {joined}");
+    assert!(joined.contains("已完成1/3"), "计数条: {joined}");
+    assert!(joined.contains("待办2"), "剩余数: {joined}");
+    assert!(joined.contains("✓1.读取代码"), "已完成行: {joined}");
+    assert!(joined.contains("○2.实现弹窗"), "未完成行: {joined}");
+    assert!(joined.contains("Esc退出"), "退出提示: {joined}");
+
+    let row_of = |needle: &str| -> usize {
+        lines
+            .iter()
+            .position(|l| squeezed(l).contains(needle))
+            .unwrap_or_else(|| panic!("渲染结果里找不到「{needle}」: {joined}"))
+    };
+    let done_row = row_of("读取代码");
+    let pending_row = row_of("实现弹窗");
+    let fg_in_row = |y: usize, symbol: &str| -> Option<Color> {
+        (0u16..80)
+            .find(|&x| buf[(x, y as u16)].symbol() == symbol)
+            .map(|x| buf[(x, y as u16)].fg)
+    };
+    // ✓ = 成功绿；○ = 次要灰
+    assert_eq!(
+        fg_in_row(done_row, "✓"),
+        Some(a.theme.ok),
+        "已完成标记应为成功色"
+    );
+    assert_eq!(
+        fg_in_row(pending_row, "○"),
+        Some(a.theme.muted),
+        "未完成标记应为次要色"
+    );
+    // 已完成正文压暗、未完成正文保持正文色（明显区别的第二层）
+    assert_eq!(
+        fg_in_row(done_row, "读"),
+        Some(a.theme.muted),
+        "已完成正文应压暗"
+    );
+    assert_eq!(
+        fg_in_row(pending_row, "实"),
+        Some(a.theme.text),
+        "未完成正文应保持高对比"
+    );
+}
+
+/// 弹窗打开期间快照被 core 替换/清空（新任务开始）：光标可能越界，
+/// 渲染必须夹回有效范围，至少把剩余的条目画出来，不能只剩一个空框。
+#[test]
+fn task_overlay_clamps_cursor_when_snapshot_shrinks() {
+    let mut a = app();
+    a.handle_app_event(AppEvent::TaskSteps {
+        steps: vec!["旧一".to_string(), "旧二".to_string(), "旧三".to_string()],
+        current: 1,
+    });
+    a.open_task_overlay();
+    a.handle_app_event(AppEvent::TaskSteps {
+        steps: vec!["只剩一项".to_string()],
+        current: 0,
+    });
+    // 模拟光标还停在旧清单的末项（正常按键会夹住，这里直接构造越界态）
+    a.task_overlay.as_mut().unwrap().cursor = 2;
+    let (lines, _) = render(&mut a, 80, 24);
+    let joined = squeezed(&lines.join("\n"));
+    assert!(
+        joined.contains("只剩一项"),
+        "缩短后仍应画出剩余条目: {joined}"
+    );
+    assert!(!joined.contains("旧三"), "旧清单不应残留: {joined}");
+}
+
+#[test]
+fn task_overlay_empty_state_explains_where_todos_come_from() {
+    let mut a = app();
+    a.open_task_overlay();
+    let (lines, _) = render(&mut a, 80, 24);
+    let joined = squeezed(&lines.join("\n"));
+    assert!(joined.contains("当前没有任务清单"), "{joined}");
+    assert!(joined.contains("todo_write"), "应说明清单来源: {joined}");
+    assert!(joined.contains("Esc退出"), "{joined}");
+}
+
+/// 弹窗盖住对话区底部时，「回到底部」提示不可点（看不见就不可点）。
+#[test]
+fn task_overlay_covers_jump_hint() {
+    let mut a = app();
+    for i in 0..40 {
+        a.messages.push(ChatMessage::user(format!("消息{i}")));
+    }
+    a.scroll_offset = 5;
+    a.follow_bottom = false;
+    a.open_task_overlay();
+    let (_, _, info) = render_with_info(&mut a, 40, 16);
+    assert!(
+        info.jump_hint.is_none(),
+        "任务清单弹窗打开时提示条不可点（被浮层盖住）"
+    );
+}
+
 #[test]
 fn search_overlay_renders_counter_and_query() {
     let mut app = app();
@@ -2945,22 +3097,25 @@ fn session_tree_renders_fullscreen_with_search_line() {
 
 #[test]
 fn merged_status_bar_gives_chat_one_more_row() {
-    // 80x24、单行输入框：输入框 3 + 状态栏 1 → 对话区占 24 - 4 = 20 行，
-    // 可见行 = 20 - 2（上下各 1 行边框）= 18。合并前顶栏与底栏各占 1 行，
-    // 对话区只剩 19 行、可见 17 行。
+    // 80x24、单行输入框：输入框 3 + 状态栏 1 → 对话区占 24 - 4 = 20 行。
+    // 对话区已去掉上边框：整块区域都是内容，最底 1 行留给「回到底部」
+    // 提示，所以可见内容行 = 20 - 1 = 19（去掉边框前是 18）。
     let mut a = app();
     a.input_mode = InputMode::Editing;
     let (_, _, info) = render_with_info(&mut a, 80, 24);
-    // chat_inner 是内容区（已扣掉对话区自身的顶边框），所以 y=1。
+    // 无边框后内容矩形就是对话区本身，从屏幕第 1 行起。
     assert_eq!(
-        info.chat_inner.y, 1,
-        "对话区内容从第 2 行起（第 1 行是顶边框）"
+        info.chat_inner.y, 0,
+        "对话区内容从屏幕第 1 行起（无顶边框）"
     );
     assert_eq!(
-        info.chat_inner.height, 19,
-        "内容区高 = 对话区 20 行减顶边框"
+        info.chat_inner.height, 20,
+        "内容矩形覆盖整个 20 行对话区（最底 1 行预留给提示条）"
     );
-    assert_eq!(info.viewport_rows, 18, "可见行应比合并前多 1 行（17 → 18）");
+    assert_eq!(
+        info.viewport_rows, 19,
+        "可见内容行 = 20 - 1（去掉顶边框后比原来多 1 行）"
+    );
 }
 
 // ── 插话：对话区可见原话，且不把给模型的协议包装文本当成用户输入 ──────────

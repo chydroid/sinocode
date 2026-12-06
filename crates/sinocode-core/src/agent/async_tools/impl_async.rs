@@ -203,6 +203,7 @@ impl AgentLoop {
         let _ = self
             .event_tx
             .send(AgentStreamEvent::ToolExecuted {
+                call_id: Some(c.call_id.clone()),
                 tool_name: c.tool_name.clone(),
                 result: text.clone(),
                 is_error: !c.outcome.success,

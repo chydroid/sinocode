@@ -661,6 +661,42 @@ fn async_tool_dispatch_shows_placeholder_in_card_output() {
     assert!(!card.completed, "占位不是完成，卡片不得提前标完成");
 }
 
+/// 权威历史（MessagesSynced）到达＝引擎已收口：此时仍在飞清单只能是完成
+/// 事件丢失/失配。必须强制清空并解除生成态，否则界面永久停在
+/// 「等待子代理返回结果」，用户新消息全部排队（2026-12-06 会话实证：
+/// 子代理批次 08:42 完成、09:00 收尾后卡住 28 分钟）。
+#[test]
+fn turn_end_clears_stale_async_inflight_and_unblocks_input() {
+    let mut app = test_app();
+    app.is_generating = true;
+    app.status = AppStatus::WaitingAsync;
+    app.turn_started_at = Some(std::time::Instant::now());
+
+    app.handle_app_event(card_event_start(
+        "a9:0",
+        "run_subagents_parallel",
+        r#"{"tasks":2}"#,
+    ));
+    app.handle_app_event(card_event_async_dispatched(
+        "a9:0",
+        "run_subagents_parallel",
+        "已派出 2 个子代理并行执行",
+    ));
+    assert_eq!(app.async_inflight, vec!["a9:0".to_string()]);
+    assert_eq!(app.status, AppStatus::WaitingAsync);
+
+    // 引擎收尾（真实回填事件在此前丢失）：权威历史到达
+    app.handle_app_event(AppEvent::MessagesSynced(Vec::new()));
+
+    assert!(
+        app.async_inflight.is_empty(),
+        "引擎已收口后不得残留任何在飞条目"
+    );
+    assert!(!app.is_generating, "必须解除生成态，否则新消息永久排队");
+    assert_eq!(app.status, AppStatus::Idle);
+    assert!(app.turn_summary.is_some(), "被强制收口的轮次也要定格摘要");
+}
+
 /// 卡片按 `call_id` 各归各卡：同名工具连续两次调用不会把结果记到第一条上
 /// （旧版按「名字 + 未完成」倒查就会串）。
 #[test]
@@ -3573,7 +3609,7 @@ fn todo_command_is_local_and_registered() {
 }
 
 #[test]
-fn todo_command_renders_task_steps_snapshot_without_touching_llm() {
+fn tasks_and_todo_commands_open_readonly_overlay_without_touching_llm() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
 
@@ -3581,7 +3617,7 @@ fn todo_command_renders_task_steps_snapshot_without_touching_llm() {
     app.handle_app_event(AppEvent::TaskSteps {
         steps: vec![
             "读取现有代码".to_string(),
-            "实现 /todo 命令".to_string(),
+            "实现 /tasks 弹窗".to_string(),
             "补测试".to_string(),
         ],
         current: 1,
@@ -3589,45 +3625,43 @@ fn todo_command_renders_task_steps_snapshot_without_touching_llm() {
     assert_eq!(app.task_steps.len(), 3);
     assert_eq!(app.task_current, 1);
 
-    // /todo 是 Local：只 push 一条系统通知，绝不构造 user prompt / 触发 submit_message。
     let before = app.messages.len();
-    assert!(app.handle_tui_slash("/todo", &tx));
-    assert_eq!(app.messages.len(), before + 1, "/todo 只应产生一条系统通知");
-    let text = app.messages.last().unwrap().content.as_text().to_string();
-    assert!(text.contains("1/3 已完成"), "实有: {text}");
-    assert!(text.contains("[x]"), "应画出已完成勾选: {text}");
-    assert!(text.contains("读取现有代码"), "实有: {text}");
-    assert!(text.contains("[ ]"), "应有未完成项: {text}");
-    assert!(text.contains("实现 /todo 命令"), "实有: {text}");
-    assert!(text.contains("只读"), "实有: {text}");
-    // 没有任何 user 消息 = 没把命令/清单发给模型，工作进程零打扰。
+    // /tasks 与它占用/登记的别名，以及 /todolist 与 /todo：全部打开同一个
+    // 只读弹窗。绝不能走 Prompt 分支变成排队消息（用户实测反馈）。
+    for cmd in [
+        "/tasks",
+        "/task",
+        "/todos",
+        "/todolist",
+        "/todo",
+        // 带参数的旧用法同样不得变成排队消息（TUI 弹窗只读，参数被忽略）
+        "/tasks add 新任务",
+    ] {
+        app.task_overlay = None;
+        assert!(app.handle_tui_slash(cmd, &tx), "{cmd} 不应请求退出");
+        assert!(app.task_overlay.is_some(), "{cmd} 应打开任务清单弹窗");
+        assert_eq!(app.messages.len(), before, "{cmd} 不得写会话历史");
+    }
+    // 光标默认落在第一个未完成步骤（current=1 → 下标 1）
+    assert_eq!(app.task_overlay.as_ref().unwrap().cursor, 1);
+    // 没有任何 user 消息、follow-up 队列为空 = 没把命令发给模型，工作进程零打扰。
     assert!(
         !app.messages.iter().any(|m| m.role == "user"),
-        "/todo 不应产生发给模型的 user 消息"
+        "查看清单不应产生发给模型的 user 消息"
     );
-
-    // 规范名 /todolist 与别名 /todo 指向同一处理器（目录单一事实源）
-    let before = app.messages.len();
-    assert!(app.handle_tui_slash("/todolist", &tx));
-    assert_eq!(app.messages.len(), before + 1);
-    assert!(app
-        .messages
-        .last()
-        .unwrap()
-        .content
-        .as_text()
-        .contains("1/3 已完成"));
+    assert!(app.queue_is_empty(), "查看清单不应排入任何消息");
 }
 
 #[test]
-fn todo_command_when_empty_and_reset_event_clears_snapshot() {
+fn task_overlay_handles_empty_and_reset_snapshot() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
 
-    // 尚无 todo_write 时的空态提示
+    // 尚无 todo_write 时也能打开弹窗（空态由渲染层说明）
+    let before = app.messages.len();
     assert!(app.handle_tui_slash("/todo", &tx));
-    let text = app.messages.last().unwrap().content.as_text().to_string();
-    assert!(text.contains("没有任务清单"), "实有: {text}");
+    assert!(app.task_overlay.is_some());
+    assert_eq!(app.messages.len(), before);
 
     // 灌入一份清单，再收到 core 的「新任务/清空」重置事件（空 steps）。
     app.handle_app_event(AppEvent::TaskSteps {
@@ -3641,9 +3675,55 @@ fn todo_command_when_empty_and_reset_event_clears_snapshot() {
     });
     assert!(app.task_steps.is_empty(), "重置事件应清空快照");
     assert_eq!(app.task_current, 0);
-    assert!(app.handle_tui_slash("/todo", &tx));
-    let text = app.messages.last().unwrap().content.as_text().to_string();
-    assert!(text.contains("没有任务清单"), "实有: {text}");
+    // 弹窗仍开着时快照被清空：渲染层走空态，不 panic、不写历史。
+    assert!(app.task_overlay.is_some());
+    assert_eq!(app.messages.len(), before);
+}
+
+#[test]
+fn task_overlay_consumes_keys_and_esc_closes() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.handle_app_event(AppEvent::TaskSteps {
+        steps: vec!["一".to_string(), "二".to_string(), "三".to_string()],
+        current: 1,
+    });
+    app.input_mode = InputMode::Editing;
+    assert!(app.handle_tui_slash("/tasks", &tx));
+
+    // 弹窗打开期间键入的字符绝不漏进输入框（否则回车后就是一条真实用户消息）
+    let input_before = app.input.clone();
+    app.handle_key_event(key(KeyCode::Char('x')), &tx);
+    assert_eq!(app.input, input_before, "弹窗应吞掉字符键");
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert_eq!(app.input, input_before, "弹窗应吞掉 Enter");
+    assert!(app.messages.iter().all(|m| m.role != "user"));
+
+    // ↑↓/Home/End 移动只读光标（用于长清单滚动），夹在 [0, len-1]
+    assert_eq!(app.task_overlay.as_ref().unwrap().cursor, 1);
+    app.handle_key_event(key(KeyCode::Down), &tx);
+    assert_eq!(app.task_overlay.as_ref().unwrap().cursor, 2);
+    app.handle_key_event(key(KeyCode::Down), &tx);
+    assert_eq!(app.task_overlay.as_ref().unwrap().cursor, 2, "末尾不下溢");
+    app.handle_key_event(key(KeyCode::Home), &tx);
+    assert_eq!(app.task_overlay.as_ref().unwrap().cursor, 0);
+    app.handle_key_event(key(KeyCode::End), &tx);
+    assert_eq!(app.task_overlay.as_ref().unwrap().cursor, 2);
+
+    // Esc 关闭；关闭后键盘恢复正常编辑（同一个字符这次应写进输入框）
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.task_overlay.is_none(), "Esc 应关闭弹窗");
+    app.handle_key_event(key(KeyCode::Char('x')), &tx);
+    assert_eq!(app.input, "x", "关闭后字符应回到输入框");
+
+    // Ctrl+C 也能关闭（与 Pi 的 TodoListComponent 同口径）
+    assert!(app.handle_tui_slash("/tasks", &tx));
+    app.handle_key_event(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(app.task_overlay.is_none(), "Ctrl+C 应关闭弹窗");
+    assert!(app.queue_is_empty(), "开关弹窗不应产生排队消息");
 }
 
 #[test]

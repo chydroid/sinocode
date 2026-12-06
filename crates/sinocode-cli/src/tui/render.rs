@@ -37,9 +37,9 @@ pub(super) fn chat_area_width(total_width: u16, side_panel: SidePanel) -> u16 {
 /// 一帧渲染产出的几何信息（主循环存回 `App`，键鼠/滚动条/搜索定位共用）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FrameInfo {
-    /// 对话区可见行数（不含边框）
+    /// 对话区可见内容行数（不含最底预留的「回到底部」提示行）
     pub viewport_rows: u16,
-    /// 对话区内容矩形（滚动条就贴在它最右列）
+    /// 对话区内容矩形（无边框；滚动条就贴在它最右列）
     pub chat_inner: Rect,
     /// 「回到底部」提示条矩形（仅本帧真的画出时非 None；鼠标点击命中用，
     /// 与渲染同一来源，键位重绑/窄屏裁剪后命中范围自动跟随）
@@ -151,9 +151,14 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         render_search_overlay(f, f.area(), app);
     }
 
-    // 全屏会话树浏览器（/tree）：覆盖整个 frame，最后画 = 最上层
+    // 全屏会话树浏览器（/tree）：覆盖整个 frame
     if app.session_tree.is_some() {
         render_session_tree(f, f.area(), app);
+    }
+
+    // 任务清单只读弹窗（/tasks、/todolist）：最后画 = 最上层
+    if app.task_overlay.is_some() {
+        render_task_overlay(f, f.area(), app);
     }
 
     // 浅色模式收尾：渲染层还有大量为深底写死的颜色字面量（白字标题/表格、
@@ -171,16 +176,12 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         }
     }
 
-    // 对话区几何：可见行数（render_chat_area 的同一口径：减掉边框）+ 内容矩形
+    // 对话区几何：可见行数（render_chat_area 的同一口径：最底 1 行留给
+    // 回底提示）+ 内容矩形（无边框后直接覆盖整个对话区）
     let chat_area = left_layout[0];
     FrameInfo {
-        viewport_rows: chat_area.height.saturating_sub(2),
-        chat_inner: Rect {
-            x: chat_area.x,
-            y: chat_area.y.saturating_add(1),
-            width: chat_area.width,
-            height: chat_area.height.saturating_sub(1),
-        },
+        viewport_rows: chat_area.height.saturating_sub(1),
+        chat_inner: chat_area,
         jump_hint,
         input_view,
     }
@@ -209,7 +210,7 @@ pub(super) struct ChatView;
 impl ChatView {
     /// 对话区渲染 + 回报「回到底部」提示条矩形（本帧没画时为 None）。
     /// 不走 `Component`：与输入框同理，需要回报几何供鼠标命中（`FrameInfo.jump_hint`）。
-    /// 模态/浮层（补全菜单、会话/模型选择器、搜索条、会话树）盖住提示条时
+    /// 模态/浮层（补全菜单、会话/模型选择器、搜索条、会话树、任务清单弹窗）盖住提示条时
     /// 回报 None——条子看不见就不可点，点击仍归浮层背后的原有口径。
     fn render(&self, f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
         let hint = render_chat_area(f, area, app);
@@ -217,7 +218,8 @@ impl ChatView {
             || app.session_picker.is_some()
             || app.model_picker.is_some()
             || app.search_overlay.is_some()
-            || app.session_tree.is_some();
+            || app.session_tree.is_some()
+            || app.task_overlay.is_some();
         if covered {
             None
         } else {
@@ -684,17 +686,15 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
 
     // 计算滚动：跟随态直接钉住底部（内容变长也不会把用户甩回顶部）；
     // 手动态用用户偏移并夹在 `max_scroll` 内。
-    let visible_height = area.height.saturating_sub(2) as usize; // 减去边框
+    // 对话区不再画上边框（用户反馈顶行提示已移除，那条横线只剩视觉噪音）。
+    // 最底 1 行预留给「回到底部」提示条，可见内容行 = 区域高 − 1。
+    let visible_height = area.height.saturating_sub(1) as usize;
     let max_scroll = total_lines.saturating_sub(visible_height);
     let effective_scroll = if app.follow_bottom {
         max_scroll
     } else {
         app.scroll_offset.min(max_scroll)
     };
-
-    let chat_block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(app.theme.border));
 
     // 可见窗口：只取视口覆盖的物理行（偏移不再交给 Paragraph::scroll，
     // 见函数头注释——u16 截断与 O(全文) 渲染都在这里收口）。
@@ -725,7 +725,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
             }
         }
     }
-    let paragraph = Paragraph::new(lines).block(chat_block);
+    let paragraph = Paragraph::new(lines);
 
     f.render_widget(paragraph, area);
 
@@ -734,7 +734,7 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
     if let Some(text) = sticky_prompt_text(app, effective_scroll) {
         let header = Rect {
             x: area.x.saturating_add(1),
-            y: area.y.saturating_add(1),
+            y: area.y,
             width: area.width.saturating_sub(3).max(1),
             height: 1,
         };
@@ -779,9 +779,9 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
     if total_lines > visible_height {
         let inner = Rect {
             x: area.x,
-            y: area.y.saturating_add(1),
+            y: area.y,
             width: area.width,
-            height: area.height.saturating_sub(1),
+            height: area.height,
         };
         if inner.height > 0 && inner.width > 1 {
             let bar_area = Rect {
@@ -847,12 +847,12 @@ fn render_chat_area(f: &mut Frame, area: Rect, app: &App) -> Option<Rect> {
 /// 只在对话区零物理行时由 [`render_chat_area`] 调用。纯展示、不改 `App`；
 /// 终端放不下时退化成纯文字，绝不挤压布局。
 fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
-    // 对话区只有上边框：内容从下一行开始
+    // 对话区已无边框：内容直接用整个区域
     let inner = Rect {
         x: area.x,
-        y: area.y.saturating_add(1),
+        y: area.y,
         width: area.width,
-        height: area.height.saturating_sub(1),
+        height: area.height,
     };
     if inner.width < 24 || inner.height < 4 {
         return;
@@ -2358,6 +2358,134 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(picker_box);
     f.render_widget(Clear, picker_box);
     f.render_widget(block, picker_box);
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// 任务清单只读弹窗（`/tasks`、`/todolist`）
+///
+/// 对标 Pi `examples/extensions/todo.ts` 的 `TodoListComponent`：居中模态框，
+/// 已完成项用绿色 `✓` + 暗色正文，未完成项用灰色 `○` + 正常正文——两类一眼
+/// 可分。数据是 `todo_write` 回灌的只读快照（前 `task_current` 项已完成），
+/// 本函数只画不改，也不向会话写入任何内容。
+///
+/// 长清单按光标滚动（与模型选择器同款）：`↑↓/PgUp/PgDn/Home/End` 移动
+/// 光标，弹窗把光标行滚进视口；光标行加底色只是「读到哪了」的视觉锚点，
+/// 不触发任何操作。Esc/Ctrl+C 关闭（键位在 `App::handle_task_overlay_key`）。
+fn render_task_overlay(f: &mut Frame, area: Rect, app: &App) {
+    let Some(overlay) = &app.task_overlay else {
+        return;
+    };
+    if area.width < 24 || area.height < 6 {
+        return;
+    }
+    let total = app.task_steps.len();
+    let done = app.task_current.min(total);
+    let t = app.theme;
+
+    let box_w = area.width.saturating_sub(4).clamp(24, 72);
+    // 一屏至多 16 步，给标题/计数/空行/边框留 6 行余量
+    let max_rows = area.height.saturating_sub(6).clamp(1, 16) as usize;
+    let rows = total.min(max_rows);
+    // 快照可能在本帧之前缩短（TaskSteps 清空/替换）：光标先夹回有效范围，
+    // 否则 skip(cursor) 会越过末尾、画出一个只有标题的空框。
+    let focus = overlay.cursor.min(total.saturating_sub(1));
+    // 光标可见性滚动：把光标项推到可见窗口内
+    let scroll_top = if rows > 0 && focus >= rows {
+        focus + 1 - rows
+    } else {
+        0
+    };
+    let content_rows: u16 = if total == 0 { 3 } else { rows as u16 + 2 };
+    let box_h = content_rows.saturating_add(2).min(area.height);
+    let x = area.x + (area.width.saturating_sub(box_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(box_h)) / 2;
+    let task_box = Rect::new(x, y, box_w, box_h);
+    let inner_w = box_w.saturating_sub(2) as usize;
+
+    let mut lines: Vec<Line> = Vec::new();
+    if total == 0 {
+        lines.push(Line::from(Span::styled(
+            " 当前没有任务清单",
+            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            clip_display_width(
+                " 模型调用 todo_write 规划步骤后，清单会实时显示在这里。",
+                inner_w as u16,
+            ),
+            Style::default().fg(t.muted),
+        )));
+    } else {
+        // 计数条：已完成绿色加粗，剩余待办用次要色
+        lines.push(Line::from(vec![
+            Span::styled(" 已完成 ", Style::default().fg(t.muted)),
+            Span::styled(
+                format!("{done}/{total}"),
+                Style::default().fg(t.ok).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  待办 {}", total - done),
+                Style::default().fg(t.muted),
+            ),
+        ]));
+        lines.push(Line::from(""));
+
+        for (i, step) in app
+            .task_steps
+            .iter()
+            .enumerate()
+            .skip(scroll_top)
+            .take(rows)
+        {
+            let completed = i < done;
+            // Pi 同款：完成打绿勾、正文压暗；未完成画空心圈、正文保持高对比。
+            let (mark, mark_style, text_style) = if completed {
+                (
+                    "✓",
+                    Style::default().fg(t.ok).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.muted),
+                )
+            } else {
+                (
+                    "○",
+                    Style::default().fg(t.muted),
+                    Style::default().fg(t.text),
+                )
+            };
+            let cursor = i == focus;
+            let marker = if cursor { "▸ " } else { "  " };
+            let num = format!("{:>2}. ", i + 1);
+            let budget = inner_w
+                .saturating_sub(2 + 2 + UnicodeWidthStr::width(num.as_str()))
+                .max(4) as u16;
+            let mut line = Line::from(vec![
+                Span::styled(marker, Style::default().fg(t.warn)),
+                Span::styled(format!("{mark} "), mark_style),
+                Span::styled(num, Style::default().fg(t.muted)),
+                Span::styled(clip_display_width(step, budget), text_style),
+            ]);
+            if cursor {
+                line = line.style(Style::default().bg(Color::DarkGray));
+            }
+            lines.push(line);
+        }
+    }
+
+    let block = Block::bordered()
+        .title(Line::from(Span::styled(
+            " 任务清单（Todos） ",
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " 只读 · Esc 退出 · ↑↓ 滚动 ",
+            Style::default().fg(t.muted),
+        )))
+        .border_style(Style::default().fg(t.border))
+        .style(Style::default().bg(Color::Reset));
+    let inner = block.inner(task_box);
+    f.render_widget(Clear, task_box);
+    f.render_widget(block, task_box);
     f.render_widget(Paragraph::new(lines), inner);
 }
 

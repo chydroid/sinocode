@@ -649,7 +649,7 @@ pub(super) fn is_bookkeeping_tool(name: &str) -> bool {
 /// ① `run_command` 收敛到「命令族」（[`command_family`]）而非完整参数：实测
 ///    （2026-11-16 01:01 会话）模型在 `git diff --stat` / `--stat -- <path>` /
 ///    `--name-only` 之间轮换空转 48 轮，每轮哈希都不同 → 无正文停滞计数每轮被当
-///    "正常进展"清零，自适应 nudge、无正文超时、低产出计数全部失效；
+///    "正常进展"清零，无正文超时、低产出计数全部失效；
 /// ② 批内调用去重：同一命令在一批里重复 N 次（[diff ×3]）与 [diff ×1] 同签；
 /// ③ 批间顺序无关：调用排序不影响签名。
 pub(super) fn tool_calls_signature(tcs: &[ToolCall]) -> String {
@@ -1627,33 +1627,6 @@ pub(super) fn is_verification_command(command: &str) -> bool {
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
-/// 从 `read_file` 结果的机器元信息行解析精确行区间。
-///
-/// 形如 `[FILE_READ_META: file='x.rs', total_lines=100, read_range=350-429, status=PARTIAL]`。
-/// 空文件可能报倒置区间 `read_range=200001-200000`，视为无效。
-pub(super) fn parse_read_range(content: &str) -> Option<(usize, usize)> {
-    let head = content
-        .lines()
-        .find(|l| l.starts_with("[FILE_READ_META:"))?;
-    let tail = head.split("read_range=").nth(1)?;
-    let dash = tail.find('-')?;
-    let start = tail[..dash].trim().parse::<usize>().ok()?;
-    let end = tail[dash + 1..]
-        .split([',', ']'])
-        .next()?
-        .trim()
-        .parse::<usize>()
-        .ok()?;
-    (start <= end).then_some((start, end))
-}
-
-/// 两个闭区间是否重叠至少一半（以较短者为准）。用于识别"同一区间重读"。
-pub(super) fn ranges_overlap_half(a: (usize, usize), b: (usize, usize)) -> bool {
-    let overlap = a.1.min(b.1).saturating_sub(a.0.max(b.0));
-    let shorter = (a.1 - a.0).min(b.1 - b.0);
-    shorter == 0 || overlap.saturating_mul(2) >= shorter
-}
-
 /// 是否为「验证/复核型」任务：用户要求确认已写代码是否正确、有无问题。
 ///
 /// 这类任务有天然的完成边界（把改动文件各看一眼 + 跑一次编译/类型检查），
@@ -2040,85 +2013,6 @@ pub(super) fn is_background_log_poll(tool_calls: &[ToolCall]) -> bool {
         })
 }
 
-/// 触发「推理量」自纠偏的累计字符数（自最近一次写操作/任务清单更新/用户消息以来）。
-///
-/// 2026-12-05 11:50 会话实测：52 轮迭代里 reasoning 共 145,293 字符，可见正文
-/// 只有 1,921 字符；其中 11:53–11:58 连续 6 轮各 5k–23.5k 字符，反复重推
-/// 「是否重绑 provider / 是否把限定名传给 fork_router」这同一组方案，累计
-/// 约 8.6 万字符，占全部推理的 59%。现有守卫只数「轮次/工具签名」，对工具轮
-/// 内部的推理量完全无感：`think_only_progress_signal` 只覆盖**无工具调用**的
-/// 纯思考轮，而上述 6 轮都带只读工具调用，因此全程沉默。
-///
-/// 取 32k（约 8k token）：正常任务在落地前通常不会在工具轮里累计这么多推理；
-/// 达到时模型已具备足够信息，继续分析只会重复评估已排除的选项。
-pub(super) const REASONING_VOLUME_ADVISORY_CHARS: usize = 32_000;
-
-/// 判定「跨轮方案复述」所需的最少只读工具轮数。
-///
-/// 单轮超长推理可能是在写完整实现草案（已有纯思考守卫处理）；只有跨至少
-/// 4 个工具轮、每轮读一点又想一遍，才说明模型在多轮之间重新推导同一方案。
-pub(super) const REASONING_VOLUME_MIN_ROUNDS: usize = 4;
-
-/// 统计自最近一次实质推进以来，只读工具轮累计写出的推理字符数与轮数。
-///
-/// 实质推进 = 用户消息 / 文件改动工具（[`MUTATING_TOOL_NAMES`]）/
-/// 带正文的最终回复。遇到任一推进点即停止回溯；只统计带工具调用且这些调用
-/// 都不是推进的助手轮。
-///
-/// `todo_write` **不再**是推进点（v1.0.631）：它只外化计划，不改变工作区，
-/// 却会被模型当成「已推进」的信号继续只读。2026-12-05 21:26 会话里一次
-/// `todo_write` 同时清零了低产出与推理量计数，之后又空转 20 多轮。
-///
-/// 纯思考轮（无工具调用）不计入：它们由 `think_only_progress_signal` 的
-/// 4..12 递进提醒与第 13 轮上限单独管理，避免两条守卫重复计数。
-pub(super) fn reasoning_volume_since_progress(messages: &[ChatMessage]) -> (usize, usize) {
-    let mut chars = 0usize;
-    let mut rounds = 0usize;
-    for m in messages.iter().rev() {
-        match m.role.as_str() {
-            "user" => break,
-            "assistant" => {
-                let Some(tools) = m.tool_calls.as_ref().filter(|t| !t.is_empty()) else {
-                    // 无工具调用的回复（正文或纯思考）是推进点或另一条守卫的职责。
-                    break;
-                };
-                let has_progress = tools
-                    .iter()
-                    .any(|tc| MUTATING_TOOL_NAMES.contains(&tc.function.name.as_str()));
-                if has_progress {
-                    break;
-                }
-                rounds += 1;
-                chars += m
-                    .reasoning_content
-                    .as_deref()
-                    .map(|r| r.chars().count())
-                    .unwrap_or(0);
-            }
-            _ => {}
-        }
-    }
-    (chars, rounds)
-}
-
-/// 推理量是否已达到自纠偏阈值（纯函数，便于单元测试）。
-pub(super) fn reasoning_volume_exceeds(chars: usize, rounds: usize) -> bool {
-    chars >= REASONING_VOLUME_ADVISORY_CHARS && rounds >= REASONING_VOLUME_MIN_ROUNDS
-}
-
-/// 生成跨工具轮「推理量超预算」的自纠偏提示（纯函数，便于单元测试）。
-///
-/// 只提醒、不结束 turn、不禁用工具；配额由调用方按 run 封顶一次。
-pub(super) fn build_reasoning_volume_reminder(chars: usize, rounds: usize) -> String {
-    format!(
-        "（系统守卫提示，不是用户的新任务）你在最近 {rounds} 个只读工具轮已累计输出约 {} 千字符内部推理，\
-         仍未修改任何文件。这通常意味着你在多轮之间反复重推同一方案。此前的收敛要求继续有效：\
-         不要再重新评估已排除的选项；立即用 `todo_write` 记录 1–3 步并开始 `edit_file`/`write_file`，\
-         或直接输出最终结论与阻碍。",
-        chars / 1000
-    )
-}
-
 /// 「任务要求落盘、但首次写操作迟迟没有发生」的守卫动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MutationStallAction {
@@ -2231,35 +2125,6 @@ pub(super) fn find_readonly_churn(
         .iter()
         .find(|(_, c)| **c >= READ_ONLY_CHURN_THRESHOLD)
         .map(|(target, cnt)| (target.clone(), *cnt))
-}
-
-/// 自适应推进守护的"是否触发 nudge"决策（纯函数，便于单元测试）。
-///
-/// 对齐 Reasonix `storm_breaker.go` 的 `todoProgressNudge` 设计：硬停前先在
-/// 阈值一半的自适应检查点注入一条保持 turn 存活的进度检查提示。
-///
-/// 返回 `Some(阈值)` 表示应当触发 nudge（该值用于文案中提示"已连续多少轮"），
-/// `None` 表示不应触发（阈值过小/已 nudge 过/非病态）。
-///
-/// - `is_pathological`：本轮是否为病态循环（重复相同工具调用或纯思考）。
-/// - `consecutive`：已连续的无正文迭代计数。
-/// - `max_consecutive`：硬停阈值。
-/// - `nudge_done`：本推进周期是否已触发过 nudge。
-pub(super) fn adaptive_stall_nudge_should_fire(
-    is_pathological: bool,
-    consecutive: u64,
-    max_consecutive: u64,
-    nudge_done: bool,
-) -> Option<u64> {
-    if !is_pathological || nudge_done || max_consecutive < 2 {
-        return None;
-    }
-    let at = (max_consecutive / 2).max(1);
-    if consecutive >= at {
-        Some(at)
-    } else {
-        None
-    }
 }
 
 /// 低产出空转的**分阶段**收敛提示检查点。
@@ -2400,26 +2265,6 @@ pub(super) fn build_task_plan_anchor(
         out.push_str(&format!("\n… 另有 {} 项", steps.len() - 12));
     }
     Some(out)
-}
-
-/// 生成「进度检查」nudge 的正文（第 `nudge_no` 次注入，触发于连续 `rounds` 轮无正文）。
-///
-/// `nudge_no` 是本次 run 内该守护实际注入的次数，必须如实展示：
-/// 旧实现把文案硬编码成「第 1 次」，配合 nudge 分支清空工具签名造成的假「进展」，
-/// 同一会话里反复注入却始终显示「第 1 次」，既误导用户也掩盖了空转一直在升级
-/// （2026-11-19 12:32 GUI 会话实测 5 次 nudge 全为「第 1 次」）。
-pub(super) fn build_progress_check_nudge(nudge_no: u32, rounds: u64) -> String {
-    format!(
-        "（系统提示）进度检查：已连续 {rounds} 轮未向用户输出实际内容\
-         （仅思考或重复工具调用，本次为第 {nudge_no} 次进度检查）。\
-         请重新评估进展：若当前事项已完成就收尾汇报；\
-         若需在方案或工具上改变思路，就换一种更有效的方式继续推进；\
-         若遇到真正的阻碍或需要用户决策，请在最终答复中说明原因和后续选项。\
-         不要仅为重置本检查而重复读取、运行命令或写文件。\
-         进度检查不会让停滞计数归零：若继续无实质产出，任务将自动切换模型或停止。",
-        rounds = rounds,
-        nudge_no = nudge_no
-    )
 }
 
 /// 根据已失败的方案生成策略调整提示

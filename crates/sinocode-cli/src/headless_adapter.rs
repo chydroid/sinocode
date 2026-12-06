@@ -153,7 +153,9 @@ async fn handle_event(
             is_error,
             ..
         } => {
-            // 异步/占位路径没有 call_id，用工具名找最近一张未完成卡片。
+            // 异步/占位路径历史上没有 call_id；本事件形态不含 id 字段，
+            // 按工具名找最近一张未完成卡片即可（v1.0.633 起 core 会带 id，
+            // 但 headless 输出协议不暴露）。
             let iter = *iteration;
             sink_out.push(HeadlessEvent::ToolCallComplete {
                 iteration: iter,

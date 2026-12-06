@@ -363,19 +363,29 @@ async fn handle_event(
             });
         }
         AgentStreamEvent::ToolExecuted {
+            call_id,
             tool_name,
             result,
             is_error,
             async_pending,
             ..
         } => {
-            // B5 全量复查：异步/占位路径没有 ToolCallResult。旧实现用空
-            // call_id 发结果，卡片按 id 匹配不到 → 永久转圈。这里取队列里
-            // 最早一个未完成的 ToolCallStarted id（FIFO，与并发批次同序）。
-            let call_id = if pending_calls.is_empty() {
-                String::new()
-            } else {
-                pending_calls.remove(0).0
+            // 事件自带 id（异步回填 / run_single 路径）时直接采用：占位阶段已把
+            // 对应 `ToolCallStarted` 从 FIFO 消费掉，回填若仍靠 FIFO 会拿到空串，
+            // TUI 的在飞清单（`async_inflight`）就永远清不掉（v1.0.633 修复）。
+            // 无 id 的旧事件源回退 FIFO（并发批次按 Started 顺序配对）。
+            let call_id = match call_id.filter(|id| !id.is_empty()) {
+                Some(id) => {
+                    pending_calls.retain(|(cid, _)| cid != &id);
+                    id
+                }
+                None => {
+                    if pending_calls.is_empty() {
+                        String::new()
+                    } else {
+                        pending_calls.remove(0).0
+                    }
+                }
             };
             if async_pending {
                 // 占位结果不代表执行完成（子代理批次/后台命令刚转入后台）：
@@ -1304,6 +1314,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
         handle_event(
             AgentStreamEvent::ToolExecuted {
+                call_id: Some("call-1".into()),
                 tool_name: "run_subagents_parallel".into(),
                 result: "已派出 2 个子代理并行执行".into(),
                 is_error: false,
@@ -1335,10 +1346,12 @@ mod tests {
         assert!(rx.try_recv().is_err(), "占位只应发一个事件");
         assert!(pending_calls.is_empty(), "占位应消耗 FIFO 队列里的 call_id");
 
-        // 回填：真实结果（队列已空 → call_id 为空串，卡片按 call_id 匹配不到也不误标）
+        // 回填：真实结果自带 call_id（v1.0.633）。占位阶段已消费 FIFO，
+        // 若回填退化为空串，TUI 的 `async_inflight` 永远清不掉。
         let (tx2, mut rx2) = mpsc::unbounded_channel::<AppEvent>();
         handle_event(
             AgentStreamEvent::ToolExecuted {
+                call_id: Some("call-1".into()),
                 tool_name: "run_subagents_parallel".into(),
                 result: "子代理结果".into(),
                 is_error: false,
@@ -1357,15 +1370,58 @@ mod tests {
         let ev = rx2.try_recv().expect("回填应发 ToolCallResult");
         match ev {
             AppEvent::ToolCallResult {
+                call_id,
                 ref tool_name,
                 ref content,
                 ..
             } => {
+                assert_eq!(call_id, "call-1", "回填必须带真实 call_id");
                 assert_eq!(tool_name, "run_subagents_parallel");
                 assert_eq!(content, "子代理结果");
             }
             _ => panic!("回填应发 ToolCallResult，不应发其他事件"),
         }
         assert!(rx2.try_recv().is_err(), "回填只应发一个事件");
+    }
+
+    /// v1.0.633：回填自带 call_id 时不得从 FIFO 顶掉其它在飞调用；
+    /// 无 id 的旧事件源仍按 FIFO 配对（并发批次兼容）。
+    #[tokio::test]
+    async fn tool_executed_call_id_does_not_consume_unrelated_fifo_entry() {
+        let cancel = CancellationToken::new();
+        let mut pending_calls: Vec<(String, String)> =
+            vec![("other-call".into(), "read_file".into())];
+        let mut streamed = false;
+        let mut history = Vec::new();
+        let mut pending = None;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        handle_event(
+            AgentStreamEvent::ToolExecuted {
+                call_id: Some("batch-1".into()),
+                tool_name: "run_subagents_parallel".into(),
+                result: "批次结果".into(),
+                is_error: false,
+                async_pending: false,
+                details: None,
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        match rx.try_recv().expect("回填应发 ToolCallResult") {
+            AppEvent::ToolCallResult { call_id, .. } => assert_eq!(call_id, "batch-1"),
+            _ => panic!("回填应发 ToolCallResult"),
+        }
+        assert_eq!(
+            pending_calls,
+            vec![("other-call".to_string(), "read_file".to_string())],
+            "带 id 的回填不得消费无关的 FIFO 条目"
+        );
     }
 }

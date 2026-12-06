@@ -1534,31 +1534,6 @@ fn test_should_inject_parallel_hint() {
     ));
 }
 
-/// 回归测试：自适应推进守护（对齐 Reasonix todoProgressNudge）
-/// 必须在硬停前于"阈值一半"处触发 nudge，且只在病态停滞、每周期一次时触发。
-#[test]
-fn test_adaptive_stall_nudge_should_fire() {
-    // 病态 + 计数达阈值一半（8 的一半 = 4）→ 触发，返回阈值
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 4, 8, false), Some(4));
-    // 达到硬停阈值后仍会触发（作为最后一道 nudge）
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 8, 8, false), Some(4));
-    // 未达一半 → 不触发
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 3, 8, false), None);
-    // 非病态（正常进展）→ 不触发
-    assert_eq!(adaptive_stall_nudge_should_fire(false, 4, 8, false), None);
-    // 本周期已 nudge 过 → 不触发（保持 turn 存活但避免重复刷屏）
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 4, 8, true), None);
-    // 阈值过小（1）→ 不值得 nudge，直接硬停
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 1, 1, false), None);
-    // 阈值 0（禁用）→ 不触发
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 0, 0, false), None);
-    // 奇数值阈值：3 的一半 = 1（向上取整到至少 1）
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 1, 3, false), Some(1));
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 1, 3, true), None);
-    // 复位后（nudge_done=false）可再次触发
-    assert_eq!(adaptive_stall_nudge_should_fire(true, 4, 8, false), Some(4));
-}
-
 #[test]
 fn test_think_only_recovery_escalates_from_four_to_twelve() {
     // 前 3 轮完全静默：给复杂审查任务足够自由。
@@ -1923,41 +1898,6 @@ async fn test_direct_path_persists_reasoning_content() {
         Some("sig-test"),
         "Anthropic 签名必须与推理一同落盘"
     );
-}
-
-/// 回归测试（2026-11-19 12:32 GUI 会话）：进度检查提示必须如实显示第几次，
-/// 且明确告知「计数不会归零、将继续升级」——旧实现文案硬编码「第 1 次」，
-/// 同一会话 5 次注入全是「第 1 次」，掩盖了空转持续升级的事实。
-#[test]
-fn test_progress_check_nudge_reports_real_count() {
-    let first = build_progress_check_nudge(1, 4);
-    let second = build_progress_check_nudge(2, 4);
-    let third = build_progress_check_nudge(3, 4);
-    assert!(first.contains("第 1 次"));
-    assert!(second.contains("第 2 次"));
-    assert!(third.contains("第 3 次"));
-    // 不再硬编码「第 1 次」：三份文案互不相同
-    assert_ne!(first, second);
-    assert_ne!(second, third);
-    // 明确告知计数不会归零，避免模型把 nudge 当作「重置检查」的机会
-    for nudge in [&first, &second, &third] {
-        assert!(nudge.contains("不会让停滞计数归零"));
-        assert!(nudge.contains("自动切换模型或停止"));
-        assert!(nudge.contains("已连续 4 轮"));
-    }
-}
-
-/// 回归（2026-11-22 01:19 GUI 会话）：nudge 文案的轮数必须如实反映**当前**
-/// 连续计数，而不是检查点常量（half=4）。旧实现把 nudge_at 直接当轮数写进
-/// 文案，计数爬到 5/6/7 轮时仍报「连续 4 轮」，低报停滞程度；调用方现在
-/// 传 consecutive_no_content_iterations，同一 nudge_no 配不同轮数必须可区分。
-#[test]
-fn test_progress_check_nudge_rounds_follow_actual_count() {
-    let at_half = build_progress_check_nudge(1, 4);
-    let later = build_progress_check_nudge(1, 7);
-    assert!(at_half.contains("已连续 4 轮"));
-    assert!(later.contains("已连续 7 轮"));
-    assert_ne!(at_half, later, "轮数不同文案必须不同，不得写死检查点常量");
 }
 
 // =======================================================================
@@ -7273,161 +7213,6 @@ async fn test_repeat_tool_advisory_reaches_model_on_executor_doom_path() {
     );
 }
 
-fn reasoning_tool_msg(reasoning: &str, tool: &str, args: &str) -> ChatMessage {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    let mut msg = ChatMessage::assistant_with_tools(
-        "",
-        vec![sinocode_models::types::ToolCall {
-            id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
-            call_type: "function".into(),
-            function: sinocode_models::types::FunctionCall {
-                name: tool.into(),
-                arguments: args.into(),
-            },
-        }],
-    );
-    msg.reasoning_content = Some(reasoning.to_string());
-    msg
-}
-
-/// 推理量统计只覆盖「自最近一次实质推进以来的只读工具轮」。
-#[test]
-fn test_reasoning_volume_since_progress_stops_at_progress() {
-    let r = "在多个方案之间反复比较，确认路由前缀与重绑逻辑。".repeat(400);
-    assert!(r.chars().count() > 8_000);
-
-    // 4 个只读轮 → 达标
-    let mut msgs = vec![ChatMessage::user("实现功能")];
-    for i in 0..4 {
-        msgs.push(reasoning_tool_msg(
-            &r,
-            "read_file",
-            &format!(r#"{{"file_path":"f{i}.rs"}}"#),
-        ));
-    }
-    let (chars, rounds) = reasoning_volume_since_progress(&msgs);
-    assert_eq!(rounds, 4);
-    assert_eq!(chars, r.chars().count() * 4);
-    assert!(reasoning_volume_exceeds(chars, rounds));
-
-    // todo_write 只外化计划、不改变工作区：不再视为推进点，推理量继续累计。
-    // 2026-12-05 21:26 会话里模型正是用一次 todo_write 同时清零两条守卫。
-    let mut with_todo = msgs.clone();
-    with_todo.push(reasoning_tool_msg(&r, "todo_write", r#"{"todos":[]}"#));
-    let (todo_chars, todo_rounds) = reasoning_volume_since_progress(&with_todo);
-    assert_eq!(todo_rounds, 5);
-    assert_eq!(todo_chars, r.chars().count() * 5);
-
-    // 文件改动同样是推进点。
-    let mut with_edit = msgs.clone();
-    with_edit.push(reasoning_tool_msg(
-        &r,
-        "edit_file",
-        r#"{"file_path":"f.rs","old_str":"a","new_str":"b"}"#,
-    ));
-    assert_eq!(reasoning_volume_since_progress(&with_edit), (0, 0));
-
-    // 带正文的最终回复是推进点。
-    let mut with_reply = msgs.clone();
-    with_reply.push(ChatMessage::assistant("实现完成"));
-    assert_eq!(reasoning_volume_since_progress(&with_reply), (0, 0));
-
-    // 用户消息是轮次边界，不把上一轮的推理算进来。
-    let mut across_turn = msgs.clone();
-    across_turn.push(ChatMessage::user("继续"));
-    across_turn.push(reasoning_tool_msg(
-        &r,
-        "read_file",
-        r#"{"file_path":"g.rs"}"#,
-    ));
-    let (c2, n2) = reasoning_volume_since_progress(&across_turn);
-    assert_eq!((c2, n2), (r.chars().count(), 1));
-}
-
-/// 端到端回归：只读工具轮累计推理超预算时，必须向模型注入一次自纠偏提示。
-///
-/// 2026-12-05 11:50 会话里 6 个工具轮各 5k–23.5k 字符推理、反复重推同一设计，
-/// 但纯思考守卫只覆盖无工具轮，全程未介入。这里用 4 个不同文件的只读轮复现。
-#[tokio::test]
-async fn test_reasoning_volume_advisory_reaches_model() {
-    use sinocode_models::types::{ChatResponse, Choice, Usage};
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    fn tool_resp(args: &str, reasoning: &str) -> ChatResponse {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let mut msg = ChatMessage::assistant_with_tools(
-            "",
-            vec![sinocode_models::types::ToolCall {
-                id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
-                call_type: "function".into(),
-                function: sinocode_models::types::FunctionCall {
-                    name: "read_file".into(),
-                    arguments: args.into(),
-                },
-            }],
-        );
-        msg.reasoning_content = Some(reasoning.to_string());
-        ChatResponse {
-            capture: Default::default(),
-            id: "m".into(),
-            model: "mm".into(),
-            choices: vec![Choice {
-                index: 0,
-                message: msg,
-                finish_reason: "tool_calls".into(),
-            }],
-            usage: Usage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-                ..Default::default()
-            },
-            thinking: None,
-        }
-    }
-
-    let temp = tempfile::tempdir().unwrap();
-    let long_reasoning =
-        "在方案 A 与方案 B 之间反复比较，重新推导路由前缀与 provider 重绑。".repeat(300);
-    assert!(long_reasoning.chars().count() > 9_000);
-
-    let mut responses = Vec::new();
-    for i in 0..4 {
-        let file = temp.path().join(format!("vol_{i}.rs"));
-        std::fs::write(&file, "fn main() {}\n").unwrap();
-        let args = serde_json::json!({ "file_path": file.to_string_lossy() }).to_string();
-        responses.push(tool_resp(&args, &long_reasoning));
-    }
-    responses.push(MockQueueProvider::text_response("完成"));
-    let provider = MockQueueProvider::new(responses);
-    // 工作目录设为 temp：read_file 在沙箱内，避免审批等待阻塞用例。
-    let executor = Arc::new(ToolExecutor::new(
-        Arc::new(ToolRegistry::default()),
-        ToolContext {
-            working_dir: temp.path().to_string_lossy().to_string(),
-            ..Default::default()
-        },
-    ));
-    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
-    agent.config.max_iterations = 20;
-    agent.config.max_low_output_iterations = 0; // 只测推理量守卫
-    agent.config.max_consecutive_no_content_iterations = 100;
-
-    let _ = agent.run_turn("读一下".to_string()).await;
-
-    assert!(
-        agent.reasoning_volume_advisory_sent,
-        "推理量超预算必须消耗一次自纠偏配额"
-    );
-    let advisories = agent
-        .messages
-        .iter()
-        .filter(|m| m.role == "system" && m.content.as_text().contains("个只读工具轮已累计输出约"))
-        .count();
-    assert_eq!(advisories, 1, "提示必须进入模型可见历史且按 run 封顶一次");
-}
-
 /// 端到端回归：低产出收敛提示必须携带 `todo_write` 已外化的任务清单。
 ///
 /// 对标 DSH `todo-reminder`：反复推理的常见原因是每轮重新推导计划；把清单
@@ -7756,22 +7541,6 @@ async fn test_goal_gate_allows_completion_after_successful_verification() {
         "验证通过时不应被新门禁误拦: {:?}",
         verdict
     );
-}
-
-// ── 重复读 / 总结 sanity（2026-11-30 15:54 会话回归） ──
-
-#[test]
-fn read_range_meta_parser_and_overlap() {
-    use crate::agent::heuristics::{parse_read_range, ranges_overlap_half};
-    let meta = "[FILE_READ_META: file='render.rs', total_lines=100, read_range=350-429, status=PARTIAL]\nbody";
-    assert_eq!(parse_read_range(meta), Some((350, 429)));
-    // 空文件的倒置区间无效。
-    assert_eq!(
-        parse_read_range("[FILE_READ_META: read_range=200001-200000]"),
-        None
-    );
-    assert!(ranges_overlap_half((350, 429), (370, 450)));
-    assert!(!ranges_overlap_half((350, 429), (1000, 1050)));
 }
 
 #[test]

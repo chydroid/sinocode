@@ -539,6 +539,7 @@ impl AgentLoop {
         let _ = self
             .event_tx
             .send(AgentStreamEvent::ToolExecuted {
+                call_id: Some(tc.id.clone()),
                 tool_name: tool_name.to_string(),
                 result: text,
                 is_error: false,
@@ -618,9 +619,6 @@ impl AgentLoop {
             // v1.0.389：记录本轮确实产生了写操作（auto_review 门槛）
             if MUTATING_TOOL_NAMES.contains(&tool_name) {
                 self.task_mutation_observed = true;
-                // 读窗口提示的「内容是否可能变了」闸门：成功写操作推进世代，
-                // 此前记录的同一文件区间不再算重复读。
-                self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             }
             // 写成功 → 清除同文件的写失败熔断记录
             self.clear_write_failures_after_mutation(tool_name, args);
@@ -861,51 +859,9 @@ impl AgentLoop {
             }
         };
 
-        // A：同一文件高度重叠的行区间重复读提示。
-        //
-        // `find_readonly_churn` 的阈值是 6（避开合法分块读 4~5 段），而
-        // 2026-11-30 15:54 会话里 render.rs 被读了 5 次（offset 350/371/370/365/370），
-        // 差一次没够阈值，模型直到第 8 次读取才自己说"停止重复读取"。
-        // 这里用结果里的 `[FILE_READ_META: read_range=...]` 精确判重叠，第 3 次起
-        // 在结果前加提示；不吞输出，合法分块读（区间不重叠）不会触发。
-        let read_path = args
-            .get("file_path")
-            .or_else(|| args.get("path"))
-            .and_then(|v| v.as_str());
-        // 后台命令日志是官方引导的进度查看对象（回执写明「read_file 读日志（实时追加）」），
-        // 它本来就会随进程推进而变化，不属于「静态源码重复读取」。2026-12-06 00:08
-        // 会话：轮询 `.sinocode/background/bg-1.log` 第 3 次即被重复读取提示打断。
-        let is_background_log =
-            read_path.is_some_and(crate::agent::heuristics::is_background_log_path);
-        if success && tool_name == "read_file" && !is_background_log {
-            let path_key = read_path.map(str::to_string);
-            if let (Some(path), Some((start, end))) = (
-                path_key,
-                crate::agent::heuristics::parse_read_range(&result_content),
-            ) {
-                let repeat = match self.read_window_state.get(&path).copied() {
-                    Some((ps, pe, count, epoch))
-                        if epoch == self.mutation_epoch
-                            && crate::agent::heuristics::ranges_overlap_half(
-                                (start, end),
-                                (ps, pe),
-                            ) =>
-                    {
-                        count.saturating_add(1)
-                    }
-                    _ => 1,
-                };
-                self.read_window_state
-                    .insert(path, (start, end, repeat, self.mutation_epoch));
-                if repeat >= 3 {
-                    result_content = format!(
-                        "[重复读取提示：该文件第 {repeat} 次读到高度重叠的行区间（{start}-{end}），\
-                         且期间没有成功的文件改动。请不要再重复读取；直接基于已读内容行动，\
-                         或明确说明还缺什么信息。]\n{result_content}"
-                    );
-                }
-            }
-        }
+        // 同一文件重叠区间的「重复读取提示」已在 v1.0.633 移除：它会改写工具
+        // 结果正文（破坏该点之后的前缀缓存），且与 `step_decide` 的只读 churn
+        // 提示重复。
 
         // v1.0.463 跨迭代「轮询去重」：`read_tool_result` 反复读取同一个
         // 内容未变的结果时，抑制重复内容并给出「停止轮询」的提示。
@@ -1338,32 +1294,25 @@ mod tests {
         }
     }
 
-    /// A：同一文件高度重叠区间第 3 次读时必须注入提示；不重叠的分块读不误伤。
+    /// v1.0.633：同一文件重叠区间重读不再改写工具结果正文。
+    ///
+    /// 旧行为在第 3 次重叠读时往结果前拼「重复读取提示」，改写历史字节、
+    /// 破坏前缀缓存；现由 `step_decide` 的只读 churn 提示统一处理。
     #[tokio::test]
-    async fn repeated_overlapping_read_gets_hint() {
+    async fn repeated_overlapping_read_no_longer_rewrites_result() {
         let mut agent = test_agent();
         let tc = tool_call("read_file");
         let args = serde_json::json!({"file_path": "render.rs"});
         let page = "[FILE_READ_META: file='render.rs', total_lines=100, read_range=350-429, status=PARTIAL]\nbody";
-        let first = agent
-            .shape_tool_result_content(&tc, "read_file", &args, true, None, page.to_string())
-            .await;
-        assert!(!first.contains("重复读取提示"), "首次读不该提示");
-        let second = agent
-            .shape_tool_result_content(&tc, "read_file", &args, true, None, page.to_string())
-            .await;
-        assert!(!second.contains("重复读取提示"), "第 2 次读还不该提示");
-        let third = agent
-            .shape_tool_result_content(&tc, "read_file", &args, true, None, page.to_string())
-            .await;
-        assert!(third.contains("重复读取提示"), "第 3 次重叠读必须提示");
-
-        // 成功写操作推进世代，之后同区间重读重新计数。
-        agent.mutation_epoch = agent.mutation_epoch.wrapping_add(1);
-        let fresh = agent
-            .shape_tool_result_content(&tc, "read_file", &args, true, None, page.to_string())
-            .await;
-        assert!(!fresh.contains("重复读取提示"), "写操作后应重置计数");
+        for _ in 0..4 {
+            let shaped = agent
+                .shape_tool_result_content(&tc, "read_file", &args, true, None, page.to_string())
+                .await;
+            assert!(
+                !shaped.contains("重复读取提示"),
+                "工具结果正文不得被守卫改写：{shaped}"
+            );
+        }
     }
 
     /// B：todo_write 回执带 core 权威全量清单；重复提交同一清单时提示无变更。

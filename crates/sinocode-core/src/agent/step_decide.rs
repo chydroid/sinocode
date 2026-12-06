@@ -417,15 +417,6 @@ impl AgentLoop {
         let reminder = build_repeat_tool_reminder(stage, tool_name, repeat_count);
         self.messages.push(ChatMessage::system(&reminder));
         self.repeat_tool_advisory_count += 1;
-        let _ = self
-            .event_tx
-            .send(AgentStreamEvent::Warning(format!(
-                "检测到工具 '{}' 以相同参数连续重复 {} 次，已注入第 {} 次自纠偏提示（要求换下一步或收尾，不再原样重试）。",
-                tool_name,
-                repeat_count,
-                self.repeat_tool_advisory_count
-            )))
-            .await;
     }
 
     /// 解析模型输出，判断是工具调用还是最终回复。
@@ -460,9 +451,7 @@ impl AgentLoop {
             .last_inference_tool_calls
             .as_deref()
             .is_some_and(is_background_log_poll);
-        let churn_fired = if background_log_poll {
-            false
-        } else {
+        if !background_log_poll {
             let signatures: Vec<String> =
                 self.state.recent_tool_signatures.iter().cloned().collect();
             let churn = find_readonly_churn(&signatures, |name| self.is_readonly_tool(name));
@@ -483,38 +472,6 @@ impl AgentLoop {
                 self.messages.push(ChatMessage::system(&hint));
                 // 清空窗口，避免每轮都重复注入同一提示
                 self.state.recent_tool_signatures.clear();
-                true
-            } else {
-                false
-            }
-        };
-
-        // ── 只读工具轮推理量自纠偏 ──
-        // churn 只抓「同一目标被重复读」；跨文件的方案复述则是每个目标都只读
-        // 一两次、但每轮推理都在重推同一组设计（2026-12-05 11:50 会话 86k 字符
-        // 实证）。纯思考守卫不覆盖带工具调用的轮次，这里按累计推理量补一条
-        // 一次性提醒；churn 已提示时不再叠第二条。
-        if !churn_fired && !self.reasoning_volume_advisory_sent && !self.config.plan_mode {
-            let (reasoning_chars, rounds) = reasoning_volume_since_progress(&self.messages);
-            if reasoning_volume_exceeds(reasoning_chars, rounds) {
-                self.reasoning_volume_advisory_sent = true;
-                warn!(
-                    "只读工具轮累计推理 {} 字符 / {} 轮，仍未落地，注入推理量自纠偏提示",
-                    reasoning_chars, rounds
-                );
-                self.messages
-                    .push(ChatMessage::system(build_reasoning_volume_reminder(
-                        reasoning_chars,
-                        rounds,
-                    )));
-                let _ = self
-                    .event_tx
-                    .send(AgentStreamEvent::Warning(format!(
-                        "检测到最近 {} 个只读工具轮累计约 {} 千字符内部推理且未修改文件，已注入一次自纠偏提示（停止重新论证，立即落笔或给出结论）。",
-                        rounds,
-                        reasoning_chars / 1000
-                    )))
-                    .await;
             }
         }
 

@@ -2002,6 +2002,7 @@ impl AgentLoop {
                             let _ = self
                                 .event_tx
                                 .send(AgentStreamEvent::ToolExecuted {
+                                    call_id: Some(tc.id.clone()),
                                     tool_name: tool_name.clone(),
                                     result: result_content.clone(),
                                     is_error: !exec_result.success,
@@ -2106,6 +2107,7 @@ impl AgentLoop {
                             let _ = self
                                 .event_tx
                                 .send(AgentStreamEvent::ToolExecuted {
+                                    call_id: Some(tc.id.clone()),
                                     tool_name: tool_name.clone(),
                                     result: err_content.clone(),
                                     is_error: true,

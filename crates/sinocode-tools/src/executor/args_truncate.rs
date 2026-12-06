@@ -993,7 +993,11 @@ pub(crate) fn bundled_cli_path() -> Option<PathBuf> {
     static RESOLVED: OnceLock<Option<PathBuf>> = OnceLock::new();
     RESOLVED
         .get_or_init(|| {
-            let exe_name = if cfg!(windows) { "sinocode.exe" } else { "sinocode" };
+            let exe_name = if cfg!(windows) {
+                "sinocode.exe"
+            } else {
+                "sinocode"
+            };
 
             if let Ok(p) = std::env::var("SINOCODE_CLI_PATH") {
                 let pb = PathBuf::from(p);

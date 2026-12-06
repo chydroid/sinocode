@@ -132,7 +132,6 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
             display_idx,
             msg,
             width,
-            false,
             &mut lines,
             &mut card_rows,
             &mut prompt_rows,
@@ -197,7 +196,6 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
             msg_index_base + display_idx,
             msg,
             width,
-            msg_index_base > 0,
             &mut lines,
             &mut card_rows,
             &mut prompt_rows,
@@ -548,16 +546,14 @@ pub(super) fn combine(archived: &ChatDocument, live: ChatDocument) -> ChatDocume
 
 /// 单条展示消息 → 逻辑行（用户框线 / assistant markdown + 工具卡片）
 ///
-/// `has_preceding`：这条消息之前是否已有内容（决定用户消息顶部框线画不画）。
-/// 归档段与实时段分开构建时，实时段首个用户消息前面其实还有归档行，不能
-/// 只看本段 `lines.is_empty()`。
+/// 对话区已不再画上边框，因此**每条**用户消息都完整地画上下两条框线；
+/// 归档段与实时段分开构建时也不会再出现「首条消息免顶线」的特判。
 #[allow(clippy::too_many_arguments)]
 fn push_message_rows(
     app: &App,
     msg_index: usize,
     msg: &ChatMessage,
     width: usize,
-    has_preceding: bool,
     lines: &mut Vec<CachedRow>,
     card_rows: &mut Vec<(String, usize)>,
     prompt_rows: &mut Vec<usize>,
@@ -571,11 +567,8 @@ fn push_message_rows(
             let w = width.saturating_sub(1);
             prompt_rows.push(lines.len());
             let user = Style::default().fg(t.user);
-            // 会话首条就是用户消息时，顶部框线会和聊天区的 Borders::TOP
-            // 贴成双线，此时省掉（有前置内容才画）
-            if has_preceding || !lines.is_empty() {
-                lines.push(CachedRow::styled(user, user_rule(w)));
-            }
+            // 上下框线围出完整消息块；对话区无顶边框后不再需要「首条免顶线」
+            lines.push(CachedRow::styled(user, user_rule(w)));
             let body = msg.content.as_text_cow();
             for text_line in textutil::strip_ansi(&body).lines() {
                 lines.extend(user_body_rows(text_line, w, user));

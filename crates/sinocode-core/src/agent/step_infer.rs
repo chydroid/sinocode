@@ -73,7 +73,7 @@ impl AgentLoop {
         // 第 1.5 步：把夹在 assistant(tool_calls) 与 tool_result 之间的 system 提示
         // 移到该批次 tool_result 之后。
         //
-        // 【为什么需要】低产出收敛提示、自适应进度检查等提示是在**推理完成后、
+        // 【为什么需要】低产出收敛提示、重复工具自纠偏等提示是在**推理完成后、
         // 工具执行前** push 的，此时本轮 tool_calls 的结果还没落地，消息顺序会变成
         // assistant(tool_calls) → system → tool。第 2 步的严格顺序检查会把真实的
         // tool_result 判为「孤立」并删除，再靠 tool_result_store 恢复（2026-12-06
@@ -194,7 +194,7 @@ impl AgentLoop {
                     }
                 }
                 "system" => {
-                    // 框架注入的 system 提示（收敛/进度检查）不是轮次边界。第 1.5 步
+                    // 框架注入的 system 提示（收敛/自纠偏）不是轮次边界。第 1.5 步
                     // 已把夹在批次中间的提示移到结果之后，这里仍保持透明，避免历史
                     // 里残留的夹层提示让真实 tool_result 被误删。
                 }

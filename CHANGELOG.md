@@ -1,3 +1,85 @@
+## [1.0.633] — 2026-12-06
+
+### 重构：削减过度引导，去掉非必要黄字与历史中段 system 提示（保护 prompt cache）
+
+**根因**：前四轮「重复推理治理」层层叠加后，模型在低效/重复探索时会被 6+ 条
+守卫轮番提示，用户界面同时弹出 4 处守卫旁白黄字（`AgentStreamEvent::Warning`）。
+其中多数提示以 `messages.push(ChatMessage::system(...))` 写入历史**中段**，
+或直接改写工具结果正文——这两种都会把该点之后的所有请求字节改写一遍，
+用户实测输入缓存命中率明显下降。对照 Pi（最小循环，`beforeToolCall` /
+`afterToolCall` + steering 队列，无任何自动 nudge）与 DSH（只有退化推理
+流切断 + 自动恢复，上限 2 次），本项目属于过度引导。
+
+**证据**：守卫清单与逐条去留判定见 `docs/repeat-reasoning-governance.md` §9
+（含保留表、移除表、回归表与边界）。参考实现：`D:\develop\pi`
+（`packages/*/src/loop`，无重复治理）、`D:\develop\sinocode-ref\deepseek-harness`
+（`packages/guard/repeat-tool-reminder` 阈值梯度 `[3,5,8]` 后静默）。
+
+**移除/降级**：
+
+1. **四处守卫旁白黄字 Warning**：mutation-stall Advise、低产出分级提示、
+   reasoning-volume、重复工具自纠偏——提示本身仍进模型历史（有实际约束力），
+   但不再弹给用户；日志改 `info!`。硬停路径的 `Warning + Error` 保持不变。
+2. **整个 reasoning-volume 子系统**：`reasoning_volume_since_progress` /
+   `reasoning_volume_exceeds` / `build_reasoning_volume_reminder` /
+   `REASONING_VOLUME_*` 常量 / `reasoning_volume_advisory_sent` 字段全部删除。
+   它单 run 只注入一次，却要写历史中段，性价比最低。
+3. **整个 adaptive 进度检查提示**：`adaptive_stall_nudge_should_fire` /
+   `build_progress_check_nudge` / `adaptive_nudge_done` / `adaptive_nudge_count`
+   删除。它与纯思考提醒、低产出分级、无正文硬停四层重复。
+   `is_agent_hint` 仍识别旧会话里的 `进度检查：` 前缀，历史会话恢复后仍按
+   「非轮次边界」处理。
+4. **重复读取提示**：不再在工具结果正文前拼接「重复读取提示」。它直接改写
+   `tool_result` 字节、破坏该点之后的前缀缓存，且与 `step_decide` 的只读
+   churn 提示重复。`read_window_state` / `mutation_epoch` / `parse_read_range` /
+   `ranges_overlap_half` 一并删除。
+
+**保留**（确定必要）：纯思考 4..12 静默递进 + 13 轮硬停、只读 churn 静默提示、
+低产出分阶段静默提示 + 硬停、重复工具静默自纠偏（3 次封顶）、首次写操作停滞
+提示 + 两倍阈值硬停、所有硬停 Error 及说明性 Warning、模型切换/无模型/路由
+回退 Warning（v1.0.536 明确要求）、自动重试/工具名归一/去重/压缩状态提示、
+`dynamic_parts` 动态后缀里的并行子代理与自主循环提示（不破坏前缀缓存）。
+
+**验证**：`cargo test -p sinocode-core --lib agent::` 695 passed / 0 failed；
+新增 `repeated_overlapping_read_no_longer_rewrites_result`；原重复工具自纠偏
+测试改为断言「提示仍进模型历史、配额仍封顶、不再发 Warning」；
+`check-wiring.ps1` 契约 `readonly-probe-low-output` / `mutation-stall-guard`
+仍通过。
+
+### 修复：子代理批次回填丢失 call_id，TUI 永久卡在「等待子代理返回结果」
+
+**证据**：会话 `session_202612060840258490000`（TUI，项目 `D:\abc\LightPhp`）。
+08:42 主代理派出 4 个只读子代理审计；批次完成后主代理继续改写/验证，
+09:00:33 输出收尾报告并落盘（`status=Completed`、usage 最后一条 09:00:33）。
+此后进程（PID 45160）仍有定时泵心跳（09:28），但：
+无任何 TCP 连接、无子进程、无新 provider 请求、会话文件不再更新，
+界面却停在 `AppStatus::WaitingAsync`，用户新消息全部入队。
+
+**根因**：core 的 `AgentStreamEvent::ToolExecuted` 从不携带 `call_id`。
+派发占位阶段 TUI 按 FIFO 消费掉 `ToolCallStarted`；批次真正完成时
+`apply_async_completion` 再发 `ToolExecuted(async_pending=false)`，此时
+FIFO 已空 → 适配层只能给出 `call_id=""`（`tui/engine_adapter.rs` 旧测试注释
+原文即「队列已空 → call_id 为空串」）。v1.0.632 新增的 `async_inflight`
+在飞清单因此永不消费：`InferenceComplete` 判定 `was_inflight=true`，
+不收尾、`is_generating` 保持 true、状态一直 `WaitingAsync`，新消息全部排队。
+`submit_message` 的 panic 自愈分支又位于排队判断之后，永远走不到。
+
+**修复**：
+
+- **事件契约**：`ToolExecuted` 增加可选 `call_id`，异步回填、占位、run_single
+  四条生产路径全部带上；TUI/Server 适配器优先用事件 id（按 id 移除 FIFO 条目），
+  无 id 的旧事件源仍回退 FIFO。
+- **TUI 兜底**：`MessagesSynced`（引擎轮次已收口）到达时若仍有在飞条目，
+  视为完成事件丢失——强制清空并定格本轮；`stop_generation` 同步清空。
+- **自愈顺序**：`submit_message` 先检查上一轮 `JoinHandle` 是否已结束再判排队，
+  引擎已结束但 `is_generating` 未复位时强制重置（含在飞清单），
+  不再被「先排队」分支挡住。
+
+**验证**：新增 `turn_end_clears_stale_async_inflight_and_unblocks_input`、
+`tool_executed_call_id_does_not_consume_unrelated_fifo_entry`、
+`tool_executed_call_id_beats_empty_fifo`（server）；原
+`tool_executed_splits_async_placeholder_from_backfill` 改为断言回填带真实 id。
+
 ## [1.0.632] — 2026-12-06
 
 ### 修复：弱模型切换后的守卫误伤收敛

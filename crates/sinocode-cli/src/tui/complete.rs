@@ -155,8 +155,15 @@ pub fn slash_candidates(token: &str) -> Vec<Candidate> {
         let mut names: Vec<&str> = vec![spec.name];
         names.extend(spec.aliases.iter().copied());
         if names.iter().any(|n| fuzzy_match(n, query)) {
-            // spec.name 即规范名（别名单列）；标签统一用规范名
-            out.push((spec.name.to_string(), spec.description));
+            // spec.name 即规范名（别名单列）；标签统一用规范名。
+            // `/tasks` 在 TUI 是被本地覆盖成只读弹窗的（目录标 Prompt 是
+            // 面向 REPL/GUI 的语义），补全右列按 TUI 实际行为改一句。
+            let desc = if spec.name == "tasks" {
+                "查看当前任务清单（只读弹窗）"
+            } else {
+                spec.description
+            };
+            out.push((spec.name.to_string(), desc));
         }
     }
     out.sort_by_cached_key(|a| rank(&a.0, query));

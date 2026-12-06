@@ -1116,8 +1116,7 @@ pub enum AgentStreamEvent {
 
     /// 工具调用的**结果正文**（引擎归一 B4）
     ///
-    /// `ToolCallFinished` 只带成功/失败/耗时/错误分类，不含结果正文；
-    /// `ToolExecuted` 带正文但无 `call_id`、且只在异步/占位路径发出。
+    /// `ToolCallFinished` 只带成功/失败/耗时/错误分类，不含结果正文。
     /// TUI 的工具结果卡片需要「按 call_id 精确匹配 + 结果正文（diff 解析）」，
     /// 故在 `finalize_tool_call` 的正常成功/失败路径补一条本事件。纯增量：
     /// 既有消费者（GUI/REPL/Server）不受影响（穷尽匹配加一条 arm 即可）。
@@ -1134,6 +1133,16 @@ pub enum AgentStreamEvent {
 
     /// 工具执行完成（包含执行结果，用于前端显示工具结果卡片）
     ToolExecuted {
+        /// 对应的工具调用 ID。
+        ///
+        /// v1.0.633：异步回填（子代理批次/后台命令完成）与 run_single 路径的
+        /// 结果正文此前不带 id，前端只能按 FIFO 猜配对；占位阶段已经把
+        /// `ToolCallStarted` 消费掉，真实回填时 FIFO 为空 → id 恒为空串，
+        /// TUI 的「等待子代理结果」在飞清单永远清不掉（2026-12-06 会话实证：
+        /// 批次 08:42 完成、09:00 收尾后界面卡在 WaitingAsync，新消息全部排队）。
+        /// 旧事件源可省略，消费者回退 FIFO 配对。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
         /// 工具名称
         tool_name: String,
         /// 执行结果文本
@@ -3099,13 +3108,6 @@ pub struct AgentLoop {
     /// 仅内存态、不随会话持久化：恢复会话后最坏是少拦一次，不会误拦。
     last_verification_failed: bool,
 
-    /// `read_file` 重叠窗口记账：path -> (start, end, repeat_count, mutation_epoch)。
-    /// 只用于注入「别再重复读」提示，不吞真实输出。
-    read_window_state: std::collections::HashMap<String, (usize, usize, u32, u64)>,
-
-    /// 成功写操作的世代号；读窗口检测据此判断「期间内容是否可能变了」。
-    mutation_epoch: u64,
-
     /// 上一次成功 `todo_write` 的规范参数指纹，用于识别无变化的重复同步。
     last_todo_write_fingerprint: Option<String>,
 
@@ -3322,13 +3324,6 @@ pub struct AgentLoop {
     /// （[`heuristics::MAX_REPEAT_TOOL_ADVISORIES`]），否则会变成新的上下文噪音。
     /// 每次 `run_turn` 开始归零，与 `recent_tool_signatures` 的重置口径一致。
     repeat_tool_advisory_count: usize,
-
-    /// 本次 run 是否已注入「只读工具轮推理量超预算」自纠偏提示。
-    ///
-    /// 与 [`Self::repeat_tool_advisory_count`] 同口径按 run 封顶一次：该提示
-    /// 针对的是跨轮方案复述（见 [`heuristics::REASONING_VOLUME_ADVISORY_CHARS`]），
-    /// 一旦给出就应让低产出/重复调用等既有阶梯继续接管，不能再叠一条系统消息。
-    reasoning_volume_advisory_sent: bool,
 
     /// v1.0.456：压缩摘要回显纠正是否已用过（每轮任务至多一次，防循环重试）。
     /// 实测 bug：任务收尾轮恰逢上下文折叠时，模型输入以刚注入的

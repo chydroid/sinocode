@@ -175,6 +175,7 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
             "duration_ms": duration_ms,
         }),
         AgentStreamEvent::ToolExecuted {
+            call_id,
             tool_name,
             result,
             is_error,
@@ -182,6 +183,7 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
             details,
         } => serde_json::json!({
             "type": "tool_executed",
+            "call_id": call_id,
             "tool_name": tool_name,
             "result": result,
             "is_error": is_error,

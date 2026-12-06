@@ -593,8 +593,6 @@ impl AgentLoop {
         // `recent_tool_signatures.clear()` 打断（对齐 ZCode「新用户输入重置 streak」），
         // 提示配额也应同步归零，不能把用户显式续跑后的再次尝试当成同一轮。
         self.repeat_tool_advisory_count = 0;
-        // 推理量自纠偏同样按 run 封顶；新用户输入后重新计量，旧提醒不再压制本轮。
-        self.reasoning_volume_advisory_sent = false;
 
         // 重置分类系统的重试计数器（新对话轮次开始）
         self.state.think_only_retries = 0;
@@ -852,25 +850,6 @@ impl AgentLoop {
         // 上一次无正文迭代的工具调用签名：用于区分"正常探索进展"（工具调用
         // 发生变化 → 重置计数）与"病态工具调用循环"（重复相同工具调用 → 递增）。
         let mut last_no_content_tool_signature: Option<String> = None;
-        // ── Turn 存活式自适应推进守护（对齐 Reasonix storm_breaker 的
-        //    todoProgressNudge/maxTodoStallRounds 设计）────────────────────────
-        // 原实现：连续无正文迭代达到 max_consecutive_no_content_iterations 时
-        // 直接硬停任务（在尝试切换备用模型之后）。这会让模型被一刀切中断，无法
-        // 在"仍有希望推进"时获一次明确的重评估引导。
-        // 本守护：在计数达到硬停阈值的"一半"（自适应检查点，见
-        // adaptive_stall_nudge_should_fire）时，先注入一条保持 turn 存活的
-        // 进度检查提示，请模型重评估 / 换方案 / 报告阻碍，并把检测窗口重置，
-        // 给模型一次真实回应机会；只有继续停滞、撞上硬停阈值或墙钟超时兜底时
-        // 才真正停下。nudge 仅在每个"推进周期"触发一次（nudge_done 在产出正文、
-        // 工具调用变化或模型切换时复位）。
-        // v1.0.588（2026-11-19 12:32 GUI 会话实证）：nudge 触发时**不能再清空**
-        // `last_no_content_tool_signature` / `consecutive_no_content_iterations`——
-        // 清空会让下一轮同签名调用被当成「工具调用变化」而重置计数、清掉
-        // `adaptive_nudge_done`，结果每 5 轮重复注入一次「第 1 次」提示（实测 5 次），
-        // 而真正的硬停阈值（8）永远够不到。现在保留签名与计数、累加 nudge 次数，
-        // 让计数继续爬升到硬停阈值（8）并走既有的切模型/停止升级路径。
-        let mut adaptive_nudge_done = false;
-        let mut adaptive_nudge_count: u32 = 0;
         // ── 低产出空转守卫（与工具调用参数签名无关）──────────────────────────
         // 见 AgentLoopConfig::max_low_output_iterations 的说明：
         // consecutive_no_content_iterations 依赖"工具名+完整参数"签名，模型只要
@@ -959,8 +938,6 @@ impl AgentLoop {
                 // 真正的卡死仍由后台任务自身的 deadline 与总超时兜底。
                 consecutive_no_content_iterations = 0;
                 last_no_content_tool_signature = None;
-                adaptive_nudge_done = false;
-                adaptive_nudge_count = 0;
                 low_output_iterations = 0;
                 low_output_nudge_stage = 0;
                 low_output_seen_targets.clear();
@@ -1010,13 +987,6 @@ impl AgentLoop {
                             elapsed, rounds
                         );
                         self.messages.push(ChatMessage::system(&nudge));
-                        let _ = self
-                            .event_tx
-                            .send(AgentStreamEvent::Warning(format!(
-                                "任务要求修改文件，但已连续约 {}s、{} 轮只读探索仍无落笔，已注入收敛提示（要求立即执行最小改动或说明阻碍）。",
-                                elapsed, rounds
-                            )))
-                            .await;
                     }
                     super::heuristics::MutationStallAction::Recover => {
                         let reason = format!(
@@ -1197,11 +1167,9 @@ impl AgentLoop {
                     consecutive_no_content_iterations
                 );
                 if self.try_model_recovery(&iter_reason).await {
-                    // 模型切换成功，重置计数器（新模型是新的推进周期，nudge 状态一并复位）
+                    // 模型切换成功，重置计数器（新模型是新的推进周期）
                     consecutive_no_content_iterations = 0;
                     last_no_content_tool_signature = None;
-                    adaptive_nudge_done = false;
-                    adaptive_nudge_count = 0;
                     continue;
                 }
                 warn!(
@@ -1395,8 +1363,6 @@ impl AgentLoop {
                     {
                         consecutive_no_content_iterations = 0;
                         last_no_content_tool_signature = None;
-                        adaptive_nudge_done = false;
-                        adaptive_nudge_count = 0;
                         // 真正向用户输出了正文 → 重置 run 级墙钟（卡死黑洞检测基准）
                         last_wall_content_instant = std::time::Instant::now();
                         // 正文已产出，清空累计的工具阻塞时间（重新起算）
@@ -1428,8 +1394,6 @@ impl AgentLoop {
                         if thinking_only {
                             consecutive_no_content_iterations = 0;
                             last_no_content_tool_signature = None;
-                            adaptive_nudge_done = false;
-                            adaptive_nudge_count = 0;
                             last_wall_content_instant = std::time::Instant::now();
                             wall_tool_blocked = std::time::Duration::ZERO;
                             // 单次推理内的纯思考超时仍由 stream 层
@@ -1469,8 +1433,6 @@ impl AgentLoop {
                                     if polling_only || background_pending {
                                         // 正常等待：不计入停滞，保留墙钟/总超时兜底
                                         consecutive_no_content_iterations = 0;
-                                        adaptive_nudge_done = false;
-                                        adaptive_nudge_count = 0;
                                         last_no_content_tool_signature = None;
                                         is_pathological = false;
                                     } else if last_no_content_tool_signature.as_deref()
@@ -1478,8 +1440,6 @@ impl AgentLoop {
                                     {
                                         // 工具调用发生变化 → 正常进展，重置计数
                                         consecutive_no_content_iterations = 0;
-                                        adaptive_nudge_done = false;
-                                        adaptive_nudge_count = 0;
                                         // 同步重置会话级无正文超时计时器：工具调用变化说明模型
                                         // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
                                         last_content_instant = std::time::Instant::now();
@@ -1504,40 +1464,9 @@ impl AgentLoop {
                             }
                         }
 
-                        // ── 自适应推进守护：硬停前先注入一条保持 turn 存活的
-                        //    进度检查提示（对齐 Reasonix todoProgressNudge）。
-                        //    计数达到阈值一半时，把窗口重置，让模型有机会回应。──
-                        if adaptive_stall_nudge_should_fire(
-                            is_pathological,
-                            consecutive_no_content_iterations,
-                            max_no_content_iterations,
-                            adaptive_nudge_done,
-                        )
-                        .is_some()
-                        {
-                            adaptive_nudge_done = true;
-                            adaptive_nudge_count = adaptive_nudge_count.saturating_add(1);
-                            // v1.0.588（2026-11-19 12:32 GUI 会话实证）：这里**不得**再清空
-                            // `consecutive_no_content_iterations` / `last_no_content_tool_signature`。
-                            // 旧实现清空后，下一轮相同签名调用被当成「工具调用变化」→ 计数归零、
-                            // `adaptive_nudge_done` 复位，于是每 5 轮（累加到 half=4）重复注入一次
-                            // 文案硬编码的「第 1 次」提示（实测 5 次），硬停阈值（8）永远够不到。
-                            // 现在计数持续累加，本周期最多 nudge 一次，第 8 轮自然走顶部硬停
-                            // （切备用模型 / 停止），形成真实的升级终点。
-                            // v1.0.592：轮数如实报**当前计数**而非检查点 nudge_at——
-                            // 计数在 nudge 后继续爬升，文案再写死 nudge_at 会低报停滞程度。
-                            let rounds = consecutive_no_content_iterations;
-                            let nudge = build_progress_check_nudge(adaptive_nudge_count, rounds);
-                            // 以 system 角色注入（与 step_decide 的 churn 收敛提示同款）：
-                            // user 角色会被 resolve_root_task_goal 当作"最近一条用户指令"
-                            // 回溯成「继续」包装器的目标——实测 2026-11-16 01:08 会话，
-                            // nudge 以 user 入史后目标回溯被污染。
-                            self.messages.push(ChatMessage::system(&nudge));
-                            info!(
-                                "Turn 存活式自适应守护：连续无正文迭代达 {}，已静默注入第 {} 次进度检查 nudge（不清空计数，硬停阈值 {}）",
-                                rounds, adaptive_nudge_count, max_no_content_iterations
-                            );
-                        }
+                        // 自适应进度检查 nudge 已在 v1.0.633 移除：它与纯思考提醒、
+                        // 重复工具自纠偏、低产出分级提示、无正文硬停四层重复，属于
+                        // 用户明确要求削减的「过多干扰」。硬停路径保持不变。
 
                         // 会话级无正文超时检查：仅当表现出病态行为（相同工具调用
                         // 或纯思考）时才触发。工具调用变化说明模型在正常推进任务，
@@ -1554,8 +1483,6 @@ impl AgentLoop {
                                 // 模型切换成功，重置超时计数器
                                 consecutive_no_content_iterations = 0;
                                 last_no_content_tool_signature = None;
-                                adaptive_nudge_done = false;
-                                adaptive_nudge_count = 0;
                                 // 通知用户模型已切换
                                 continue;
                             }
@@ -1754,18 +1681,10 @@ impl AgentLoop {
                                     nudge.push_str(&anchor);
                                 }
                                 // 以 system 角色注入：user 角色会被 resolve_root_task_goal
-                                // 当作"最近一条用户指令"回溯成继续包装器的目标（详见
-                                // 上方 adaptive 进度检查 nudge 的同款注释）。
+                                // 当作"最近一条用户指令"回溯成继续包装器的目标（2026-11-16
+                                // 01:08 会话：nudge 以 user 入史后目标回溯被污染）。
                                 self.messages.push(ChatMessage::system(&nudge));
                                 low_output_nudge_stage = low_output_nudge_stage.saturating_add(1);
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentStreamEvent::Warning(format!(
-                                        "识别到模型连续 {} 轮只读探索且无实质产出，已注入第 {} 阶段收敛提示（要求先给结论与决策，并立即按决策执行，不再重复探查）。",
-                                        nudge_at,
-                                        stage + 1
-                                    )))
-                                    .await;
                                 info!(
                                     "低产出空转守卫：连续低产出迭代达 {}，已注入第 {} 阶段收敛提示（累计 {}）",
                                     nudge_at,

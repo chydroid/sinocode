@@ -476,12 +476,21 @@ impl SseAdapter {
                 }]
             }
             E::ToolExecuted {
+                call_id,
                 tool_name,
                 result,
                 is_error,
                 ..
             } => {
-                let call_id = self.pending_call_ids.pop_front().unwrap_or_default();
+                // 事件自带 id（异步回填/run_single）时直接采用；占位阶段已把
+                // Started 消费掉，回填若仍靠 FIFO 只会得到空串。
+                let call_id = match call_id.filter(|id| !id.is_empty()) {
+                    Some(id) => {
+                        self.pending_call_ids.retain(|x| x != &id);
+                        id
+                    }
+                    None => self.pending_call_ids.pop_front().unwrap_or_default(),
+                };
                 vec![SseEvent::ToolResult {
                     call_id,
                     tool_name,
@@ -640,6 +649,7 @@ mod adapter_tests {
         });
         assert!(finished.is_empty(), "ToolCallFinished 不应重复产出结果");
         let executed = adapter.map(E::ToolExecuted {
+            call_id: None,
             tool_name: "read_file".into(),
             result: "内容".into(),
             is_error: false,
@@ -667,6 +677,7 @@ mod adapter_tests {
         }
         // 结果按原批次顺序到达
         let out = adapter.map(E::ToolExecuted {
+            call_id: None,
             tool_name: "read_file".into(),
             result: "A".into(),
             is_error: false,
@@ -675,6 +686,7 @@ mod adapter_tests {
         });
         assert!(matches!(&out[0], SseEvent::ToolResult { call_id, .. } if call_id == "c1"));
         let out = adapter.map(E::ToolExecuted {
+            call_id: None,
             tool_name: "read_file".into(),
             result: "B".into(),
             is_error: false,
@@ -682,6 +694,48 @@ mod adapter_tests {
             details: None,
         });
         assert!(matches!(&out[0], SseEvent::ToolResult { call_id, .. } if call_id == "c2"));
+    }
+
+    /// v1.0.633：异步回填的 ToolExecuted 自带 call_id。占位阶段已把 Started
+    /// 消费掉，FIFO 此刻为空——若仍靠 FIFO 会得到空串，客户端的结果卡片永远
+    /// 配不上；带 id 时必须精确命中，且不得误消费其它在飞调用。
+    #[test]
+    fn tool_executed_call_id_beats_empty_fifo() {
+        let mut adapter = SseAdapter::default();
+        let out = adapter.map(E::ToolExecuted {
+            call_id: Some("batch-1".into()),
+            tool_name: "run_subagents_parallel".into(),
+            result: "子代理结果".into(),
+            is_error: false,
+            async_pending: false,
+            details: None,
+        });
+        assert!(matches!(&out[0], SseEvent::ToolResult { call_id, .. } if call_id == "batch-1"));
+
+        // 另一个调用仍在飞：带 id 的回填不能把它从 FIFO 里顶掉。
+        adapter.map(E::ToolCallStarted {
+            call_id: "other".into(),
+            tool_name: "read_file".into(),
+            arguments: "{}".into(),
+        });
+        let out = adapter.map(E::ToolExecuted {
+            call_id: Some("batch-2".into()),
+            tool_name: "run_subagents_parallel".into(),
+            result: "第二批".into(),
+            is_error: false,
+            async_pending: false,
+            details: None,
+        });
+        assert!(matches!(&out[0], SseEvent::ToolResult { call_id, .. } if call_id == "batch-2"));
+        let out = adapter.map(E::ToolExecuted {
+            call_id: None,
+            tool_name: "read_file".into(),
+            result: "内容".into(),
+            is_error: false,
+            async_pending: false,
+            details: None,
+        });
+        assert!(matches!(&out[0], SseEvent::ToolResult { call_id, .. } if call_id == "other"));
     }
 
     /// B4 的 ToolCallResult 自带 call_id，是精确配对的权威来源。

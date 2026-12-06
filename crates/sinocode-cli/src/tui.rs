@@ -954,6 +954,10 @@ pub struct App {
     /// `/model`（无参）模型选择器：Some 时按键被拦截，↑↓/数字/Enter 切换
     model_picker: Option<ModelPicker>,
 
+    /// `/tasks`（别名 `/task` `/todos`）与 `/todolist` 的只读清单弹窗：
+    /// Some 时按键全部归它（Esc/Ctrl+C 关闭、↑↓ 滚动），不写会话历史
+    task_overlay: Option<TaskOverlay>,
+
     // ── 键位表（§9.2 #4 键位配置化）──
     /// 生效键位（默认表 + keybindings.json 覆盖）
     keymap: keymap::Keymap,
@@ -1146,6 +1150,18 @@ struct SearchOverlay {
     cursor: usize,
 }
 
+/// `/tasks`（别名 `/task` `/todos`）与 `/todolist`（别名 `/todo`）共用的
+/// 任务清单只读弹窗（对标 Pi `examples/extensions/todo.ts` 的 `TodoListComponent`）。
+///
+/// **零副作用**：打开/关闭都不写 `App.messages`、不构造提示词、不调用
+/// `submit_message`——查看清单不会排队一条消息、不惊动正在跑的推理任务。
+/// `Some` 时占用键盘：Esc/Ctrl+C 关闭，↑↓/PgUp/PgDn 移动光标滚动长清单。
+#[derive(Debug, Clone)]
+struct TaskOverlay {
+    /// 当前聚焦的步骤下标（只用于把该项滚进视口并加底色，不触发任何动作）
+    cursor: usize,
+}
+
 /// `/model`（无参）模型选择器（Claude Code 同款交互）：↑↓/数字/Enter 切换
 #[derive(Debug, Clone)]
 struct ModelPicker {
@@ -1331,6 +1347,7 @@ impl App {
             session_picker: None,
             session_tree: None,
             model_picker: None,
+            task_overlay: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
                 key: ChatCacheKey {
@@ -1754,18 +1771,14 @@ impl App {
     /// prompt 不记（那是自动构造的指令，不是用户敲的字）。生成中则入 steer 队列
     /// （工具边界注入），不直接丢弃。
     fn submit_message(&mut self, text: String, record: bool, tx: mpsc::UnboundedSender<AppEvent>) {
-        // 空闲态 `/compact` 在途：此时 `is_generating` 仍为 false，但历史马上会被
-        // 压缩结果整体替换。直接开新一轮会让 `ManualCompactDone` 覆盖掉本轮刚
-        // 追加的消息，因此与「生成中」同处理——入队，等压缩收口后由
-        // `drain_follow_up` 提交。
-        if self.is_generating || self.compact_inflight {
-            self.queue_push(text);
-            return;
-        }
-
-        // 检查上一个后台推理任务是否 panic 终止（防止"幽灵 panic"）
+        // 先自检「上一轮引擎是否真的还在跑」，再决定是否排队。
+        // 引擎任务已结束（正常返回或 panic）却仍 `is_generating=true` 时，若先
+        // 判排队，下面的自愈分支永远走不到——界面会永久停在「等待子代理返回
+        // 结果」，新消息全部入队（2026-12-06 会话实证：子代理批次 08:42 完成、
+        // 09:00 收尾后收到真实结果事件失配，界面卡 WaitingAsync 28 分钟）。
+        //
         // 通过非阻塞 poll 检测 JoinHandle 状态：
-        // - 如果已结束且 panic，写 error 日志并重置 is_generating
+        // - 如果已结束且 is_generating 仍为 true：写 error 日志并强制重置
         if let Some(handle) = self.inference_task.take() {
             if handle.is_finished() {
                 // R14-F1: 任务已结束（可能 panic），但若未通过正常事件流重置，
@@ -1777,6 +1790,9 @@ impl App {
                     );
                     self.is_generating = false;
                     self.status = AppStatus::Idle;
+                    // 引擎已收口，在飞清单不可能再有结果回投；不清空的话下一轮
+                    // InferenceComplete 仍会按「在飞」挂起，形成同样的死锁。
+                    self.async_inflight.clear();
                     self.current_output =
                         "[推理任务异常终止（可能 panic），已强制重置状态]".to_string();
                 } else {
@@ -1786,6 +1802,15 @@ impl App {
                 // 仍运行中：保留以供后续状态检查
                 self.inference_task = Some(handle);
             }
+        }
+
+        // 空闲态 `/compact` 在途：此时 `is_generating` 仍为 false，但历史马上会被
+        // 压缩结果整体替换。直接开新一轮会让 `ManualCompactDone` 覆盖掉本轮刚
+        // 追加的消息，因此与「生成中」同处理——入队，等压缩收口后由
+        // `drain_follow_up` 提交。
+        if self.is_generating || self.compact_inflight {
+            self.queue_push(text);
+            return;
         }
 
         let user_message = text;
@@ -2256,6 +2281,9 @@ impl App {
         self.abort_inference_task();
         self.is_generating = false;
         self.status = AppStatus::Idle;
+        // 取消后引擎不会再回投任何异步结果，在飞清单必须一并清空，否则下一轮
+        // InferenceComplete 仍按「在飞」挂起，界面再次卡在 WaitingAsync。
+        self.async_inflight.clear();
         self.pending_approval = None;
         self.current_output.clear();
         self.current_thinking.clear();
@@ -3370,6 +3398,13 @@ impl App {
         // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
         self.status_flash = None;
 
+        // 任务清单弹窗（/tasks、/todolist）：最高优先级的只读浮层。
+        // 所有按键都消费掉，绝不下沉到输入框——弹窗打开期间打出的字符
+        // 不能变成用户消息（否则「查看清单」还是间接打扰了工作进程）。
+        if self.task_overlay.is_some() {
+            return self.handle_task_overlay_key(key);
+        }
+
         // 全屏会话树浏览器（/tree）：type-to-search/树形导航，优先级高于
         // 其它模态（与搜索 overlay 同级）；Enter 载入选中会话后关闭
         if self.session_tree.is_some() {
@@ -3820,6 +3855,73 @@ impl App {
         self.search_matches.clear();
         self.search_current = 0;
         self.search_overlay = None;
+    }
+
+    /// 打开任务清单只读弹窗（`/tasks`、`/todolist`）
+    ///
+    /// 光标落在「第一个未完成步骤」（全完成则最后一项），长清单打开时
+    /// 直接把当前进度滚进视口。**不写 messages、不提交消息**——与
+    /// `submit_message` 没有任何调用关系，打开动作对后台推理零打扰。
+    fn open_task_overlay(&mut self) {
+        let total = self.task_steps.len();
+        let done = self.task_current.min(total);
+        let cursor = if done < total {
+            done
+        } else {
+            total.saturating_sub(1)
+        };
+        self.task_overlay = Some(TaskOverlay { cursor });
+    }
+
+    /// 任务清单弹窗的按键处理：Esc/Ctrl+C 关闭，↑↓/PgUp/PgDn/Home/End
+    /// 移动只读光标（长清单滚动），其余按键一律吞掉。
+    ///
+    /// 按键绝不外泄：弹窗打开期间用户可能下意识继续打字，若漏进输入框，
+    /// 回车后就会把「查看清单」变成一条真实的用户消息。
+    fn handle_task_overlay_key(&mut self, key: KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+        let total = self.task_steps.len();
+        let last = total.saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => {
+                self.task_overlay = None;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.task_overlay = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(o) = &mut self.task_overlay {
+                    o.cursor = o.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(o) = &mut self.task_overlay {
+                    o.cursor = o.cursor.saturating_add(1).min(last);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(o) = &mut self.task_overlay {
+                    o.cursor = o.cursor.saturating_sub(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(o) = &mut self.task_overlay {
+                    o.cursor = o.cursor.saturating_add(10).min(last);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(o) = &mut self.task_overlay {
+                    o.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(o) = &mut self.task_overlay {
+                    o.cursor = last;
+                }
+            }
+            _ => {} // 吞掉其余按键（字符、Enter、Tab、其它 Ctrl 组合）
+        }
+        true
     }
 
     /// 打开交互式搜索 overlay（`/find` 无参）。有参调用 `run_search` 兼容旧行为。
@@ -5136,6 +5238,22 @@ impl App {
                 self.status = AppStatus::AwaitingApproval;
             }
             AppEvent::MessagesSynced(mut msgs) => {
+                // 权威历史就位＝本轮引擎已收口（`MessagesSynced` 只在 run_turn
+                // 返回后发一次，异步收尾/放弃都发生在这之前）。若在飞清单仍有
+                // 条目，只能是完成事件丢失或 call_id 失配：这里强制清空并收尾，
+                // 避免界面永久停在「等待子代理返回结果」把后续消息全推进队列。
+                if !self.async_inflight.is_empty() {
+                    tracing::warn!(
+                        "MessagesSynced 时仍有 {} 个异步任务在飞，按已收口清空",
+                        self.async_inflight.len()
+                    );
+                    self.async_inflight.clear();
+                    if self.status == AppStatus::WaitingAsync {
+                        self.finish_turn("已完成", true);
+                        self.is_generating = false;
+                        self.status = AppStatus::Idle;
+                    }
+                }
                 // 系统提示不进入对话区：从权威历史里取出单独保存，下一轮请求
                 // 时再置于最前（避免渲染成气泡、避免重复注入）。
                 if let Some(pos) = msgs.iter().position(|m| m.role == "system") {

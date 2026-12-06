@@ -42,6 +42,17 @@ pub(super) fn help_text() -> String {
 
 /// `/help <命令>`：单条详情（TUI 视角）
 pub(super) fn command_help(name: &str) -> Option<String> {
+    // 目录把 `/tasks` 标成 Prompt（面向 REPL/GUI 的「交给模型管理任务树」），
+    // 但 TUI 端在目录分发前覆盖为只读弹窗。这里按 TUI 的实际行为重写详情，
+    // 否则 /help tasks 会错误地宣称「构造提示词交给模型」。
+    if let Some(spec) = canonical(name) {
+        if spec.name == "tasks" {
+            return Some(format!(
+                "/tasks — 查看当前任务清单（todo_write 维护）\n用法：/tasks\n分类：{}\n执行：TUI 本地只读弹窗（不进模型上下文、不排队消息）\n别名：/task、/todos；同视图：/todolist（/todo）",
+                spec.category.label()
+            ));
+        }
+    }
     sinocode_core::slash_catalog::command_help(name, sinocode_core::slash_catalog::Surface::Tui)
 }
 
@@ -83,6 +94,16 @@ impl App {
         }
 
         if let Some(spec) = canonical(&name) {
+            // `/tasks`（别名 `/task` `/todos`）：目录里登记为 Prompt（面向
+            // GUI 的「可带指令」语义），但 TUI 端是**只读任务清单弹窗**。
+            // 此前走 Prompt 分支会把「显示当前任务树」排进消息队列——用户
+            // 只是想看一眼清单，却惊动了主推理进程（实测反馈）。这里在
+            // 目录分发前拦截：覆盖全部别名，且不触碰 messages / 队列。
+            // 与 `/compact` 的 TUI 覆盖同一手法（目录保持跨端单一事实源）。
+            if spec.name == "tasks" {
+                self.open_task_overlay();
+                return true;
+            }
             return match spec.kind {
                 CommandKind::Local => self.run_local_command(spec, args, tx),
                 CommandKind::Prompt => {
@@ -178,7 +199,8 @@ impl App {
             // 让模型口头总结，历史一条都不会被折叠）。
             "compact" => self.cmd_compact(args, tx),
             "status" => self.push_notice(&self.status_text()),
-            "todolist" => self.push_notice(&self.todo_text()),
+            // 与 `/tasks` 共用只读弹窗：不写会话历史、不提交消息。
+            "todolist" => self.open_task_overlay(),
             // 无参：打开交互式搜索 overlay（逐字实时重算 + 常驻 i/N）；
             // 有参：保留旧的即时搜索行为（脚本/习惯兼容）
             "find" => {
@@ -876,32 +898,9 @@ impl App {
         )
     }
 
-    /// `/todolist`（别名 `/todo`）：只读展示 `todo_write` 维护的当前任务清单。
-    ///
-    /// 数据源是 `App.task_steps` / `task_current`（由 core 的 TaskSteps 事件
-    /// 回灌），与 GUI 的 taskSteps、REPL 的任务进度栏同源：前 `current` 项
-    /// 视为已完成/进行中。命令本身是 Local，不构造提示词、不调用 submit_message、
-    /// 不读写会话文件，因此查看动作零副作用，不打扰正在进行的工作进程。
-    fn todo_text(&self) -> String {
-        if self.task_steps.is_empty() {
-            return "当前没有任务清单：模型尚未调用 todo_write 规划步骤，或清单已在新一轮任务开始时清空。".to_string();
-        }
-        let total = self.task_steps.len();
-        let done = self.task_current.min(total);
-        let mut out = format!("当前任务清单（{done}/{total} 已完成，来自 todo_write）：\n");
-        for (i, step) in self.task_steps.iter().enumerate() {
-            // 与 REPL 的 ✅/⬜、GUI 的勾选框同一口径：前 current 项打勾，
-            // current 指向的那一项即「进行中」，单独标注。
-            let (mark, tag) = if i < done {
-                ("[x]", if i + 1 == done { " ← 进行中" } else { "" })
-            } else {
-                ("[ ]", "")
-            };
-            out.push_str(&format!("  {} {:>2}. {}{}\n", mark, i + 1, step, tag));
-        }
-        out.push_str("（只读查看，不影响模型工作；清单由 todo_write 自动更新。）");
-        out
-    }
+    // `/todolist`（别名 `/todo`）与 `/tasks` 的展示在 `render::render_task_overlay`：
+    // 数据源仍是 `App.task_steps` / `task_current`（core 的 TaskSteps 事件回灌），
+    // 但改为模态弹窗而不是 `push_notice`——查看清单不进会话历史、不提交消息。
 
     // =========================================================================
     // 模型与推理
