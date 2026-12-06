@@ -680,6 +680,10 @@ impl AgentLoop {
                             assistant_msg.thinking_signature = reasoning_signature;
                         }
                     }
+                    // P1-2：估算必须在助手消息入历史**之前**取——入历史后再估算会
+                    // 把模型刚生成的输出也算成输入，校准因子被系统性压小。
+                    #[cfg(not(test))]
+                    let calibration_estimate = self.context.estimate_tokens_for(&self.messages);
                     self.messages.push(assistant_msg);
 
                     // 调试日志：记录推理响应
@@ -703,11 +707,6 @@ impl AgentLoop {
                     // 测试构建下跳过：防止 mock usage 污染全局校准因子
                     #[cfg(not(test))]
                     if let Some(ref u) = usage {
-                        let estimated = self.context.estimate_tokens_for(&self.messages);
-                        crate::token_counter::observe_actual_tokens(
-                            estimated,
-                            u.prompt_tokens as usize,
-                        );
                         // A2：真实缓存命中率观测。分母必须用协议感知口径：
                         // Anthropic 下 prompt_tokens 不含缓存命中部分，直接传会
                         // 让命中率被系统性算低（见 Usage::billable_input_tokens 注释）。
@@ -730,6 +729,16 @@ impl AgentLoop {
                             observed_type == sinocode_models::provider::ProviderType::Anthropic;
                         let cache_ttl =
                             crate::cache_tracker::cache_ttl_for_provider(observed_provider);
+                        if let Some(sample) = crate::token_counter::calibration_sample(
+                            calibration_estimate,
+                            u,
+                            &observed_type,
+                        ) {
+                            crate::token_counter::observe_actual_tokens(
+                                sample.estimated,
+                                sample.actual,
+                            );
+                        }
                         crate::cache_tracker::observe_cache_usage(
                             self.session_id.as_deref().unwrap_or("main"),
                             u.cache_read_input_tokens as u64,
@@ -1254,6 +1263,9 @@ impl AgentLoop {
                         assistant_msg.thinking_signature = reasoning_signature;
                     }
                 }
+                // P1-2：估算必须在助手消息入历史**之前**取（同路由分支）。
+                #[cfg(not(test))]
+                let calibration_estimate = self.context.estimate_tokens_for(&self.messages);
                 self.messages.push(assistant_msg);
 
                 // 从模型本次输出中刷新任务步骤计划（任务进度条数据源）
@@ -1265,16 +1277,22 @@ impl AgentLoop {
                 // 测试构建下跳过：防止 mock usage 污染全局校准因子
                 #[cfg(not(test))]
                 if let Some(ref u) = usage {
-                    let estimated = self.context.estimate_tokens_for(&self.messages);
-                    crate::token_counter::observe_actual_tokens(
-                        estimated,
-                        u.prompt_tokens as usize,
-                    );
                     // A2：真实缓存命中率观测（同上方路由分支：分母用协议感知口径）
-                    let is_anthropic = self.provider.provider_type()
-                        == sinocode_models::provider::ProviderType::Anthropic;
+                    let provider_type = self.provider.provider_type();
+                    let is_anthropic =
+                        provider_type == sinocode_models::provider::ProviderType::Anthropic;
                     let cache_ttl =
                         crate::cache_tracker::cache_ttl_for_provider(self.provider.as_ref());
+                    if let Some(sample) = crate::token_counter::calibration_sample(
+                        calibration_estimate,
+                        u,
+                        &provider_type,
+                    ) {
+                        crate::token_counter::observe_actual_tokens(
+                            sample.estimated,
+                            sample.actual,
+                        );
+                    }
                     crate::cache_tracker::observe_cache_usage(
                         self.session_id.as_deref().unwrap_or("main"),
                         u.cache_read_input_tokens as u64,

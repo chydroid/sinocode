@@ -144,9 +144,16 @@ pub(crate) enum AppEvent {
         tool_calls: Vec<ToolCall>,
     },
     /// 本轮用量回报（流式末块 / 非流式响应里的 usage）
+    ///
+    /// `cache_read_tokens` / `cache_creation_tokens` 来自 provider 的缓存字段
+    /// （Anthropic 的 cache_read/cache_creation；OpenAI/DeepSeek 的
+    /// cached_tokens / prompt_cache_hit_tokens 在 core 已归并到 cache_read）。
+    /// 之前适配层用 `..` 丢弃它们，导致 TUI 完全看不到输入缓存命中率。
     Usage {
         prompt_tokens: u32,
         completion_tokens: u32,
+        cache_read_tokens: u32,
+        cache_creation_tokens: u32,
     },
     /// 后台循环把权威会话历史同步回界面
     ///
@@ -920,10 +927,18 @@ pub struct App {
     // ── 本轮运行度量（状态行右侧括号内动态展示）──
     /// 本轮开始时刻；None 表示当前没有进行中的轮次
     turn_started_at: Option<std::time::Instant>,
-    /// 本轮已回报的输入 token 累计（usage.prompt_tokens）
+    /// 本轮已回报的输入 token 累计（usage.prompt_tokens，账单口径）
     turn_prompt_tokens: u64,
     /// 本轮已回报的输出 token 累计（usage.completion_tokens）
     turn_completion_tokens: u64,
+    /// 本轮已回报的缓存命中读取 token 累计（usage.cache_read_input_tokens）
+    turn_cache_read_tokens: u64,
+    /// 本轮已回报的缓存写入 token 累计（usage.cache_creation_input_tokens）
+    turn_cache_creation_tokens: u64,
+    /// 会话累计缓存命中读取 token（跨轮，Token 面板 / `/status` 用）
+    total_cache_read_tokens: u64,
+    /// 会话累计缓存写入 token
+    total_cache_creation_tokens: u64,
     /// 本轮结束后的定格摘要；新一轮开始时清空
     turn_summary: Option<TurnSummary>,
     /// 本轮已发起的工具调用数（ToolCallStart 累计；新一轮清零）
@@ -1082,6 +1097,8 @@ pub(super) struct TurnSummary {
     pub elapsed: std::time::Duration,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// 本轮缓存命中读取的输入 token（0 = provider 未上报缓存）
+    pub cache_read_tokens: u64,
     /// 结束文案（已完成/已停止/已出错）
     pub label: &'static str,
     /// 成功路径着色用
@@ -1338,6 +1355,10 @@ impl App {
             turn_started_at: None,
             turn_prompt_tokens: 0,
             turn_completion_tokens: 0,
+            turn_cache_read_tokens: 0,
+            turn_cache_creation_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_creation_tokens: 0,
             turn_summary: None,
             turn_tool_calls: 0,
             turn_tool_failures: 0,
@@ -1884,6 +1905,8 @@ impl App {
         self.turn_started_at = Some(std::time::Instant::now());
         self.turn_prompt_tokens = 0;
         self.turn_completion_tokens = 0;
+        self.turn_cache_read_tokens = 0;
+        self.turn_cache_creation_tokens = 0;
         self.turn_summary = None;
         // 本轮摘要的「做了什么」计数同样归零（card 记录本身跨轮保留，见下）
         self.turn_tool_calls = 0;
@@ -2124,6 +2147,14 @@ impl App {
         (self.turn_prompt_tokens, completion)
     }
 
+    /// 本轮输入缓存命中率（无缓存信号时为 None）
+    ///
+    /// 与本轮 token 展示同源：分母是 provider 回报的账单口径输入 token，
+    /// 分子是本轮累计的 cache_read。流式期间 usage 未到，故返回 None。
+    fn live_turn_cache_hit(&self) -> Option<f64> {
+        crate::turn_metrics::cache_hit_rate(self.turn_cache_read_tokens, self.turn_prompt_tokens)
+    }
+
     /// 定格本轮摘要；未处于进行中轮次时无操作
     fn finish_turn(&mut self, label: &'static str, ok: bool) {
         let Some(started) = self.turn_started_at.take() else {
@@ -2142,6 +2173,7 @@ impl App {
             elapsed: started.elapsed(),
             prompt_tokens,
             completion_tokens,
+            cache_read_tokens: self.turn_cache_read_tokens,
             label,
             ok,
             tool_calls: self.turn_tool_calls,
@@ -4900,9 +4932,13 @@ impl App {
         self.diff_content.clear();
         self.total_prompt_tokens = 0;
         self.total_completion_tokens = 0;
+        self.total_cache_read_tokens = 0;
+        self.total_cache_creation_tokens = 0;
         self.turn_started_at = None;
         self.turn_prompt_tokens = 0;
         self.turn_completion_tokens = 0;
+        self.turn_cache_read_tokens = 0;
+        self.turn_cache_creation_tokens = 0;
         self.turn_summary = None;
         self.turn_tool_calls = 0;
         self.turn_tool_failures = 0;
@@ -5211,9 +5247,24 @@ impl App {
             AppEvent::Usage {
                 prompt_tokens,
                 completion_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
             } => {
-                self.turn_prompt_tokens += u64::from(prompt_tokens);
-                self.turn_completion_tokens += u64::from(completion_tokens);
+                let prompt = u64::from(prompt_tokens);
+                let completion = u64::from(completion_tokens);
+                let cache_read = u64::from(cache_read_tokens);
+                let cache_creation = u64::from(cache_creation_tokens);
+                // 本轮用于完成总结，累计用于 Token 面板 / `/status`。
+                // 之前只有 turn_* 被累加，total_* 初始化后从未更新——
+                // Token 面板与实际会话统计因此恒为 0。
+                self.turn_prompt_tokens += prompt;
+                self.turn_completion_tokens += completion;
+                self.turn_cache_read_tokens += cache_read;
+                self.turn_cache_creation_tokens += cache_creation;
+                self.total_prompt_tokens += prompt;
+                self.total_completion_tokens += completion;
+                self.total_cache_read_tokens += cache_read;
+                self.total_cache_creation_tokens += cache_creation;
             }
             AppEvent::ApprovalRequired {
                 tool,
@@ -5550,6 +5601,17 @@ impl App {
                 self.follow_to_bottom();
             }
             AppEvent::InferenceError(err) => {
+                // 推理出错＝本轮引擎已终止，后台异步任务不会再回填完成事件
+                // （apply_async_completion 随 AgentLoop 一起收尾）。在飞清单不清
+                // 会永久残留：WaitingAsync 状态与「等待子代理返回结果」提示卡住，
+                // 后续输入全部被排队。与 MessagesSynced 的强制清空同口径。
+                if !self.async_inflight.is_empty() {
+                    tracing::warn!(
+                        "推理出错时仍有 {} 个异步任务在飞，按已收口清空",
+                        self.async_inflight.len()
+                    );
+                    self.async_inflight.clear();
+                }
                 self.finish_turn("已出错", false);
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
@@ -5929,15 +5991,20 @@ async fn try_stream_inference(
     let mut content = String::new();
     let mut tool_calls_map: HashMap<u32, ToolCall> = HashMap::new();
     // 末块携带完整 usage（多数 OpenAI 兼容接口）或累计值（Bedrock 等），
-    // 保留最后一个非 None 即可
-    let mut usage: Option<(u32, u32)> = None;
+    // 保留最后一个非 None 即可。(prompt, completion, cache_read, cache_creation)
+    let mut usage: Option<(u32, u32, u32, u32)> = None;
 
     let mut stream = stream;
     while let Some(chunk_result) = stream.next().await {
         match chunk_result {
             Ok(chunk) => {
                 if let Some(u) = chunk.usage {
-                    usage = Some((u.prompt_tokens, u.completion_tokens));
+                    usage = Some((
+                        u.prompt_tokens,
+                        u.completion_tokens,
+                        u.cache_read_input_tokens,
+                        u.cache_creation_input_tokens,
+                    ));
                 }
                 for choice in chunk.choices {
                     // 处理思考（推理）增量——实时展示"模型正在思考"，
@@ -6015,10 +6082,14 @@ async fn try_stream_inference(
     tool_calls.sort_by_key(|(idx, _)| *idx);
     let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
 
-    if let Some((prompt_tokens, completion_tokens)) = usage {
+    if let Some((prompt_tokens, completion_tokens, cache_read_tokens, cache_creation_tokens)) =
+        usage
+    {
         let _ = tx.send(AppEvent::Usage {
             prompt_tokens,
             completion_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
         });
     }
 

@@ -697,6 +697,44 @@ fn turn_end_clears_stale_async_inflight_and_unblocks_input() {
     assert!(app.turn_summary.is_some(), "被强制收口的轮次也要定格摘要");
 }
 
+/// 推理出错＝本轮引擎已终止，后台异步任务不会再回填完成事件。在飞清单
+/// 必须一并清空，否则 WaitingAsync 永久残留、新输入全部排队；同时界面
+/// 要落到 Error 且解除生成态（与 MessagesSynced 的强制收口同口径）。
+#[test]
+fn inference_error_clears_stale_async_inflight_and_ends_turn() {
+    let mut app = test_app();
+    app.is_generating = true;
+    app.status = AppStatus::WaitingAsync;
+    app.turn_started_at = Some(std::time::Instant::now());
+
+    app.handle_app_event(card_event_start(
+        "e1:0",
+        "run_subagents_parallel",
+        r#"{"tasks":2}"#,
+    ));
+    app.handle_app_event(card_event_async_dispatched(
+        "e1:0",
+        "run_subagents_parallel",
+        "已派出 2 个子代理并行执行",
+    ));
+    assert_eq!(app.async_inflight, vec!["e1:0".to_string()]);
+
+    app.handle_app_event(AppEvent::InferenceError("upstream 500".into()));
+
+    assert!(
+        app.async_inflight.is_empty(),
+        "推理出错后不得残留任何在飞条目"
+    );
+    assert_eq!(app.status, AppStatus::Error);
+    assert!(!app.is_generating, "必须解除生成态，否则新消息永久排队");
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.content.contains("upstream 500")),
+        "错误文本要落进对话，用户才能看到失败原因"
+    );
+}
+
 /// 卡片按 `call_id` 各归各卡：同名工具连续两次调用不会把结果记到第一条上
 /// （旧版按「名字 + 未完成」倒查就会串）。
 #[test]
@@ -5802,15 +5840,33 @@ fn usage_events_accumulate_into_turn_summary() {
     app.handle_app_event(AppEvent::Usage {
         prompt_tokens: 1_200,
         completion_tokens: 300,
+        cache_read_tokens: 800,
+        cache_creation_tokens: 100,
     });
     app.handle_app_event(AppEvent::Usage {
         prompt_tokens: 0,
         completion_tokens: 150,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
     });
     assert_eq!(
         (app.turn_prompt_tokens, app.turn_completion_tokens),
         (1_200, 450),
         "多段 usage 应逐段累加"
+    );
+    // 累计口径同样要更新（旧实现只加 turn_*，Token 面板/`/status` 恒为 0）
+    assert_eq!(
+        (app.total_prompt_tokens, app.total_completion_tokens),
+        (1_200, 450),
+        "会话累计 token 必须随 usage 增长"
+    );
+    assert_eq!(
+        (app.turn_cache_read_tokens, app.turn_cache_creation_tokens),
+        (800, 100)
+    );
+    assert_eq!(
+        (app.total_cache_read_tokens, app.total_cache_creation_tokens),
+        (800, 100)
     );
 
     app.handle_app_event(AppEvent::InferenceComplete {

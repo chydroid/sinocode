@@ -447,6 +447,7 @@ impl ReplSession {
             let after_stats = returned_agent_loop.session_stats();
             self.total_prompt_tokens = after_stats.total_input_tokens;
             self.total_completion_tokens = after_stats.total_output_tokens;
+            self.total_cache_read_tokens = after_stats.cache_read_input_tokens;
 
             // Bug C1 修复：推理结束（无论成功失败）后清理取消令牌，
             // 避免下一轮 Ctrl+C 误触发已结束任务的 token
@@ -1361,6 +1362,7 @@ impl ReplSession {
         // 更新 Token 统计
         self.total_prompt_tokens += response.usage.prompt_tokens as u64;
         self.total_completion_tokens += response.usage.completion_tokens as u64;
+        self.total_cache_read_tokens += response.usage.cache_read_input_tokens as u64;
 
         let choice = response
             .choices
@@ -1488,6 +1490,7 @@ impl ReplSession {
         if let Some(usage) = last_usage {
             self.total_prompt_tokens += usage.prompt_tokens as u64;
             self.total_completion_tokens += usage.completion_tokens as u64;
+            self.total_cache_read_tokens += usage.cache_read_input_tokens as u64;
         }
 
         Ok((content, tool_calls))
@@ -1527,6 +1530,9 @@ fn turn_summary_line(
     let out_delta = after
         .total_output_tokens
         .saturating_sub(before.total_output_tokens);
+    let cache_read_delta = after
+        .cache_read_input_tokens
+        .saturating_sub(before.cache_read_input_tokens);
     let cost_delta = (after.total_cost_usd - before.total_cost_usd).max(0.0);
     let tool_delta = after.tool_call_count.saturating_sub(before.tool_call_count);
     // `iteration_count` 每轮在 core 归零（run_loop.rs 的 run_turn 重置），
@@ -1540,6 +1546,11 @@ fn turn_summary_line(
             crate::turn_metrics::fmt_tokens_k(in_delta),
             crate::turn_metrics::fmt_tokens_k(out_delta)
         ));
+    }
+    // 输入缓存命中率：分母用与 core 记账一致的计费输入（in_delta），
+    // provider 未上报缓存时不显示，避免把「不支持缓存」误报成 0%。
+    if let Some(seg) = crate::turn_metrics::fmt_cache_hit(cache_read_delta, in_delta) {
+        parts.push(seg);
     }
     if cost_delta > 0.0 {
         parts.push(format!("${cost_delta:.4}"));
@@ -1613,6 +1624,30 @@ mod turn_summary_tests {
         assert_eq!(
             line,
             "✅ 本轮完成: 12s · ↑1.2k ↓340 tokens · $0.0023 · 5 次工具调用（1 次失败） · 3 轮迭代"
+        );
+    }
+
+    /// 输入缓存命中率按本轮差值计算（缓存读增量 / 计费输入增量），
+    /// provider 未上报缓存（增量 0）时不画段，不把「不支持」误报成 0%。
+    #[test]
+    fn turn_summary_reports_cache_hit_rate() {
+        let before = sinocode_core::SessionStats {
+            cache_read_input_tokens: 100,
+            ..stats(1_000, 0, 0.0, 0, 0)
+        };
+        let after = sinocode_core::SessionStats {
+            cache_read_input_tokens: 820,
+            ..stats(1_800, 50, 0.0, 1, 1)
+        };
+        let line = turn_summary_line(
+            &TurnEvents::default(),
+            &before,
+            &after,
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(
+            line,
+            "✅ 本轮完成: 2s · ↑800 ↓50 tokens · 缓存命中 90% · 1 次工具调用 · 1 轮迭代"
         );
     }
 

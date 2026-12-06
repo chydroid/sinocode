@@ -29,10 +29,44 @@ pub struct TurnStats {
     pub saw_error: bool,
 }
 
-/// 工具调用配对：Started 记 call_id→工具名，Result/Finished 用 id 找回。
+/// 工具调用配对：Started 记 call_id→工具名，Result/Executed/Finished 用 id 找回。
 struct PendingCall {
     tool: String,
     iteration: usize,
+    /// 插入序号（Started 顺序）。旧事件源的 ToolExecuted 不带 call_id，
+    /// 只能按「同工具名里最早一张未完成卡片」FIFO 配对。
+    seq: u64,
+    /// `ToolCallFinished` 已到、但正文可能还没到（core 在 finalize 路径先发
+    /// Finished 再发 Result）。此时**不能立刻**发 ToolCallComplete，否则同一
+    /// 次调用会出两条 complete（先一条空 output、再一条真 output）。暂存到
+    /// 事件泵排空时，若始终没有正文事件再兜底发出。
+    deferred: Option<DeferredFinish>,
+}
+
+/// 暂存的 Finished 兜底信息（仅在无正文事件时使用）。
+struct DeferredFinish {
+    success: bool,
+    duration_ms: u64,
+    output: String,
+}
+
+/// 按 call_id 取走待完成调用；不带 id 的旧事件源按「同工具名 + 最早 seq」FIFO 配对。
+fn take_pending(
+    pending: &mut HashMap<String, PendingCall>,
+    call_id: Option<&str>,
+    tool_name: &str,
+) -> Option<PendingCall> {
+    match call_id {
+        Some(id) => pending.remove(id),
+        None => {
+            let key = pending
+                .iter()
+                .filter(|(_, p)| p.tool == tool_name)
+                .min_by_key(|(_, p)| p.seq)
+                .map(|(k, _)| k.clone())?;
+            pending.remove(&key)
+        }
+    }
 }
 
 /// 把一条 core 事件翻译成 0..N 条 HeadlessEvent（写入 `sink_out`）。
@@ -44,6 +78,7 @@ async fn handle_event(
     tool_log: &(dyn Fn(&str) + Send + Sync),
     sink_out: &mut Vec<HeadlessEvent>,
     pending: &mut HashMap<String, PendingCall>,
+    next_seq: &mut u64,
     iteration: &mut usize,
     stats: &mut TurnStats,
     approval_tx: &Option<mpsc::Sender<ApprovalDecision>>,
@@ -87,11 +122,15 @@ async fn handle_event(
             arguments,
         } => {
             *tool_call_count += 1;
+            let seq = *next_seq;
+            *next_seq += 1;
             pending.insert(
                 call_id.clone(),
                 PendingCall {
                     tool: tool_name.clone(),
                     iteration: *iteration,
+                    seq,
+                    deferred: None,
                 },
             );
             sink_out.push(HeadlessEvent::ToolCallStart {
@@ -133,35 +172,50 @@ async fn handle_event(
             error_message,
             ..
         } => {
-            // 没有配对到 ToolCallResult（如审批拒绝 / 参数解析失败）时兜底。
-            if let Some(p) = pending.remove(&call_id) {
-                let output = error_message.unwrap_or_default();
-                sink_out.push(HeadlessEvent::ToolCallComplete {
-                    iteration: p.iteration,
-                    tool: p.tool,
+            // 不能立刻收口：finalize 路径先发 Finished 再发 Result（带正文），
+            // 立即发会得到两条 complete（先空正文、后真正文）。把 Finished 暂存
+            // 在 pending 上，等 Result/Executed 用同 id 取走；只有始终没有正文
+            // 事件（审批拒绝 / 参数解析失败 / 跳过执行）才由排空阶段兜底发出。
+            if let Some(mut p) = take_pending(pending, Some(&call_id), &tool_name) {
+                p.deferred = Some(DeferredFinish {
                     success,
                     duration_ms,
-                    output,
+                    output: error_message.unwrap_or_default(),
                 });
-            } else {
-                let _ = tool_name;
+                pending.insert(call_id, p);
             }
         }
         AgentStreamEvent::ToolExecuted {
+            call_id,
             tool_name,
             result,
             is_error,
+            async_pending,
             ..
         } => {
-            // 异步/占位路径历史上没有 call_id；本事件形态不含 id 字段，
-            // 按工具名找最近一张未完成卡片即可（v1.0.633 起 core 会带 id，
-            // 但 headless 输出协议不暴露）。
-            let iter = *iteration;
+            // 异步工具**派发占位**（async_pending=true）不是完成事件：真实结果
+            // 稍后由 apply_async_completion 回填并再发一条 ToolExecuted。此前
+            // 不看该标志，派发瞬间就推一条「完成」，与紧随其后的占位说明自相
+            // 矛盾，回填时又推第二条。
+            if async_pending {
+                return false;
+            }
+            // v1.0.633 起 core 带 call_id，可精确配对；旧事件源（无 id）按
+            // 同工具名 FIFO 兜底。配对不到 Started 的事件仍照旧透出（例如
+            // run_single 路径的 ToolExecuted 可能早于/晚于卡片生命周期）。
+            let paired = take_pending(pending, call_id.as_deref(), &tool_name);
+            let (tool, iter, duration_ms) = match paired {
+                Some(p) => {
+                    let duration_ms = p.deferred.as_ref().map(|d| d.duration_ms).unwrap_or(0);
+                    (p.tool, p.iteration, duration_ms)
+                }
+                None => (tool_name, *iteration, 0),
+            };
             sink_out.push(HeadlessEvent::ToolCallComplete {
                 iteration: iter,
-                tool: tool_name,
+                tool,
                 success: !is_error,
-                duration_ms: 0,
+                duration_ms,
                 output: result,
             });
         }
@@ -222,6 +276,7 @@ pub(crate) async fn pump_events(
     stats: &mut TurnStats,
 ) {
     let mut pending: HashMap<String, PendingCall> = HashMap::new();
+    let mut next_seq = 0u64;
     let mut iteration = 0usize;
     let mut tool_call_count = 0usize;
     let mut last_content = String::new();
@@ -243,6 +298,7 @@ pub(crate) async fn pump_events(
                         tool_log,
                         &mut out,
                         &mut pending,
+                        &mut next_seq,
                         &mut iteration,
                         stats,
                         &approval_tx,
@@ -266,13 +322,36 @@ pub(crate) async fn pump_events(
                 let Some(ev) = maybe else { break };
                 let mut out = Vec::new();
                 handle_event(
-                    ev, tool_log, &mut out, &mut pending, &mut iteration,
+                    ev, tool_log, &mut out, &mut pending, &mut next_seq, &mut iteration,
                     stats, &approval_tx, &mut tool_call_count, &mut last_content,
                 ).await;
                 flush(&out, sink);
             }
         }
     }
+
+    // 排空结束：仍带 deferred 的调用是「只有 Finished、没有正文事件」的
+    // 兜底情形（审批拒绝 / 参数解析失败 / 跳过执行）。此时才发 ToolCallComplete。
+    // 按 Started 顺序输出，保证 JSONL 中工具事件顺序稳定。
+    let mut leftover: Vec<(u64, HeadlessEvent)> = pending
+        .into_values()
+        .filter_map(|p| {
+            let d = p.deferred?;
+            Some((
+                p.seq,
+                HeadlessEvent::ToolCallComplete {
+                    iteration: p.iteration,
+                    tool: p.tool,
+                    success: d.success,
+                    duration_ms: d.duration_ms,
+                    output: d.output,
+                },
+            ))
+        })
+        .collect();
+    leftover.sort_by_key(|(seq, _)| *seq);
+    let tail: Vec<HeadlessEvent> = leftover.into_iter().map(|(_, e)| e).collect();
+    flush(&tail, sink);
 }
 
 fn flush(out: &[HeadlessEvent], sink: &(dyn Fn(&HeadlessEvent) + Send + Sync)) {
@@ -295,6 +374,7 @@ mod tests {
     async fn inference_start_and_complete_map_to_headless_events() {
         let mut out = Vec::new();
         let mut pending = HashMap::new();
+        let mut next_seq = 0u64;
         let mut iteration = 0usize;
         let mut stats = TurnStats::default();
         let mut tool_call_count = 0usize;
@@ -308,6 +388,7 @@ mod tests {
             no_log_fn(),
             &mut out,
             &mut pending,
+            &mut next_seq,
             &mut iteration,
             &mut stats,
             &None,
@@ -339,6 +420,7 @@ mod tests {
             no_log_fn(),
             &mut out,
             &mut pending,
+            &mut next_seq,
             &mut iteration,
             &mut stats,
             &None,
@@ -358,6 +440,7 @@ mod tests {
     async fn tool_call_result_pairs_with_started_call_id() {
         let mut out = Vec::new();
         let mut pending = HashMap::new();
+        let mut next_seq = 0u64;
         let mut iteration = 1usize;
         let mut stats = TurnStats::default();
         let mut tool_call_count = 0usize;
@@ -371,6 +454,7 @@ mod tests {
             no_log_fn(),
             &mut out,
             &mut pending,
+            &mut next_seq,
             &mut iteration,
             &mut stats,
             &None,
@@ -393,6 +477,7 @@ mod tests {
             no_log_fn(),
             &mut out,
             &mut pending,
+            &mut next_seq,
             &mut iteration,
             &mut stats,
             &None,
@@ -414,6 +499,7 @@ mod tests {
         let (atx, mut arx) = mpsc::channel(4);
         let mut out = Vec::new();
         let mut pending = HashMap::new();
+        let mut next_seq = 0u64;
         let mut iteration = 1usize;
         let mut stats = TurnStats::default();
         let mut tool_call_count = 0usize;
@@ -423,6 +509,7 @@ mod tests {
             no_log_fn(),
             &mut out,
             &mut pending,
+            &mut next_seq,
             &mut iteration,
             &mut stats,
             &Some(atx),
@@ -439,6 +526,7 @@ mod tests {
     async fn done_and_error_update_stats_without_terminating_pump() {
         let mut out = Vec::new();
         let mut pending = HashMap::new();
+        let mut next_seq = 0u64;
         let mut iteration = 1usize;
         let mut stats = TurnStats::default();
         let mut tool_call_count = 0usize;
@@ -450,6 +538,7 @@ mod tests {
             no_log_fn(),
             &mut out,
             &mut pending,
+            &mut next_seq,
             &mut iteration,
             &mut stats,
             &None,
@@ -465,6 +554,7 @@ mod tests {
             no_log_fn(),
             &mut out,
             &mut pending,
+            &mut next_seq,
             &mut iteration,
             &mut stats,
             &None,
@@ -474,5 +564,200 @@ mod tests {
         .await;
         assert!(!stop, "Error 也不应提前终止泵（core 可恢复）");
         assert!(stats.saw_error);
+    }
+
+    /// 每个工具调用在 headless wire 上必须**恰好一条** ToolCallComplete。
+    ///
+    /// core 的三条生产路径事件顺序不同：finalize 是 Finished→Result、同步路径
+    /// 是 Executed→Finished、异步回填是 Finished→Executed。原适配器对每个事件
+    /// 都直接推 complete，导致 JSONL 里每次调用出两条（其中一条 output 为空或
+    /// 重复）。这里逐路径断言只出 1 条，且正文来自带内容的事件。
+    fn count_completes(out: &[HeadlessEvent]) -> usize {
+        out.iter()
+            .filter(|e| matches!(e, HeadlessEvent::ToolCallComplete { .. }))
+            .count()
+    }
+
+    fn complete_output(out: &[HeadlessEvent]) -> String {
+        out.iter()
+            .find_map(|e| match e {
+                HeadlessEvent::ToolCallComplete { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .expect("必须有 complete")
+    }
+
+    /// 测试夹具：一次调用的最小状态集。
+    struct Harness {
+        out: Vec<HeadlessEvent>,
+        pending: HashMap<String, PendingCall>,
+        next_seq: u64,
+        iteration: usize,
+        stats: TurnStats,
+        tool_call_count: usize,
+        last_content: String,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                pending: HashMap::new(),
+                next_seq: 0,
+                iteration: 1,
+                stats: TurnStats::default(),
+                tool_call_count: 0,
+                last_content: String::new(),
+            }
+        }
+
+        async fn feed(&mut self, ev: AgentStreamEvent) {
+            handle_event(
+                ev,
+                no_log_fn(),
+                &mut self.out,
+                &mut self.pending,
+                &mut self.next_seq,
+                &mut self.iteration,
+                &mut self.stats,
+                &None,
+                &mut self.tool_call_count,
+                &mut self.last_content,
+            )
+            .await;
+        }
+    }
+
+    fn started(call_id: &str, tool: &str) -> AgentStreamEvent {
+        AgentStreamEvent::ToolCallStarted {
+            call_id: call_id.into(),
+            tool_name: tool.into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    fn finished(call_id: &str, tool: &str, success: bool, error: Option<&str>) -> AgentStreamEvent {
+        AgentStreamEvent::ToolCallFinished {
+            call_id: call_id.into(),
+            tool_name: tool.into(),
+            success,
+            duration_ms: 7,
+            error_message: error.map(str::to_string),
+            recoverable: !success,
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_order_finished_then_result_emits_single_complete() {
+        let mut h = Harness::new();
+        h.feed(started("c1", "read_file")).await;
+        h.feed(finished("c1", "read_file", true, None)).await;
+        assert_eq!(count_completes(&h.out), 0, "Finished 只暂存，不应立即收口");
+        h.feed(AgentStreamEvent::ToolCallResult {
+            call_id: "c1".into(),
+            content: "正文".into(),
+            success: true,
+            duration_ms: 7,
+        })
+        .await;
+        assert_eq!(
+            count_completes(&h.out),
+            1,
+            "Finished→Result 只能有一条 complete"
+        );
+        assert_eq!(complete_output(&h.out), "正文");
+        assert!(h.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_order_executed_then_finished_emits_single_complete() {
+        let mut h = Harness::new();
+        h.feed(started("c1", "run_command")).await;
+        h.feed(AgentStreamEvent::ToolExecuted {
+            call_id: Some("c1".into()),
+            tool_name: "run_command".into(),
+            result: "退出码 0".into(),
+            is_error: false,
+            async_pending: false,
+            details: None,
+        })
+        .await;
+        h.feed(finished("c1", "run_command", true, None)).await;
+        assert_eq!(
+            count_completes(&h.out),
+            1,
+            "Executed→Finished 只能有一条 complete"
+        );
+        assert_eq!(complete_output(&h.out), "退出码 0");
+        assert!(
+            h.pending.is_empty(),
+            "Finished 后 pending 必须清空，不留 deferred"
+        );
+    }
+
+    /// 异步派发占位（async_pending=true）不得当完成事件透出；真实回填才收口。
+    #[tokio::test]
+    async fn async_placeholder_is_not_a_completion() {
+        let mut h = Harness::new();
+        h.feed(started("c1", "run_subagents_parallel")).await;
+        h.feed(AgentStreamEvent::ToolExecuted {
+            call_id: Some("c1".into()),
+            tool_name: "run_subagents_parallel".into(),
+            result: "已派出 3 个子代理".into(),
+            is_error: false,
+            async_pending: true,
+            details: None,
+        })
+        .await;
+        assert_eq!(count_completes(&h.out), 0, "占位不是完成");
+
+        // 完成时 core 发 Finished 再发真实 ToolExecuted
+        h.feed(finished("c1", "run_subagents_parallel", true, None))
+            .await;
+        h.feed(AgentStreamEvent::ToolExecuted {
+            call_id: Some("c1".into()),
+            tool_name: "run_subagents_parallel".into(),
+            result: "聚合结论".into(),
+            is_error: false,
+            async_pending: false,
+            details: None,
+        })
+        .await;
+        assert_eq!(count_completes(&h.out), 1);
+        assert_eq!(complete_output(&h.out), "聚合结论");
+    }
+
+    /// 审批拒绝 / 参数解析失败：只有 Finished、没有正文事件。complete 必须由
+    /// 排空阶段兜底发出（否则调用在 wire 上永远没有完成记录）。
+    #[tokio::test]
+    async fn finished_only_call_is_flushed_when_pump_drains() {
+        let (tx, rx) = mpsc::channel(8);
+        let (done_tx, done_rx) = oneshot::channel();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<HeadlessEvent>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let sink = move |e: &HeadlessEvent| {
+            seen2.lock().unwrap().push(e.clone());
+        };
+        tx.send(started("c1", "write_file")).await.unwrap();
+        tx.send(finished("c1", "write_file", false, Some("用户拒绝")))
+            .await
+            .unwrap();
+        drop(tx);
+        done_tx.send(()).unwrap();
+        let mut stats = TurnStats::default();
+        pump_events(rx, &sink, no_log_fn(), None, done_rx, &mut stats).await;
+
+        let events = seen.lock().unwrap().clone();
+        let completes: Vec<&HeadlessEvent> = events
+            .iter()
+            .filter(|e| matches!(e, HeadlessEvent::ToolCallComplete { .. }))
+            .collect();
+        assert_eq!(completes.len(), 1, "Finished-only 调用必须在排空时兜底收口");
+        assert!(matches!(
+            completes[0],
+            HeadlessEvent::ToolCallComplete { tool, success: false, output, .. }
+                if tool == "write_file" && output == "用户拒绝"
+        ));
     }
 }

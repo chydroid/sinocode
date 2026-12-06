@@ -37,12 +37,41 @@ pub(crate) fn plugin_config_path(project_root: &str, name: &str) -> std::path::P
 /// （见 set_config 的 project_root 分支），tokio::RwLock 不可重入，
 /// 同任务持写再读会永久自锁：表现为打开任何项目都卡死，随后 list_files
 /// 等待配置读锁被无限阻塞，资源管理器永远显示"空目录"。
+///
+/// v1.0.635：补齐 AGENTS.md §5 的热重载契约（此前只换运行时实例）：
+/// 1. 旧运行时先收 `SessionStop`（给扩展清理机会）；
+/// 2. 重建并替换运行时；
+/// 3. 新运行时重新接线 SDK 扩展工具，并清掉旧运行时残留的 `ext_*` 工具
+///    （被删除/禁用扩展的工具不会出现在新声明表里，不清理会指向旧 handler）；
+/// 4. 补注册宿主扩展声明的自定义工具；
+/// 5. 新运行时收 `SessionStart`，`source` 带热重载标记。
+///
+/// `AgentLoop` 的 hook_manager 注入不在本函数：GUI 每次 `send_message`
+/// 都从当前 `plugin_runtime` 重新注入（见 `chat.rs` 的构造段），因此重建后
+/// 的下一次推理天然拿到新 manager，无长驻 Agent 需要改注入。
 pub(crate) async fn reload_plugin_runtime(
     state: &AppState,
     project_root: &str,
 ) -> Result<(), String> {
     let project_root = std::path::PathBuf::from(project_root);
     let trusted = sinocode_core::is_workspace_trusted(&project_root);
+    let session_id = state.current_session_id.read().await.clone();
+
+    // 1) 旧运行时：先给扩展一次清理机会
+    {
+        let old = state.plugin_runtime.read().await;
+        let _ = old
+            .execute_hooks(
+                sinocode_plugins::hooks::HookEvent::SessionStop,
+                &reload_lifecycle_context(
+                    sinocode_plugins::hooks::HookEvent::SessionStop,
+                    session_id.as_deref(),
+                ),
+            )
+            .await;
+    }
+
+    // 2) 重建运行时并替换
     let new_runtime = PluginRuntime::new(project_root.clone(), trusted)
         .await
         .unwrap_or_else(|e| {
@@ -51,9 +80,107 @@ pub(crate) async fn reload_plugin_runtime(
         });
     *state.plugin_runtime.write().await = new_runtime;
 
+    // 3) 重新接线扩展工具 + 4) 宿主扩展自定义工具 + 5) SessionStart
+    {
+        let runtime = state.plugin_runtime.read().await;
+        rewire_runtime_tools(&runtime, state.executor.registry());
+        let _ = runtime
+            .execute_hooks(
+                sinocode_plugins::hooks::HookEvent::SessionStart,
+                &reload_lifecycle_context(
+                    sinocode_plugins::hooks::HookEvent::SessionStart,
+                    session_id.as_deref(),
+                ),
+            )
+            .await;
+    }
+
     // 插件内容变更后调和其声明的 MCP 服务器（非按需连接 / 按需表更新）
     reconcile_plugin_mcp(state, &project_root.to_string_lossy()).await;
     Ok(())
+}
+
+/// 热重载生命周期上下文。
+///
+/// SDK 扩展分发把 `SessionStart` 的 `user_input` 当作 `source` 参数
+/// （`Extension::session_start`），因此这里用热重载标记字符串区分本次启动
+/// 来自热重载而非普通启动；`SessionStop` 收到的是 `session_id`（与 CLI
+/// `/reload` 的参考实现一致）。
+fn reload_lifecycle_context(
+    event: sinocode_plugins::hooks::HookEvent,
+    session_id: Option<&str>,
+) -> sinocode_plugins::hooks::HookContext {
+    let mut ctx = sinocode_plugins::hooks::HookContext::new(event).with_user_input("reason=reload");
+    if let Some(sid) = session_id {
+        ctx = ctx.with_session_id(sid.to_string());
+    }
+    ctx
+}
+
+/// 清理旧运行时残留的 SDK 扩展工具，返回被移除的工具名。
+///
+/// `ExtensionRegistry::register_tools_into` 只对**新运行时仍然声明**的工具名
+/// 做「先注销再注册」；被删除/禁用扩展声明的 `ext_*` 工具不在新声明表里，
+/// 不主动清理就会继续对模型可见，且 handler 指向旧扩展实例。
+///
+/// 只按 `ext_` 前缀（SDK 扩展工具的宿主命名空间，见 `sdk.rs` 的
+/// `format!("ext_{}_{}", ...)`）筛选：builtin、MCP（`mcp__`）、媒体工具与
+/// 宿主扩展自定义工具都不在此命名空间内，不会被误删。
+fn prune_stale_extension_tools(
+    registry: &sinocode_tools::registry::ToolRegistry,
+    registered: &[String],
+) -> Vec<String> {
+    let mut candidates = registry.names();
+    // 延迟池里的扩展工具不在活跃表，单独收集（已装载的延迟工具会同时出现在
+    // 两处，靠排序去重收口）。
+    candidates.extend(registry.deferred_catalog().into_iter().map(|(n, _)| n));
+    candidates.sort();
+    candidates.dedup();
+
+    let keep: std::collections::HashSet<&str> = registered.iter().map(String::as_str).collect();
+    let mut removed = Vec::new();
+    for name in candidates {
+        if name.starts_with("ext_")
+            && !keep.contains(name.as_str())
+            && registry.unregister_handler_tool(&name)
+        {
+            removed.push(name);
+        }
+    }
+    removed
+}
+
+/// 把新运行时声明的工具重新接线到宿主工具表。
+///
+/// 三步顺序有依赖：先注册新运行时声明的 SDK 扩展工具（拿到本次真实注册成功的
+/// 名单），再按该名单清理旧运行时残留，最后补注册宿主扩展的自定义工具
+/// （`register_custom_tools` 对已存在的名字是幂等跳过）。
+fn rewire_runtime_tools(
+    runtime: &PluginRuntime,
+    registry: &sinocode_tools::registry::ToolRegistry,
+) {
+    let wiring = runtime.register_sdk_extension_tools(registry);
+    if !wiring.failures.is_empty() {
+        tracing::warn!(
+            "插件热重载：{} 个扩展工具注册失败: {:?}",
+            wiring.failures.len(),
+            wiring.failures
+        );
+    }
+    let pruned = prune_stale_extension_tools(registry, &wiring.registered);
+    if !pruned.is_empty() {
+        tracing::info!(
+            "插件热重载：清理 {} 个残留扩展工具: {:?}",
+            pruned.len(),
+            pruned
+        );
+    }
+    let extension_tools = runtime.extension_tools();
+    if !extension_tools.is_empty() {
+        if let Err(e) = registry.register_custom_tools(&extension_tools) {
+            tracing::warn!("插件热重载后注册宿主扩展自定义工具失败: {}", e);
+        }
+    }
 }
 
 /// 调和已安装插件包声明的 MCP 服务器：
@@ -699,5 +826,121 @@ async fn purge_install_records(name: &str, project_root: &str) {
         if let Err(e) = lock.save(scope, root).await {
             tracing::warn!("清理 {scope} 安装记录失败: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinocode_plugins::hooks::HookEvent;
+    use sinocode_plugins::sdk::Extension;
+    use sinocode_tools::error::ToolResult;
+    use sinocode_tools::registry::{ToolHandler, ToolHandlerRegistration, ToolRegistry};
+    use sinocode_tools::types::{RiskLevel, Tool, ToolCategory, ToolContext, ToolExecutionResult};
+
+    struct EchoHandler;
+
+    #[async_trait::async_trait]
+    impl ToolHandler for EchoHandler {
+        async fn execute(
+            &self,
+            tool_name: &str,
+            _args: &serde_json::Value,
+            _context: &ToolContext,
+        ) -> ToolResult<ToolExecutionResult> {
+            Ok(ToolExecutionResult::success(tool_name, "ok"))
+        }
+    }
+
+    /// 声明一个工具的最小扩展（id / 裸工具名）
+    struct OneToolExt {
+        id: &'static str,
+        raw_name: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for OneToolExt {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn tools(&self) -> Vec<ToolHandlerRegistration> {
+            vec![ToolHandlerRegistration {
+                tool: Tool::new(
+                    self.raw_name,
+                    "测试扩展工具",
+                    ToolCategory::Custom("ext".to_string()),
+                    RiskLevel::Low,
+                ),
+                handler: Arc::new(EchoHandler),
+            }]
+        }
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sinocode-gui-reload-{tag}-{}", std::process::id()))
+    }
+
+    /// 热重载后扩展工具必须重新接线；被移除扩展的 `ext_*` 工具必须被清理，
+    /// 且不得误伤非 `ext_` 前缀的工具。
+    #[tokio::test]
+    async fn rewire_runtime_tools_replaces_and_prunes_extension_tools() {
+        let registry = ToolRegistry::new();
+
+        // 非扩展命名空间的工具，必须全程保留
+        registry
+            .register(Tool::new(
+                "mcp__demo__ping",
+                "MCP 工具",
+                ToolCategory::Network,
+                RiskLevel::Low,
+            ))
+            .unwrap();
+
+        // 第一次接线：扩展 alpha 声明一个工具
+        let first = PluginRuntime::empty(temp_root("first"));
+        let alpha = Arc::new(OneToolExt {
+            id: "alpha",
+            raw_name: "ping",
+        });
+        assert!(
+            first.hook_manager().read().await.register_extension(alpha),
+            "扩展应注册成功"
+        );
+        rewire_runtime_tools(&first, &registry);
+        assert!(
+            registry.contains("ext_alpha_ping"),
+            "首次接线后扩展工具应在活跃表中"
+        );
+        assert!(registry.handler_for("ext_alpha_ping").is_some());
+        assert_eq!(registry.handler_tool_count(), 1);
+
+        // 第二次接线：新运行时不再包含 alpha
+        let second = PluginRuntime::empty(temp_root("second"));
+        rewire_runtime_tools(&second, &registry);
+        assert!(
+            !registry.contains("ext_alpha_ping"),
+            "被移除扩展的 ext_* 工具必须被清理，否则指向旧 handler"
+        );
+        assert!(registry.handler_for("ext_alpha_ping").is_none());
+        assert_eq!(registry.handler_tool_count(), 0);
+        assert!(
+            registry.contains("mcp__demo__ping"),
+            "非 ext_ 前缀工具不得被清理"
+        );
+    }
+
+    /// 热重载生命周期上下文：SessionStart 带热重载标记（SDK 会把它当 source），
+    /// SessionStop 带 session_id，两者都携带正确的事件类型。
+    #[test]
+    fn reload_lifecycle_context_marks_reload_and_session() {
+        let start = reload_lifecycle_context(HookEvent::SessionStart, Some("sess-1"));
+        assert_eq!(start.event, HookEvent::SessionStart);
+        assert_eq!(start.user_input.as_deref(), Some("reason=reload"));
+        assert_eq!(start.session_id.as_deref(), Some("sess-1"));
+
+        let stop = reload_lifecycle_context(HookEvent::SessionStop, None);
+        assert_eq!(stop.event, HookEvent::SessionStop);
+        assert_eq!(stop.session_id, None);
     }
 }

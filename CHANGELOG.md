@@ -1,3 +1,68 @@
+## [1.0.635] — 2026-12-07
+
+### 输入缓存命中率可视化 + 全仓审计修复（13 个确认 bug）
+
+#### 功能：TUI/REPL 输入缓存命中率
+
+此前 `Usage` 已带 `cache_read_input_tokens`，但 CLI/TUI 从未展示，用户无法判断
+prompt cache 是否生效（参考 pi 的 cache 展示）。本轮补齐：
+
+- 公共口径 `turn_metrics::cache_hit_rate` / `fmt_cache_hit`：缓存读为 0 或输入为
+  0 时返回 `None`（未上报缓存的 provider **不画 0%**），结果钳到 1.0。
+- TUI：实时状态行显示 `缓存42%`，轮次摘要行 `缓存命中 42%`，Token 面板在
+  `缓存读/写 > 0` 时画 `缓存: 读 X (N%) 写 Y`，`/status` 与 `/cost` 同步展示。
+  顺带修复 **Token 面板累计值恒为 0**（`AppEvent::Usage` 从不更新 `total_*`）。
+- REPL：`/status` 打印 `缓存命中率: xx%` 或 `未上报`；轮次摘要追加
+  `缓存命中 90%`。命中率按本轮差值计算（缓存读增量 / 计费输入增量）。
+
+#### 修复的 bug（详见 `docs/bug-audit-2026-12-07.md`；编号与文档一致，BUG-13 为复核不修项）
+
+- **BUG-1**｜**token 校准口径错**（core `step_infer.rs` 两处 + `run_single.rs`）：估算在
+   助手消息入历史之后才取（把输出算成输入），且分母用裸 `prompt_tokens`
+   （Anthropic 下不含缓存读写）。改为入历史前取估算、分母统一
+   `billable_input_tokens(provider)`，抽出 `calibration_sample` 纯函数。
+- **BUG-2**｜**模型切换预压 80% 判据从未生效**（core `construct.rs`）：阈值写成
+   `current_est.min(target_capacity)` 使条件恒真；改为
+   `min(全局阈值, 目标窗口 × 80%)`，目标窗口优先 `model_catalog` 精确值。
+- **BUG-3**｜**headless JSONL 每次工具调用发两条 `ToolCallComplete`**（CLI
+   `headless_adapter.rs`）：Finished 暂存 + Executed 配对，异步占位不算完成，
+   Finished-only 调用在泵排空时兜底，保证每次调用恰好一条。
+- **BUG-4**｜**TUI 推理出错后 `async_inflight` 永久残留**（`tui.rs`）：出错即清空在飞
+   清单，避免 WaitingAsync 卡死、后续输入被排队。
+- **BUG-5**｜**Gemini 同名工具调用被粘成非法 JSON**（models `gemini.rs`）：合并前判断
+   参数是否已是完整 JSON 对象，两次 `read_file` 不再拼成
+   `{"path":"a"}{"path":"b"}`；真实分片仍合并。
+- **BUG-6**｜**Legacy 编码回写静默损坏**（tools `lib.rs` / `write_edit.rs` /
+   `impl_mcp_undo.rs`）：`encode_with_encoding` 返回是否无损，非无损时工具结果
+   追加 `[编码警告]`（旧实现把 emoji 写成 `&#128512;` 且不告知）。
+- **BUG-7**｜**持久权限规则可被命令拼接绕过**（sandbox `permission.rs`）：前缀匹配
+   改为词法前缀 + 拒绝 `; & | \` < >`、换行、`$(`，`git status; rm -rf ~`
+   不再自动批准。
+- **BUG-8**｜**工具列表从有变无时缓存失效被静默**（core `cache_tracker.rs`）：新增
+   `(Some, None)` 违规分支，MCP 工具全掉线不再漏报 harness bust。
+- **BUG-9**｜**用量聚合 provider 归属随写入顺序翻转**（core `usage_accounting.rs`）：
+   `ON CONFLICT` 不再覆盖 provider，保留首次值，与全量重建口径一致。
+- **BUG-10**｜**GUI 插件热重载漏接线**（`gui/src-tauri/.../plugins.rs`）：补齐
+    `SessionStop → 重建 → register_sdk_extension_tools → 清理残留 ext_* →
+    SessionStart`，生命周期带 `reason=reload`。
+- **BUG-11**｜**`/files/tree` 跟随符号链接且深度未钳制**（server `files.rs`）：深度钳到
+    16 层，跳过符号链接（防根外泄漏与链接环）。
+- **BUG-12**｜**MCP stdio 读行无上限**（tools `stdio_reader.rs`）：改为 16 MiB 有界读，
+    超限行丢弃并作为 ParseError 投递，进程不再被 OOM 拖死。
+- **BUG-14**｜**MCP SSE 响应解析三处缺陷**（`mcp/mod.rs`）：跨 chunk CRLF 误切事件、
+    跨 chunk 多字节字符被 `from_utf8_lossy` 拆坏、流末尾未收尾事件被丢弃返回
+    `Ok(Null)`；并补响应 id 校验。一致性套件新增 `sse-split-utf8` /
+    `sse-eof-without-trailing-blank` 两个 scenario。
+
+**复核但不修**：MCP `notifications/cancelled` 的 `requestId` 只用 `as_u64`
+——本客户端发出的 id 恒为 JSON number，字符串形态不可达，改为双解析无收益
+（`docs/bug-audit-2026-12-07.md` BUG-13）。
+
+**验证**：`cargo fmt` / `check` / `clippy -D warnings` 全绿；`cargo test --workspace`
+5429 passed / 0 failed；MCP 一致性套件通过（`failing: []`）；接线门禁 157 条契约
+通过；`cargo metadata --locked` 通过；GUI typecheck 通过、vitest 726 passed、
+Playwright e2e 12 passed。完整序列见 `docs/bug-audit-2026-12-07.md` 第四节。
+
 ## [1.0.634] — 2026-12-06
 
 ### GitHub Actions 全红修复（工具链 channel / 平台假设 / GUI 打包）

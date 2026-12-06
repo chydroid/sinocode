@@ -549,6 +549,96 @@ fn live_status_meta_shows_elapsed_tokens_and_phase() {
     assert_eq!(first, " 🧠 思考中  ⠋ (2m 05s · 推理中)");
 }
 
+/// 输入缓存命中率：实时状态行与结束摘要行同口径（缓存读 / 计费输入）；
+/// provider 未上报缓存时整段省略，不画 0% 误导用户。
+#[test]
+fn live_status_and_summary_show_cache_hit_rate() {
+    let mut a = app();
+    let width = render::chat_area_width(80, a.side_panel);
+    a.is_generating = true;
+    a.status = AppStatus::Generating;
+    a.turn_prompt_tokens = 10_000;
+    a.turn_completion_tokens = 500;
+    a.turn_cache_read_tokens = 4_200;
+    a.sync_chat_cache(width);
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert!(
+        first.contains("缓存42%"),
+        "实时状态行应显示缓存命中率，实际: {first:?}"
+    );
+
+    // 无缓存信号：整段省略（动画帧推进缓存键，模拟真实 tick）
+    a.turn_cache_read_tokens = 0;
+    a.animation_frame = a.animation_frame.wrapping_add(1);
+    a.sync_chat_cache(width);
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert!(
+        !first.contains("缓存"),
+        "未上报缓存时不得画 0% 命中，实际: {first:?}"
+    );
+
+    // 结束摘要行：同一口径
+    a.is_generating = false;
+    a.turn_summary = Some(TurnSummary {
+        elapsed: std::time::Duration::from_secs(5),
+        prompt_tokens: 10_000,
+        completion_tokens: 500,
+        cache_read_tokens: 4_200,
+        label: "已完成",
+        ok: true,
+        tool_calls: 0,
+        tool_failures: 0,
+        files_changed: 0,
+        lines_added: 0,
+        lines_removed: 0,
+        task_done: 0,
+        task_total: 0,
+    });
+    a.sync_chat_cache(width);
+    let last: String = a.chat_cache.doc.rows[a.chat_cache.doc.rows.len() - 1]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert!(
+        last.contains("缓存命中 42%"),
+        "结束摘要行应显示缓存命中率，实际: {last:?}"
+    );
+}
+
+/// Token 监控面板的缓存行：读/写与命中率可见；未上报缓存时不画。
+#[test]
+fn token_panel_shows_cache_hit_and_hides_without_signal() {
+    let mut a = app();
+    a.side_panel = SidePanel::Token;
+    a.total_prompt_tokens = 10_000;
+    a.total_completion_tokens = 500;
+
+    let (lines, _) = render(&mut a, 120, 30);
+    let all = squeezed_lines(&lines);
+    assert!(
+        !all.contains("缓存:"),
+        "未上报缓存时 Token 面板不得画 0% 命中: {all}"
+    );
+
+    a.total_cache_read_tokens = 9_000;
+    a.total_cache_creation_tokens = 1_000;
+    let (lines, _) = render(&mut a, 120, 30);
+    let all = squeezed_lines(&lines);
+    assert!(
+        all.contains("缓存:读9.0k(90%)写1.0k"),
+        "Token 面板应显示缓存读/写与命中率，实际: {all}"
+    );
+}
+
 #[test]
 fn completed_turn_shows_frozen_summary_row() {
     let mut a = app();
@@ -558,6 +648,7 @@ fn completed_turn_shows_frozen_summary_row() {
         elapsed: std::time::Duration::from_secs(125),
         prompt_tokens: 12_300,
         completion_tokens: 856,
+        cache_read_tokens: 0,
         label: "已完成",
         ok: true,
         tool_calls: 0,
@@ -599,6 +690,7 @@ fn completed_turn_summary_detail_lists_tools_files_and_todos() {
         elapsed: std::time::Duration::from_secs(5),
         prompt_tokens: 1000,
         completion_tokens: 200,
+        cache_read_tokens: 0,
         label: "已完成",
         ok: true,
         tool_calls: 5,

@@ -68,6 +68,13 @@ impl ReplSession {
         println!("║ 对话消息数: {:<25} ║", self.messages.len());
         println!("║ 累计输入 Token: {:<22} ║", self.total_prompt_tokens);
         println!("║ 累计输出 Token: {:<22} ║", self.total_completion_tokens);
+        let cache_hit = crate::turn_metrics::cache_hit_rate(
+            self.total_cache_read_tokens,
+            self.total_prompt_tokens,
+        )
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "未上报".to_string());
+        println!("║ 缓存命中率: {:<24} ║", cache_hit);
         println!("║ 工具数量: {:<29} ║", self.tools.len());
         println!("║ 检查点数量: {:<26} ║", checkpoint_count);
         println!("║ 定时任务数: {:<26} ║", task_count);
@@ -131,6 +138,7 @@ impl ReplSession {
             Ok(response) => {
                 self.total_prompt_tokens += response.usage.prompt_tokens as u64;
                 self.total_completion_tokens += response.usage.completion_tokens as u64;
+                self.total_cache_read_tokens += response.usage.cache_read_input_tokens as u64;
 
                 if let Some(choice) = response.choices.into_iter().next() {
                     println!("\n📋 会话回顾:");

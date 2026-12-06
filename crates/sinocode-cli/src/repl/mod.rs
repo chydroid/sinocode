@@ -44,6 +44,8 @@ pub(crate) struct ReplSession {
     /// 累计 Token 使用统计
     pub(crate) total_prompt_tokens: u64,
     pub(crate) total_completion_tokens: u64,
+    /// 累计缓存读 Token（仅 provider 上报缓存时增长；`/status` 用它算命中率）
+    pub(crate) total_cache_read_tokens: u64,
 
     /// 最大工具调用迭代次数
     pub(crate) max_tool_iterations: usize,

@@ -333,6 +333,45 @@ fn jsonrpc_id_matches(resp_id: &serde_json::Value, expected: u64) -> bool {
     }
 }
 
+/// 从 SSE 字节缓冲区里切出一个完整事件。
+///
+/// 返回 `(事件字节, 已消费字节数)`；没有完整事件时返回 `None`。事件边界是
+/// 一个空行，允许 `\r\n\r\n`、`\r\r`、`\n\n` 以及它们的混合。字节层判定
+/// 保证跨 chunk 的 UTF-8 字符不会被 `from_utf8_lossy` 拆坏。
+fn take_sse_event(buffer: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut i = 0;
+    while i < buffer.len() {
+        if buffer[i] != b'\r' && buffer[i] != b'\n' {
+            i += 1;
+            continue;
+        }
+        // 连续的行尾序列里数「行尾个数」：`\r\n` 算一个，孤立的 `\r` 或 `\n`
+        // 各算一个。出现第 2 个行尾即说明中间夹了一个空行 = 事件结束。
+        let start = i;
+        let mut line_ends = 0usize;
+        while i < buffer.len() {
+            match buffer[i] {
+                b'\r' => {
+                    line_ends += 1;
+                    i += 1;
+                    if i < buffer.len() && buffer[i] == b'\n' {
+                        i += 1;
+                    }
+                }
+                b'\n' => {
+                    line_ends += 1;
+                    i += 1;
+                }
+                _ => break,
+            }
+            if line_ends >= 2 {
+                return Some((buffer[..start].to_vec(), i));
+            }
+        }
+    }
+    None
+}
+
 // =============================================================================
 // MCP 进度通知
 // =============================================================================
@@ -1527,7 +1566,7 @@ impl McpHttpClient {
 
         if content_type.contains("text/event-stream") {
             // SSE 响应：解析事件流
-            self.handle_sse_response(response).await
+            self.handle_sse_response(response, id).await
         } else {
             // JSON 响应
             let data: serde_json::Value = response
@@ -1559,73 +1598,108 @@ impl McpHttpClient {
     }
 
     /// 处理 SSE 响应
+    ///
+    /// `expected_id` 是本次请求的 JSON-RPC id：事件流里可能混入别的响应或
+    /// 无 id 消息，只有 id 对得上的 `result` / `error` 才能当本次请求的结果。
+    ///
+    /// 旧实现有三处缺陷：
+    /// 1. 每 chunk 各自做 `replace("\r\n", "\n")`：`\r` 和 `\n` 被 TCP 拆到
+    ///    两个 chunk 时会变成 `\n\n`，凭空切出一个空事件；
+    /// 2. 每 chunk 各自 `from_utf8_lossy`：一个多字节字符跨 chunk 会被替换成
+    ///    U+FFFD，JSON 里的中文/emoji 因此损坏；
+    /// 3. 流在最后一个事件没有以空行收尾时直接结束，该事件被静默丢弃，
+    ///    调用方拿到 `Ok(Null)` 而不是结果（表现成工具返回空）。
     async fn handle_sse_response(
         &self,
         response: reqwest::Response,
+        expected_id: u64,
     ) -> ToolResult<serde_json::Value> {
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        let mut raw: Vec<u8> = Vec::new();
         let mut result = serde_json::Value::Null;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ToolError::Internal(format!("读取 SSE 失败: {}", e)))?;
-            // SSE 规范允许 CRLF / CR / LF 行尾。统一归一化为 LF，使
-            // `\r\n\r\n` 事件分隔也能被下方 `\n\n` 识别。跨 chunk 拆开的
-            // `\r` / `\n` 会被各自换成 `\n`，拼接后同样形成 `\n\n`。
-            buffer.push_str(
-                &String::from_utf8_lossy(&chunk)
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n"),
-            );
+            raw.extend_from_slice(&chunk);
 
-            // 解析 SSE 事件（以双换行分隔）
-            while let Some(event_end) = buffer.find("\n\n") {
-                let event_text = buffer[..event_end].to_string();
-                buffer = buffer[event_end + 2..].to_string();
-
-                // 解析事件中的 data 行（兼容 "data: " 和 "data:" 两种格式）
-                for line in event_text.lines() {
-                    if let Some(data) = line
-                        .strip_prefix("data:")
-                        .map(|s| s.strip_prefix(' ').unwrap_or(s))
-                    {
-                        if let Ok(data_value) = serde_json::from_str::<serde_json::Value>(data) {
-                            // SSE 事件流里的服务端通知：此前只认 result/error，
-                            // method 类消息被静默丢弃。工具表变更通知记入代次，
-                            // 由上层在轮次边界统一刷新。
-                            if let Some(notif_method) =
-                                data_value.get("method").and_then(|m| m.as_str())
-                            {
-                                if self.tool_list_generation.observe_notification(notif_method) {
-                                    tracing::info!(
-                                        "MCP HTTP [{}] 工具表已变更，代次 -> {}",
-                                        self.server_url,
-                                        self.tool_list_generation.get()
-                                    );
-                                }
-                                continue;
-                            }
-                            // 检查是否有错误
-                            if let Some(error) = data_value.get("error") {
-                                let msg = error
-                                    .get("message")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("未知错误");
-                                return Err(ToolError::ExecutionFailed {
-                                    tool: "sse".to_string(),
-                                    message: format!("MCP SSE 错误: {}", msg),
-                                });
-                            }
-                            if let Some(r) = data_value.get("result") {
-                                result = r.clone();
-                            }
-                        }
-                    }
+            // 在字节层找事件边界，避免跨 chunk 的 UTF-8 字符被拆坏；
+            // 边界判定容忍 CRLF / CR / LF 任意组合。
+            while let Some((event_bytes, consumed)) = take_sse_event(&raw) {
+                raw.drain(..consumed);
+                // 事件内部此时才是完整 UTF-8，可以安全解码
+                let event_text = String::from_utf8_lossy(&event_bytes);
+                if let Some(value) = self.handle_sse_event(&event_text, expected_id, &mut result)? {
+                    return Ok(value);
                 }
             }
         }
 
+        // 流结束：按 SSE 规范，未以空行收尾的最后一个事件仍然有效
+        if !raw.is_empty() {
+            let event_text = String::from_utf8_lossy(&raw);
+            if let Some(value) = self.handle_sse_event(&event_text, expected_id, &mut result)? {
+                return Ok(value);
+            }
+        }
+
         Ok(result)
+    }
+
+    /// 处理单个 SSE 事件文本；返回 `Some(value)` 表示本次请求已得到最终结果。
+    fn handle_sse_event(
+        &self,
+        event_text: &str,
+        expected_id: u64,
+        result: &mut serde_json::Value,
+    ) -> ToolResult<Option<serde_json::Value>> {
+        // 解析事件中的 data 行（兼容 "data: " 和 "data:" 两种格式）
+        for line in event_text.split('\n') {
+            let Some(data) = line
+                .strip_prefix("data:")
+                .map(|s| s.strip_prefix(' ').unwrap_or(s))
+            else {
+                continue;
+            };
+            let Ok(data_value) = serde_json::from_str::<serde_json::Value>(data) else {
+                continue;
+            };
+            // SSE 事件流里的服务端通知：此前只认 result/error，
+            // method 类消息被静默丢弃。工具表变更通知记入代次，
+            // 由上层在轮次边界统一刷新。
+            if let Some(notif_method) = data_value.get("method").and_then(|m| m.as_str()) {
+                if self.tool_list_generation.observe_notification(notif_method) {
+                    tracing::info!(
+                        "MCP HTTP [{}] 工具表已变更，代次 -> {}",
+                        self.server_url,
+                        self.tool_list_generation.get()
+                    );
+                }
+                continue;
+            }
+            // 只认本次请求 id 的响应；id 不匹配（或缺失）的消息不是给我们的。
+            let Some(resp_id) = data_value.get("id") else {
+                continue;
+            };
+            if !jsonrpc_id_matches(resp_id, expected_id) {
+                continue;
+            }
+            // 检查是否有错误
+            if let Some(error) = data_value.get("error") {
+                let msg = error
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("未知错误");
+                return Err(ToolError::ExecutionFailed {
+                    tool: "sse".to_string(),
+                    message: format!("MCP SSE 错误: {}", msg),
+                });
+            }
+            if let Some(r) = data_value.get("result") {
+                *result = r.clone();
+                return Ok(Some(r.clone()));
+            }
+        }
+        Ok(None)
     }
 
     /// 发送 JSON-RPC 通知（无 id）

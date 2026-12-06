@@ -152,19 +152,32 @@ pub fn decode_with_encoding(bytes: &[u8]) -> (String, FileEncoding, bool) {
 ///
 /// - UTF-8：直接输出 UTF-8 字节（has_bom 时前置 BOM）
 /// - Legacy：按原编码重新编码，保持文件编码不变
-pub fn encode_with_encoding(content: &str, encoding: FileEncoding, has_bom: bool) -> Vec<u8> {
+///
+/// 返回 `(字节, 是否无损)`。Legacy 编码里出现原编码无法表示的字符时，
+/// `encoding_rs` 会用 `&#NNNN;` 数字实体替换——旧实现把 `had_errors` 丢掉，
+/// 文件被静默写坏且调用方毫不知情（模型以为写入成功，用户看到一串实体）。
+/// 调用方必须把 `false` 转成用户/模型可见的提示。
+pub fn encode_with_encoding(
+    content: &str,
+    encoding: FileEncoding,
+    has_bom: bool,
+) -> (Vec<u8>, bool) {
     let mut out: Vec<u8> = Vec::new();
     if has_bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
-    match encoding {
-        FileEncoding::Utf8 => out.extend_from_slice(content.as_bytes()),
-        FileEncoding::Legacy(enc) => {
-            let (bytes, _, _) = enc.encode(content);
-            out.extend_from_slice(&bytes);
+    let lossless = match encoding {
+        FileEncoding::Utf8 => {
+            out.extend_from_slice(content.as_bytes());
+            true
         }
-    }
-    out
+        FileEncoding::Legacy(enc) => {
+            let (bytes, _, had_errors) = enc.encode(content);
+            out.extend_from_slice(&bytes);
+            !had_errors
+        }
+    };
+    (out, lossless)
 }
 
 /// 原子写入文件（async 版本）

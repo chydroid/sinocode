@@ -1,7 +1,6 @@
 [
   "crates/sinocode-core/src/lib.rs::agent_checkpoint",
   "crates/sinocode-core/src/lib.rs::agent_loop_improvements",
-  "crates/sinocode-core/src/lib.rs::agent_runtime",
   "crates/sinocode-core/src/lib.rs::batch",
   "crates/sinocode-core/src/lib.rs::clarify",
   "crates/sinocode-core/src/lib.rs::compose_mode",

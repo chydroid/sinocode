@@ -185,6 +185,25 @@ pub(crate) fn fmt_elapsed(d: Duration) -> String {
     }
 }
 
+/// 输入缓存命中率：`cache_read / 账单口径输入`，无缓存信号时返回 None。
+///
+/// 分母必须用**账单口径输入**（core 的 `SessionStats::total_input_tokens` /
+/// `InferenceComplete::prompt_tokens` 已是该口径）：Anthropic 的 cache_read 与
+/// input 并列、OpenAI 的 cached_tokens 是 prompt 的子集，两者除以同一个
+/// billable 输入都能得到厂商视角的命中率。缓存读为 0（provider 未上报缓存）
+/// 时返回 None，避免把「不支持缓存」误画成 0% 命中。
+pub(crate) fn cache_hit_rate(cache_read: u64, prompt_tokens: u64) -> Option<f64> {
+    if cache_read == 0 || prompt_tokens == 0 {
+        return None;
+    }
+    Some((cache_read as f64 / prompt_tokens as f64).min(1.0))
+}
+
+/// `缓存命中 42%` 片段；无缓存信号时返回 None（调用方整段省略）。
+pub(crate) fn fmt_cache_hit(cache_read: u64, prompt_tokens: u64) -> Option<String> {
+    cache_hit_rate(cache_read, prompt_tokens).map(|r| format!("缓存命中 {:.0}%", r * 100.0))
+}
+
 /// token 数：`856` / `12.3k` / `123k`（TUI/REPL 单一来源）
 pub(crate) fn fmt_tokens_k(n: u64) -> String {
     if n < 1000 {
@@ -348,5 +367,23 @@ mod tests {
         assert_eq!(fmt_tokens_k(856), "856");
         assert_eq!(fmt_tokens_k(12_345), "12.3k");
         assert_eq!(fmt_tokens_k(123_456), "123k");
+    }
+
+    #[test]
+    fn cache_hit_rate_uses_billable_prompt_and_hides_without_signal() {
+        // Anthropic 口径：输入 1000 + cache_read 9000 中命中 9000 → 90%
+        assert_eq!(cache_hit_rate(9_000, 10_000).map(|r| r * 100.0), Some(90.0));
+        // provider 未上报缓存（cache_read=0）不得画成 0%
+        assert_eq!(cache_hit_rate(0, 10_000), None);
+        // 无输入 token 时无意义
+        assert_eq!(cache_hit_rate(100, 0), None);
+        // 防御性钳制：个别兼容网关会把 cached_tokens 报成大于 prompt
+        assert_eq!(cache_hit_rate(12_000, 10_000), Some(1.0));
+
+        assert_eq!(
+            fmt_cache_hit(9_000, 10_000).as_deref(),
+            Some("缓存命中 90%")
+        );
+        assert_eq!(fmt_cache_hit(0, 10_000), None);
     }
 }

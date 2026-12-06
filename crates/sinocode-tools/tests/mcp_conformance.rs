@@ -163,6 +163,8 @@ struct ResponseSpec {
     content_type: &'static str,
     extra_headers: Vec<(String, String)>,
     body: String,
+    /// 把响应体拆成两段写出（中间 yield），用于模拟事件/字符被 TCP 拆包
+    split_at: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -175,6 +177,10 @@ enum ServerMode {
     SseToolsList,
     /// SSE 流里先推 `notifications/tools/list_changed`，再推 tools/list 结果
     SseToolListChanged,
+    /// SSE 结果含多字节字符，且响应体被拆在多字节字符中间写出
+    SseSplitUtf8,
+    /// SSE 事件流结束时没有以空行收尾（最后一条事件仍须被解析）
+    SseEofWithoutTrailingBlank,
     ErrorOnCall,
 }
 
@@ -202,12 +208,20 @@ fn call_result() -> Value {
     })
 }
 
+fn call_result_with_text(text: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "isError": false
+    })
+}
+
 fn json_response(id: Value, result: Value, extra_headers: Vec<(String, String)>) -> ResponseSpec {
     ResponseSpec {
         status: 200,
         content_type: "application/json",
         extra_headers,
         body: json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+        split_at: None,
     }
 }
 
@@ -220,6 +234,7 @@ fn respond(mode: ServerMode, req: &CapturedRequest) -> ResponseSpec {
             content_type: "application/json",
             extra_headers: vec![],
             body: String::new(),
+            split_at: None,
         };
     }
 
@@ -261,6 +276,7 @@ fn respond(mode: ServerMode, req: &CapturedRequest) -> ResponseSpec {
                         "data: {}\n\n",
                         json!({"jsonrpc": "2.0", "id": id, "result": tool_definitions()})
                     ),
+                    split_at: None,
                 }
             } else if mode == ServerMode::SseToolListChanged {
                 // 服务端在同一事件流里先推通知、再给响应：客户端不能把通知
@@ -278,6 +294,7 @@ fn respond(mode: ServerMode, req: &CapturedRequest) -> ResponseSpec {
                         "data: {notification}\n\ndata: {}\n\n",
                         json!({"jsonrpc": "2.0", "id": id, "result": tool_definitions()})
                     ),
+                    split_at: None,
                 }
             } else {
                 json_response(id, tool_definitions(), vec![])
@@ -295,6 +312,39 @@ fn respond(mode: ServerMode, req: &CapturedRequest) -> ResponseSpec {
                         "error": {"code": -32603, "message": "scenario-error-marker"}
                     })
                     .to_string(),
+                    split_at: None,
+                }
+            } else if mode == ServerMode::SseSplitUtf8 {
+                // 「中」是多字节字符：让响应体在这个字符的 UTF-8 序列中间被拆包。
+                let body = format!(
+                    "data: {}
+
+",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": call_result_with_text("中文😀pong")
+                    })
+                );
+                let split = body.find('中').map(|i| i + 1);
+                ResponseSpec {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    extra_headers: vec![],
+                    body,
+                    split_at: split,
+                }
+            } else if mode == ServerMode::SseEofWithoutTrailingBlank {
+                // 最后一条事件不以空行收尾：流关闭时仍必须把它当有效事件解析。
+                ResponseSpec {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    extra_headers: vec![],
+                    body: format!(
+                        "data: {}",
+                        json!({"jsonrpc": "2.0", "id": id, "result": call_result()})
+                    ),
+                    split_at: None,
                 }
             } else {
                 json_response(id, call_result(), vec![])
@@ -309,6 +359,7 @@ fn respond(mode: ServerMode, req: &CapturedRequest) -> ResponseSpec {
                 "error": {"code": -32601, "message": format!("unexpected method {other}")}
             })
             .to_string(),
+            split_at: None,
         },
     }
 }
@@ -378,7 +429,16 @@ async fn write_http_response(stream: &mut TcpStream, spec: ResponseSpec) -> std:
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(spec.body.as_bytes()).await?;
+    match spec.split_at {
+        Some(at) if at < spec.body.len() => {
+            // 拆成两个 TCP 写出，中间让出执行权，确保客户端看到两个 chunk
+            stream.write_all(&spec.body.as_bytes()[..at]).await?;
+            stream.flush().await?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            stream.write_all(&spec.body.as_bytes()[at..]).await?;
+        }
+        _ => stream.write_all(spec.body.as_bytes()).await?,
+    }
     stream.flush().await
 }
 
@@ -793,6 +853,56 @@ async fn scenario_sse_tool_list_changed() -> Vec<Check> {
     ]
 }
 
+async fn scenario_sse_split_utf8() -> Vec<Check> {
+    let mut s = Scenario::start(ServerMode::SseSplitUtf8).await;
+    let init = s.client.initialize().await;
+    let call = s.client.call_tool("echo", json!({})).await;
+    s.finish();
+    let text = call
+        .as_ref()
+        .ok()
+        .and_then(|r| r.content.clone())
+        .unwrap_or_default();
+
+    vec![
+        check(
+            "handshake-succeeds",
+            init.is_ok(),
+            format!("initialize 结果: {init:?}"),
+        ),
+        check(
+            "split-multibyte-utf8-preserved",
+            text.contains("中文😀pong"),
+            format!("跨 chunk 多字节字符解析结果: {text:?}"),
+        ),
+    ]
+}
+
+async fn scenario_sse_eof_without_trailing_blank() -> Vec<Check> {
+    let mut s = Scenario::start(ServerMode::SseEofWithoutTrailingBlank).await;
+    let init = s.client.initialize().await;
+    let call = s.client.call_tool("echo", json!({})).await;
+    s.finish();
+    let text = call
+        .as_ref()
+        .ok()
+        .and_then(|r| r.content.clone())
+        .unwrap_or_default();
+
+    vec![
+        check(
+            "handshake-succeeds",
+            init.is_ok(),
+            format!("initialize 结果: {init:?}"),
+        ),
+        check(
+            "unterminated-final-event-parsed",
+            text.contains("pong-from-scenario"),
+            format!("流结束前未收尾事件的解析结果: {text:?}"),
+        ),
+    ]
+}
+
 async fn scenario_jsonrpc_error() -> Vec<Check> {
     let mut s = Scenario::start(ServerMode::ErrorOnCall).await;
     let init = s.client.initialize().await;
@@ -958,6 +1068,11 @@ async fn mcp_client_conformance_regression_gate() {
     results.insert("no-session-id".into(), scenario_no_session_id().await);
     results.insert("tools".into(), scenario_tools().await);
     results.insert("sse".into(), scenario_sse().await);
+    results.insert("sse-split-utf8".into(), scenario_sse_split_utf8().await);
+    results.insert(
+        "sse-eof-without-trailing-blank".into(),
+        scenario_sse_eof_without_trailing_blank().await,
+    );
     results.insert(
         "sse-tool-list-changed".into(),
         scenario_sse_tool_list_changed().await,

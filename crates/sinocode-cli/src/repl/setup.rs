@@ -222,6 +222,7 @@ impl ReplSession {
             planned_steps: Vec::new(),
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
+            total_cache_read_tokens: 0,
             max_tool_iterations: max_iterations,
             extended_thinking,
             scheduler: scheduler.clone(),

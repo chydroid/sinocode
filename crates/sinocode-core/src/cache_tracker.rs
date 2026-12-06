@@ -237,6 +237,22 @@ impl CacheTracker {
                     prev, cur
                 ),
             }),
+            // 工具从「有」变「无」同样是整段前缀失效：请求体里 tools 字段消失，
+            // provider 侧缓存必然 miss。旧实现只在两侧都有指纹时比较，这条路径
+            // 被静默吞掉（例如 MCP 工具全部掉线、或某处把 tools 传成 None/空表
+            // 却忘了 reset）。
+            (Some(prev), None) => Some(CacheViolation {
+                turn: self.turn,
+                message_count: current_hashes.len(),
+                expected_hash: Some(prev),
+                actual_hash: 0,
+                reason: format!(
+                    "工具列表从非空变为空/未传（expected {:016x}）—— 请求体 tools 字段消失，\
+                     整段 prompt cache 失效但 CacheTracker 未被 reset。可能来源：MCP 工具全部\
+                     掉线/重连、动态注册被清空、或调用方传了 None/空表",
+                    prev
+                ),
+            }),
             _ => None,
         };
 
@@ -1027,6 +1043,44 @@ mod tests {
         tracker.reset();
         assert!(tracker
             .record_request_with_tools(&msgs, Some(&tools2))
+            .is_none());
+    }
+
+    /// 回归：工具从「有」变「无」（None / 空表）同样是整段前缀失效。
+    /// 旧实现只比较「两侧都有指纹」的情形，Some→None 被静默吞掉。
+    #[test]
+    fn cache_tracker_detects_tools_disappearing() {
+        let msgs = vec![ChatMessage::system("系统")];
+        let tools = vec![tool_def(
+            "read_file",
+            "读取",
+            serde_json::json!({"type": "object"}),
+        )];
+
+        // 先建立基准
+        let mut tracker = CacheTracker::new();
+        assert!(tracker
+            .record_request_with_tools(&msgs, Some(&tools))
+            .is_none());
+
+        // 传 None
+        let violation = tracker.record_request_with_tools(&msgs, None);
+        assert!(violation.is_some(), "Some→None 必须触发违背");
+        assert!(violation.unwrap().reason.contains("工具列表从非空变为空"));
+
+        // 空表同样视为「无工具」
+        let mut tracker = CacheTracker::new();
+        assert!(tracker
+            .record_request_with_tools(&msgs, Some(&tools))
+            .is_none());
+        let violation = tracker.record_request_with_tools(&msgs, Some(&[]));
+        assert!(violation.is_some(), "Some→空表必须触发违背");
+
+        // 反向 None→Some 不报（首次出现工具，无基准）
+        let mut tracker = CacheTracker::new();
+        assert!(tracker.record_request_with_tools(&msgs, None).is_none());
+        assert!(tracker
+            .record_request_with_tools(&msgs, Some(&tools))
             .is_none());
     }
 }

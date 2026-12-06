@@ -76,7 +76,7 @@ pub(super) async fn execute_write_file(
     // 2026-11-21 实测缺陷：此前直接写 `content.as_bytes()`，于是
     // UTF-8 BOM 被静默丢弃、GBK 文件被转成 UTF-8——原编辑器/编译器再按 GBK
     // 打开就是乱码（「你好世界」→「浣犲ソ涓栫晫」）。新建文件仍按 UTF-8 无 BOM。
-    let bytes = crate::encode_with_encoding(content, encoding, has_bom);
+    let (bytes, encoding_lossless) = crate::encode_with_encoding(content, encoding, has_bom);
     crate::atomic_write_file(&full_path, &bytes)
         .await
         // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
@@ -98,6 +98,15 @@ pub(super) async fn execute_write_file(
         encoding_label,
         diff
     );
+    if !encoding_lossless {
+        // Legacy 编码无法表示内容中的部分字符：encoding_rs 已写成 `&#NNNN;`
+        // 实体，文件内容与模型给的并不一致。必须显式告知，否则模型会基于
+        // 「写入成功」继续，用户拿到的却是被转义的源码。
+        receipt.push_str(
+            "\n\n[编码警告] 文件原编码无法表示内容中的部分字符，这些字符已被写成 \
+             `&#NNNN;` 数字实体，文本并非原样。如需保留原文，请把文件转为 UTF-8 后重写。",
+        );
+    }
     // 新建校验/探针脚本：轻量提示复用与清理，不做硬阻断。
     if previous.is_empty() {
         if let Some(note) = scratch_script_note(&full_path) {
@@ -392,7 +401,7 @@ pub(super) async fn execute_edit_file(
         });
     }
 
-    write_edit_file_with_encoding(
+    let encoding_lossless = write_edit_file_with_encoding(
         "edit_file",
         &full_path,
         &new_content,
@@ -451,6 +460,12 @@ pub(super) async fn execute_edit_file(
     }
     if file_was_stale {
         summary.push_str("\n[过期提示] 文件此前已被外部修改，本次基于磁盘最新内容编辑。");
+    }
+    if !encoding_lossless {
+        summary.push_str(
+            "\n[编码警告] 文件原编码无法表示新内容中的部分字符，这些字符已被写成 \
+             `&#NNNN;` 数字实体，文本并非原样。如需保留原文，请把文件转为 UTF-8 后重写。",
+        );
     }
 
     let mut result = ToolExecutionResult::success("edit_file", summary);
@@ -972,6 +987,9 @@ pub(super) async fn read_file_for_edit(
 
 /// 原子写入编辑后的文件内容（保留原文件编码与 BOM）
 ///
+/// 返回「编码是否无损」：Legacy 编码无法表示新内容里的字符时为 `false`，
+/// 此时磁盘上已被写成 `&#NNNN;` 实体，调用方必须向模型/用户提示。
+///
 /// 写入成功后同步更新文件内容指纹注册表，使后续 multi_edit 的过期校验
 /// 基于最新内容比对，避免误报过期。
 pub(super) fn write_edit_file_with_encoding(
@@ -981,15 +999,15 @@ pub(super) fn write_edit_file_with_encoding(
     encoding: crate::FileEncoding,
     has_bom: bool,
     context: &ToolContext,
-) -> ToolResult<()> {
-    let bytes = crate::encode_with_encoding(new_content, encoding, has_bom);
+) -> ToolResult<bool> {
+    let (bytes, lossless) = crate::encode_with_encoding(new_content, encoding, has_bom);
     // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框（edit_file 路径）
     crate::atomic_write_file_sync(full_path, &bytes)
         .map_err(|e| file_io_error(tool, "写入文件", &full_path.to_string_lossy(), &e))?;
     // 写入成功：以最新写入内容更新指纹（读到的编码可能被解码为 \r\n 归一化，
     // 指纹始终基于解码后文本，与 read_file / read_file_for_edit 的记录口径一致）
     record_file_fingerprint(context, full_path, new_content);
-    Ok(())
+    Ok(lossless)
 }
 
 /// 计算文件内容指纹（默认 SipHash-1-3，仅需会话内一致性，无需密码学强度）
@@ -2023,6 +2041,35 @@ mod scratch_note_tests {
             (FileEncoding::Utf8, false),
             "纯 ASCII 不强制 BOM"
         );
+    }
+
+    /// Legacy 编码无法表示新字符时，`encode_with_encoding` 必须报告
+    /// 「非无损」，调用方据此给模型/用户可见的编码警告（旧实现静默写坏）。
+    #[test]
+    fn encode_reports_lossy_legacy_conversion() {
+        // GBK 能表示中文，但表示不了 emoji。
+        let (bytes, lossless) = crate::encode_with_encoding(
+            "中文😀",
+            crate::FileEncoding::Legacy(encoding_rs::GBK),
+            false,
+        );
+        assert!(!lossless, "GBK 无法表示 emoji，必须报告非无损");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("&#128512;"),
+            "encoding_rs 会用数字实体替换不可表示字符: {text}"
+        );
+
+        let (_bytes, lossless) = crate::encode_with_encoding(
+            "纯中文",
+            crate::FileEncoding::Legacy(encoding_rs::GBK),
+            false,
+        );
+        assert!(lossless, "GBK 可表示的文本必须报告无损");
+
+        let (_bytes, lossless) =
+            crate::encode_with_encoding("😀", crate::FileEncoding::Utf8, false);
+        assert!(lossless, "UTF-8 永远无损");
     }
 
     #[test]

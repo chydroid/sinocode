@@ -1052,8 +1052,16 @@ impl AgentLoop {
             // 测试构建下跳过：全局校准因子会被 mock usage 污染，影响其他测试的 token 断言
             #[cfg(not(test))]
             if let Some(ref u) = last_usage {
+                // 此处 self.messages 仍是**本轮请求体**（助手消息由调用方在
+                // infer_stream 返回后才 push），估算口径正确。
                 let estimated = self.context.estimate_tokens_for(&self.messages);
-                crate::token_counter::observe_actual_tokens(estimated, u.prompt_tokens as usize);
+                if let Some(sample) = crate::token_counter::calibration_sample(
+                    estimated,
+                    u,
+                    &self.provider.provider_type(),
+                ) {
+                    crate::token_counter::observe_actual_tokens(sample.estimated, sample.actual);
+                }
                 // A2：真实缓存命中率观测（前缀稳定但命中率骤降 → harness bust 诊断）
                 // 分母必须用协议感知口径：Anthropic 下 prompt_tokens 不含缓存命中部分，
                 // 用 billable_input_tokens 才能拿到「本次实际发送的总输入」。

@@ -778,8 +778,12 @@ impl ToolExecutor {
                     ));
                 }
                 let new_content = content.replacen(&new_str, &old_str, 1);
-                write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
-                Ok(format!("已撤销 edit_file: {} (恢复旧文本)", file_path))
+                let lossless =
+                    write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
+                Ok(undo_receipt(
+                    format!("已撤销 edit_file: {} (恢复旧文本)", file_path),
+                    lossless,
+                ))
             }
             UndoAction::WriteFile {
                 file_path,
@@ -828,8 +832,12 @@ impl ToolExecutor {
                     ));
                 }
                 let new_content = content.replacen(&old_str, &new_str, 1);
-                write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
-                Ok(format!("已重做 edit_file: {} (重新应用编辑)", file_path))
+                let lossless =
+                    write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
+                Ok(undo_receipt(
+                    format!("已重做 edit_file: {} (重新应用编辑)", file_path),
+                    lossless,
+                ))
             }
             UndoAction::WriteFile {
                 file_path,
@@ -1356,14 +1364,29 @@ async fn read_decoded_for_undo(
 /// 撤销/重做 `edit_file` 时写回文件：按读入时的同一编码与 BOM 重新编码。
 ///
 /// 走原子写入，避免撤销过程中崩溃留下半截文件（旧实现是裸 `fs::write`）。
+/// 撤销/重做回执：原编码无法表示恢复内容时补一条编码警告。
+///
+/// 与 `write_file` / `edit_file` 的回执同口径——否则撤销看似成功，
+/// 磁盘上却是 `&#NNNN;` 实体，用户与模型都无从察觉。
+fn undo_receipt(mut message: String, lossless: bool) -> String {
+    if !lossless {
+        message.push_str(
+            "\n[编码警告] 文件原编码无法表示恢复内容中的部分字符，这些字符已被写成 \
+             `&#NNNN;` 数字实体。",
+        );
+    }
+    message
+}
+
 async fn write_encoded_for_undo(
     full_path: &std::path::Path,
     content: &str,
     encoding: crate::FileEncoding,
     has_bom: bool,
-) -> ToolResult<()> {
-    let bytes = crate::encode_with_encoding(content, encoding, has_bom);
+) -> ToolResult<bool> {
+    let (bytes, lossless) = crate::encode_with_encoding(content, encoding, has_bom);
     crate::atomic_write_file(full_path, &bytes)
         .await
-        .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))
+        .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
+    Ok(lossless)
 }

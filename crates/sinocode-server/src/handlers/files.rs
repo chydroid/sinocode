@@ -431,12 +431,27 @@ pub async fn edit_file(
     })))
 }
 
+/// 文件树允许的最大递归深度。
+///
+/// `depth` 来自请求参数（GET query / POST body），此前直接透传：传
+/// `depth=100000` 会在同步线程上递归到栈溢出（abort 整个 server 进程），
+/// 传超大值也会让单次请求遍历整棵目录树。正常 UI 只用到 3 层左右，
+/// 16 层已远超实际需要。
+const MAX_TREE_DEPTH: usize = 16;
+
 /// 递归构建文件树
+///
+/// 安全约束：
+/// - 深度钳制到 [`MAX_TREE_DEPTH`]，防请求参数导致栈溢出；
+/// - **不跟随符号链接**：`read_dir` 返回的条目用 `file_type()`（等价
+///   `symlink_metadata`）判断，链接本身被跳过。否则指向根目录之外的链接
+///   会把外部文件名/结构泄漏给客户端，自引用链接还会造成重复遍历。
 fn build_file_tree(
     path: &Path,
     max_depth: usize,
     current_depth: usize,
 ) -> Result<FileTreeNode, ApiError> {
+    let max_depth = max_depth.min(MAX_TREE_DEPTH);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -473,6 +488,11 @@ fn build_file_tree(
                     }
                     // 跳过隐藏文件/目录（以 . 开头，但排除 .sinocode）
                     if entry_name.starts_with('.') && entry_name != ".sinocode" {
+                        continue;
+                    }
+                    // 不跟随符号链接（含 Windows 目录联接）：file_type 不解析链接，
+                    // is_symlink 为真时整条跳过，防根外泄漏与链接环重复遍历。
+                    if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
                         continue;
                     }
 
@@ -578,5 +598,49 @@ mod tests {
 
         let result = validate_path_within_root("subdir/nested/file.txt", root).await;
         assert!(result.is_ok(), "子目录路径应通过: {:?}", result.err());
+    }
+
+    /// 请求里的 depth 必须被钳制：超大 depth 不得让递归突破 `MAX_TREE_DEPTH`，
+    /// 否则同步线程栈溢出会 abort 整个 server。
+    #[test]
+    fn build_file_tree_clamps_excessive_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = tmp.path().to_path_buf();
+        for i in 0..(MAX_TREE_DEPTH + 4) {
+            dir = dir.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tree = build_file_tree(tmp.path(), usize::MAX, 0).unwrap();
+
+        // 节点层数 = 根 + 每层子目录；`current_depth < max_depth` 最多展开
+        // max_depth 层，因此总层数上界为 MAX_TREE_DEPTH + 1。
+        fn depth_of(node: &FileTreeNode) -> usize {
+            1 + node.children.iter().map(depth_of).max().unwrap_or(0)
+        }
+        assert!(
+            depth_of(&tree) <= MAX_TREE_DEPTH + 1,
+            "depth 未钳制，实际层数 {}",
+            depth_of(&tree)
+        );
+        // 建了 MAX_TREE_DEPTH + 4 层：未钳制时应为 MAX_TREE_DEPTH + 5，钳制后必须更浅。
+        assert!(depth_of(&tree) < MAX_TREE_DEPTH + 5);
+    }
+
+    /// 指向目录的符号链接不得被文件树跟随（根外结构泄漏 + 链接环重复遍历）。
+    #[cfg(unix)]
+    #[test]
+    fn build_file_tree_skips_symlinked_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let tree = build_file_tree(&root, 3, 0).unwrap();
+        let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
+        assert!(!names.contains(&"link"), "符号链接目录被跟随: {names:?}");
     }
 }

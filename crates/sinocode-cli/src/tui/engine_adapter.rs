@@ -302,13 +302,19 @@ async fn handle_event(
             has_tool_calls,
             prompt_tokens,
             completion_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
             ..
         } => {
             let _ = tx.send(AppEvent::StreamDone);
             if let (Some(p), Some(c)) = (prompt_tokens, completion_tokens) {
+                // 缓存字段由 core 逐请求透出（None = 网关未回 usage）。
+                // 旧实现用 `..` 丢弃，TUI 因此永远看不到输入缓存命中率。
                 let _ = tx.send(AppEvent::Usage {
                     prompt_tokens: p,
                     completion_tokens: c,
+                    cache_read_tokens: cache_read_tokens.unwrap_or(0),
+                    cache_creation_tokens: cache_creation_tokens.unwrap_or(0),
                 });
             }
             // 非流式回退时 core 仍会给完整 content；流式时 content 可能与

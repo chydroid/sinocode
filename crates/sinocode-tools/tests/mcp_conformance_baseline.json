@@ -58,6 +58,20 @@
       ],
       "failing": []
     },
+    "sse-eof-without-trailing-blank": {
+      "passing": [
+        "handshake-succeeds",
+        "unterminated-final-event-parsed"
+      ],
+      "failing": []
+    },
+    "sse-split-utf8": {
+      "passing": [
+        "handshake-succeeds",
+        "split-multibyte-utf8-preserved"
+      ],
+      "failing": []
+    },
     "sse-tool-list-changed": {
       "passing": [
         "handshake-succeeds",

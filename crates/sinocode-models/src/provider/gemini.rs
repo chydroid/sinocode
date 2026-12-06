@@ -693,6 +693,25 @@ impl GeminiSseStream {
         }
     }
 
+    /// 判断新到的同名 `functionCall.args` 是否是上一次调用的**参数续片**。
+    ///
+    /// Gemini 原生协议把 `args` 当作完整 JSON 对象下发，不会拆成字符串碎片；
+    /// 只有部分聚合网关才按字节流拆分。旧实现只要「同名」就无条件拼接，
+    /// 于是同一轮里两次调用同名工具（例如连续两次 `read_file`）会被粘成
+    /// `{"path":"a"}{"path":"b"}`——不是合法 JSON，下游要么解析失败，要么
+    /// 把空参数交给工具。
+    ///
+    /// 判定（`args_str` 是 `serde_json::to_string` 的产物，完整对象必以 `{` 开头）：
+    /// - 已累积的 args 是完整 JSON 对象 → 上一条已结束，新到的是另一个调用；
+    /// - 新到的 args 自身就是完整 JSON 对象 → 同上；
+    /// - 否则视为上一条的续片（拆分到多 chunk 的网关形态）。
+    fn is_argument_continuation(existing: &str, incoming: &str) -> bool {
+        let is_complete_object = |s: &str| {
+            s.trim_start().starts_with('{') && serde_json::from_str::<serde_json::Value>(s).is_ok()
+        };
+        !(is_complete_object(existing) || is_complete_object(incoming))
+    }
+
     /// 解析 Gemini SSE 事件并转换为 ChatStreamChunk
     fn parse_event(&mut self, data: &str) -> Option<ModelResult<ChatStreamChunk>> {
         let parsed: serde_json::Value = match serde_json::from_str(data) {
@@ -746,7 +765,9 @@ impl GeminiSseStream {
 
                 // 检查是否和 pending_tool_call 同名
                 if let Some((_id, existing_name, ref existing_args)) = &self.pending_tool_call {
-                    if *existing_name == name {
+                    if *existing_name == name
+                        && Self::is_argument_continuation(existing_args, &args_str)
+                    {
                         // 追加参数
                         let merged = format!("{}{}", existing_args, args_str);
                         self.pending_tool_call =
@@ -1002,6 +1023,55 @@ mod tests {
             schema.get("additionalProperties").is_none(),
             "Gemini 不接受 additionalProperties，必须剔除"
         );
+    }
+
+    /// 同一轮里两次调用**同名**工具必须各自成为独立调用，不得把两份完整
+    /// 参数粘成一个非法 JSON（旧实现无条件拼接：`{"path":"a"}{"path":"b"}`）。
+    #[test]
+    fn same_name_function_calls_stay_separate() {
+        let stream = GeminiSseStream::new(Box::pin(futures::stream::empty()), "m".into());
+        let mut s = stream;
+        let first = s
+            .parse_event(
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"a.txt"}}}]}}]}"#,
+            )
+            .unwrap()
+            .unwrap();
+        let second = s
+            .parse_event(
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"b.txt"}}}]}}]}"#,
+            )
+            .unwrap()
+            .unwrap();
+
+        let d1 = &first.choices[0].delta.tool_calls.as_ref().unwrap()[0];
+        let d2 = &second.choices[0].delta.tool_calls.as_ref().unwrap()[0];
+        assert_ne!(d1.index, d2.index, "两次调用必须落在不同 index 上");
+        assert_eq!(d2.name.as_deref(), Some("read_file"), "第二次必须带名字");
+        assert!(
+            d2.id.is_some(),
+            "第二次必须是新调用（带 id），而不是同名续片"
+        );
+        assert_eq!(d2.arguments.as_deref(), Some(r#"{"path":"b.txt"}"#));
+    }
+
+    /// 聚合网关把同一调用的 args 拆成多片时，仍按续片追加。
+    #[test]
+    fn fragmented_args_still_merge() {
+        let mut s = GeminiSseStream::new(Box::pin(futures::stream::empty()), "m".into());
+        // 非标准网关形态：args 直接是字符串碎片（非法 JSON）。
+        let _ = s.parse_event(
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":"{\"path\":"}}]}}]}"#,
+        );
+        let second = s
+            .parse_event(
+                r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":"\"a.txt\"}"}}]}}]}"#,
+            )
+            .unwrap()
+            .unwrap();
+        let d = &second.choices[0].delta.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(d.index, 1, "续片必须复用上一条的 index");
+        assert!(d.name.is_none(), "续片不得重复发名字");
     }
 
     /// Gemini 自报支持 JSON Schema 档位（否则上层不会附约束）。

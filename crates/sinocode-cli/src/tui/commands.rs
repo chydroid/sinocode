@@ -880,8 +880,15 @@ impl App {
             AppStatus::Error => "错误",
             AppStatus::WaitingAsync => "等待子代理返回结果",
         };
+        // 输入缓存命中率（provider 未上报缓存时显式说「未上报」，不画 0%）
+        let cache_hit = crate::turn_metrics::cache_hit_rate(
+            self.total_cache_read_tokens,
+            self.total_prompt_tokens,
+        )
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "未上报".to_string());
         format!(
-            "会话状态：\n  模型：{}\n  推理强度：{}\n  模式：{}\n  状态：{}\n  消息数：{}\n  工具数：{}\n  上下文窗口：{}\n  已用 token：{}（输入 {} / 输出 {}）\n  会话：{}",
+            "会话状态：\n  模型：{}\n  推理强度：{}\n  模式：{}\n  状态：{}\n  消息数：{}\n  工具数：{}\n  上下文窗口：{}\n  已用 token：{}（输入 {} / 输出 {}）\n  缓存命中：{}（读 {} / 写 {}）\n  会话：{}",
             self.model_name,
             self.reasoning_effort
                 .map(|effort| effort.as_str())
@@ -894,6 +901,9 @@ impl App {
             self.total_prompt_tokens + self.total_completion_tokens,
             self.total_prompt_tokens,
             self.total_completion_tokens,
+            cache_hit,
+            self.total_cache_read_tokens,
+            self.total_cache_creation_tokens,
             self.session_id.as_deref().unwrap_or("(未保存)"),
         )
     }
@@ -1593,9 +1603,17 @@ impl App {
             return;
         }
         let summary = sinocode_models::provider_activity::summary_text();
+        let cache = crate::turn_metrics::fmt_cache_hit(
+            self.total_cache_read_tokens,
+            self.total_prompt_tokens,
+        )
+        .unwrap_or_else(|| "缓存：未上报".to_string());
         self.push_notice(&format!(
-            "消费账本：\n{summary}\n本次会话已记账：输入 {} / 输出 {} Token。\n提示：/cost --all 聚合全部历史会话。",
-            self.total_prompt_tokens, self.total_completion_tokens
+            "消费账本：\n{summary}\n本次会话已记账：输入 {} / 输出 {} Token，{cache}（读 {} / 写 {}）。\n提示：/cost --all 聚合全部历史会话。",
+            self.total_prompt_tokens,
+            self.total_completion_tokens,
+            self.total_cache_read_tokens,
+            self.total_cache_creation_tokens
         ));
     }
 

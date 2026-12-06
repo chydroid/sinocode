@@ -403,6 +403,11 @@ fn live_status_meta(app: &App) -> Option<String> {
     if prompt > 0 || completion > 0 {
         parts.push(token_metrics(prompt, completion));
     }
+    // 输入缓存命中率：provider 回报 usage 后才出现；未上报缓存的 provider
+    // （cache_read 恒 0）不画，避免把「不支持缓存」误报成 0% 命中。
+    if let Some(rate) = app.live_turn_cache_hit() {
+        parts.push(format!("缓存{:.0}%", rate * 100.0));
+    }
     parts.push(
         if !app.async_inflight.is_empty() {
             "等待子代理返回结果…"
@@ -443,6 +448,12 @@ fn summary_rows(summary: &TurnSummary, t: &Theme) -> Vec<CachedRow> {
             summary.prompt_tokens,
             summary.completion_tokens,
         ));
+    }
+    // 本轮输入缓存命中率（与实时状态行同口径；无缓存信号时省略）
+    if let Some(seg) =
+        crate::turn_metrics::fmt_cache_hit(summary.cache_read_tokens, summary.prompt_tokens)
+    {
+        parts.push(seg);
     }
     let mut rows = vec![CachedRow::of(vec![
         (badge_style, format!(" {} ", summary.label)),

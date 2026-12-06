@@ -967,3 +967,129 @@ async fn stdio_notification_handler_cancels_token_and_advances_generation() {
     .await;
     assert_eq!(generation.get(), 1, "工具表变更通知必须推进代次");
 }
+
+/// 无换行符的超长输出不得让 reader 无界吃内存：超过行上限的内容被整行丢弃，
+/// 后续正常行照常解析。`read_line` 旧实现会一路增长缓冲区直到 OOM。
+#[tokio::test]
+async fn stdio_reader_bounds_oversized_line_and_recovers() {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let router = super::stdio_reader::ResponseRouter::new();
+    // 超长行会作为 ParseError 投给最老请求（id 1），后续响应照常路由到 id 2
+    let rx_oldest = router.register(1).await.unwrap();
+    let rx_later = router.register(2).await.unwrap();
+
+    let handle = tokio::spawn(super::stdio_reader::drive_stdio_reader_with_limit(
+        BufReader::new(reader),
+        router.clone(),
+        |_| async {},
+        || "EOF".to_string(),
+        1024,
+    ));
+
+    let mut writer = writer;
+    // 4 KiB 无换行超长行 + 换行，随后一条正常响应
+    let mut flood = vec![b'x'; 4096];
+    flood.push(b'\n');
+    writer.write_all(&flood).await.unwrap();
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n")
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    let oldest = tokio::time::timeout(std::time::Duration::from_secs(2), rx_oldest)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(oldest, super::stdio_reader::ReaderMessage::ParseError(_)),
+        "最老请求应收到超限 ParseError，实际 {:?}",
+        oldest
+    );
+
+    let later = tokio::time::timeout(std::time::Duration::from_secs(2), rx_later)
+        .await
+        .unwrap()
+        .unwrap();
+    match later {
+        super::stdio_reader::ReaderMessage::Response(v) => {
+            assert_eq!(v["result"]["ok"], true, "超长行之后必须恢复解析")
+        }
+        other => panic!("超长行不应连坐后续响应，实际 {:?}", other),
+    }
+    handle.abort();
+}
+
+/// 超长行本身要作为 ParseError 投给最老请求（而不是被静默跳过导致请求空等）。
+#[tokio::test]
+async fn stdio_reader_oversized_line_reports_parse_error() {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let router = super::stdio_reader::ResponseRouter::new();
+    let rx = router.register(9).await.unwrap();
+
+    let handle = tokio::spawn(super::stdio_reader::drive_stdio_reader_with_limit(
+        BufReader::new(reader),
+        router.clone(),
+        |_| async {},
+        || "EOF".to_string(),
+        64,
+    ));
+
+    let mut writer = writer;
+    let mut flood = vec![b'y'; 512];
+    flood.push(b'\n');
+    writer.write_all(&flood).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let got = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    match got {
+        super::stdio_reader::ReaderMessage::ParseError(msg) => {
+            assert!(msg.contains("上限"), "错误应说明超限: {msg}")
+        }
+        other => panic!("超长行应报 ParseError，实际 {:?}", other),
+    }
+    handle.abort();
+}
+
+/// SSE 事件边界按「空行」判定，CRLF / CR / LF 任意组合都要认；
+/// 单个行尾不能当边界（否则 `\r` 与 `\n` 分处两个 chunk 时会切出空事件）。
+#[test]
+fn take_sse_event_handles_mixed_line_endings() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"data: {\"a\":1}\n\n", b"data: {\"a\":1}"),
+        (b"data: {\"a\":1}\r\n\r\n", b"data: {\"a\":1}"),
+        (b"data: {\"a\":1}\r\r", b"data: {\"a\":1}"),
+        (b"data: {\"a\":1}\r\n\n", b"data: {\"a\":1}"),
+        (b"data: {\"a\":1}\n\r\n", b"data: {\"a\":1}"),
+    ];
+    for (input, want) in cases {
+        let (event, consumed) = super::take_sse_event(input)
+            .unwrap_or_else(|| panic!("应切出事件: {:?}", String::from_utf8_lossy(input)));
+        assert_eq!(event, *want, "输入 {:?}", String::from_utf8_lossy(input));
+        assert_eq!(consumed, input.len(), "必须消费完整边界");
+    }
+    // 没有空行 = 事件未结束
+    assert!(super::take_sse_event(b"data: {\"a\":1}\n").is_none());
+    assert!(super::take_sse_event(b"data: {\"a\":1}\r").is_none());
+}
+
+/// 跨 chunk 的多字节字符不得被 lossy 解码拆坏。
+#[test]
+fn sse_event_bytes_survive_split_utf8() {
+    let text = "data: {\"v\":\"中文😀\"}\n\n";
+    let bytes = text.as_bytes();
+    // 在「中」字的 UTF-8 三字节中间切开
+    let cut = text.find('中').unwrap() + 1;
+    assert!(!text.is_char_boundary(cut));
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(&bytes[..cut]);
+    // 第一个 chunk 里没有事件边界
+    assert!(super::take_sse_event(&buffer).is_none());
+    buffer.extend_from_slice(&bytes[cut..]);
+    let (event, _) = super::take_sse_event(&buffer).expect("补齐后应切出事件");
+    let decoded = String::from_utf8_lossy(&event);
+    assert!(decoded.contains("中文😀"), "跨 chunk 字符被拆坏: {decoded}");
+}

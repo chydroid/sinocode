@@ -2018,6 +2018,43 @@ fn render_token_panel(f: &mut Frame, area: Rect, app: &App) {
         .ratio(completion_ratio.min(1.0));
     f.render_widget(completion_gauge, layout[7]);
 
+    // 输入缓存命中率（借原本的空行，不改变面板布局）
+    //
+    // 只有 provider 真的上报过缓存（读或写 > 0）才画：未上报缓存的 provider
+    // 画成 0% 会误导用户以为缓存全 miss。命中率分母是账单口径输入 token，
+    // 与 core `SessionStats` / provider 计费一致。
+    if app.total_cache_read_tokens > 0 || app.total_cache_creation_tokens > 0 {
+        let mut spans = vec![Span::styled("缓存: ", Style::default().fg(Color::White))];
+        spans.push(Span::styled(
+            format!(
+                "读 {}",
+                crate::turn_metrics::fmt_tokens_k(app.total_cache_read_tokens)
+            ),
+            Style::default().fg(Color::Cyan),
+        ));
+        if let Some(rate) = crate::turn_metrics::cache_hit_rate(
+            app.total_cache_read_tokens,
+            app.total_prompt_tokens,
+        ) {
+            spans.push(Span::styled(
+                format!(" ({:.0}%)", rate * 100.0),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if app.total_cache_creation_tokens > 0 {
+            spans.push(Span::styled(
+                format!(
+                    " 写 {}",
+                    crate::turn_metrics::fmt_tokens_k(app.total_cache_creation_tokens)
+                ),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), layout[8]);
+    }
+
     // 上下文窗口
     let window_label = Paragraph::new(Line::from(vec![
         Span::styled("窗口: ", Style::default().fg(Color::White)),

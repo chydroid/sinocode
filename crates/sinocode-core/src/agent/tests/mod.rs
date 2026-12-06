@@ -944,3 +944,25 @@ async fn run_without_sink_emits_nothing() {
     );
     let _ = agent.run("你好".to_string()).await;
 }
+
+/// P1.4 回归：模型切换预压阈值必须是 `min(全局阈值, 目标窗口 × 80%)`。
+///
+/// 原实现误写为 `current_est.min(target_capacity)`，80% 判据从未生效：只有
+/// 水位超过整个窗口才会预压，切到小窗口模型时直接 400。
+#[test]
+fn model_switch_compaction_threshold_takes_min_of_global_and_window_ratio() {
+    use super::AgentLoop;
+
+    // 目标窗口 200K：80% = 160K；全局阈值 100K 更小 → 取 100K
+    assert_eq!(
+        AgentLoop::model_switch_compaction_threshold(100_000, 200_000),
+        100_000
+    );
+    // 目标窗口 32K：80% = 25.6K；全局阈值 100K 更大 → 取窗口比例
+    assert_eq!(
+        AgentLoop::model_switch_compaction_threshold(100_000, 32_000),
+        25_600
+    );
+    // 窗口为 0 的退化输入：阈值 0（由调用方 `current_est <= threshold` 早退兜住）
+    assert_eq!(AgentLoop::model_switch_compaction_threshold(100_000, 0), 0);
+}

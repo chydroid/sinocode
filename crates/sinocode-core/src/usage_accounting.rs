@@ -482,7 +482,10 @@ fn upsert_rollup(rec: &DailyUsageRecord, day: &str) {
             r#"INSERT INTO usage_rollups(day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd)
                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                ON CONFLICT(day,source,model) DO UPDATE SET
-                 provider=excluded.provider,
+                 -- 聚合键不含 provider：同一 (day,source,model) 可能被多个 provider
+                 -- 服务（路由/网关别名）。旧实现在每次 upsert 时把 provider 覆盖成
+                 -- 「最后一条」，仪表盘显示的归属会随请求顺序翻转。保留首次记录值，
+                 -- 结果确定且与全量重建（按 JSONL 顺序首见）一致。
                  prompt=prompt+excluded.prompt,
                  completion=completion+excluded.completion,
                  cache_hit=cache_hit+excluded.cache_hit,
@@ -557,7 +560,10 @@ fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
             r#"INSERT INTO usage_rollups(day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd)
                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                ON CONFLICT(day,source,model) DO UPDATE SET
-                 provider=excluded.provider,
+                 -- 聚合键不含 provider：同一 (day,source,model) 可能被多个 provider
+                 -- 服务（路由/网关别名）。旧实现在每次 upsert 时把 provider 覆盖成
+                 -- 「最后一条」，仪表盘显示的归属会随请求顺序翻转。保留首次记录值，
+                 -- 结果确定且与全量重建（按 JSONL 顺序首见）一致。
                  prompt=prompt+excluded.prompt,
                  completion=completion+excluded.completion,
                  cache_hit=cache_hit+excluded.cache_hit,
@@ -916,6 +922,30 @@ mod tests {
         assert!(t.today_cost > 0.0);
         assert_eq!(t.month_input, t.today_input);
         assert_eq!(t.all_cost, t.today_cost);
+        teardown_isolated_home();
+    }
+
+    /// 回归：同一 (day, source, model) 被不同 provider 服务时，聚合行的
+    /// provider 归属不得随写入顺序翻转（旧实现 DO UPDATE 每次都覆盖成
+    /// 「最后一条」）。保留首次记录值，且与全量重建口径一致。
+    #[test]
+    fn test_rollup_provider_is_stable_across_upserts() {
+        let (_lock, _dir) = setup_isolated_home();
+        record_usage("src", "same-model", "provider-a", 100, 10, 0, 100, 0.001);
+        record_usage("src", "same-model", "provider-b", 200, 20, 0, 200, 0.002);
+
+        let all = query_all();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].provider, "provider-a", "provider 归属应保留首次值");
+        assert_eq!(all[0].prompt, 300, "数值仍需累加");
+
+        // 全量重建走同一条口径（JSONL 顺序首见 provider-a）
+        reset_catalog();
+        rebuild_from_jsonl();
+        let rebuilt = query_all();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].provider, "provider-a");
+        assert_eq!(rebuilt[0].prompt, 300);
         teardown_isolated_home();
     }
 

@@ -936,15 +936,38 @@ impl AgentLoop {
     /// 同路径），失败不阻断模型切换（DSH 行为：MODEL_SWITCH_COMPACTION_FAILED 才
     /// 阻断，但 SinoCode 没有独立的目标模型 provider 实例，沿用当前 provider 做
     /// 摘要，失败则降级为「不压，让推理阶段 is_context_limit_error 兜底重试」）。
+    /// 模型切换预压的触发阈值（纯函数，便于回归测试）。
+    ///
+    /// 语义：`min(全局 compaction_threshold, 目标窗口 × 80%)`。两者取小是为了
+    /// 同时兜住两种配置——用户把全局阈值调得很小（主动早压），或目标模型窗口
+    /// 本身很小（必须按窗口比例压）。原实现用 `current_est.min(target_capacity)`，
+    /// 等于只有水位超过整个窗口才压，80% 判据从未生效。
+    pub(super) fn model_switch_compaction_threshold(
+        global_compaction_threshold: usize,
+        target_capacity: usize,
+    ) -> usize {
+        global_compaction_threshold
+            .min(crate::context::compaction_threshold_tokens(target_capacity))
+    }
+
     async fn precompact_for_model_switch(&mut self, target_model: &str) {
         let current_est = self.current_context_token_estimate();
-        let target_capacity = self
-            .context
-            .builder()
-            .budget()
-            .total_capacity
-            .min(self.provider.context_window());
-        let target_threshold = current_est.min(target_capacity);
+        // 目标容量取「引擎预算窗口」与「目标模型真实窗口」的较小者：
+        // 前者已含用户 `context_window` 收紧；后者优先查 `model_catalog` 的精确值
+        // （AGENTS.md 记录的双源有意并存：catalog 是精确值、`ProviderConfig` 是
+        // 保守预算），查不到才回退 provider 级窗口。只用 provider 窗口会在
+        // 切到同 provider 下的小窗口模型时把阈值算大，预压不触发直接 400。
+        let target_capacity = self.context.builder().budget().total_capacity.min(
+            sinocode_models::model_catalog::context_window(target_model)
+                .unwrap_or_else(|| self.provider.context_window()),
+        );
+        // 阈值 = min(全局 compaction_threshold, 目标窗口 × 80%)。
+        // 原实现写的是 `current_est.min(target_capacity)`：只有水位超过整个窗口
+        // 才压，80% 判据形同虚设，且与上方文档/`notify_model_switch` 注释不符。
+        let target_threshold = Self::model_switch_compaction_threshold(
+            self.config.compaction_threshold,
+            target_capacity,
+        );
         // 当前水位未超目标阈值时不压（避免无谓 LLM 调用）
         if current_est <= target_threshold {
             return;

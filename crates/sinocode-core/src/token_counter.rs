@@ -79,6 +79,37 @@ pub fn reset_calibration() {
     TOKEN_CALIBRATION.store(CALIBRATION_FIXED, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 一次校准观测的输入对：`(本地估算, 真实输入 token)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalibrationSample {
+    pub estimated: usize,
+    pub actual: usize,
+}
+
+/// 从一次推理的 usage 构造校准样本（纯函数，便于回归测试）。
+///
+/// 两个口径都容易写错，集中在这里：
+/// - `estimated` 必须是**本轮请求发送前**的消息估算。调用方若在
+///   `messages.push(assistant_msg)` 之后才估算，会把模型刚生成的输出也算进
+///   输入，校准因子被系统性压向「估算偏大 → 比例偏小」，后续压缩阈值判定
+///   随之失真。
+/// - `actual` 必须用协议感知的 [`Usage::billable_input_tokens`]：Anthropic 的
+///   `prompt_tokens` 不含缓存读/写两块，直接用它会让比例被系统性算小；
+///   OpenAI/DeepSeek 的 `prompt_tokens` 已含缓存命中，重复相加会翻倍。
+///
+/// 任一值为 0 时返回 `None`（与 `observe_actual_tokens` 的跳过条件一致）。
+pub fn calibration_sample(
+    estimated: usize,
+    usage: &sinocode_models::types::Usage,
+    provider: &sinocode_models::provider::ProviderType,
+) -> Option<CalibrationSample> {
+    let actual = usage.billable_input_tokens(provider.clone()) as usize;
+    if estimated == 0 || actual == 0 {
+        return None;
+    }
+    Some(CalibrationSample { estimated, actual })
+}
+
 /// R10-F15: token 缓存（HashMap + VecDeque 维护插入顺序）
 struct TokenCache {
     /// key → token 数
@@ -988,5 +1019,62 @@ mod tests {
         assert_eq!(measurement.per_message.len(), messages.len());
         assert!(measurement.per_message.iter().all(|tokens| *tokens > 0));
         assert!(!measurement.anchor_used);
+    }
+
+    /// 校准样本的 actual 必须走协议感知口径：Anthropic 的 prompt_tokens 不含
+    /// 缓存读写两块，OpenAI 系已含（重复相加会翻倍）。
+    #[test]
+    fn calibration_sample_uses_billable_input_per_protocol() {
+        use sinocode_models::provider::ProviderType;
+        use sinocode_models::types::Usage;
+
+        let anthropic_usage = Usage {
+            prompt_tokens: 1_000,
+            completion_tokens: 50,
+            total_tokens: 1_050,
+            cache_read_input_tokens: 4_000,
+            cache_creation_input_tokens: 500,
+        };
+        let sample = calibration_sample(2_000, &anthropic_usage, &ProviderType::Anthropic)
+            .expect("非零样本");
+        assert_eq!(sample.estimated, 2_000);
+        assert_eq!(sample.actual, 5_500, "Anthropic = prompt + read + creation");
+
+        let openai_usage = Usage {
+            prompt_tokens: 5_500,
+            completion_tokens: 50,
+            total_tokens: 5_550,
+            cache_read_input_tokens: 4_000,
+            cache_creation_input_tokens: 0,
+        };
+        let sample =
+            calibration_sample(2_000, &openai_usage, &ProviderType::OpenAI).expect("非零样本");
+        assert_eq!(sample.actual, 5_500, "OpenAI 的 prompt 已含缓存命中");
+    }
+
+    /// 估算为 0 或真实输入为 0 时不产生样本（与 observe_actual_tokens 的跳过一致）
+    #[test]
+    fn calibration_sample_skips_zero_inputs() {
+        use sinocode_models::provider::ProviderType;
+        use sinocode_models::types::Usage;
+
+        let empty = Usage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        };
+        assert!(calibration_sample(0, &empty, &ProviderType::OpenAI).is_none());
+        assert!(calibration_sample(100, &empty, &ProviderType::OpenAI).is_none());
+        let ok = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 0,
+            total_tokens: 100,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        };
+        assert!(calibration_sample(0, &ok, &ProviderType::OpenAI).is_none());
+        assert!(calibration_sample(100, &ok, &ProviderType::OpenAI).is_some());
     }
 }
