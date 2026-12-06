@@ -1,4 +1,6 @@
-## [Unreleased] — GitHub Actions 全红修复（工具链 channel / 平台假设 / GUI 打包）
+## [1.0.634] — 2026-12-06
+
+### GitHub Actions 全红修复（工具链 channel / 平台假设 / GUI 打包）
 
 **根因**：仓库从 Gitee 同步到 GitHub 后首次跑 CI，13 个 job 失败，可归为五类：
 
