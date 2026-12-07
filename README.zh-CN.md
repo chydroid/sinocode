@@ -147,6 +147,9 @@ cd gui && npm install && npm run tauri build
 # CLI 交互模式（默认进入 TUI，`--repl` 进入经典 REPL）
 cargo run -p sinocode-cli
 
+# sino 是同一 TUI 入口的短命令
+cargo run -p sinocode-cli --bin sino
+
 # CLI 单次执行（Headless）
 cargo run -p sinocode-cli -- -p "解释 src/main.rs"
 
@@ -160,6 +163,8 @@ cd gui && npm run tauri dev
 ### 安装包
 
 每个稳定版本会发布 `SinoCode_<version>_x64-setup.exe` 安装包，可从 [Releases](https://gitee.com/chydroid/sinocode/releases) 页下载安装。
+
+CLI 便携包 `SinoCode_CLI_<version>_win64.zip` 同时提供 `sinocode.exe` 与短命令 `sino.exe`；两者无参数启动均进入 TUI。
 
 ### 测试
 

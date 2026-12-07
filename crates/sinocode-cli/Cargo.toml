@@ -6,11 +6,21 @@ authors.workspace = true
 license.workspace = true
 description = "SinoCode CLI：终端交互界面、命令解析"
 repository = "https://github.com/sinocode-community/sinocode"
+# 加了第二个 bin 后，裸 `cargo run -p sinocode-cli` 会因无法确定目标而报错；
+# default-run 保持原有开发/文档命令仍启动主程序。
+default-run = "sinocode"
 
 # CLI 是二进制 crate
 [[bin]]
 name = "sinocode"
 path = "src/main.rs"
+
+# `sino` 短命令启动器：只解析同目录的 sinocode 并转交 argv（见 src/bin/sino.rs）。
+# 刻意不做成第二份完整 CLI 编译，也不做安装期复制/硬链接——自动更新只替换
+# sinocode.exe，副本/硬链接会永久停留在旧版本。
+[[bin]]
+name = "sino"
+path = "src/bin/sino.rs"
 
 [dependencies]
 # 异步运行时

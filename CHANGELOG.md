@@ -1,3 +1,79 @@
+## [1.0.637] — 2026-12-07
+
+### 修复 1.0.636 的 GitHub Actions 四项失败
+
+1. **`clippy` / `Feature Combos (extension-wasm)`：exit 101**。CI 的 `stable` 是
+   rustc **1.100.1**，比开发机 1.99.0 多出 `needless_return` / `unused_mut`
+   等 lint，命中的全是 Linux 才编译的分支（本机 Windows 门禁看不见）：
+   - 把 13 处 `if cond { return true; } false` / `return X;` 收成尾表达式
+     （`power_inhibit.rs`、`goal_gate.rs`、`session_search.rs`、`embedding.rs`、
+     `provider/transport.rs`、`executor/{web,search_shell,impl_mcp_undo}.rs`）。
+   - `code_validation.rs` / `marketplace.rs` 的 `let mut cmd` 仅 Windows 分支
+     需要 `mut`，加 `#[cfg_attr(not(target_os = "windows"), allow(unused_mut))]`。
+   - `process_tree.rs` 的 `tracing::debug` 仅在 Windows 使用，按平台导入。
+   - `sinocode-tools/src/lib.rs`：GBK/Shift_JIS/Big5 输出解码原被 `#[cfg(windows)]`
+     整段门控，Linux 上 `encoding_rs` 引用为零导致 feature 组合编译失败；改为
+     全平台启用，与 `sinocode-sandbox` 规则文件的解码口径一致。
+   - `wasm_manifest.rs::resolve_within` 在 Unix 上补拒绝盘符/根相对路径
+     （`C:\evil.wasm` 在 Unix 不是绝对路径）。
+   - 证据：WSL（rustc 1.100.1，与 CI 同版本）上
+     `cargo clippy --workspace --all-targets --exclude sinocode-gui -- -D warnings`
+     与 `cargo clippy -p sinocode-plugins --features extension-wasm --all-targets
+     -- -D warnings` 均 exit 0；`cargo test -p sinocode-plugins --features
+     extension-wasm` 全过。
+2. **`Test (ubuntu-latest)` 6 小时超时**。`tui/tests.rs` 的
+   `unbound_ctrl_combos_do_not_leak_into_input` 遍历到 `'g'`，而 Ctrl+G 在默认
+   键位表里绑定 `external_editor`，会真的启动 `$VISUAL/$EDITOR`；无 TTY 的 CI
+   回退 `vi` 后永久等待 stdin。测试改为不再遍历 `'g'` 并注释原因。
+   证据：WSL 全量 `cargo test --workspace --exclude sinocode-gui --no-fail-fast`
+   **5272 passed / 0 failed**（约 5 分钟跑完，不再挂起），
+   `target/mcp-conformance-checks.json` 正常产出。
+3. **`Security Audit` 13 warnings**。`serde_json` 1.0.151 命中
+   RUSTSEC-2026-0649 / RUSTSEC-2026-0650（2026-12-06 新增），升级到
+   `Cargo.lock` 中的 **1.0.157**（`rust-version = "1.71"`，不破 MSRV 1.91）。
+   证据：`cargo audit` → 0 vulnerabilities / 0 warnings；
+   `cargo metadata --locked --format-version 1`（完整解析，非 `--no-deps`）通过。
+4. **Windows 崩溃会话判活**（顺带修复，1.0.636 引入的检查路径暴露）：
+   `crash_recovery.rs` 的 `windows_is_pid_running` 原来「能 `OpenProcess` 即存活」，
+   但进程退出后内核对象在句柄全关前仍可打开（僵尸期），已退出的子进程被误判
+   存活，崩溃会话永远检测不到。改为 `GetExitCodeProcess` 查询仍为
+   `STILL_ACTIVE` 才算存活，并补「真实启动再退出」的 `dead_pid()` 测试夹具。
+
+验证：`cargo fmt --all -- --check` 干净；`check-wiring.ps1` 157 条接线契约 +
+4 条发布链契约全过；前端 `npm run typecheck` / `npm run test` 全绿。
+
+### 新增 `sino` 短命令
+
+- 需求：终端里输入 `sino` 与 `sinocode` 都应进入本项目 TUI。
+- 方案：新增极薄的转发器 bin（`crates/sinocode-cli/src/bin/sino.rs`），解析
+  **同目录**的 `sinocode`，原样转交 argv/env/stdio 与退出码。不做第二份完整
+  CLI 编译（构建时间与发布包体积翻倍），也不在安装期复制/硬链接主程序——
+  自动更新只替换 `current_exe`（`sinocode.exe`），副本/硬链接会永久停留在
+  旧版本，造成「sinocode 是新版、sino 是旧版」的版本分裂。转发器自身不含
+  版本逻辑，主程序更新后 `sino` 自动跟随。
+- 接线：
+  - `[package].default-run = "sinocode"`：新增第二个 bin 后裸
+    `cargo run -p sinocode-cli` 仍启动主程序，原有开发命令不变。
+  - `scripts/publish.ps1` / `scripts/pack_cli_zip.py`：CLI 便携 zip 增加
+    `sino.exe`，并校验构建产物存在。
+  - `crates/sinocode-cli/src/updater.rs`：应用 pending 更新时 best-effort
+    落位升级包内的 `sino.exe`（与 `bin/rg.exe` 同口径），老用户只靠自动
+    更新也能获得短命令。
+  - `.github/workflows/release.yml`：Unix tar 与 Windows zip 均打包
+    `sinocode` + `sino`。
+  - `scripts/check-wiring.ps1`：新增 4 条发布链契约（Cargo 目标 → 两个打包
+    脚本 → 自动更新），防止重构打包链时静默丢掉别名。
+- 测试：转发器解析同目录主程序/拒绝猜测 2 项；updater 升级落位
+  `sino.exe` 1 项（Windows）。
+- **验证**：`cargo fmt --all -- --check` 干净；`cargo clippy --release
+  -p sinocode-cli --bin sino / --bin sinocode -- -D warnings` 零告警；
+  `cargo test --release -p sinocode-cli --bins` **696 passed / 0 failed**
+  （sino 2 + sinocode 694，1 ignored）；`cargo metadata --locked` 通过；
+  `check-wiring.ps1` 接线契约 157 条 + 发布链契约 4 条全过、零引用棘轮
+  434 文件/28 项无新增。实机验证：把构建出的 `sino.exe` 与
+  `sinocode.exe` 并排放置后，`sino --version` → `sinocode 1.0.636`；
+  单独拷贝到空目录时明确报「找不到 sinocode.exe」并退出 1。
+
 ## [1.0.636] — 2026-12-07
 
 ### 修复 1.0.635 的 GitHub Actions 四项失败

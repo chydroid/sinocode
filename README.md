@@ -121,6 +121,9 @@ cd gui && npm install && npm run tauri build
 # Interactive CLI (TUI by default, `--repl` for classic REPL)
 cargo run -p sinocode-cli
 
+# `sino` is the short alias for the same TUI entry point
+cargo run -p sinocode-cli --bin sino
+
 # One-shot CLI (headless)
 cargo run -p sinocode-cli -- -p "Explain src/main.rs"
 
@@ -134,6 +137,8 @@ cd gui && npm run tauri dev
 ### Installers
 
 Every stable release publishes `SinoCode_<version>_x64-setup.exe`, downloadable from [Releases](https://gitee.com/chydroid/sinocode/releases).
+
+The portable CLI package (`SinoCode_CLI_<version>_win64.zip`) contains `sinocode.exe` and the short alias `sino.exe`; both start the TUI when launched without arguments.
 
 ### Tests
 

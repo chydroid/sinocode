@@ -820,10 +820,7 @@ pub(super) fn ip_is_internal(ip: &std::net::IpAddr) -> bool {
                 return true;
             }
             // 0.0.0.0/8 当前网络（部分系统视为合法）
-            if v4.octets()[0] == 0 {
-                return true;
-            }
-            false
+            v4.octets()[0] == 0
         }
         std::net::IpAddr::V6(v6) => {
             // 检测 IPv4-mapped IPv6 地址（如 ::ffff:127.0.0.1），递归检查其 IPv4 部分，

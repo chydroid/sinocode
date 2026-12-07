@@ -20,6 +20,8 @@ use crate::error::{CoreError, CoreResult};
 /// npm 系命令经 [`sinocode_tools::process_tree::resolve_program`] 解析到 `.cmd`
 /// （`CreateProcess` 不会按 PATHEXT 解析，直接 spawn `npx` 会找不到文件）。
 fn command_no_window(program: &str) -> Command {
+    // Windows 分支需要 mut 以便调用 creation_flags；Unix 上该绑定不可变。
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new(sinocode_tools::process_tree::resolve_program(program));
     #[cfg(target_os = "windows")]
     {

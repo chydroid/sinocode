@@ -907,10 +907,7 @@ impl ToolExecutor {
                     }
                 }
                 // 按 include_mcp 筛选
-                if !include_mcp && t.category == ToolCategory::Mcp {
-                    return false;
-                }
-                true
+                include_mcp || t.category != ToolCategory::Mcp
             })
             .collect();
 

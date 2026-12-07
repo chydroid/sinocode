@@ -684,11 +684,7 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> 
     // 被"危险命令"拦截（事故会话 [41]/[133] 两次，winget 常规查询被阻止）。
     // 改用 has_shell_builtin_call：沿空白回退找真实前置字符——命令词后的参数位置
     // 放行；语句开头/分隔符（; | & ( 换行）后/引号内（bash -c "eval …"）仍拦截。
-    if has_shell_builtin_call(&cmd_normalized, &["eval", "exec", "source"]) {
-        return true;
-    }
-
-    false
+    has_shell_builtin_call(&cmd_normalized, &["eval", "exec", "source"])
 }
 
 /// 提取命令中所有**顶层** `$(...)` 命令替换/子表达式段的内部文本（不含 `$(`与配对 `)`）。

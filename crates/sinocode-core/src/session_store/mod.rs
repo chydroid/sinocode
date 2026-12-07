@@ -1304,8 +1304,12 @@ impl SessionStore {
                 model: data.model.clone().unwrap_or_else(|| "unknown".to_string()),
                 message_count: data.messages.len(),
                 parent_session_id: data.parent_session_id.clone(),
-                // v1.0.438：项目隔离判据（从会话数据透传）
-                project_root: data.project_root.clone(),
+                // v1.0.438：项目隔离判据。
+                // 必须与 `list_by_project` 的查询口径一致：查询侧先
+                // `normalize_project_root` 再比较，若这里存原始字符串，
+                // 非 Windows 平台上（大小写敏感、相对路径会拼 cwd）两者永不相等，
+                // 用户看到的就是「本项目历史会话全部消失」。
+                project_root: data.project_root.as_deref().map(normalize_project_root),
             };
             if let Err(e) = idx.upsert(&metadata) {
                 warn!("更新 SQLite 会话索引失败（不影响保存）: {}", e);
@@ -1404,12 +1408,19 @@ impl SessionStore {
     pub async fn load_with_continuations(&self, id: &str) -> CoreResult<SessionData> {
         let mut data = self.load(id).await?;
         let project_root = data.project_root.clone();
+        // 与索引写入、`list_by_project` 查询保持同一口径：两边都归一化后再比较。
+        // 索引里存的是归一化值，而 JSON 回退路径返回原始值；直接比较字符串在
+        // 非 Windows 平台上（相对路径会被拼上 cwd）会把所有片段都筛掉。
+        let project_key = project_root.as_deref().map(normalize_project_root);
         let mut list = match project_root.as_deref() {
             Some(root) => self.list_by_project(root).await?,
             None => self.list().await?,
         };
         // 只接同归属的会话：老会话（None）不跨项目拼接别人的片段
-        list.retain(|m| m.message_count > 0 && m.project_root == project_root);
+        list.retain(|m| {
+            m.message_count > 0
+                && m.project_root.as_deref().map(normalize_project_root) == project_key
+        });
         list.sort_by_key(|m| m.created_at);
         let Some(pos) = list.iter().position(|m| m.id == id) else {
             return Ok(data);

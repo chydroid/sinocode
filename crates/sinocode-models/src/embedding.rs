@@ -952,13 +952,7 @@ fn is_stopword(token: &str) -> bool {
         "可", "要", "会", "能", "着", "过", "吧", "吗", "呢", "啊", "哦", "嗯",
     ];
 
-    if ENGLISH_STOPWORDS.contains(&token) {
-        return true;
-    }
-    if CHINESE_STOPWORDS.contains(&token) {
-        return true;
-    }
-    false
+    ENGLISH_STOPWORDS.contains(&token) || CHINESE_STOPWORDS.contains(&token)
 }
 
 // -------------------- 持久化索引 --------------------

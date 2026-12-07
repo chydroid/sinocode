@@ -1196,6 +1196,24 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
                 }
             }
         }
+        // 3.5) 附带 sino.exe 短命令启动器（best-effort，与 rg.exe 同口径）。
+        // 老版本用户只凭自动更新升级时也能首次获得 `sino` 别名；升级包里的
+        // sino.exe 是转发器而非 sinocode 副本，所以它不需要随每次版本更新，
+        // 但保持与发布包同步可避免「以后改了转发逻辑却分发不到」的隐患。
+        // 若 `sino --auto-update` 时 sinocode 正在替它运行，sino.exe 被映像占用：
+        // 先 rename 再写新文件的路径与 sinocode.exe 本身一致（rename 对在跑文件安全）。
+        let staged_sino = ver_dir.join("sino.exe");
+        if staged_sino.is_file() {
+            let sino_dest = exe_dir.join("sino.exe");
+            if let Err(e) = std::fs::copy(&staged_sino, &sino_dest) {
+                let sino_bak = sino_dest.with_file_name(format!("sino.exe.old-{ts}"));
+                if std::fs::rename(&sino_dest, &sino_bak).is_ok() {
+                    let _ = std::fs::copy(&staged_sino, &sino_dest);
+                } else {
+                    tracing::warn!("附带 sino.exe 替换失败（可能被占用，下次启动再试）: {e}");
+                }
+            }
+        }
         // 4) 清理：pending 根 + 旧 .old-* 残留（在跑进程持有句柄的删不掉属正常）
         let _ = std::fs::remove_dir_all(&staging_root);
         for entry in std::fs::read_dir(exe_dir).into_iter().flatten().flatten() {
@@ -2607,6 +2625,28 @@ mod tests {
         assert!(!exe_dir.join(PENDING_DIR_NAME).exists());
         // 生产环境中旧 exe 被在跑进程持有句柄，.old-* 残留到进程退出（下次启动清理）；
         // 测试里旧文件无句柄，清理循环会删净——两种形态都合法，不断言其存在与否。
+    }
+
+    /// 升级包内含 `sino.exe` 时，apply 必须把它也落到 exe 同目录：
+    /// 老用户只走自动更新也能获得短命令别名。Windows-only——POSIX 分支
+    /// 不走 zip staging（发布 zip 仅 Windows 便携包）。
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_apply_pending_update_at_installs_sino_alias() {
+        let (_dir, exe) = make_fake_exe_dir();
+        let exe_dir = exe.parent().unwrap();
+        let source = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        stage_version(exe_dir, "1.0.997", Some(&source));
+        let ver_dir = exe_dir.join(PENDING_DIR_NAME).join("1.0.997");
+        std::fs::write(ver_dir.join("sino.exe"), "NEW-SINO-BYTES").expect("write staged sino");
+        // 旧别名已存在（模拟从旧版本升级），也必须被新版转发器替换。
+        std::fs::write(exe_dir.join("sino.exe"), "OLD-SINO-BYTES").expect("write old sino");
+
+        assert_eq!(apply_pending_update_at(&exe), Some("1.0.997".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(exe_dir.join("sino.exe")).expect("read sino"),
+            "NEW-SINO-BYTES"
+        );
     }
 
     #[test]

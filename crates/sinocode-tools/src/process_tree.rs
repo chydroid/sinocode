@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, Command};
-use tracing::{debug, warn};
+#[cfg(target_os = "windows")]
+use tracing::debug;
+use tracing::warn;
 
 /// 解析实际要启动的程序路径。
 ///
@@ -147,7 +149,6 @@ pub fn spawn_with_process_tree(cmd: &mut Command) -> std::io::Result<ProcessTree
     // pre_exec(setsid)
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {

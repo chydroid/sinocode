@@ -425,6 +425,12 @@ impl AuditLogger {
         file.write_all(lines.as_bytes())
             .await
             .map_err(|e| SandboxError::AuditError(format!("写入日志文件失败: {}", e)))?;
+        // `tokio::fs::File` 的写入是缓冲的：`write_all` 返回时数据可能仍在后台
+        // 阻塞任务里，直接 Drop 文件句柄会丢内容（Linux 上实测审计条目全部丢失）。
+        // `flush` 会等待排队中的写完成，是落盘语义的必要一步。
+        file.flush()
+            .await
+            .map_err(|e| SandboxError::AuditError(format!("刷新日志文件失败: {}", e)))?;
 
         Ok(())
     }

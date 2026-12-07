@@ -901,11 +901,7 @@ pub trait ModelProvider: Send + Sync {
 
         // R14-FIX-003: 同时检查 default_model，将其视为始终可用
         // 因为 default_model 是该 provider 原生支持的默认模型
-        if !cfg.default_model.is_empty() && cfg.default_model == model_str {
-            return true;
-        }
-
-        false
+        !cfg.default_model.is_empty() && cfg.default_model == model_str
     }
 
     /// 动态列出该提供商当前可用的模型名称（P1-1：动态模型目录刷新）

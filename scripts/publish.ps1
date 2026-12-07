@@ -95,6 +95,9 @@ if ($token) { $token = $token.Trim() }
 # 目录启动发布会让上传按「<启动目录>\target-gnu-gui\...」解析而找不到产物
 # （2026-10-28 实测：从 gui/ 启动时安装包上传 6 次全失败）。定义时一律转绝对路径。
 $cliExe  = Join-Path $repoRoot "target-gnu-cli\$gnuTgt\release\sinocode.exe"
+# `sino` 是短命令转发器（crates/sinocode-cli/src/bin/sino.rs）：与 sinocode.exe
+# 同目录分发，启动时解析并转交 argv，自动更新只替换 sinocode.exe 也不会失效。
+$sinoExe = Join-Path $repoRoot "target-gnu-cli\$gnuTgt\release\sino.exe"
 $rgExe   = Join-Path $repoRoot "resources\bin\rg.exe"
 $guiExe  = Join-Path $repoRoot "target-gnu-gui\$gnuTgt\release\sinocode-gui.exe"
 $nsisDir = Join-Path $repoRoot "target-gnu-gui\$gnuTgt\release\bundle\nsis"
@@ -335,7 +338,7 @@ else {
 # 否则产物内嵌的还是旧版本（exe 文件名不含版本，肉眼查不出来）。
 Step "构建 / 准备产物（版本变更=$VersionBumped 强制构建=$Build）"
 $nsisExe = Join-Path $nsisDir $exeName
-$needCli  = $Build -or $VersionBumped -or (-not (Test-Path $cliExe))
+$needCli  = $Build -or $VersionBumped -or (-not (Test-Path $cliExe)) -or (-not (Test-Path $sinoExe))
 $needNsis = $Build -or $VersionBumped -or (-not (Test-Path $nsisExe))
 
 if ($needCli -or $needNsis) {
@@ -361,17 +364,22 @@ if ($needCli -or $needNsis) {
 if (-not $WhatIf) {
   # 产物存在性 + 新鲜度校验（mtime 必须晚于版本文件，防止旧产物冒充新版本）
   if (-not (Test-Path $cliExe))  { Die "CLI 产物不存在：$cliExe（加 -Build 重新构建）" }
+  if (-not (Test-Path $sinoExe)) { Die "sino 短命令产物不存在：$sinoExe（加 -Build 重新构建）" }
   if (-not (Test-Path $rgExe))    { Die "ripgrep 不存在：$rgExe" }
   if (-not (Test-Path $nsisExe))  { Die "NSIS 安装包不存在：$nsisExe" }
   if ((Get-Item $cliExe).LastWriteTime -lt (Get-Item "Cargo.toml").LastWriteTime) {
     Die "CLI 产物 mtime 早于 Cargo.toml 版本变更，未嵌入 $Version —— 请删除产物或加 -Build 重建"
   }
+  # sino.exe 是纯转发器、不含版本号：Cargo 在源码未变时不会重链它，
+  # 其 mtime 可以早于 Cargo.toml，这里只校验存在性（见上）。
   if ((Get-Item $nsisExe).LastWriteTime -lt (Get-Item "gui\src-tauri\tauri.conf.json").LastWriteTime) {
     Die "NSIS 产物 mtime 早于 tauri.conf.json 版本变更，未嵌入 $Version —— 请删除产物或加 -Build 重建"
   }
-  # 生成 CLI zip：sinocode.exe + bin\rg.exe（与既有 CLI 包结构一致）
+  # 生成 CLI zip：sinocode.exe + sino.exe + bin\rg.exe（与既有 CLI 包结构一致，
+  # 新增 sino 短命令；两者无参数启动都进 TUI）
   New-Item -ItemType Directory -Force -Path $workDir | Out-Null
   Copy-Item $cliExe (Join-Path $workDir "sinocode.exe") -Force
+  Copy-Item $sinoExe (Join-Path $workDir "sino.exe") -Force
   New-Item -ItemType Directory -Force -Path (Join-Path $workDir "bin") | Out-Null
   Copy-Item $rgExe (Join-Path $workDir "bin\rg.exe") -Force
   if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
@@ -397,7 +405,7 @@ if (-not $WhatIf) {
   Ok "SHA256SUMS：$sumsPath"
   foreach ($l in $sumLines) { Write-Host "    $l" }
 } else {
-  Warn "WhatIf：将生成 CLI zip $zipName（sinocode.exe + bin\rg.exe）"
+  Warn "WhatIf：将生成 CLI zip $zipName（sinocode.exe + sino.exe + bin\rg.exe）"
   Warn "WhatIf：将生成并上传 SHA256SUMS.txt（两个产物的 SHA256）"
   Warn "WhatIf：将上传附件：$exeName（NSIS 安装包）、$zipName（CLI 便携包）"
 }
@@ -1205,7 +1213,7 @@ if ($WhatIf) {
 #      pwsh scripts\publish.ps1              # 一键真发布（自动：
 #        - Cargo.toml bump + sync-version + package-lock 同步
 #        - 版本变更时 GNU 增量重编 CLI + 重跑 NSIS bundle（嵌入新版本）
-#        - 生成 CLI zip（sinocode.exe + bin\rg.exe）
+#        - 生成 CLI zip（sinocode.exe + sino.exe + bin\rg.exe）
 #        - 精确暂存本次改动（禁止 git add -A；疑似密钥文件直接中止）
 #        - Gitee Release 双附件幂等上传
 #        - 默认只保留最新 release（删除 Gitee 其余 release 及其附件；git tag 不删）

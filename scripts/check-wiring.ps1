@@ -846,6 +846,46 @@ if ($contractFailures.Count -gt 0) {
     exit 1
 }
 
+# ── 发布链契约（非 Rust 文件）────────────────────────────────────────────
+# `sino` 短命令要真的到达用户手里，必须同时存在于：Cargo bin 目标、发布 zip
+# 打包脚本、备用打包脚本、自动更新落位逻辑。这些文件不是 .rs，不进上面的
+# 零引用扫描；单独按「文件 + needle」断言，防止重构打包链时静默丢掉别名
+# （用户症状：`sino` 命令从新装/更新后消失）。
+$fileContracts = @(
+    @{
+        id = 'cli-sino-target'; path = 'crates/sinocode-cli/Cargo.toml'; needle = 'path = "src/bin/sino.rs"'
+        note = 'Cargo 必须保留 sino bin 目标'
+    },
+    @{
+        id = 'cli-sino-publish-zip'; path = 'scripts/publish.ps1'; needle = 'Copy-Item $sinoExe'
+        note = '发布 zip 必须拷入 sino.exe'
+    },
+    @{
+        id = 'cli-sino-pack-zip'; path = 'scripts/pack_cli_zip.py'; needle = 'find_artifact("sino.exe")'
+        note = '备用 CLI 打包脚本必须包含 sino.exe'
+    },
+    @{
+        id = 'cli-sino-auto-update'; path = 'crates/sinocode-cli/src/updater.rs'; needle = 'staged_sino.is_file()'
+        note = '自动更新必须把升级包内的 sino.exe 落位（老用户升级后也能获得短命令）'
+    }
+)
+$fileContractFailures = [System.Collections.Generic.List[string]]::new()
+foreach ($c in $fileContracts) {
+    if (-not (Test-Path -LiteralPath $c.path)) {
+        $fileContractFailures.Add("  - $($c.id): 文件不存在 $($c.path)")
+        continue
+    }
+    $text = Get-Content -LiteralPath $c.path -Raw
+    if (-not $text.Contains($c.needle)) {
+        $fileContractFailures.Add("  - $($c.id): $($c.path) 缺少 '$($c.needle)'。$($c.note)")
+    }
+}
+Write-Output "发布链契约：$($fileContracts.Count) 条，失败 $($fileContractFailures.Count) 条。"
+if ($fileContractFailures.Count -gt 0) {
+    Write-Output ("发布链契约未通过：`n" + ($fileContractFailures -join "`n"))
+    exit 1
+}
+
 if ($UpdateBaseline) {
     $current | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $BaselinePath -Encoding utf8
     Write-Output "已更新基线：$BaselinePath（$($current.Count) 项）"

@@ -63,7 +63,7 @@ fn detect_platform() -> InhibitPlatform {
         {
             return InhibitPlatform::LinuxSystemd;
         }
-        return InhibitPlatform::Unsupported;
+        InhibitPlatform::Unsupported
     }
 
     #[cfg(target_os = "macos")]
@@ -77,7 +77,7 @@ fn detect_platform() -> InhibitPlatform {
         {
             return InhibitPlatform::MacosCaffeinate;
         }
-        return InhibitPlatform::Unsupported;
+        InhibitPlatform::Unsupported
     }
 
     #[cfg(target_os = "windows")]
@@ -87,7 +87,7 @@ fn detect_platform() -> InhibitPlatform {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        return InhibitPlatform::Unsupported;
+        InhibitPlatform::Unsupported
     }
 }
 

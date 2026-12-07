@@ -237,12 +237,8 @@ impl SessionSearchIndex {
                 }
             }
             // 工具消息过滤
-            if !opts.include_tool_messages
-                && entry.metadata.get("role").map(|s| s.as_str()) == Some("tool")
-            {
-                return false;
-            }
-            true
+            opts.include_tool_messages
+                || entry.metadata.get("role").map(|s| s.as_str()) != Some("tool")
         };
 
         let raw_results = self

@@ -3,7 +3,7 @@
 // =============================================================================
 
 // - 通过 PID 文件追踪活跃会话，进程退出后下次启动可识别为崩溃
-// - 跨平台 PID 存活检测（Windows: OpenProcess；Unix: kill(pid,0)）
+// - 跨平台 PID 存活检测（Windows: OpenProcess + GetExitCodeProcess；Unix: kill(pid,0)）
 // - 时间窗口分组（60 秒内的崩溃归为同一组），便于批量恢复
 // - 提供 mark_active / mark_closed 生命周期钩子，由会话管理器调用
 //
@@ -156,7 +156,8 @@ pub struct CrashedSessionsInfo {
 /// 跨平台检测 PID 是否仍在运行
 ///
 /// - Unix: 使用 `kill(pid, 0)`，返回 0 表示进程存活
-/// - Windows: 使用 `OpenProcess`，能打开句柄表示进程存活
+/// - Windows: `OpenProcess` 后查询退出码，仍为 `STILL_ACTIVE` 才算存活
+///   （仅打开句柄不足以判定：进程退出后内核对象在僵尸期仍可打开）
 pub fn is_pid_running(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -168,8 +169,9 @@ pub fn is_pid_running(pid: u32) -> bool {
         if pid > i32::MAX as u32 {
             return true;
         }
-        // SAFETY: kill(pid, 0) 是 POSIX 标准的进程存活检测方法，不会发送信号
-        let result = unsafe { libc_kill(pid as i32, 0) };
+        // kill(pid, 0) 是 POSIX 标准的进程存活检测方法，不会发送信号；
+        // libc_kill 内部已封装 unsafe FFI 调用。
+        let result = libc_kill(pid as i32, 0);
         if result == 0 {
             true
         } else {
@@ -212,28 +214,35 @@ fn libc_esrch() -> i32 {
 
 #[cfg(windows)]
 fn windows_is_pid_running(pid: u32) -> bool {
-    // 使用 Windows API OpenProcess 检测进程存活
-    // SYNCHRONIZE = 0x00100000，能同步等待进程即表示存活
     // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    const SYNCHRONIZE: u32 = 0x00100000;
+    // STILL_ACTIVE = 259（GetExitCodeProcess 对存活进程返回的伪退出码）
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
 
     extern "system" {
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
         fn CloseHandle(h_object: isize) -> i32;
         fn GetLastError() -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
     }
 
     // SAFETY: OpenProcess 是线程安全的 API，传入合法参数
-    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle == 0 {
         // 调用失败，检查错误码
-        // ERROR_INVALID_PARAMETER (87) 通常表示 PID 不存在
+        // ERROR_INVALID_PARAMETER (87) 表示 PID 不存在；其它错误（如
+        // ERROR_ACCESS_DENIED=5）说明进程对象存在，保守判活。
         let err = unsafe { GetLastError() };
         return err != 87;
     }
+    // 只开 SYNCHRONIZE 权限判断「能否打开句柄」是不够的：进程退出后其内核对象
+    // 会残留到所有句柄关闭（僵尸期），这期间 OpenProcess 仍会成功，已退出的
+    // 子进程被误判为存活（Windows 上实测可复现，崩溃会话因此永远检测不到）。
+    // 正确判据是查询退出码：仍为 STILL_ACTIVE 才是真正存活。
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
     unsafe { CloseHandle(handle) };
-    true
+    ok != 0 && exit_code == STILL_ACTIVE
 }
 
 /// 扫描 active_pids 目录，返回所有崩溃会话
@@ -527,6 +536,27 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// 取得一个「确定已退出」的 PID（跨平台，且落在 `i32` 范围内）。
+    ///
+    /// 不能用 `u32::MAX - n` 冒充不存在的 PID：`is_pid_running` 对超出
+    /// `i32::MAX` 的值**保守判活**（负 PID 在 POSIX 里有进程组语义，误判可能
+    /// 波及整个进程组），这是有意设计。旧实现在 Windows 上靠 `OpenProcess`
+    /// 对超大 PID 返回「无效参数」偶然成立；`GetExitCodeProcess` 判活后该
+    /// 巧合不再适用，必须用真实启动再退出的 PID。
+    fn dead_pid() -> u32 {
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit"])
+                .spawn()
+        } else {
+            std::process::Command::new("true").spawn()
+        }
+        .expect("启动短命子进程以取得已退出 PID");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
     #[test]
     fn test_is_pid_running_current_process() {
         // 当前进程一定存活
@@ -536,11 +566,9 @@ mod tests {
 
     #[test]
     fn test_is_pid_running_nonexistent() {
-        // 使用一个几乎不可能存在的 PID
-        // Windows 上 PID 0 是 System Idle Process，存在；使用一个非常大的数字
-        // Unix 上 PID 1 是 init，存在；使用一个不可能的数字
-        let fake_pid = u32::MAX - 1; // 4294967294
-        assert!(!is_pid_running(fake_pid));
+        // 已退出且已回收的子进程：POSIX 上 kill(pid, 0) 返回 ESRCH；
+        // Windows 上句柄僵尸期仍可打开，靠 GetExitCodeProcess 判死。
+        assert!(!is_pid_running(dead_pid()));
     }
 
     #[test]
@@ -549,8 +577,8 @@ mod tests {
         let sid = "test_crash_dead_pid";
         mark_closed(sid);
 
-        // 写入一个不存在的 PID
-        let fake_pid = u32::MAX - 100;
+        // 写入一个已退出进程的 PID
+        let fake_pid = dead_pid();
         assert!(mark_active(sid, fake_pid));
 
         let crashed = find_crashed_sessions();
@@ -583,11 +611,11 @@ mod tests {
     fn test_detect_crashed_sessions_grouping() {
         let _guard = setup_test_dir();
 
-        // 创建多个崩溃会话（都使用不存在的 PID）
+        // 创建多个崩溃会话（都使用已退出进程的 PID）
         let sids = ["test_group_1", "test_group_2", "test_group_3"];
         for sid in sids.iter() {
             mark_closed(sid);
-            mark_active(sid, u32::MAX - 200);
+            mark_active(sid, dead_pid());
         }
 
         let recovered = HashSet::new();
@@ -610,7 +638,7 @@ mod tests {
 
         let sid = "test_recovered_excluded";
         mark_closed(sid);
-        mark_active(sid, u32::MAX - 300);
+        mark_active(sid, dead_pid());
 
         // 将该会话标记为已恢复
         let mut recovered = HashSet::new();
@@ -655,7 +683,7 @@ mod tests {
         let _guard = setup_test_dir();
         let sid = "test_cleanup_stale";
         mark_closed(sid);
-        mark_active(sid, u32::MAX - 400); // 不存在的 PID
+        mark_active(sid, dead_pid()); // 已退出进程的 PID
 
         let cleaned = cleanup_stale_pid_files();
         assert!(cleaned >= 1, "应清理至少 1 个残留文件");

@@ -207,6 +207,11 @@ fn group_meta(id: &str, project_root: Option<&str>) -> SessionMetadata {
     }
 }
 
+/// 等价根目录归到同一组（Windows 盘符大小写 + 尾分隔符）。
+///
+/// 大小写折叠是 Windows 专有语义：Linux 上 `E:\proj` 与 `e:/proj/` 就是两个
+/// 不同的相对目录名，拆成两组才是正确行为。
+#[cfg(windows)]
 #[test]
 fn group_sessions_by_project_merges_equivalent_roots() {
     let sessions = vec![
@@ -218,6 +223,29 @@ fn group_sessions_by_project_merges_equivalent_roots() {
     let groups = group_sessions_by_project(&sessions);
     let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
     assert_eq!(labels, vec!["E:\\proj", "E:/other", "未知项目"]);
+    assert_eq!(
+        groups[0]
+            .sessions
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert_eq!(groups[2].sessions.len(), 1);
+}
+
+/// 跨平台的等价写法：相对路径 `proj/` 与 `proj` 归一化后相同，应并组。
+#[test]
+fn group_sessions_by_project_merges_relative_equivalent_roots() {
+    let sessions = vec![
+        group_meta("a", Some("proj/")),
+        group_meta("b", Some("proj")),
+        group_meta("c", Some("other")),
+        group_meta("d", None),
+    ];
+    let groups = group_sessions_by_project(&sessions);
+    let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+    assert_eq!(labels, vec!["proj/", "other", "未知项目"]);
     assert_eq!(
         groups[0]
             .sessions

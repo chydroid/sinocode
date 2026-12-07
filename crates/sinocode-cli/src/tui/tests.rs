@@ -2391,7 +2391,9 @@ fn unbound_ctrl_combos_do_not_leak_into_input() {
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     set_input(&mut app, "", 0);
 
-    for ch in ['a', 'b', 'd', 'f', 'g', 'h', 'm', 'n', 'r', 't', 'v', 'x'] {
+    // 不含 'g'：Ctrl+G 绑定 external_editor（keymap.rs 默认表），会真的启动
+    // $VISUAL/$EDITOR（无 TTY 的 CI 上回退 vi 后永久等待输入），不是「未绑定」。
+    for ch in ['a', 'b', 'd', 'f', 'h', 'm', 'n', 'r', 't', 'v', 'x'] {
         app.handle_editing_mode(ctrl(KeyCode::Char(ch)), &tx);
     }
     assert_eq!(app.input, "", "控制字符不该被当成可打印字符插入");

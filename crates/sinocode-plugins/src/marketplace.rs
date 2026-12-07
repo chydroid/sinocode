@@ -32,6 +32,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// 创建 tokio 外部命令，Windows 平台自动附加 `CREATE_NO_WINDOW` 标志。
 fn tokio_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    // Windows 分支需要 mut 以便调用 creation_flags；Unix 上该绑定不可变。
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = tokio::process::Command::new(program);
     #[cfg(target_os = "windows")]
     {
@@ -42,6 +44,8 @@ fn tokio_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::proce
 
 /// 创建同步外部命令，Windows 平台自动附加 `CREATE_NO_WINDOW` 标志。
 fn std_command_no_window(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    // Windows 分支需要 mut 以便调用 creation_flags；Unix 上该绑定不可变。
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
     {

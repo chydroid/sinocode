@@ -1,4 +1,4 @@
-"""打包 CLI 产物为发布 zip（sinocode.exe + bin/rg.exe）。
+"""打包 CLI 产物为发布 zip（sinocode.exe + sino.exe + bin/rg.exe）。
 
 不用 PowerShell Compress-Archive：本会话 PowerShell 工具无 stdout 返回且未产出文件。
 zipfile 为标准库，产物结构与 skill 要求一致。
@@ -74,9 +74,11 @@ def find_artifact(rel: str):
 
 # 以仓库内已存在、校验过的源文件为准，不依赖 tmp 目录
 EXE = find_artifact("sinocode.exe")
+# 短命令转发器：与 sinocode.exe 同目录，缺它 `sino` 在用户终端里不可用。
+SINO = find_artifact("sino.exe")
 RG = os.path.join(ROOT, "resources", "bin", "rg.exe")
 
-for p in (EXE, RG):
+for p in (EXE, SINO, RG):
     if not p or not os.path.isfile(p):
         raise SystemExit(f"缺少文件: {p}")
 
@@ -86,6 +88,7 @@ if os.path.exists(ZIP):
 # arcname 决定包内路径：与旧包保持一致（根目录 exe + bin/rg.exe）
 with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     z.write(EXE, "sinocode.exe")
+    z.write(SINO, "sino.exe")
     z.write(RG, "bin/rg.exe")
 
 size = os.path.getsize(ZIP)

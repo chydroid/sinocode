@@ -313,10 +313,8 @@ impl AgentLoop {
         if has_summary_block {
             return false;
         }
-        if len < 2000 && (trimmed.contains('?') || trimmed.contains('？')) {
-            return false;
-        }
-        true
+        // 较短的提问式收尾是在等用户回答，不仲裁
+        len >= 2000 || !(trimmed.contains('?') || trimmed.contains('？'))
     }
 
     /// Goal Gate 启发式检查（轻量级规则版本）

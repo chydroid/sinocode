@@ -101,7 +101,9 @@ impl DiscoveredWasmExtension {
 /// 越界拒绝。
 fn resolve_within(base: &Path, rel: &str) -> Option<PathBuf> {
     let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
+    // 盘符 / 根相对 / UNC 前缀在所有平台都显式拒绝：`C:\evil.wasm` 在 Unix 上
+    // 不是绝对路径，若只依赖 `is_absolute()` 会被当作普通相对文件名放行。
+    if rel_path.is_absolute() || rel.get(1..2) == Some(":") || rel.starts_with('\\') {
         return None;
     }
     let mut resolved = base.to_path_buf();

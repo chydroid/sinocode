@@ -74,6 +74,9 @@ use std::path::Path;
 ///
 /// 这样既能正确显示 UTF-8 输出，也能恢复中文 Windows 上 git/cargo/python
 /// 等命令以 GBK 编码输出的中文内容，避免出现 `` 乱码。
+///
+/// 传统编码探测在所有平台启用：项目文件常由中文 Windows 编辑器写成 GBK，
+/// 随后在 Linux/macOS 上被读取（与 `sinocode-sandbox` 的规则文件解码口径一致）。
 pub fn decode_output(bytes: &[u8]) -> String {
     // 1) 先尝试 UTF-8
     if let Ok(s) = std::str::from_utf8(bytes) {
@@ -81,23 +84,20 @@ pub fn decode_output(bytes: &[u8]) -> String {
     }
 
     // 2) 尝试常见东亚编码
-    #[cfg(windows)]
-    {
-        // Windows 中文系统常用 GBK (Codepage 936)
-        let (s, _, had_errors) = encoding_rs::GBK.decode(bytes);
-        if !had_errors {
-            return s.into_owned();
-        }
-        // 尝试 Shift_JIS (日文)
-        let (s, _, had_errors) = encoding_rs::SHIFT_JIS.decode(bytes);
-        if !had_errors {
-            return s.into_owned();
-        }
-        // 尝试 Big5 (繁体中文)
-        let (s, _, had_errors) = encoding_rs::BIG5.decode(bytes);
-        if !had_errors {
-            return s.into_owned();
-        }
+    // Windows 中文系统常用 GBK (Codepage 936)
+    let (s, _, had_errors) = encoding_rs::GBK.decode(bytes);
+    if !had_errors {
+        return s.into_owned();
+    }
+    // 尝试 Shift_JIS (日文)
+    let (s, _, had_errors) = encoding_rs::SHIFT_JIS.decode(bytes);
+    if !had_errors {
+        return s.into_owned();
+    }
+    // 尝试 Big5 (繁体中文)
+    let (s, _, had_errors) = encoding_rs::BIG5.decode(bytes);
+    if !had_errors {
+        return s.into_owned();
     }
 
     // 3) 最终回退：lossy 解码
@@ -131,13 +131,10 @@ pub fn decode_with_encoding(bytes: &[u8]) -> (String, FileEncoding, bool) {
         return (s.to_string(), FileEncoding::Utf8, has_bom);
     }
 
-    #[cfg(windows)]
-    {
-        for enc in [encoding_rs::GBK, encoding_rs::SHIFT_JIS, encoding_rs::BIG5] {
-            let (s, _, had_errors) = enc.decode(payload);
-            if !had_errors {
-                return (s.into_owned(), FileEncoding::Legacy(enc), false);
-            }
+    for enc in [encoding_rs::GBK, encoding_rs::SHIFT_JIS, encoding_rs::BIG5] {
+        let (s, _, had_errors) = enc.decode(payload);
+        if !had_errors {
+            return (s.into_owned(), FileEncoding::Legacy(enc), false);
         }
     }
 
