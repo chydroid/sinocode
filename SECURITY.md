@@ -43,6 +43,28 @@
 - GitHub Actions 使用官方 action 的大版本 tag（如 `@v4`），由维护者跟进升级；
   如需逐提交 SHA 固定，应作为独立供应链立项并配套自动更新机制。
 
+### 4.1 审计门禁（RUSTSEC）
+
+`Security Audit` job 用 `rustsec/audit-check@v2` 跑 `cargo audit`，判定口径：
+
+- **漏洞（vulnerabilities）必须为 0**，否则 job 失败；不允许用 ignore 清单掩盖。
+- `unmaintained` / `unsound` / `yanked` 属于 warning，`audit-check` 不会因它们
+  失败，但维护者仍需逐条确认并在本节留档。
+
+截至本仓库当前锁文件：vulnerabilities = 0，warning = 13。能通过兼容升级消除的问题一律
+升级（该版本：rusqlite 0.32→0.43 修 SQLite CVE、tract 0.21→0.22 修整数溢出、
+锁定 h2 0.4.21）；上游固定旧依赖且无修复版本的，用 `third_party/` 本地补丁并在
+根 `Cargo.toml` `[patch.crates-io]` 写明摘除条件（如
+`wecom-aibot-rust-sdk` 的 reqwest 0.11→0.12，消除无修复版本的 h2 0.3）。
+
+剩余 13 条 warning 来自直接/间接依赖，暂不阻塞发布：
+
+| 依赖 | 来源 | 现状 |
+| --- | --- | --- |
+| `lru 0.12.5`（2 条 unsound） | ratatui 0.29 → lru | 修复需 ratatui 0.30 大版本升级，影响 CLI 渲染层，另行立项 |
+| `glib 0.18.5`（unsound） | Linux GTK 栈（tauri） | 仅 Linux 构建；修复需 GTK 0.20 链整体升级 |
+| `chrono`、`paste`、`proc-macro-error`、`rustls-pemfile`、`unsafe-libyaml`、`anymap2`、`number_prefix`、`zbus_names`、`zvariant`、`zvariant_derive` | 各直接/间接依赖 | unmaintained，暂无可用替代版本；无已知可利用路径 |
+
 ## 5. 已知限制（不构成承诺）
 
 - MCP OAuth 未实现；stdio MCP 客户端无常驻 reader，`tools/list_changed`

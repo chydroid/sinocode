@@ -1041,12 +1041,8 @@ impl PermissionManager {
         // 凭据写入 + 占位符 = 硬拒。
         // guard.rs 用本函数区分「硬拒」与「询问」，只在 check_command 里 Denied
         // 不够——那会降级成可审批的 ask。
-        if is_credential_write_command(&command_lower)
+        is_credential_write_command(&command_lower)
             && contains_placeholder_secret(&command_lower).is_some()
-        {
-            return true;
-        }
-        false
     }
 
     /// 检查操作是否被允许，返回审批结果

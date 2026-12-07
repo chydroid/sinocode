@@ -183,6 +183,12 @@ jobs:
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    # audit-check@v2 通过 Checks API 写一条 check run 来呈现结果；
+    # 没有显式声明时默认 token 只有 contents:read，写 check run 会报
+    # "Resource not accessible by integration"（即便漏洞扫描本身已跑完）。
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2.0.0

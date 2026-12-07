@@ -1,3 +1,54 @@
+## [1.0.636] — 2026-12-07
+
+### 修复 1.0.635 的 GitHub Actions 四项失败
+
+四个 job 的根因与处理：
+
+1. **`clippy` / `features`：`needless_bool`**（`sinocode-sandbox/src/permission.rs`
+   `is_destructive_command` 尾部）。`if cond { return true; } false` 在 Rust
+   1.100 的新 lint 下报错。改为直接返回 `is_credential_write_command(..) &&
+   contains_placeholder_secret(..).is_some()`，语义不变。
+2. **`clippy`：workspace 依赖/元数据告警**。根 `Cargo.toml` 的 `jsonrpsee`
+   全仓零引用（仅一处注释提及），删除；`sinocode-core/Cargo.toml` 的
+   `homepage` 与 `repository` 同值，按新 lint 删除 `homepage`。
+3. **`audit`：49 vulnerabilities + "Resource not accessible by integration"**。
+   前者经兼容升级清零：`cargo update` 取补丁版（h2 0.4.21、ring、quinn 等）、
+   rusqlite 0.32→0.43（libsqlite3-sys 0.40 / SQLite 3.54.x，修
+   RUSTSEC-2026-0459）、tract 0.21→0.22（修 RUSTSEC-2026-0217，并解决 libm
+   0.2.11/0.2.16 冲突）；`wecom-aibot-rust-sdk` 上游固定 reqwest 0.11/h2 0.3
+   （RUSTSEC-2026-0258 无 0.3 修复版），用 `third_party/wecom-aibot-rust-sdk-patched`
+   把 reqwest 升到 0.12，源码不动，并记录摘除条件。补丁同时关闭 reqwest
+   default features、显式启用 `rustls-tls`：否则 reqwest 的 `default`
+   （`system-proxy` 等）会经 Cargo workspace 特性合并影响所有 reqwest 0.12
+   客户端。`native-tls` 后端由 `wechat-ilink` 既有启用，不因该补丁变化——
+   已按指纹比对确认补丁后的统一特性集与 1.0.635 一致。后者是 `audit-check@v2`
+   需要 Checks API 写权限，audit job 补 `permissions: { contents: read, checks: write }`。
+4. **`test`（Windows）：`0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`**。测试二进制
+   `sinocode_gui_lib-*.exe` 是 GUI 的 rlib 单测目标，`tauri-build` 的资源（含
+   Common-Controls v6 清单）只链给 bin 目标，rfd 的 `TaskDialogIndirect` 在
+   comctl32 v5 下解析失败。修复（`gui/src-tauri/build.rs` + 新增
+   `gui/src-tauri/app.manifest`）：MSVC 下让 tauri-build 用
+   `new_without_app_manifest()` 生成仅含图标/版本信息的资源，清单改由
+   `cargo:rustc-link-arg=/MANIFEST:EMBED` + `/MANIFESTINPUT:app.manifest`
+   注入**所有**目标——`rustc-link-arg-tests` 不覆盖 lib 单元测试（本包没有独立
+   tests/ 目标时 cargo 还直接报 "does not have a test target"），故只能全目标
+   注入；若让 tauri-build 继续内置清单，bin 会同时拿到两份 RT_MANIFEST 而报
+   LNK1123。GNU 仍走 `OUT_DIR/libresource.a` 全目标链接。此前只判断 GNU 资源名，
+   本机 GNU 能过、CI MSVC 必挂。
+
+**验证（本地）**：`cargo fmt --check` 通过；`cargo check -p sinocode-sandbox
+-p sinocode-core`、`-p sinocode-models --features onnx-embedding`、
+`-p sinocode-gui --all-targets`、`-p wecom-aibot-rust-sdk` 通过；
+`cargo clippy --workspace --all-targets --exclude sinocode-gui -- -D warnings`
+与 `-p sinocode-plugins --features extension-wasm` 通过；`cargo audit` **0
+vulnerabilities**（13 条 unmaintained/unsound 告警见 `SECURITY.md` §4.1）；
+`cargo metadata --locked` 通过；接线门禁 157 条契约通过；`cargo test
+-p sinocode-sandbox`（118 passed）、`-p sinocode-gui --lib`（124 passed）、
+`-p sinocode-models --features onnx-embedding`（442 passed）通过；全量
+`cargo test --workspace --no-fail-fast` **5429 passed / 0 failed**；GUI
+typecheck、vitest 726 passed、Playwright e2e 12 passed。MSVC 专用分支
+（`/MANIFESTINPUT`）本机无 MSVC 链接器，无法复现，交由 CI windows-latest 验证。
+
 ## [1.0.635] — 2026-12-07
 
 ### 输入缓存命中率可视化 + 全仓审计修复（13 个确认 bug）

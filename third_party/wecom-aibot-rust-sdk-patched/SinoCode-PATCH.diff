@@ -1,0 +1,51 @@
+# wecom-aibot-rust-sdk 1.0.2 → SinoCode 本地补丁
+#
+# 内容：
+#   1) reqwest 依赖由 0.11 升级到 0.12；
+#   2) 关闭 reqwest 的 default features，显式启用 rustls-tls。
+# 目的：
+#   1) 0.11 的默认 http2 特性拉入 h2 0.3.x。h2 0.3 已停止维护，
+#      RUSTSEC-2026-0258（"h2 unbounded empty DATA frames"，可致内存耗尽）
+#      的 patched 范围仅 `>= 0.4.16`，0.3 线没有修复版本；上游 SDK
+#      1.0.2 已是 crates.io 最新且固定 reqwest 0.11，只能本地打补丁。
+#      0.12 走 h2 0.4.21，且本项目其余 HTTP 客户端（workspace reqwest）
+#      也是 0.12/0.13，减少一份重复的 hyper 0.14 依赖树。
+#   2) workspace 的 reqwest 0.12 以 default-features = false + rustls-tls 使用；
+#      若本 SDK 保留 default features，reqwest 的 `default`（system-proxy 等）会
+#      经 Cargo workspace 特性合并影响所有 reqwest 0.12 客户端，属非预期行为变化。
+#      显式 rustls-tls + 无 default 保持与项目其余 HTTP 客户端一致。
+#      注意：reqwest 0.12 的 native-tls 后端由 wechat-ilink 显式启用，属既有状态，
+#      不因本补丁引入或消失（指纹比对：补丁后统一特性集与 1.0.635 完全一致）。
+# 影响：该 SDK 只用 Client::builder / get / post / json / bytes /
+#       error_for_status / headers / status 等 0.11/0.12 完全一致的 API，
+#       src 源码未做任何改动，仅 Cargo.toml 的依赖约束变化。
+# 附带：未复制上游 README 引用的 robot.html / robot_files（2MB 文档资源，
+#       不被 src 引用，编译不需要）。
+# 摘除条件：上游 wecom-aibot-rust-sdk 发布 reqwest 0.12+（rustls 或可关闭
+#       default features）的版本后，删除本目录与根 Cargo.toml 的
+#       [patch.crates-io] 中对应条目。
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -96,8 +96,9 @@
+ [dependencies.reqwest]
+-version = "0.11"
+-features = ["json"]
++version = "0.12"
++default-features = false
++features = ["json", "rustls-tls"]
+
+ [dependencies.serde]
+-version = "1.0"
++version = "1.0"
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -19,5 +19,8 @@
+ # HTTP 客户端
+-reqwest = { version = "0.11", features = ["json"] }
++# SinoCode 补丁：关闭 default features，避免 reqwest 的 `default`（system-proxy 等）
++# 经 Cargo workspace 特性合并影响其它 reqwest 0.12 客户端；显式 rustls-tls 保持与
++# workspace 其余依赖一致（native-tls 由 wechat-ilink 既有启用，与本补丁无关）。
++reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+ # 序列化
+ serde = { version = "1.0", features = ["derive"] }

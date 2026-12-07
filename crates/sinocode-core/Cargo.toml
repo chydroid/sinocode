@@ -6,7 +6,6 @@ description = "SinoCode 核心引擎：Agent Loop 状态机、上下文管理、
 authors = ["SinoCode Team"]
 license = "Apache-2.0"
 repository = "https://github.com/sinocode-community/sinocode"
-homepage = "https://github.com/sinocode-community/sinocode"
 documentation = "https://docs.rs/sinocode-core"
 keywords = ["ai", "agent", "coding-assistant", "llm", "automation"]
 categories = ["development-tools", "api-bindings", "asynchronous"]
