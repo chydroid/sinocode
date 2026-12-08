@@ -78,6 +78,20 @@ prompt cache）剥离全部断点、**重新计算 SigV4 签名**重试一次，
 （与 OpenAI 可选字段共用 `util` 的冷却时钟）。`compat_cache_points = false`
 供实测拒绝时显式关闭。签名发生在 body 构造之后，故无需改动 SigV4 实现。
 
+#### 发布前复核修正｜`cachePoint` 误插进 `messages` 数组（本轮自查发现）
+
+上面的 Bedrock 断点实现在发布前复核时发现位置错误：`cachePoint` 在 Converse 协议里
+是 **content block**，`messages[]` 的元素必须带 `role` + `content`。原实现把裸
+`{"cachePoint":{"type":"default"}}` 直接 push 进 `messages` 数组，每个请求都会因
+缺少 `role`/`content` 返回 400，随后触发「剥离断点重试 + 6h 冷却」，冷却到期再次
+被拒——Bedrock 提示缓存等于永远不生效，且多一次注定失败的往返。
+
+修正：历史断点改为追加到**最后一条消息的 `content` 数组末尾**；`strip_cache_points`
+同步改为逐条消息清理 `content` 内的 `cachePoint`（保留 `messages` 顶层清理以兼容旧
+格式）。单测断言从「`messages` 末尾 1 个断点」改为「`messages` 元素全是合法
+Message、最后一条 `content` 末尾 1 个断点」，并新增
+`test_bedrock_cache_point_never_pollutes_messages_array` 作为回归闸门。
+
 #### 验证
 
 - 新增真实 HTTP 回归 `sinocode-models/tests/cache_probe_field_isolation.rs`

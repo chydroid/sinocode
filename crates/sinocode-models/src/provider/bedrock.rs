@@ -183,8 +183,14 @@ impl BedrockProvider {
     /// 在 Converse 请求体上插入显式提示缓存断点（最多 3 个，低于 4 上限）。
     ///
     /// 位置顺序对应 Converse 的缓存层级：`system`（Tier1/Tier2 稳定前缀）→
-    /// `toolConfig.tools`（工具 schema）→ `messages` 末尾（滚动覆盖对话历史）。
-    /// 不插断点就等于完全不用缓存——这是此前 Bedrock 路径命中率结构性为 0 的根因。
+    /// `toolConfig.tools`（工具 schema）→ 最后一条消息的 `content` 末尾（滚动覆盖
+    /// 对话历史）。不插断点就等于完全不用缓存——这是此前 Bedrock 路径命中率结构性
+    /// 为 0 的根因。
+    ///
+    /// **`cachePoint` 是 content block，不是 Message**：Converse 的 `messages` 数组
+    /// 元素必须带 `role` + `content`，把裸 `{"cachePoint":…}` 追加进 `messages` 会
+    /// 直接 400（缺 role/content），随后触发剥离重试 + 6h 冷却，缓存永远不生效。
+    /// 因此历史断点必须追加到**最后一条消息的 `content` 数组**末尾。
     pub(super) fn insert_cache_points(body: &mut serde_json::Value) {
         let point = serde_json::json!({"cachePoint": {"type": "default"}});
         if let Some(system) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
@@ -201,10 +207,14 @@ impl BedrockProvider {
                 tools.push(point.clone());
             }
         }
-        if let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
-            if !messages.is_empty() {
-                messages.push(point);
-            }
+        if let Some(content) = body
+            .get_mut("messages")
+            .and_then(|v| v.as_array_mut())
+            .and_then(|msgs| msgs.last_mut())
+            .and_then(|m| m.get_mut("content"))
+            .and_then(|v| v.as_array_mut())
+        {
+            content.push(point);
         }
     }
 
@@ -225,10 +235,19 @@ impl BedrockProvider {
             tools.retain(|item| item.get("cachePoint").is_none());
             removed |= tools.len() != before;
         }
+        // 历史断点在最后一条消息的 `content` 数组内（cachePoint 是 content block），
+        // 不能只 retain messages 顶层元素。保留 messages 顶层的清理，兼容旧格式。
         if let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
             let before = messages.len();
             messages.retain(|item| item.get("cachePoint").is_none());
             removed |= messages.len() != before;
+            for msg in messages.iter_mut() {
+                if let Some(content) = msg.get_mut("content").and_then(|v| v.as_array_mut()) {
+                    let before = content.len();
+                    content.retain(|item| item.get("cachePoint").is_none());
+                    removed |= content.len() != before;
+                }
+            }
         }
         removed
     }

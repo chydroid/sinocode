@@ -1663,17 +1663,56 @@ fn test_bedrock_converse_body_inserts_cache_points_at_three_levels() {
         "tools 末尾应有 1 个 cachePoint: {tools}"
     );
 
+    // `cachePoint` 是 content block，必须落在最后一条消息的 content 末尾；
+    // 追加进 messages 数组会生成缺 role/content 的非法 Message，请求直接 400。
     let messages = &body["messages"];
     assert_eq!(
         count_cache_points_in_array(messages),
+        0,
+        "cachePoint 不能作为 messages 数组元素: {messages}"
+    );
+    let last = messages.as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last["role"], "user",
+        "最后一条消息必须保持合法 Message（role + content）"
+    );
+    let last_content = last["content"].as_array().unwrap();
+    assert_eq!(
+        count_cache_points_in_array(&serde_json::json!(last_content)),
         1,
-        "messages 末尾应有 1 个 cachePoint: {messages}"
+        "最后一条消息的 content 末尾应有 1 个 cachePoint: {last_content:?}"
+    );
+    assert_eq!(
+        last_content.last().unwrap()["cachePoint"]["type"],
+        "default",
+        "历史断点必须是 content 的最后一个 block"
     );
     assert_eq!(
         body.to_string().matches("cachePoint").count(),
         3,
         "总共 3 个断点（低于 Converse 的 4 个上限）"
     );
+}
+
+/// 回归：`cachePoint` 不能出现在 `messages` 数组的元素位置。
+///
+/// Converse 的 `messages[]` 元素 schema 要求 `role` + `content`；把裸
+/// `{"cachePoint":…}` 当消息追加会让每个请求都 400，再经剥离重试 + 6h 冷却，
+/// 提示缓存等于永远不生效（v1.0.640 实测缺口）。
+#[test]
+fn test_bedrock_cache_point_never_pollutes_messages_array() {
+    let provider = bedrock_provider_for_test(&[]);
+    let body = provider.converse_body(&bedrock_request_for_test(true));
+    for (idx, msg) in body["messages"].as_array().unwrap().iter().enumerate() {
+        assert!(
+            msg.get("role").is_some() && msg.get("content").is_some(),
+            "messages[{idx}] 必须是合法 Message: {msg}"
+        );
+        assert!(
+            msg.get("cachePoint").is_none(),
+            "messages[{idx}] 不得是裸 cachePoint 元素"
+        );
+    }
 }
 
 #[test]
