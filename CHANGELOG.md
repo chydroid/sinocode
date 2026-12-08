@@ -211,6 +211,40 @@ OS 沙箱与后台 spawn 三条路径统一改用该入口；纯 POSIX 命令（
 `start /b cmd /c "ping -n 15 127.0.0.1"`（`timeout` 在管道 stdin 下会立即退出），
 并新增 `ver` 走 cmd / `echo $HOME` 仍走 bash 的双向断言及方言识别单测。
 
+### 后台命令看护：静默阈值 10 → 60 分钟，输出重定向命令不再被误杀
+
+`pwsh scripts/publish.ps1 -Version 1.0.639 > .sinocode/publish-639.log 2>&1`
+在看护轮询中因 stdout/stderr 捕获缓冲恒为 0，连续 10 次（约 10 分钟）无
+「输出增长」被判定卡死并自动 kill，发版进程被误杀。
+
+根因：显式输出重定向把输出写进日志文件，executor 捕获缓冲始终为空，看护仅以
+缓冲长度判定进展，必然误判；且 10 分钟不足以覆盖发版时的全量编译/上传，
+也不足以覆盖旧机器上的单线程编译。
+
+修复：
+
+- 静默容忍从 10 次（10 分钟）放宽到 60 次（60 分钟），阈值与判定抽成
+  `BACKGROUND_WATCH_MAX_SILENT_CHECKS` / `background_watchdog_silent_limit_reached`。
+- 看护识别 `>` / `>>` 重定向目标（跳过 `2>&1` 与引号内的 `>`），把目标文件
+  字节数计入进展信号；相对路径按后台进程 cwd 解析。
+- 看护 kill 不再发 `AgentStreamEvent::Error` / `publish_error`。此前前端收到
+  error 会设置 `interruptReason`，在输入框上方渲染粗体黄字横幅，且提示不进
+  聊天记录；现在只返回 `AsyncToolOutcome::failure(msg)`，由异步 tool_result
+  正常回填为 run_command 失败提示。
+- 新增回归测试锁定 60 分钟口径、重定向识别与「失败走普通 tool_result」；
+  `check-wiring.ps1` 增加生产调用点契约，防止看护循环漏掉重定向判定。
+
+验证：`cargo fmt --all -- --check`、`cargo check -p sinocode-core --all-targets`、
+`cargo clippy -p sinocode-core --all-targets -- -D warnings`、
+`cargo test -p sinocode-core --lib`（2703 passed，含四条新增回归用例）、
+`pwsh scripts/check-wiring.ps1`（158 契约全绿）通过。
+
+> 版本归属更正：本节描述的代码（`0cc81228`，12-08 17:29）落地于 `v1.0.639`
+> 发版提交（17:06）**之后**，因此**不在 1.0.639 里**——1.0.639 仍是 10 分钟
+> 阈值且不识别输出重定向（`git show v1.0.639:crates/sinocode-core/src/agent/goal_gate.rs`
+> 可见 `MAX_SILENT_CHECKS: u32 = 10`）。原稿误挂在本版段落下，会让用户以为
+> 1.0.639 已修；实际要等 1.0.640。
+
 ## [1.0.639] — 2026-12-08
 
 ### 输入缓存命中率专项（第二轮）：已装载延迟工具指南不再污染 Tier1 前缀
@@ -254,34 +288,6 @@ OS 沙箱与后台 spawn 三条路径统一改用该入口；纯 POSIX 命令（
   全绿；`pwsh scripts/check-wiring.ps1`（157 契约 + 4 发布链 + 零引用棘轮）、
   `cargo metadata --locked`、GUI `npm run typecheck` + `npm run test`（726 passed）
   + Playwright e2e 全绿。
-
-### 后台命令看护：静默阈值 10 → 60 分钟，输出重定向命令不再被误杀
-
-`pwsh scripts/publish.ps1 -Version 1.0.639 > .sinocode/publish-639.log 2>&1`
-在看护轮询中因 stdout/stderr 捕获缓冲恒为 0，连续 10 次（约 10 分钟）无
-「输出增长」被判定卡死并自动 kill，发版进程被误杀。
-
-根因：显式输出重定向把输出写进日志文件，executor 捕获缓冲始终为空，看护仅以
-缓冲长度判定进展，必然误判；且 10 分钟不足以覆盖发版时的全量编译/上传，
-也不足以覆盖旧机器上的单线程编译。
-
-修复：
-
-- 静默容忍从 10 次（10 分钟）放宽到 60 次（60 分钟），阈值与判定抽成
-  `BACKGROUND_WATCH_MAX_SILENT_CHECKS` / `background_watchdog_silent_limit_reached`。
-- 看护识别 `>` / `>>` 重定向目标（跳过 `2>&1` 与引号内的 `>`），把目标文件
-  字节数计入进展信号；相对路径按后台进程 cwd 解析。
-- 看护 kill 不再发 `AgentStreamEvent::Error` / `publish_error`。此前前端收到
-  error 会设置 `interruptReason`，在输入框上方渲染粗体黄字横幅，且提示不进
-  聊天记录；现在只返回 `AsyncToolOutcome::failure(msg)`，由异步 tool_result
-  正常回填为 run_command 失败提示。
-- 新增回归测试锁定 60 分钟口径、重定向识别与「失败走普通 tool_result」；
-  `check-wiring.ps1` 增加生产调用点契约，防止看护循环漏掉重定向判定。
-
-验证：`cargo fmt --all -- --check`、`cargo check -p sinocode-core --all-targets`、
-`cargo clippy -p sinocode-core --all-targets -- -D warnings`、
-`cargo test -p sinocode-core --lib`（2703 passed，含四条新增回归用例）、
-`pwsh scripts/check-wiring.ps1`（158 契约全绿）通过。
 
 ## [1.0.638] — 2026-12-08
 

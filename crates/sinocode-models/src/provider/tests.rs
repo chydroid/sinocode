@@ -1698,7 +1698,7 @@ fn test_bedrock_converse_body_inserts_cache_points_at_three_levels() {
 ///
 /// Converse 的 `messages[]` 元素 schema 要求 `role` + `content`；把裸
 /// `{"cachePoint":…}` 当消息追加会让每个请求都 400，再经剥离重试 + 6h 冷却，
-/// 提示缓存等于永远不生效（v1.0.640 实测缺口）。
+/// 提示缓存等于永远不生效（v1.0.640 发布前复核发现，非线上实测）。
 #[test]
 fn test_bedrock_cache_point_never_pollutes_messages_array() {
     let provider = bedrock_provider_for_test(&[]);
