@@ -80,6 +80,31 @@ fn deferred_catalog_is_byte_stable_across_activation() {
     assert_eq!(catalog, vec!["mike", "zeta"]);
 }
 
+/// v1.0.639（输入缓存）：已装载的延迟工具指南不得进入 Tier1。
+///
+/// `take_deferred` 把工具移入活跃表后，`system_prompt_section` 若仍输出其
+/// 完整指南，Tier1（请求最前端）字节会突然变化 → 前缀缓存整段作废。
+/// 索引段（`deferred_tools_section`）字节稳定已有上一条覆盖；本条专测指南段。
+#[test]
+fn system_prompt_section_byte_stable_across_deferred_activation() {
+    let registry = ToolRegistry::new();
+    let mut mike = simple_tool("mike", true);
+    mike.usage_guidelines.push("mike 专属使用指南".to_string());
+    registry.register(mike).unwrap();
+    let before = registry.system_prompt_section();
+    assert!(
+        !before.contains("mike 专属使用指南"),
+        "装载前延迟工具在延迟池，其指南不应在 Tier1"
+    );
+
+    assert!(registry.take_deferred("mike").is_some());
+    let after = registry.system_prompt_section();
+    assert_eq!(
+        before, after,
+        "装载延迟工具后，Tier1 工具指南段字节必须不变（否则前缀缓存从最前端失效）"
+    );
+}
+
 /// v1.0.454：`visible_to_llm` 必须返回「缓存友好序」。
 ///
 /// 背景：`tools` 数组序列化后位于请求前部，OpenAI 协议的自动前缀缓存按

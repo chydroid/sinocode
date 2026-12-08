@@ -538,12 +538,26 @@ impl ToolRegistry {
     ///
     /// 延迟工具不在此段输出（否则其指南就又回到每轮上下文里了）；
     /// 它们的指南在**装载那一刻**由 executor 随工具结果一次性告知模型。
+    ///
+    /// v1.0.639（输入缓存）：「已装载」的延迟工具同样排除。`take_deferred`
+    /// 会把它移入活跃表，若不排除，其完整指南会突然新增进本段 → Tier1
+    /// （请求最前端）字节变化 → 前缀缓存整段作废。`deferred_catalog` 已
+    /// 保证索引段字节稳定；指南在装载那刻已随结果一次性告知模型，故这里
+    /// 排除不削弱能力。
     pub fn system_prompt_section(&self) -> String {
+        let activated = self
+            .activated_deferred
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut tools = self.all();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         let mut entries: Vec<String> = Vec::new();
 
         for tool in &tools {
+            // 已装载的延迟工具：指南不进 Tier1（见上方 v1.0.639 说明）
+            if activated.iter().any(|n| n == &tool.name) {
+                continue;
+            }
             let snippet = tool.system_prompt_snippet.as_ref();
             let guidelines = &tool.usage_guidelines;
             if snippet.is_none() && guidelines.is_empty() {

@@ -1,3 +1,47 @@
+## [1.0.639] — 2026-12-08
+
+### 输入缓存命中率专项（第二轮）：已装载延迟工具指南不再污染 Tier1 前缀
+
+在 v1.0.638 缓存专项基础上，派发 4 个互不重叠模块的只读子代理（core 提示词
+分层 / provider 缓存断点 / 工具注册表 Tier1 / 缓存追踪与历史消息）再次审计，
+定位并修复一处确定性的前缀缓存击穿缺口。
+
+#### 根因
+
+`ToolRegistry::system_prompt_section()`（注入 Tier1 的 `<tool_usage_guidelines>`
+段）遍历活跃工具表，只排除了「仍在延迟池」的工具。`take_deferred()` 装载延迟
+工具时会把它移入活跃表（`deferred = false`），于是其完整指南突然新增进 Tier1
+——而 Tier1 是请求最前端的静态前缀，一处字节变化即让其后整段前缀缓存作废。
+`deferred_catalog()` 此前已用 `activated_deferred` 名单保证索引段装载后字节
+恒定，但指南段缺少对应补偿，属设计缺口（注释宣称「三段字节均与装载状态无关」
+与实际行为矛盾）。
+
+#### 修复
+
+`system_prompt_section()` 跳过 `activated_deferred` 名单中的工具：已装载延迟
+工具的指南在装载那刻已随工具结果一次性告知模型，Tier1 无需重复输出，排除不
+削弱能力。新增回归测试 `system_prompt_section_byte_stable_across_deferred_activation`
+断言装载前后 Tier1 指南段字节不变。
+
+#### 审计中确认无需改动 / 暂缓的项
+
+- `deferred_catalog()` / `visible_to_llm()` 排序、`last_tier1_hash` 增量复用、
+  MCP 工具段内容比对、消息 id 持久化与压缩继承：均已字节稳定，无空间。
+- OpenAI 流式 400 探测会连带禁用 `stream_options` 与 `prompt_cache_key`：触发
+  条件窄（需网关恰好只拒绝其一），修复需改变重试结构、有回归风险，暂缓。
+- Bedrock Converse 未插入 `cachePoint`：改动会改变请求字节并需 SigV4 重签、
+  实网验证，超出本次「代价不巨大」约束，暂缓。
+
+#### 验证
+
+- 新增回归测试 + registry 模块 37 项单测通过。
+- `cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、
+  `cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo test --workspace --no-fail-fast`、`cargo test -p sinocode-tools --test mcp_conformance`
+  全绿；`pwsh scripts/check-wiring.ps1`（157 契约 + 4 发布链 + 零引用棘轮）、
+  `cargo metadata --locked`、GUI `npm run typecheck` + `npm run test`（726 passed）
+  + Playwright e2e 全绿。
+
 ## [1.0.638] — 2026-12-08
 
 ### 输入缓存命中率专项：网关路由键、动态段重定位与前缀诊断
