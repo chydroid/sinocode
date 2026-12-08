@@ -834,6 +834,13 @@ $contracts = @(
         # P1-3：验证型任务的完成判据必须真实注入系统提示
         id = 'verification-scope-injected'; needle = 'VERIFICATION_SCOPE_SECTION'; minFiles = 2
         note = 'prompt_sections 定义 + step_prompt 按 is_verification_task 注入；缺则验证型任务没有停止判据'
+    },
+    @{
+        # v1.0.640：流式 idle 超时第一次自愈时必须给中性提示，不能只写日志
+        # （2026-12-08 会话实证：用户盯着「思考中」6 分 53 秒才等到一条终态黄字）。
+        # needle 带 `AgentStreamEvent::System(` 前缀，避免与同文件里的纯函数定义撞车。
+        id = 'stream-idle-soft-notice'; needle = 'AgentStreamEvent::System(idle_timeout_soft_notice('; minFiles = 1
+        note = 'collect_stream 首次 idle 超时必须以 System（灰色信息框）告知「还在等、最多再等多久」；删掉就退回全程静默'
     }
 )
 

@@ -1,5 +1,40 @@
 ## [1.0.640] — 2026-12-08
 
+### 流式空闲超时：第一次自愈不再全程静默，改发中性提示
+
+#### 现象（2026-12-08 19:59 会话实证）
+
+`session_202612081919315410001` 首轮从 19:59:15 发出请求到 20:06:28 才收到任何
+反馈，中间 **6 分 53 秒**界面上只有「思考中」：先等 72 秒才拿到响应头，随后
+360 秒零字节，最后由 `collect_stream` 的连续 idle 超时终止，用户只看到一条
+「流式响应连续空闲超时，已终止本轮收集…」的黄字。事后 `usage/2026-12-08.jsonl`
+里连该次请求的记录都没有（流被掐断，末帧 usage 从未到达）。
+
+#### 根因
+
+`stream_inference.rs` 的 idle 分支把「第一次超时」设计成**完全静默**（只写
+`warn!` 日志，注释口径是「自愈不打扰用户」）。但 idle 超时并不重连，只是对
+同一条流重新计时；上游真挂死时，静默等待对用户表现为「界面卡死」，
+既不知道上游已无响应，也不知道还要等多久、什么时候会自动放弃。
+
+#### 修复
+
+- 第一次 idle 超时改发 `AgentStreamEvent::System`（前端灰色信息框，**非**警告色，
+  与「已保存」等系统回执同口径），文案由纯函数 `idle_timeout_soft_notice(secs)`
+  生成，含超时秒数、还会再等多久、以及「仍无响应会自动中止」；
+- 终态仍是原 `Warning`（「已终止本轮收集…」）与 `finish_reason=stream_idle_timeout`
+  哨兵，截断判定/续写链路不变；
+- 等待总时长不变（首次窗口 + 1 次重试窗口，各 `stream_idle_timeout_secs`），
+  本次只补可见性，不改变「慢首 token 仍可能自愈」的既有语义。
+
+#### 验证
+
+- 新增 `idle_timeout_first_is_soft_notice_second_terminates`：用
+  `futures::stream::pending()` 模拟「连接在、零字节」，断言首次超时发
+  `System`（文案含秒数）、终止前不得出现任何 `Warning`、第二次超时才发警告
+  且 `finish_reason=stream_idle_timeout`；
+- `check-wiring.ps1` 新增契约 `stream-idle-soft-notice`，防止提示被重构删回静默。
+
 ### 输入缓存命中率专项（第三轮）：探测降级、路由粘性与 Bedrock 显式断点
 
 v1.0.639 曾把「流式 400 探测连带禁用 `stream_options` 与 `prompt_cache_key`」

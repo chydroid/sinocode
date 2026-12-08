@@ -824,3 +824,77 @@ async fn think_only_thirteenth_without_alternative_terminates_with_reason() {
         "无备选时必须说清终止原因: {err}"
     );
 }
+
+/// 回归：流式 idle 超时的**提示体验**（第一次超时必须给中性提示，第二次才终止）。
+///
+/// 2026-12-08 会话实证（session_202612081919315410001）：上游先卡 72s 才回响应头、
+/// 随后 360s 零字节；用户在这 6 分 53 秒里只看到「思考中」，既不知道上游已无响应，
+/// 也不知道还要等多久。旧实现在第一次 idle 超时时**完全静默**（只写日志），
+/// 于是「自愈」对用户表现为界面卡死。
+///
+/// 本用例锁两条不变量：
+/// 1. 第一次超时必须发 `System`（灰色信息框，非警告色）且文案含超时秒数；
+/// 2. 只有第二次超时才发 `Warning` 并标记 `finish_reason=stream_idle_timeout`。
+#[tokio::test]
+async fn idle_timeout_first_is_soft_notice_second_terminates() {
+    let mut agent = create_default_test_agent();
+    agent.config.stream_idle_timeout_secs = 1;
+    let mut event_rx = agent.subscribe().unwrap();
+
+    // 永不产出的流：模拟上游「连接在、但一个字节都不发」。
+    let stream: Box<
+        dyn futures::Stream<
+                Item = sinocode_models::error::ModelResult<sinocode_models::types::ChatStreamChunk>,
+            > + Unpin
+            + Send,
+    > = Box::new(futures::stream::pending());
+
+    // 与 collect_stream 并发消费事件：收到终止警告即停，避免测试挂死。
+    let collector = async {
+        let mut seen: Vec<AgentStreamEvent> = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv()).await
+        {
+            let terminal =
+                matches!(&event, AgentStreamEvent::Warning(w) if w.contains("已终止本轮收集"));
+            seen.push(event);
+            if terminal {
+                break;
+            }
+        }
+        seen
+    };
+
+    let (result, events) = tokio::join!(agent.collect_stream(stream), collector);
+    let (content, tool_calls, _usage, _trigger, finish_reason) =
+        result.expect("idle 超时后应正常返回已收集内容，而不是报错");
+
+    assert!(content.is_empty(), "零字节流不应凭空产生正文");
+    assert!(tool_calls.is_empty(), "零字节流不应凭空产生工具调用");
+    assert_eq!(
+        finish_reason.as_deref(),
+        Some("stream_idle_timeout"),
+        "放弃时必须留下截断哨兵，供上层判定「需续写/清洗残缺调用」"
+    );
+
+    let soft_idx = events
+        .iter()
+        .position(|e| matches!(e, AgentStreamEvent::System(t) if t.contains("1 秒")))
+        .expect("第一次 idle 超时必须发中性提示（System），不得完全静默");
+    let hard_idx = events
+        .iter()
+        .position(|e| matches!(e, AgentStreamEvent::Warning(w) if w.contains("已终止本轮收集")))
+        .expect("第二次 idle 超时必须终止并给出警告");
+
+    assert!(
+        soft_idx < hard_idx,
+        "中性提示必须先于终止警告，否则用户仍然只等到一条终态黄字"
+    );
+    assert!(
+        !events
+            .iter()
+            .take(hard_idx)
+            .any(|e| matches!(e, AgentStreamEvent::Warning(_))),
+        "自愈阶段不得用警告色打扰用户"
+    );
+}
