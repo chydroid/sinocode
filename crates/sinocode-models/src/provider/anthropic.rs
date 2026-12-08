@@ -317,7 +317,7 @@ impl AnthropicProvider {
         // 前缀：它们逐轮出现/消失，且位置在 tools 之后、历史之间——若提升进
         // system 字段并逐块打 ephemeral，既会按出现时机截断 tools/历史缓存，
         // 还可能使 system 块数量超过 Anthropic 4 断点上限触发 400。中部 system
-        // 由 hoist_leading_system_messages 降级为原位 user 文本块。
+        // 由 hoist_leading_system_messages 提取出来并入动态后缀，重定位到末条 user。
         for m in messages.iter().take_while(|m| m.role == "system") {
             let text = m.content.as_text();
             if text.is_empty() {
@@ -338,10 +338,15 @@ impl AnthropicProvider {
 
     /// 处理已转换消息中的 system 角色：
     /// 1. 删除【开头连续】system（已提升进 system 字段）；
-    /// 2. 历史中部/尾部的 system 是运行时提示：空文本直接丢弃（Anthropic 拒绝
-    ///    空 text block），非空的降级为原位 user 文本块（连续 user 角色在
-    ///    Anthropic 合法），保证不污染稳定 system 前缀且消息序列合法。
-    pub(super) fn hoist_leading_system_messages(messages: &mut Vec<serde_json::Value>) {
+    /// 2. 历史中部/尾部的 system 是运行时提示：空文本直接丢弃；非空文本**提取出来**
+    ///    交给调用方并入动态后缀，不原位降级为 user 文本块。
+    ///
+    /// 【为什么不原位降级】运行时提示（重复工具自纠偏、低产出收敛等）逐轮出现/消失，
+    /// 原位写成 user 文本块会改写该点之后的全部消息字节，击穿对话历史缓存。
+    /// 把它们重定位到当轮末条 user（本来每轮就变化）后，历史消息一旦形成即字节固定。
+    ///
+    /// 返回提取出的中段 system 文本（按原顺序以 `\n\n` 连接）。
+    pub(super) fn hoist_leading_system_messages(messages: &mut Vec<serde_json::Value>) -> String {
         let leading = messages
             .iter()
             .take_while(|m| m["role"].as_str() == Some("system"))
@@ -349,31 +354,29 @@ impl AnthropicProvider {
         if leading > 0 {
             messages.drain(0..leading);
         }
-        // 丢弃无文本的中部 system（content 为字符串空白，或数组中无文本块）
+        // 提取中部 system 的非空文本，并从消息流中移除。
+        let mut mid_texts: Vec<String> = Vec::new();
         messages.retain(|m| {
             if m["role"].as_str() != Some("system") {
                 return true;
             }
             let text = match &m["content"] {
-                serde_json::Value::String(s) => s.as_str(),
-                serde_json::Value::Array(blocks) => {
-                    // 数组形态：拼接所有 text 块判断是否为空
-                    let joined: String = blocks
-                        .iter()
-                        .filter_map(|b| b["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("");
-                    return !joined.trim().is_empty();
-                }
-                _ => "",
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Array(blocks) => blocks
+                    .iter()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+                    .trim()
+                    .to_string(),
+                _ => String::new(),
             };
-            !text.trim().is_empty()
-        });
-        for m in messages.iter_mut() {
-            if m["role"].as_str() == Some("system") {
-                m["role"] = serde_json::Value::String("user".to_string());
+            if !text.is_empty() {
+                mid_texts.push(text);
             }
-        }
+            false
+        });
+        mid_texts.join("\n\n")
     }
 
     /// 把动态系统后缀追加到最后一条 user 消息末尾，并在倒数第二条消息上放置
@@ -389,15 +392,22 @@ impl AnthropicProvider {
         cache_ttl: Option<&str>,
     ) {
         if !dynamic_text.is_empty() {
-            match messages
-                .iter()
-                .rposition(|m| m["role"].as_str() == Some("user"))
-            {
-                Some(idx) => Self::append_text_block(&mut messages[idx], dynamic_text),
-                None => messages.push(serde_json::json!({
+            // 只并入【末条】user 消息：末条是当轮本来就变化的新输入，改写它不触碰任何
+            // 已缓存的历史字节。此前用 rposition(role=="user")，当线缆尾部是 assistant
+            // （如纯思考续写、无新 user 消息）时会命中更早的稳定 user 消息，把动态文本
+            // 写进历史中段，击穿该点之后的全部缓存；同时第 4 断点的位置也会错乱。
+            let last_is_user = messages
+                .last()
+                .is_some_and(|m| m["role"].as_str() == Some("user"));
+            if last_is_user {
+                Self::append_text_block(messages.last_mut().unwrap(), dynamic_text);
+            } else {
+                // 末条不是 user（assistant/tool_result）时新增一条 user 承载动态文本：
+                // Anthropic 允许 tool(role=user) 后紧跟 user 文本块，且末条本来就不缓存。
+                messages.push(serde_json::json!({
                     "role": "user",
                     "content": [{"type": "text", "text": dynamic_text}],
-                })),
+                }));
             }
         }
         if messages.len() >= 2 {
@@ -617,8 +627,16 @@ impl ModelProvider for AnthropicProvider {
         let cache_ttl = self.cache_ttl_option();
         let (system_blocks, dynamic_text) =
             Self::build_anthropic_system_blocks(&request.messages, cache_ttl);
-        // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
-        Self::hoist_leading_system_messages(&mut messages);
+        // R-v1.0.384：仅移除头部连续 system；历史中部 system 提取出来并入动态后缀。
+        // 原位降级为 user 文本块会改写该点之后的历史缓存，统一重定位到末条 user。
+        let mid_system = Self::hoist_leading_system_messages(&mut messages);
+        let dynamic_text = if mid_system.is_empty() {
+            dynamic_text
+        } else if dynamic_text.is_empty() {
+            mid_system
+        } else {
+            format!("{dynamic_text}\n\n{mid_system}")
+        };
         Self::relocate_dynamic_system(&mut messages, &dynamic_text, cache_ttl);
 
         // 构建 Anthropic 请求体
@@ -835,8 +853,15 @@ impl ModelProvider for AnthropicProvider {
         let cache_ttl = self.cache_ttl_option();
         let (system_blocks, dynamic_text) =
             Self::build_anthropic_system_blocks(&request.messages, cache_ttl);
-        // R-v1.0.384：仅移除头部连续 system；历史中部 system 降级为原位 user。
-        Self::hoist_leading_system_messages(&mut messages);
+        // R-v1.0.384：仅移除头部连续 system；历史中部 system 提取出来并入动态后缀。
+        let mid_system = Self::hoist_leading_system_messages(&mut messages);
+        let dynamic_text = if mid_system.is_empty() {
+            dynamic_text
+        } else if dynamic_text.is_empty() {
+            mid_system
+        } else {
+            format!("{dynamic_text}\n\n{mid_system}")
+        };
         Self::relocate_dynamic_system(&mut messages, &dynamic_text, cache_ttl);
 
         // 构建请求体

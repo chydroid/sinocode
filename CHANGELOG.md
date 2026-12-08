@@ -1,3 +1,61 @@
+## [1.0.638] — 2026-12-08
+
+### 输入缓存命中率专项：网关路由键、动态段重定位与前缀诊断
+
+基于全仓审计（`docs/bug-audit-2026-12-07.md` 后续复核）与本机 61 天
+`~/.sinocode/usage` 逐请求账本（17.7 亿输入 token、整体命中率 72.2%）定位
+四类可归因缺口并修复；账本显示 `auto/*` 网关路由组多个会话**全程 100% 零命中**，
+而同一会话里直连模型命中率 87–96%，核心缺口在网关侧缓存亲和而非提示词字节。
+
+#### 1｜OpenAI 兼容网关默认不发送会话缓存路由键（最高收益）
+
+`resolve_prompt_cache_key` 的 `auto` 档此前只对 `base_url` 含 `openai.com`
+的官方端点发送 `prompt_cache_key`，Magpie / workbuddy / 聚合网关等生产主路径
+一律静默丢弃请求级会话键——v1.0.561 接好的「每会话稳定键」在这些网关上实际
+从未上线，同会话请求被散列到不同缓存区，是命中率的主要缺口。
+
+修复：`auto` 档改为「有键即发」，并新增与 `stream_options_ok` 同款的 400 探测
+降级（`prompt_cache_key_ok: AtomicBool`）——首次请求若因网关不识别该字段返回
+400，移除该字段重试一次并永久降级，后续请求不再发送，不重复多一次失败往返。
+`chat()` 与 `chat_stream()` 两条发送路径同口径。三档门控语义更新为
+`disabled` 从不发、`enabled` 有键即发、`auto` 有键即发但遇 400 自动停发。
+
+#### 2｜子代理每轮推理冷启动
+
+子代理请求从不设置 `prompt_cache_key`，而每个子代理通常跑 5~20 轮推理，
+全部落在与父会话不同的网关缓存区。修复：`SubagentManager` 增加可选的
+`prompt_cache_key` 字段（内部可变），父代理在派发前把
+`AgentLoop::prompt_cache_key()` 注入；`derive_with_router` 与并行 worker
+均继承该键；子代理 `ChatRequest` 构造时带上键。进程隔离 Fork 路径拿不到父键，
+保持 None（前缀字节本身稳定，自动前缀缓存仍能命中）。
+
+#### 3｜动态内容改写历史中段字节，击穿前缀缓存
+
+- Anthropic / Gemini / OpenAI 三条发送链路中，历史中部的运行时 system 提示
+  （重复工具自纠偏、低产出收敛等逐轮出现/消失的内容）此前被原位降级为 user
+  文本块或前置进相邻 user turn，改写该点之后的历史字节。现在统一提取出来
+  并入动态后缀，重定位到当轮末条 user（本来就每轮变化），历史消息一旦形成
+  即字节固定。
+- Anthropic / Gemini 的动态后缀此前用 `rposition(role=="user")` 定位，线缆
+  尾部是 assistant 时会命中更早的稳定 user 消息。现在只在末条确为 user 时
+  追加，否则新增一条 user 承载动态文本（第 4 断点仍打在倒数第二条）。
+- `cache_tracker` 的 `prefix_hashes_for_cache_visible` 同步排除中段 system，
+  与线上真实前缀对齐，避免逐轮假阳性 divergence 淹没真实改写告警。
+
+#### 4｜验证与边界
+
+- 新增回归：网关 400 探测降级（auto/enabled/disabled 三态 × 探测标志）、
+  三条协议的中段 system 重定位与历史字节稳定、缓存追踪器中段 system 过滤、
+  子代理缓存键继承。
+- 验证：fmt / `cargo check --workspace --all-targets` /
+  `cargo clippy --workspace --all-targets -D warnings` /
+  `cargo test --workspace --no-fail-fast` / `mcp_conformance` /
+  `check-wiring.ps1`（157 契约 + 4 发布链 + 零引用棘轮）/
+  `cargo metadata --locked` 全绿；前端 typecheck / vitest / e2e 由 CI 覆盖。
+- 代码侧无法消除的边界（账本证据）：网关上游实例轮换（同前缀 0%↔95% 跳变）、
+  中途切模型（缓存命名空间独立）、压缩/rewind 冷启动。本次只消除客户端可归因的
+  路由键缺失与前缀改写。
+
 ## [1.0.637] — 2026-12-07
 
 ### 修复 1.0.636 的 GitHub Actions 四项失败

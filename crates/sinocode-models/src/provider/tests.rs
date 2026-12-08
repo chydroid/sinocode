@@ -606,6 +606,59 @@ fn test_openai_dynamic_system_after_tool_result_gets_new_user_message() {
 }
 
 #[test]
+fn test_openai_mid_history_system_relocated_to_last_user() {
+    // 历史中部的运行时 system 提示（重复工具自纠偏/低产出收敛等）逐轮出现/消失：
+    // OpenAI 协议下留在原位会改写该点之后的历史字节，击穿按消息前缀匹配的
+    // 自动前缀缓存。应提取出来并入动态后缀、重定位到末条 user。
+    let provider = OpenAiProvider::new(ProviderConfig::openai("test-key")).unwrap();
+    let values = provider.openai_messages(&[
+        ChatMessage::system("STATIC"),
+        ChatMessage::user("q1"),
+        ChatMessage::assistant("a1"),
+        ChatMessage::system("重复工具提醒（第 2 次）"),
+        ChatMessage::user("q2"),
+    ]);
+    // 历史消息不含任何 system 角色（中段 system 已被移除）
+    assert!(
+        !values
+            .iter()
+            .any(|m| m["role"] == "system" && m["content"] == "重复工具提醒（第 2 次）"),
+        "历史中段 system 不应留在消息流中"
+    );
+    // 历史 user/assistant 字节稳定
+    assert_eq!(values[1]["role"], "user");
+    assert_eq!(values[1]["content"], "q1");
+    assert_eq!(values[2]["role"], "assistant");
+    assert_eq!(values[2]["content"], "a1");
+    // 末条 user 合并原始输入与中段 system 提取的动态文本
+    let last = values.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let merged = last["content"].as_str().unwrap();
+    assert!(merged.contains("q2"));
+    assert!(merged.contains("重复工具提醒（第 2 次）"));
+
+    // 下一轮：历史中段 system 消失时，前缀仍保持稳定（动态文本只落在最新 user）
+    let next = provider.openai_messages(&[
+        ChatMessage::system("STATIC"),
+        ChatMessage::user("q1"),
+        ChatMessage::assistant("a1"),
+        ChatMessage::user("q2"),
+        ChatMessage::assistant("a2"),
+        ChatMessage::user("q3"),
+    ]);
+    assert_eq!(next[0], values[0], "system 前缀跨轮字节一致");
+    assert_eq!(next[1], values[1], "历史 user 字节稳定");
+    assert_eq!(next[2], values[2], "历史 assistant 字节稳定");
+    let last3 = next.last().unwrap();
+    let merged3 = last3["content"].as_str().unwrap();
+    assert!(merged3.contains("q3"));
+    assert!(
+        !merged3.contains("重复工具提醒"),
+        "上一轮的中段 system 不得污染本轮历史"
+    );
+}
+
+#[test]
 fn test_gemini_dynamic_system_excluded_from_system_instruction() {
     let provider =
         GeminiProvider::new(ProviderConfig::gemini("test-key")).expect("Gemini provider 应能创建");
@@ -639,10 +692,11 @@ fn test_gemini_dynamic_system_excluded_from_system_instruction() {
 }
 
 #[test]
-fn test_anthropic_mid_history_system_not_hoisted_to_system_field() {
-    // R-v1.0.384：运行过程中残留在历史中部的 system 提示（策略提示等）
+fn test_anthropic_mid_history_system_relocated_to_last_user() {
+    // 历史中部 system 提示（策略提示等）逐轮出现/消失：
     // 不得提升进 system 字段（会逐轮截断 tools/历史缓存、增加断点数量），
-    // 应原位降级为 user 文本块；头部 Tier1/Tier2 稳定块行为不变。
+    // 也不得原位降级为 user 文本块（会改写该点之后的历史字节，击穿缓存）。
+    // 提取出来并入动态后缀、重定位到末条 user 才是缓存安全的。
     let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
         .expect("Anthropic provider 应能创建");
     let msgs = vec![
@@ -653,34 +707,37 @@ fn test_anthropic_mid_history_system_not_hoisted_to_system_field() {
         ChatMessage::system("运行时策略提示"),
         ChatMessage::user("第二轮输入"),
     ];
-    let (blocks, dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs, None);
+    let (blocks, _dynamic) = AnthropicProvider::build_anthropic_system_blocks(&msgs, None);
     assert_eq!(blocks.len(), 2, "仅头部连续 system 进入 system 字段");
     assert_eq!(blocks[0]["text"], "STATIC");
     assert_eq!(blocks[1]["text"], "SEMI");
-    assert!(dynamic.is_empty());
     assert!(
         !blocks.iter().any(|b| b["text"] == "运行时策略提示"),
         "历史中部 system 不得混入稳定 system 块"
     );
 
     let mut converted = provider.convert_messages(&msgs, false);
-    AnthropicProvider::hoist_leading_system_messages(&mut converted);
-    AnthropicProvider::relocate_dynamic_system(&mut converted, &dynamic, None);
+    let mid_system = AnthropicProvider::hoist_leading_system_messages(&mut converted);
+    assert_eq!(mid_system, "运行时策略提示", "中段 system 应被提取出来");
+    AnthropicProvider::relocate_dynamic_system(&mut converted, &mid_system, None);
 
     let roles: Vec<&str> = converted
         .iter()
         .map(|m| m["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, vec!["user", "assistant", "user", "user"]);
-    assert_eq!(converted[0]["content"].as_str(), Some("第一轮输入"));
-    assert_eq!(converted[1]["content"].as_str(), Some("第一轮回复"));
-    // converted[2] 是倒数第二条，会被标记历史断点（字符串升级为 blocks 数组）
-    let mid_blocks = converted[2]["content"].as_array().unwrap();
     assert_eq!(
-        mid_blocks[0]["text"], "运行时策略提示",
-        "中部 system 应原位降级为 user 文本"
+        roles,
+        vec!["user", "assistant", "user"],
+        "中段 system 不应留在历史中"
     );
-    assert_eq!(converted[3]["content"].as_str(), Some("第二轮输入"));
+    assert_eq!(converted[0]["content"].as_str(), Some("第一轮输入"));
+    // converted[1] 是倒数第二条，会被标记历史断点（字符串升级为 blocks 数组）
+    let mid_blocks = converted[1]["content"].as_array().unwrap();
+    assert_eq!(mid_blocks[0]["text"], "第一轮回复");
+    // 动态文本并入末条 user，而非改写历史消息
+    let last_blocks = converted[2]["content"].as_array().unwrap();
+    assert_eq!(last_blocks[0]["text"], "第二轮输入");
+    assert_eq!(last_blocks[1]["text"], "运行时策略提示");
 
     // 断点数 = 2 个 system 块 + 倒数第二条消息 1 个，共 3（绝不超过 4 上限）
     let block_markers = blocks
@@ -718,13 +775,14 @@ fn test_anthropic_mid_empty_system_dropped() {
 }
 
 #[test]
-fn test_gemini_mid_history_system_folded_into_user_turn() {
-    // R-v1.0.384：历史中部 system 不进 system_instruction（Gemini 隐式
-    // 前缀缓存），折叠进相邻 user turn，且保持 user/model 交替。
+fn test_gemini_mid_history_system_relocated_to_last_user() {
+    // 历史中部 system 不进 system_instruction（Gemini 隐式前缀缓存），
+    // 也不折叠进相邻 user turn（会改写该条历史消息字节、击穿其后的缓存）；
+    // 统一并入动态后缀重定位到末条 user，且保持 user/model 交替。
     let provider =
         GeminiProvider::new(ProviderConfig::gemini("test-key")).expect("Gemini provider 应能创建");
 
-    // 情形 1：中部 system 后面紧跟新一轮 user → 前置进该 user parts
+    // 情形 1：中部 system 后面紧跟新一轮 user → 并入末条 user（即"第二轮输入"）
     let msgs = vec![
         ChatMessage::system("STATIC"),
         ChatMessage::user("q1"),
@@ -750,10 +808,18 @@ fn test_gemini_mid_history_system_folded_into_user_turn() {
         .iter()
         .filter_map(|p| p["text"].as_str())
         .collect();
-    assert_eq!(last_parts, vec!["运行时策略提示", "q2"]);
+    assert_eq!(last_parts, vec!["q2", "运行时策略提示"]);
+    // 历史消息字节稳定：q1 / a1 不受中部 system 影响
+    let first_parts: Vec<&str> = contents[0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    assert_eq!(first_parts, vec!["q1"]);
 
     // 情形 2：中部 system 后面是 model（如工具结果后的运行时提示）→
-    // 追加进上一条 user 的 parts，不破坏交替
+    // 新增末条 user 承载动态文本，不改写历史 user turn，保持交替
     let msgs2 = vec![
         ChatMessage::system("STATIC"),
         ChatMessage::user("q1"),
@@ -765,14 +831,21 @@ fn test_gemini_mid_history_system_folded_into_user_turn() {
         .iter()
         .map(|c| c["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles2, vec!["user", "model"], "不得新增破坏交替的 turn");
+    assert_eq!(roles2, vec!["user", "model", "user"]);
     let parts0: Vec<&str> = contents2[0]["parts"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|p| p["text"].as_str())
         .collect();
-    assert_eq!(parts0, vec!["q1", "中断后提示"]);
+    assert_eq!(parts0, vec!["q1"], "历史 user 消息不得被改写");
+    let parts2: Vec<&str> = contents2[2]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    assert_eq!(parts2, vec!["中断后提示"]);
 }
 
 #[test]

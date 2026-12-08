@@ -32,6 +32,7 @@ impl SubagentManager {
             step_callback: std::sync::RwLock::new(None),
             batch_completed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             inference_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            prompt_cache_key: std::sync::RwLock::new(None),
         }
     }
 
@@ -115,7 +116,23 @@ impl SubagentManager {
             ),
             batch_completed: self.batch_completed.clone(),
             inference_timeouts: self.inference_timeouts.clone(),
+            prompt_cache_key: std::sync::RwLock::new(
+                self.prompt_cache_key.read().ok().and_then(|g| g.clone()),
+            ),
         }
+    }
+
+    /// 设置父会话缓存路由键：子代理推理请求将携带此键，与父会话共享网关缓存区。
+    /// 在派发子代理之前调用；每批派发前刷新为当前父会话的键。
+    pub fn set_prompt_cache_key(&self, key: impl Into<String>) {
+        if let Ok(mut guard) = self.prompt_cache_key.write() {
+            *guard = Some(key.into());
+        }
+    }
+
+    /// 读取当前缓存路由键（供子代理推理构造请求时使用）。
+    pub(super) fn prompt_cache_key(&self) -> Option<String> {
+        self.prompt_cache_key.read().ok().and_then(|g| g.clone())
     }
 
     /// v1.0.425 P5：安装批内**运行中**进度回调（每轮工具调用触发）。

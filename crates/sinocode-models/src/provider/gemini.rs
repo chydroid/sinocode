@@ -89,9 +89,8 @@ impl GeminiProvider {
         // R-v1.0.384（缓存修复）：system_instruction 是 Gemini 隐式前缀缓存的
         // 一部分，只允许【开头连续】的稳定 system 进入；历史中部的运行时
         // system 提示逐轮出现/消失，进入 system_instruction 会击穿整段缓存，
-        // 且语义上也不属于系统前缀——折叠进相邻 user turn 的 parts。
+        // 且语义上也不属于系统前缀——并入动态后缀重定位到末条 user。
         let mut leading_done = false;
-        let mut mid_system_pending: Vec<String> = Vec::new();
         // Gemini 的 functionResponse 按【函数名】与 functionCall 配对（没有 id 字段），
         // 因此需要从历史里的 assistant tool_calls 建 id → name 映射；
         // 直接用 tool_call_id 当 name 会被 API 判定为「响应与调用不匹配」。
@@ -111,27 +110,20 @@ impl GeminiProvider {
                             system_parts.push(text);
                         }
                     } else if !text.trim().is_empty() {
-                        mid_system_pending.push(text.to_string());
+                        // 历史中部的运行时 system 提示逐轮出现/消失：折叠进相邻
+                        // user turn 会改写该条历史消息的字节，击穿其后的前缀缓存。
+                        // 统一并入动态后缀，重定位到当轮末条 user（本来就每轮变化）。
+                        dynamic_parts.push(text.to_string());
                     }
                 }
                 "user" => {
-                    let mut parts = Self::content_to_gemini_parts(&m.content);
-                    // 中部 system 提示前置进本条 user（保持 user/model 交替）
-                    if !mid_system_pending.is_empty() {
-                        let notice = mid_system_pending.join("\n\n");
-                        mid_system_pending.clear();
-                        let mut merged = vec![serde_json::json!({"text": notice})];
-                        merged.append(&mut parts);
-                        parts = merged;
-                    }
+                    let parts = Self::content_to_gemini_parts(&m.content);
                     contents.push(serde_json::json!({
                         "role": "user",
                         "parts": parts,
                     }));
                 }
                 "assistant" => {
-                    // 先落盘中段 system 提示，避免 user/model 交替被破坏
-                    Self::gemini_flush_mid_notice(&mut contents, &mut mid_system_pending);
                     let mut parts = Vec::new();
                     // 提取文本内容
                     let text = m.content.as_text();
@@ -165,7 +157,6 @@ impl GeminiProvider {
                     }));
                 }
                 "tool" => {
-                    Self::gemini_flush_mid_notice(&mut contents, &mut mid_system_pending);
                     // Gemini 使用 functionResponse 格式
                     let tool_call_id = m.tool_call_id.clone().unwrap_or_default();
                     let response_content: serde_json::Value =
@@ -194,26 +185,25 @@ impl GeminiProvider {
             }
         }
 
-        // 尾部残留的中段 system 提示（极少见）：作为 user turn 落入对话流
-        Self::gemini_flush_mid_notice(&mut contents, &mut mid_system_pending);
-
-        // 动态后缀并入最后一条真实 user 消息（tool 结果在 Gemini 中 role 为
-        // "function"，不会被误选）；没有 user 消息时新增一条。
+        // 动态后缀只并入【末条】user 消息：末条是当轮本来就变化的新输入，改写它
+        // 不触碰任何已缓存的历史字节。此前用 rposition(role=="user")，当线缆尾部是
+        // model（assistant）时会命中更早的稳定 user turn，把动态文本写进历史中段。
         let dynamic_text = dynamic_parts.join("\n\n");
         if !dynamic_text.is_empty() {
-            match contents
-                .iter()
-                .rposition(|c| c["role"].as_str() == Some("user"))
-            {
-                Some(idx) => {
-                    if let Some(parts) = contents[idx]["parts"].as_array_mut() {
-                        parts.push(serde_json::json!({"text": dynamic_text}));
-                    }
+            let last_is_user = contents
+                .last()
+                .is_some_and(|c| c["role"].as_str() == Some("user"));
+            if last_is_user {
+                if let Some(parts) = contents.last_mut().and_then(|c| c["parts"].as_array_mut()) {
+                    parts.push(serde_json::json!({"text": dynamic_text}));
                 }
-                None => contents.push(serde_json::json!({
+            } else {
+                // 末条不是 user（model/function）时新增一条 user turn：
+                // Gemini 要求 user/model 交替，function 后接 user 合法。
+                contents.push(serde_json::json!({
                     "role": "user",
                     "parts": [{"text": dynamic_text}],
-                })),
+                }));
             }
         }
 
@@ -226,31 +216,6 @@ impl GeminiProvider {
         };
 
         (contents, system_instruction)
-    }
-
-    /// 落盘历史中部的运行时 system 提示（Gemini 路径）：
-    /// 上一条是 user 则追加 text part（保持 model 之前紧跟 user）；
-    /// 否则新增一条 user turn，避免 user/model 角色连续违规。
-    fn gemini_flush_mid_notice(contents: &mut Vec<serde_json::Value>, pending: &mut Vec<String>) {
-        if pending.is_empty() {
-            return;
-        }
-        let notice = pending.join("\n\n");
-        pending.clear();
-        if notice.trim().is_empty() {
-            return;
-        }
-        match contents.last_mut() {
-            Some(last) if last["role"].as_str() == Some("user") => {
-                if let Some(parts) = last["parts"].as_array_mut() {
-                    parts.push(serde_json::json!({"text": notice}));
-                }
-            }
-            _ => contents.push(serde_json::json!({
-                "role": "user",
-                "parts": [{"text": notice}],
-            })),
-        }
     }
 
     /// 将 MessageContent 转换为 Gemini parts 数组

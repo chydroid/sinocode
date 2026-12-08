@@ -499,6 +499,8 @@ impl AgentLoop {
                 return self.executor.execute("task", args).await;
             }
         };
+        // 父会话缓存路由键透传给单个子代理：与父会话共享网关缓存区。
+        manager.set_prompt_cache_key(self.prompt_cache_key());
 
         // 解析参数
         let description = args
@@ -1209,6 +1211,10 @@ impl AgentLoop {
         // 触发 —— 后台任务里拿不到 `&self`，无法在此处 await。
         let manager_for_task: std::sync::Arc<SubagentManager> = manager.clone();
         let router_for_task = self.router.clone();
+        // 父会话缓存路由键透传给子代理：同一会话的父子请求落到同一网关缓存区，
+        // 子代理每轮推理（通常 5~20 轮）因此能命中前缀缓存，不再冷启动。
+        // `prompt_cache_key()` 每实例惰性生成一次，同一 AgentLoop 内稳定。
+        manager_for_task.set_prompt_cache_key(self.prompt_cache_key());
         let batch_id = uuid::Uuid::new_v4().to_string();
         let label = format!("{} 个子代理并行执行", task_count);
 

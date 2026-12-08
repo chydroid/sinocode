@@ -1793,3 +1793,25 @@ async fn test_self_authored_reasoning_block_not_returned_to_parent() {
         result.output
     );
 }
+
+/// 子代理缓存路由键：父会话注入的键必须被 derive 副本继承，
+/// 且子代理推理请求能读取到（与父会话共享网关缓存区）。
+#[test]
+fn test_subagent_prompt_cache_key_inherited_by_derived_manager() {
+    let manager = create_test_manager();
+    assert_eq!(manager.prompt_cache_key(), None);
+
+    manager.set_prompt_cache_key("sinocode-session-abc");
+    assert_eq!(
+        manager.prompt_cache_key().as_deref(),
+        Some("sinocode-session-abc")
+    );
+
+    // derive_with_router 是执行时实际使用的副本，必须继承缓存键
+    let derived = manager.derive_with_router(None);
+    assert_eq!(
+        derived.prompt_cache_key().as_deref(),
+        Some("sinocode-session-abc"),
+        "执行副本必须继承父会话缓存路由键，否则子代理每轮推理冷启动"
+    );
+}

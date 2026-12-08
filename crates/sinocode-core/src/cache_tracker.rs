@@ -106,29 +106,42 @@ pub fn prefix_hashes_for_messages(messages: &[ChatMessage]) -> Vec<u64> {
 
 /// 该消息是否会进入 provider 的**线上前缀**。
 ///
-/// Tier3 动态后缀（`name = sinocode_dynamic`）由 provider 发送层整条移除并
-/// 重定位到当轮最后一条 user/tool 消息——它逐轮变化，且永远不落在稳定前缀里。
-/// 追踪器若把它计入前缀哈希，每一轮都会在第 3 条消息处报 divergence（假阳性），
+/// - Tier3 动态后缀（`name = sinocode_dynamic`）由 provider 发送层整条移除并
+///   重定位到当轮最后一条 user/tool 消息——它逐轮变化，且永远不落在稳定前缀里。
+/// - 历史中部的运行时 system 提示（无 `sinocode_dynamic` 标记）同样由 provider
+///   发送层提取出来并入动态后缀、重定位到末条 user——原位留在历史里会击穿该点
+///   之后的前缀缓存。开头连续 system（Tier1/Tier2 稳定前缀）仍参与前缀哈希。
+///
+/// 追踪器若把这两类动态系统消息计入前缀哈希，逐轮都会报 divergence（假阳性），
 /// 真正的中段改写反而被淹没（2026-11-16 审计实测）。
-fn is_cache_visible(m: &ChatMessage) -> bool {
-    m.name.as_deref() != Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME)
+fn is_cache_visible(messages: &[ChatMessage], index: usize) -> bool {
+    let m = &messages[index];
+    if m.name.as_deref() == Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME) {
+        return false;
+    }
+    // 开头连续 system 是稳定前缀；首个非 system 之后的 system 是运行时提示，
+    // 发送层已提取到动态后缀，不计入线上前缀。
+    if m.role == "system" {
+        return messages[..index].iter().all(|prev| prev.role == "system");
+    }
+    true
 }
 
-/// 计算「线上真实前缀」的累积哈希序列：跳过 Tier3 动态系统消息。
+/// 计算「线上真实前缀」的累积哈希序列：跳过 Tier3 动态系统消息与中段 system。
 ///
 /// 生产路径（`AgentLoop` 两条推理分支）统一用本函数记录请求前缀，
 /// 与 provider 发送层的实际字节对齐。
 pub fn prefix_hashes_for_cache_visible(messages: &[ChatMessage]) -> Vec<u64> {
-    prefix_hashes_filtered(messages, is_cache_visible)
+    prefix_hashes_filtered(messages, |i| is_cache_visible(messages, i))
 }
 
-fn prefix_hashes_filtered(
-    messages: &[ChatMessage],
-    keep: impl Fn(&ChatMessage) -> bool,
-) -> Vec<u64> {
+fn prefix_hashes_filtered(messages: &[ChatMessage], keep: impl Fn(usize) -> bool) -> Vec<u64> {
     let mut hashes = Vec::with_capacity(messages.len());
     let mut accumulator: u64 = 0;
-    for msg in messages.iter().filter(|m| keep(m)) {
+    for (index, msg) in messages.iter().enumerate() {
+        if !keep(index) {
+            continue;
+        }
         let msg_hash = stable_message_hash(msg);
         // 累积哈希：rotate + xor，保证顺序敏感
         accumulator = accumulator.wrapping_mul(31).wrapping_add(msg_hash);
@@ -703,6 +716,47 @@ mod tests {
         let hashes1 = prefix_hashes_for_messages(&msgs1);
         let hashes2 = prefix_hashes_for_messages(&msgs2);
         assert_ne!(hashes1, hashes2);
+    }
+
+    #[test]
+    fn prefix_hashes_ignore_mid_history_system_message() {
+        // 历史中部的运行时 system 提示（重复工具自纠偏等）逐轮出现/消失：
+        // provider 发送层把它提取出来并入动态后缀、重定位到末条 user，
+        // 不留在历史前缀里。追踪器必须同样跳过，否则每轮都报假阳性 divergence。
+        let base = vec![
+            ChatMessage::system("static"),
+            ChatMessage::user("第一轮"),
+            ChatMessage::assistant("回复"),
+            ChatMessage::user("第二轮"),
+        ];
+        let with_mid_system = vec![
+            ChatMessage::system("static"),
+            ChatMessage::user("第一轮"),
+            ChatMessage::assistant("回复"),
+            ChatMessage::system("重复工具提醒（第 2 次）"),
+            ChatMessage::user("第二轮"),
+        ];
+        assert_eq!(
+            prefix_hashes_for_cache_visible(&base),
+            prefix_hashes_for_cache_visible(&with_mid_system),
+            "线上可见前缀必须排除历史中部的运行时 system 提示"
+        );
+        // 对照：未过滤的原始列表哈希确实不同（旧口径会把它算进前缀）
+        assert_ne!(
+            prefix_hashes_for_messages(&base),
+            prefix_hashes_for_messages(&with_mid_system)
+        );
+        // 开头连续 system 是稳定前缀，必须保留：改动它会改变线上前缀
+        let changed_static = vec![
+            ChatMessage::system("changed"),
+            ChatMessage::user("第一轮"),
+            ChatMessage::assistant("回复"),
+            ChatMessage::user("第二轮"),
+        ];
+        assert_ne!(
+            prefix_hashes_for_cache_visible(&base),
+            prefix_hashes_for_cache_visible(&changed_static)
+        );
     }
 
     #[test]

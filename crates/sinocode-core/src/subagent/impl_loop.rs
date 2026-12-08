@@ -668,6 +668,11 @@ impl SubagentManager {
             // 根据模型选择策略选择模型
             let (_, selected_model) = self.select_model(&config.model_selection, task);
             let mut request = ChatRequest::new(selected_model.clone(), messages.clone());
+            // 携带父会话缓存路由键：子代理与父会话落到同一网关缓存区，
+            // 避免每轮推理冷启动（未设置时保持旧行为，不发送该字段）。
+            if let Some(cache_key) = self.prompt_cache_key() {
+                request = request.with_prompt_cache_key(cache_key);
+            }
 
             // 附加工具定义
             if !tools.is_empty() && self.provider.supports_tools() {

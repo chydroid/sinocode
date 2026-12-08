@@ -33,6 +33,8 @@ impl AgentLoop {
 
             // 如果有子代理管理器，通过子代理执行审查
             let result = if let Some(ref manager) = self.subagent_manager {
+                // 父会话缓存路由键透传给审查子代理：与父会话共享网关缓存区。
+                manager.set_prompt_cache_key(self.prompt_cache_key());
                 let config = crate::subagent::SubagentConfig {
                     agent_type: crate::subagent::SubagentType::Explore,
                     name: format!("review_{}", dimension),
@@ -380,6 +382,8 @@ impl AgentLoop {
 
             // 如果有子代理管理器，通过子代理执行简化分析
             let result = if let Some(ref manager) = self.subagent_manager {
+                // 父会话缓存路由键透传给简化子代理：与父会话共享网关缓存区。
+                manager.set_prompt_cache_key(self.prompt_cache_key());
                 let config = crate::subagent::SubagentConfig {
                     agent_type: crate::subagent::SubagentType::Explore,
                     name: format!("simplify_{}", file_path.replace(['/', '\\', '.'], "_")),

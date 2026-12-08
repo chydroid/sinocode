@@ -596,6 +596,9 @@ impl SubagentManager {
             let inference_timeouts = self.inference_timeouts.clone();
             let inboxes = self.inboxes.clone();
             let inbox_receivers = self.inbox_receivers.clone();
+            // 继承父管理器的缓存路由键：进程内并行 worker 与父会话共享网关缓存区，
+            // 子代理每轮推理不再冷启动。Fork 进程隔离路径另设为 None。
+            let parent_cache_key = self.prompt_cache_key();
 
             join_set.spawn(async move {
                 // 在每个 tokio task 中创建独立的 SubagentManager
@@ -625,6 +628,8 @@ impl SubagentManager {
                     batch_completed,
                     // v1.0.434：共享限流证据，worker 超时能直接降自己这一批的并发
                     inference_timeouts,
+                    // 继承父管理器的缓存路由键，使子代理与父会话共享网关缓存区。
+                    prompt_cache_key: std::sync::RwLock::new(parent_cache_key),
                 };
                 let outcome = manager.execute(config, task).await;
                 (seq, outcome)

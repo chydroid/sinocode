@@ -1028,6 +1028,10 @@ pub struct SubagentManager {
     /// 这里只做「计数 + 降档」，不做重试：降档让后续批次主动减少同时打网关的
     /// 请求数，是最省事也最有效的退避（重试只会把同样的请求再发一遍）。
     inference_timeouts: Arc<std::sync::atomic::AtomicUsize>,
+    /// 父会话缓存路由键（OpenAI `prompt_cache_key` / Anthropic `metadata.user_id`）。
+    /// 子代理推理请求携带此键，使同一会话内的父子请求落到同一网关缓存区，
+    /// 避免子代理每轮冷启动。`None` 时不发送（兼容旧构造路径）。
+    prompt_cache_key: std::sync::RwLock<Option<String>>,
 }
 
 /// provider 侧限流的熔断阈值：累计推理超时达到该值即把并发度降档。
