@@ -283,7 +283,7 @@ const EFFORT_LEVELS = [
   { value: "fast", label: "快速 (Fast) - 便宜模型，跳过验证" },
   { value: "normal", label: "标准 (Normal) - 默认平衡模式" },
   { value: "high", label: "高级 (High) - 最强模型，全面验证" },
-  { value: "ultra", label: "超级 (Ultra) - 多子代理并行" },
+  { value: "ultra", label: "超级 (Ultra) - 最强思考推理" },
 ];
 
 const THEMES = [

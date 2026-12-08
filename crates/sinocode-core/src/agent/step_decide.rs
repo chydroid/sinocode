@@ -901,12 +901,29 @@ impl AgentLoop {
 
                     let retry_number = self.state.think_only_retries.saturating_add(1);
                     if retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
-                        // 用户规则：第 4 轮开始提醒，第 5..12 轮继续且逐步加强，
-                        // 这些提醒只作为内部 system 消息注入、不向用户显示；直到
-                        // 第 13 轮才中止任务并给出红字错误。
+                        // 用户规则（2026-12-08）：第 13 轮不再直接终止。若本次 run
+                        // 尚未因 think-only 切过模型，先给一次切换机会（仅一次）：
+                        // try_model_recovery 内部已完成「写 override 让下一轮用新模型
+                        // + Warning 提醒用户 + think_only_retries 归零」。
+                        // 与「模型不可用」的 3 轮故障恢复严格区分：这里只切一次。
+                        if !self.think_only_model_switched
+                            && self
+                                .try_model_recovery("连续 13 轮思考未产出可交付结果")
+                                .await
+                        {
+                            self.think_only_model_switched = true;
+                            warn!(
+                                "Think-only 连续 {} 轮无推进，第 13 轮自动切换模型后重新计数继续",
+                                retry_number
+                            );
+                            self.transition_to(AgentState::BuildingPrompt, None);
+                            return Ok(());
+                        }
+
+                        // 到这里：要么已切过一次仍空转，要么没有可切换的备用模型 → 终止。
                         warn!(
-                            "Think-only 连续 {} 轮无推进，达到上限，终止任务",
-                            retry_number
+                            "Think-only 连续 {} 轮无推进，达到上限，终止任务（已尝试切换模型：{}）",
+                            retry_number, self.think_only_model_switched
                         );
                         // 不用 repeat_streak 报轮数：它只统计尾部 8 轮窗口，
                         // 实际连续 13 轮时最多报 7，会与主句自相矛盾。
@@ -919,12 +936,15 @@ impl AgentLoop {
                         };
                         let reminder_count =
                             THINK_ONLY_MAX_RECOVERY_RETRIES - THINK_ONLY_FIRST_REMINDER + 1;
-                        // 与切模型逻辑划清边界：这里模型有正常响应，只是没有交付
-                        // 结果，不属于「模型不可用」，因此不触发自动切换模型。
+                        let stop_reason = if self.think_only_model_switched {
+                            "已自动切换过一次模型，新模型仍连续 13 轮未产出可交付结果。"
+                        } else {
+                            "当前配置没有可切换的备用模型（自动选择链为空或只有当前模型），无法自动切换。"
+                        };
                         self.handle_event(AgentEvent::ErrorOccurred(
                             format!(
                                 "模型连续 {} 轮未完成响应{stall_detail}（第 {}–{} 轮已静默注入 {} 次递进提醒），任务无法继续。\n\
-                                 说明：模型本身有正常响应，只是未能产出可交付结果，因此不会自动切换模型。\n\
+                                 说明：{stop_reason}\n\
                                  常见原因：推理没有转化为答复或工具操作，或上下文已偏离任务目标。\n\
                                  建议：把任务拆成更小的步骤重试，或手动更换模型 / 降低思考档位后继续。",
                                 retry_number,
@@ -956,7 +976,10 @@ impl AgentLoop {
                             } else {
                                 debug!("答复未完成，静默注入第 {} 轮续写提示", retry_number);
                             }
-                            self.messages.push(ChatMessage::system(prompt));
+                            // 不写历史：直接 push system 会打断 prompt cache
+                            // （CHANGELOG.md:715 实测约 2.2 万 token 重新计费）。
+                            // 交给 step_prompt 并入 Tier3 动态后缀，逐轮重建不累积。
+                            self.pending_think_only_nudge = Some(prompt.to_string());
                         }
                     }
                     self.transition_to(AgentState::BuildingPrompt, None);

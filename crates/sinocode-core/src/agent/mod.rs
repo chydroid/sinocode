@@ -3057,6 +3057,17 @@ pub struct AgentLoop {
     /// 对话历史（维护完整的消息序列，用于发送给模型）
     messages: Vec<ChatMessage>,
 
+    /// Think-only 递进提醒的瞬态载体：step_decide 写入，step_prompt 组装 Tier3
+    /// 动态后缀时 take 消费。不写历史、不进稳定前缀，避免逐轮重算缓存。
+    pending_think_only_nudge: Option<String>,
+
+    /// 本次 run 内 think-only 是否已触发过一次自动模型切换。
+    ///
+    /// 与「模型不可用」的顺序链 3 轮故障恢复严格区分：think-only 是模型有正常
+    /// 响应但空转，只在第 13 轮给一次换模型机会；换过之后新模型若再次空转到
+    /// 第 13 轮，直接终止，不再切换。每次 run 入口重置为 false。
+    think_only_model_switched: bool,
+
     /// 本次引擎装配时是否**从外部带入**了压缩摘要（上下文快照 / 历史信封）。
     ///
     /// 与 `context.compacted_summary.is_some()` 语义不同：后者在「本引擎自己

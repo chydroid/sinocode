@@ -596,6 +596,8 @@ impl AgentLoop {
 
         // 重置分类系统的重试计数器（新对话轮次开始）
         self.state.think_only_retries = 0;
+        // think-only 的一次性模型切换按 run 重置：新一轮允许再切一次
+        self.think_only_model_switched = false;
         self.state.invalid_retries = 0;
         self.state.text_tool_call_retries = 0;
         self.state.failed_retries = 0;

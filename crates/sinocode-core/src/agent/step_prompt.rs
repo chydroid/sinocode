@@ -602,6 +602,12 @@ impl AgentLoop {
             }
         }
 
+        // Think-only 递进提醒走 Tier3 动态后缀：不写历史、不打断稳定前缀缓存。
+        // step_decide 在纯思考空转时写入，这里 take 消费，逐轮重建不累积。
+        if let Some(nudge) = self.pending_think_only_nudge.take() {
+            dynamic_parts.push(nudge);
+        }
+
         // 4. System-reminder 注入（防止自主循环中的"乐观停止"）
         // 在自主循环模式（max_iterations > 1）下每轮注入"继续工作"提醒。
         // v1.0.388：iteration=0 不再注入。首轮还没有任何工具结果可"继续"，

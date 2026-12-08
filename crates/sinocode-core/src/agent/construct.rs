@@ -220,6 +220,8 @@ impl AgentLoop {
             event_tx,
             event_rx: Some(event_rx),
             messages: Vec::new(),
+            pending_think_only_nudge: None,
+            think_only_model_switched: false,
             compaction_summary_carried: false,
             messages_mirror: None,
             entry_tree: crate::session_tree::RuntimeEntryTree::default(),

@@ -447,17 +447,19 @@ async fn think_only_reminders_escalate_silently_and_stop_on_thirteenth() {
 
         assert_eq!(agent.state.think_only_retries, expected_retry);
         assert_eq!(agent.state.state, AgentState::BuildingPrompt);
+        // 不写历史：避免打断 prompt cache（CHANGELOG.md:715 实测约 2.2 万 token 重算）。
+        assert_eq!(agent.messages.len(), before, "提醒不得写进对话历史");
         if expected_retry < THINK_ONLY_FIRST_REMINDER {
-            assert_eq!(
-                agent.messages.len(),
-                before,
+            assert!(
+                agent.pending_think_only_nudge.is_none(),
                 "前 3 轮必须完全静默，不注入任何提示"
             );
         } else {
-            assert_eq!(agent.messages.len(), before + 1);
-            let last = agent.messages.last().expect("应注入内部提示");
-            assert_eq!(last.role, "system", "提醒必须是内部 system 消息");
-            prompts.push(last.content.as_text());
+            let nudge = agent
+                .pending_think_only_nudge
+                .take()
+                .expect("应写入待注入提醒");
+            prompts.push(nudge);
         }
     }
 
@@ -541,6 +543,50 @@ async fn think_only_progress_resets_consecutive_counter() {
     );
     assert_eq!(agent.state.state, AgentState::BuildingPrompt);
     assert_eq!(agent.messages.len(), before, "有进展的轮次不应注入任何提醒");
+}
+
+/// Think-only 提醒走 Tier3 动态后缀：不写历史、不打断稳定前缀缓存。
+/// 接线证明：step_decide 写入的瞬态字段被 step_prompt 消费后，提醒只出现在
+/// sinocode_dynamic 标记的 system 消息里，且不作为独立 system 消息落进历史。
+#[tokio::test]
+async fn think_only_nudge_lands_only_in_tier3_dynamic_suffix() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    let nudge = "（系统提示）立即调用工具推进任务";
+    agent.pending_think_only_nudge = Some(nudge.to_string());
+    agent.messages.push(ChatMessage::user("继续".to_string()));
+    agent.step_build_prompt().await.unwrap();
+
+    // 瞬态字段被 take 消费，不残留到下一轮
+    assert!(agent.pending_think_only_nudge.is_none());
+
+    let systems: Vec<&ChatMessage> = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .collect();
+    assert_eq!(
+        systems.len(),
+        3,
+        "提醒不得作为独立 system 消息写进历史（应恰好 Tier1/2/3 三条）"
+    );
+
+    let tier3 = systems
+        .iter()
+        .find(|m| m.name.as_deref() == Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME))
+        .expect("Tier3 必须带 sinocode_dynamic 标记");
+    assert!(
+        tier3.content.as_text().contains(nudge),
+        "提醒必须落在 Tier3 动态后缀"
+    );
+    for sys in systems
+        .iter()
+        .filter(|m| m.name.as_deref() != Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME))
+    {
+        assert!(
+            !sys.content.as_text().contains(nudge),
+            "提醒不得进入稳定前缀（Tier1/Tier2）"
+        );
+    }
 }
 
 /// 回归：`last_inference_had_thinking` 为 true、但思考没有落进消息历史时，
@@ -628,5 +674,153 @@ async fn think_only_paraphrased_action_intent_still_reaches_hard_stop() {
         agent.state.state,
         AgentState::Error,
         "连续 13 轮只重复行动计划、从不调用工具，必须红字终止"
+    );
+}
+
+// ===================================================================
+// Think-only 第 13 轮一次性模型切换（用户 2026-12-08 规则）
+// ===================================================================
+
+/// 构造带备选模型的路由器：当前 m1，自动选择链 m1→m2，兜底 fb。
+fn think_only_switch_router() -> sinocode_models::router::ModelRouter {
+    use sinocode_models::router::{ModelRouter, RouterConfig};
+
+    let mut config = ProviderConfig::openai("mock-key");
+    config.default_model = "m1".to_string();
+    config.available_models = ["m1", "m2", "fb"].iter().map(|m| m.to_string()).collect();
+    let provider: Arc<dyn ModelProvider> = Arc::new(MockProvider {
+        config,
+        response: None,
+    });
+
+    let mut router = ModelRouter::new();
+    router.add_provider("gw", provider, None);
+    router.set_router_config(RouterConfig {
+        auto_select_models: ["gw/m1", "gw/m2"].iter().map(|m| m.to_string()).collect(),
+        auto_fallback_model: "fb".to_string(),
+        ..Default::default()
+    });
+    router
+}
+
+/// 驱动一轮 think-only（有 thinking、无正文、无工具），进入 Deciding 待判定。
+fn drive_think_only_round(agent: &mut AgentLoop, reasoning: &str) {
+    agent.state.state = AgentState::Deciding;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("stop".to_string());
+    agent.last_inference_had_thinking = true;
+    let mut msg = ChatMessage::assistant("");
+    msg.reasoning_content = Some(reasoning.to_string());
+    agent.messages.push(msg);
+}
+
+/// 用户规则（2026-12-08）：第 13 轮有备选模型时切一次（仅一次），提醒用户、
+/// 重置计数后用新模型继续推进，而不是直接终止。
+#[tokio::test]
+async fn think_only_thirteenth_switches_model_once_and_resets_counter() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.set_router(think_only_switch_router());
+    agent.last_inference_model = Some("m1".to_string());
+    let mut events = agent.subscribe().expect("应可订阅 agent 事件");
+
+    let reasoning = "核对现有实现但不落地，反复思考下一步该怎么改。";
+
+    for expected_retry in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        drive_think_only_round(&mut agent, reasoning);
+        agent.step_decide().await.expect("前 12 轮应继续下一轮");
+        assert_eq!(agent.state.think_only_retries, expected_retry);
+        agent.pending_think_only_nudge.take();
+    }
+
+    // 第 13 轮：切模型继续，不终止
+    drive_think_only_round(&mut agent, reasoning);
+    agent.step_decide().await.expect("切模型后应回到构建提示");
+
+    assert_eq!(
+        agent.state.state,
+        AgentState::BuildingPrompt,
+        "有备选模型时第 13 轮应切模型继续，不应终止"
+    );
+    assert!(
+        agent.think_only_model_switched,
+        "必须标记 think-only 已切过一次模型"
+    );
+    assert_eq!(
+        agent.state.think_only_retries, 0,
+        "切模型后计数必须归零，新模型重新计数"
+    );
+    let chosen = agent
+        .router()
+        .and_then(|r| r.user_override())
+        .expect("必须写入新模型 override 让下一轮生效");
+    assert_ne!(chosen, "m1", "应切到不同于当前的模型");
+
+    let warnings: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AgentStreamEvent::Warning(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("自动切换")),
+        "必须提醒用户模型已自动切换: {warnings:?}"
+    );
+}
+
+/// 切过一次后，新模型再次空转到第 13 轮：不再切，直接终止并说清原因。
+#[tokio::test]
+async fn think_only_second_thirteenth_after_switch_terminates() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider);
+    agent.set_router(think_only_switch_router());
+    agent.last_inference_model = Some("m1".to_string());
+    agent.think_only_model_switched = true; // 模拟第一次第 13 轮已切过
+
+    let reasoning = "核对现有实现但不落地，反复思考下一步该怎么改。";
+    for _ in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        drive_think_only_round(&mut agent, reasoning);
+        agent.step_decide().await.expect("前 12 轮应继续下一轮");
+        agent.pending_think_only_nudge.take();
+    }
+
+    drive_think_only_round(&mut agent, reasoning);
+    agent.step_decide().await.expect("终止应以明确错误收尾");
+
+    assert_eq!(agent.state.state, AgentState::Error);
+    let err = agent.state.error_message.as_deref().unwrap_or("");
+    assert!(
+        err.contains("已自动切换过一次模型"),
+        "应说明已切过一次仍无进展: {err}"
+    );
+    assert!(
+        agent.router().and_then(|r| r.user_override()).is_none(),
+        "第二次第 13 轮不得再次切换模型"
+    );
+}
+
+/// 没有可切换模型（无 router）时第 13 轮终止，并说清终止原因。
+#[tokio::test]
+async fn think_only_thirteenth_without_alternative_terminates_with_reason() {
+    let provider = MockProvider::new_with_text_response("unused");
+    let mut agent = create_test_agent(provider); // 不设 router
+    agent.last_inference_model = Some("m1".to_string());
+
+    let reasoning = "核对现有实现但不落地，反复思考下一步该怎么改。";
+    for _ in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
+        drive_think_only_round(&mut agent, reasoning);
+        agent.step_decide().await.expect("前 12 轮应继续下一轮");
+        agent.pending_think_only_nudge.take();
+    }
+
+    drive_think_only_round(&mut agent, reasoning);
+    agent.step_decide().await.expect("终止应以明确错误收尾");
+
+    assert_eq!(agent.state.state, AgentState::Error);
+    let err = agent.state.error_message.as_deref().unwrap_or("");
+    assert!(
+        err.contains("没有可切换的备用模型"),
+        "无备选时必须说清终止原因: {err}"
     );
 }
