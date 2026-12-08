@@ -5426,6 +5426,71 @@ async fn test_async_tool_result_is_backfilled_in_place() {
     assert!(!agent.has_pending_async_tools(), "完成后应从登记表移除");
 }
 
+/// 后台命令被看护终止只是**这一次 run_command 失败**，必须以普通 tool_result
+/// 回填进聊天记录。此前它在 kill 分支发 `AgentStreamEvent::Error`，前端据此
+/// 设置 interruptReason 并在输入框上方渲染粗体黄字横幅，提示反而不进会话。
+#[tokio::test]
+async fn test_async_tool_failure_is_backfilled_as_normal_tool_result() {
+    let provider = MockProvider::new_with_text_response("你好");
+    let mut agent = create_test_agent(provider);
+
+    let tc = ToolCall {
+        id: "call_async_fail".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: "{}".to_string(),
+        },
+    };
+    let mut assistant_msg = ChatMessage::assistant("");
+    assistant_msg.tool_calls = Some(vec![tc.clone()]);
+    agent.messages.push(assistant_msg);
+    agent
+        .messages
+        .push(ChatMessage::tool_result(&tc.id, "占位：后台执行中"));
+
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: tc.id.clone(),
+            tool_name: "run_command".to_string(),
+            label: "后台命令 #1".to_string(),
+            max_wait_secs: 10,
+            total: 0,
+            blocking: false,
+        },
+        async {
+            crate::async_tool::AsyncToolOutcome::failure(
+                "后台命令\"pwsh publish.ps1 > x.log 2>&1\"连续 60 次（约 60 分钟）检查无任何新输出，判定为卡死，已自动终止。"
+                    .to_string(),
+            )
+        },
+    );
+
+    let mut backfilled = false;
+    for _ in 0..100 {
+        if agent.poll_async_tools().await {
+            backfilled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(backfilled, "失败结果也必须经 poll 回填");
+
+    let text = agent
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_async_fail"))
+        .expect("失败应以普通 tool_result 进入聊天记录")
+        .content
+        .as_text();
+    assert!(
+        text.contains("判定为卡死，已自动终止"),
+        "失败原因应留在聊天记录里，实际: {}",
+        text
+    );
+}
+
 /// 收尾放弃：不能再让模型看到「后台执行中」这种无结论的占位。
 #[tokio::test]
 async fn test_abandon_async_tools_rewrites_placeholder() {
@@ -5677,6 +5742,119 @@ fn test_background_watch_baseline_uses_real_output() {
         "输出无增长必须判为无进展"
     );
     assert_eq!(baseline, Some(stdout_len), "无进展时基线不应变化");
+}
+
+/// 后台看护静默容忍必须是 60 分钟（60 × 60s）。
+/// 发版/构建类命令常把输出重定向到文件，捕获缓冲恒为 0；10 分钟阈值
+/// 曾在 v1.0.639 发布时把健康的 publish.ps1 误判卡死并 kill。放宽到 60 分钟
+/// 以覆盖旧机器上单线程编译等慢速构建。
+#[test]
+fn test_background_watchdog_silence_tolerance_is_60_minutes() {
+    use crate::agent::goal_gate::{
+        background_watchdog_silent_limit_reached, BACKGROUND_WATCH_MAX_SILENT_CHECKS,
+        BACKGROUND_WATCH_POLL_INTERVAL_SECS,
+    };
+
+    assert_eq!(BACKGROUND_WATCH_POLL_INTERVAL_SECS, 60);
+    assert_eq!(BACKGROUND_WATCH_MAX_SILENT_CHECKS, 60);
+    assert_eq!(
+        BACKGROUND_WATCH_MAX_SILENT_CHECKS as u64 * BACKGROUND_WATCH_POLL_INTERVAL_SECS,
+        60 * 60,
+        "静默容忍须为 60 分钟，防止旧机器慢编译的发版命令被误杀"
+    );
+    for checks in 0..BACKGROUND_WATCH_MAX_SILENT_CHECKS {
+        assert!(
+            !background_watchdog_silent_limit_reached(checks),
+            "第 {} 次静默不应触发 kill",
+            checks
+        );
+    }
+    assert!(background_watchdog_silent_limit_reached(
+        BACKGROUND_WATCH_MAX_SILENT_CHECKS
+    ));
+}
+
+/// 输出重定向识别：只取真正的文件目标，不能把 `2>&1` 或引号内的 `>` 当目标。
+/// 这是「重定向命令不再因捕获缓冲恒为 0 被误杀」的前置条件。
+#[test]
+fn test_redirected_output_path_recognizes_shell_redirection() {
+    use crate::agent::goal_gate::redirected_output_path;
+
+    assert_eq!(
+        redirected_output_path(
+            "pwsh scripts/publish.ps1 -Version 1.0.639 > .sinocode/publish-639.log 2>&1"
+        ),
+        Some(".sinocode/publish-639.log".to_string()),
+        "发布命令的重定向目标必须被识别"
+    );
+    assert_eq!(
+        redirected_output_path(r"cmd >> C:\logs\x.log 2>&1"),
+        Some(r"C:\logs\x.log".to_string()),
+        "追加模式 >> 同样要识别"
+    );
+    assert_eq!(
+        redirected_output_path(r#"cmd > "C:\my log\file.log""#),
+        Some(r"C:\my log\file.log".to_string()),
+        "带引号的含空格路径要去掉引号"
+    );
+    assert_eq!(
+        redirected_output_path("cmd >file"),
+        Some("file".to_string()),
+        "无空格的紧邻写法也要识别"
+    );
+    assert_eq!(
+        redirected_output_path("cmd 2>&1"),
+        None,
+        "2>&1 是 fd 复制，不是文件目标"
+    );
+    assert_eq!(
+        redirected_output_path(r#"echo "a > b""#),
+        None,
+        "引号内的 > 不是重定向"
+    );
+    assert_eq!(
+        redirected_output_path("cargo test --workspace"),
+        None,
+        "普通命令没有重定向目标"
+    );
+    assert_eq!(
+        redirected_output_path("cmd >"),
+        None,
+        "脱靶的重定向不能返回空路径"
+    );
+}
+
+/// 看护 kill 分支不得再走整轮错误事件通路：前端收到 error 会把后台命令失败
+/// 当成「任务中断」，在输入框上方渲染粗体黄字横幅，且该提示不进聊天记录。
+/// 失败只允许经 `AsyncToolOutcome::failure` 回填成普通 tool_result。
+#[test]
+fn test_background_watchdog_kill_does_not_emit_turn_error() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/agent/goal_gate.rs"
+    ))
+    .expect("goal_gate.rs 应可读");
+    let start = src
+        .find("if background_watchdog_silent_limit_reached(silent_checks) {")
+        .expect("应存在静默超限判定分支");
+    let kill = src[start..]
+        .find("let _ = executor.kill_background_process(bg_id).await;")
+        .expect("应存在 kill 调用")
+        + start;
+    let branch = &src[start..kill];
+
+    assert!(
+        !branch.contains("AgentStreamEvent::Error"),
+        "kill 分支不能再发 Error 事件，否则前端会把后台命令失败误当作整轮中断"
+    );
+    assert!(
+        !branch.contains("publish_error"),
+        "kill 分支不能再 publish_error，否则会出现显眼横幅且提示不进聊天记录"
+    );
+    assert!(
+        src[kill..].contains("AsyncToolOutcome::failure(msg)"),
+        "失败必须以 tool_result 回填，保证提示进入聊天记录"
+    );
 }
 
 /// 后台命令（`background_id` 非空）必须登记为异步工具，

@@ -58,6 +58,91 @@ pub(super) fn judge_output_progress(baseline: &mut Option<usize>, current_len: u
     }
 }
 
+/// 后台看护轮询间隔（秒）。与用户约定的 60s 对齐。
+pub(super) const BACKGROUND_WATCH_POLL_INTERVAL_SECS: u64 = 60;
+
+/// 后台看护连续无输出多少次判定卡死：60 × 60s = 60 分钟。
+///
+/// 由 10 次（约 10 分钟）放宽到 60 次（60 分钟）。发版/构建类命令常把输出
+/// 重定向到日志文件（`> x.log 2>&1`），此时 executor 捕获的 stdout/stderr 恒为 0，
+/// 看护无法据此判断进展；10 分钟不足以覆盖一次完整发版，也不足以覆盖旧机器上
+/// 单线程编译，健康进程会被误判卡死并 kill。
+pub(super) const BACKGROUND_WATCH_MAX_SILENT_CHECKS: u32 = 60;
+
+/// 连续静默检查是否达到终止阈值。
+///
+/// 生产调用点：`watch_background_process`。抽成函数便于单测锁定「60 分钟」
+/// 口径，避免只改注释不改判定、或测试与生产各写一套比较。
+pub(super) fn background_watchdog_silent_limit_reached(silent_checks: u32) -> bool {
+    silent_checks >= BACKGROUND_WATCH_MAX_SILENT_CHECKS
+}
+
+/// 从命令字符串里保守地提取「显式输出重定向」的目标路径。
+///
+/// `pwsh publish.ps1 > .sinocode/publish.log 2>&1` 这类命令的 stdout/stderr 被
+/// shell 直接写进文件，executor 捕获缓冲恒为 0。若只看缓冲长度，健康长任务会被
+/// 误判卡死。识别规则刻意保守：认不出就返回 `None`，退回原有判定，不制造假阴性。
+///
+/// - `>` / `>>` 后面紧跟 `&` 的是 fd 复制（`2>&1`），不是文件目标；
+/// - 引号包裹的路径去掉引号，支持含空格的路径；
+/// - 引号内的 `>` 不当重定向（如 `echo "a > b"`）；
+/// - 目标取到下一个空白或 shell 控制符为止。
+pub(super) fn redirected_output_path(command: &str) -> Option<String> {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'>' => {
+                // `>>` 追加模式：吃掉第二个 `>`
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    i += 1;
+                }
+                i += 1;
+                // `>&` 是 fd 复制（如 2>&1），没有文件目标
+                if i < bytes.len() && bytes[i] == b'&' {
+                    continue;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let quote = bytes[i];
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += 1;
+                    }
+                    return (i < bytes.len() && i > start).then(|| command[start..i].to_string());
+                }
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'|' | b'&' | b';' | b'<' | b'>')
+                {
+                    i += 1;
+                }
+                return (i > start).then(|| command[start..i].to_string());
+            }
+            // 跳过引号内的内容，避免把 `echo "a > b"` 误判为重定向
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 impl AgentLoop {
     /// 系统变更回读门禁。
     ///
@@ -1615,8 +1700,9 @@ impl AgentLoop {
     ///
     /// 被"前台超时/空闲超时自动转后台"（见 executor/）的 `run_command` 返回
     /// `background_id=Some(id)`。这里把后台看护登记成异步工具任务：
-    /// 每 60s 轮询后台进程输出，有进展重置计数继续等；连续 10 次（10×60s）无
-    /// 任何进展则 kill 进程树并向 GUI 发布可见错误。进程结束时，把「退出码 +
+    /// 每 60s 轮询后台进程输出，有进展重置计数继续等；连续 60 次（60×60s）无
+    /// 任何进展则 kill 进程树，并把失败原因作为该次 run_command 的 tool_result
+    /// 回填到聊天记录（不发整轮错误事件）。进程结束时，把「退出码 +
     /// 输出尾部」**回填到该次调用的 tool_result** —— v1.0.446 之前这段结果
     /// 只进 GUI 事件，模型永远不知道后台命令成功还是失败（注册表里自 v1.0.439
     /// 起已无任何可查询后台输出的工具，结论根本无处可取）。
@@ -1676,12 +1762,16 @@ impl AgentLoop {
     /// - 输出有增长（`len > last_output_len`）→ 有进展，重置静默计数，继续轮询。
     ///   首次检查以**真实** stdout/stderr 缓冲长度建立基线（见 `judge_output_progress`），
     ///   而不是启动回执文本长度——两者度量对象不同，用后者会造成虚高基线误杀。
-    /// - 连续 10 次检查（10×60s = 10 分钟）无任何输出增长且进程仍存活 → `kill_background_process`
-    ///   终止进程树，向 GUI 发布"长时间无进展已终止"的可见错误，退出。
+    /// - 输出被显式重定向到文件（如 `> x.log 2>&1`）时，捕获缓冲恒为 0，
+    ///   改用该文件的字节数作为补充进展信号（见 `redirected_output_path`），
+    ///   否则发版/构建类命令会被必然误判。
+    /// - 连续 60 次检查（60×60s = 60 分钟）无任何输出增长且进程仍存活 → `kill_background_process`
+    ///   终止进程树，把失败原因以普通 tool_result 回填进聊天记录，退出。
     /// - 后台 id 已不存在 / executor 释放 → 退出。
     ///
-    /// v1.0.445：轮询间隔 120s → 60s（用户要求"每过 60 秒轮询一次"），
-    /// 静默容忍次数 5 → 10（间隔减半后总时长仍约 10 分钟，判定标准不变）。
+    /// v1.0.445：轮询间隔 120s → 60s，静默容忍 5 → 10（总时长仍约 10 分钟）。
+    /// 本次：静默容忍 10 → 60（10 分钟 → 60 分钟），并为输出重定向命令
+    /// 补上文件字节数这一进展信号，消除「重定向导致必误杀」。
     pub(super) async fn watch_background_process(
         executor: Arc<ToolExecutor>,
         event_tx: mpsc::Sender<AgentStreamEvent>,
@@ -1689,14 +1779,10 @@ impl AgentLoop {
         bg_id: u64,
         command: String,
     ) -> crate::async_tool::AsyncToolOutcome {
-        /// 轮询间隔（秒）：与用户约定的 60s 对齐。
-        const POLL_INTERVAL_SECS: u64 = 60;
-        /// 连续无输出增长多少次判定卡死（10 × 60s = 10 分钟）。
-        const MAX_SILENT_CHECKS: u32 = 10;
-
         let watch_started = std::time::Instant::now();
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_secs(POLL_INTERVAL_SECS));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+            BACKGROUND_WATCH_POLL_INTERVAL_SECS,
+        ));
         // 首次 tick 立即触发一次初始检查
         interval.tick().await;
         // None = 尚未建立基线。首次检查必须用真实输出长度建立基线，
@@ -1776,7 +1862,28 @@ impl AgentLoop {
                 return outcome.with_elapsed_ms(watch_started.elapsed().as_millis() as u64);
             }
 
-            let current_len = info.stdout.len() + info.stderr.len();
+            // 显式重定向的输出不在捕获缓冲里（恒为 0），用目标文件字节数补上，
+            // 否则心跳/发版类命令会被必然误判卡死。路径相对时按后台进程 cwd 解析。
+            let redirect_path = redirected_output_path(&info.command).map(|p| {
+                let path = std::path::PathBuf::from(p);
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::path::PathBuf::from(&info.cwd).join(path)
+                }
+            });
+            let redirected_len = match redirect_path {
+                Some(path) => tokio::fs::metadata(path)
+                    .await
+                    .map(|m| m.len() as usize)
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let current_len = info
+                .stdout
+                .len()
+                .saturating_add(info.stderr.len())
+                .saturating_add(redirected_len);
             if judge_output_progress(&mut last_output_len, current_len) {
                 silent_checks = 0;
                 tracing::info!(
@@ -1788,23 +1895,27 @@ impl AgentLoop {
             }
 
             silent_checks += 1;
-            if silent_checks >= MAX_SILENT_CHECKS {
-                // 连续 10×60s 无进展：判定卡死，kill + 报错
+            if background_watchdog_silent_limit_reached(silent_checks) {
+                // 连续 60×60s 无进展：判定卡死，kill。
+                //
+                // 这里**不发**整轮错误事件、也不往错误总线发布：那会把
+                // 「某条后台命令被终止」误表现为整轮推理失败——前端收到 error
+                // 会设置 interruptReason，在输入框上方渲染粗体黄字横幅，且该
+                // 提示不落在会话记录里。它只是这一次 run_command 失败，由下方
+                // 的失败 outcome 正常回填成 tool_result 即可。
                 let msg = format!(
                     "后台命令\"{}\"连续 {} 次（约 {} 分钟）检查无任何新输出，判定为卡死，已自动终止。",
                     command,
-                    MAX_SILENT_CHECKS,
-                    MAX_SILENT_CHECKS as u64 * POLL_INTERVAL_SECS / 60
+                    BACKGROUND_WATCH_MAX_SILENT_CHECKS,
+                    BACKGROUND_WATCH_MAX_SILENT_CHECKS as u64
+                        * BACKGROUND_WATCH_POLL_INTERVAL_SECS
+                        / 60
                 );
-                let _ = event_tx.send(AgentStreamEvent::Error(msg.clone())).await;
-                if let Some(sid) = session_id.as_deref() {
-                    crate::event_bus::publish_error(sid, "background_watchdog", &msg);
-                }
                 let _ = executor.kill_background_process(bg_id).await;
                 tracing::warn!(
                     "后台看护：进程 {} 连续 {} 次无进展，已 kill\n{}",
                     bg_id,
-                    MAX_SILENT_CHECKS,
+                    BACKGROUND_WATCH_MAX_SILENT_CHECKS,
                     msg
                 );
                 return crate::async_tool::AsyncToolOutcome::failure(msg)

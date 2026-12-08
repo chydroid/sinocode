@@ -381,6 +381,11 @@ $contracts = @(
         note = 'goal_gate.rs 的 judge 调用点必须按 provider 档位附约束；只留测试调用视为未接线'
     },
     @{
+        # v1.0.639：输出重定向命令的捕获缓冲恒为 0，看护必须读重定向目标文件
+        id = 'background-watchdog-redirect'; needle = 'redirected_output_path(&info.command)'; minFiles = 1
+        note = 'goal_gate.rs 看护循环必须把重定向文件字节数计入进展；删掉它 = 发版类命令再次被误判卡死 kill'
+    },
+    @{
         # v1.0.587：run_single 无 WaitingApproval 分支，沙箱 Ask 项必须就地终结补
         # tool_result，否则 assistant(tool_calls) 缺配对 → provider 400，且队列跨轮累积
         id = 'single-run-approval-deny'; needle = '.deny_unapprovable_permission_requests()'; minFiles = 1
