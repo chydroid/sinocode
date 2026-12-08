@@ -991,16 +991,14 @@ pub(super) fn split_command_chain(command: &str) -> Vec<String> {
                 current.clear();
                 continue;
             }
-            // R8.3d: Windows cmd.exe 的单 & 是命令分隔符（顺序执行，不管前一条是否成功）
-            // 不拆分会导致白名单绕过：白名单命令 & 危险命令
-            if cfg!(target_os = "windows") {
-                if !current.trim().is_empty() {
-                    result.push(current.trim().to_string());
-                }
-                current.clear();
-                continue;
+            // 单 & 也是命令分隔符：POSIX sh 里是后台执行分隔符，Windows cmd.exe 里是顺序执行分隔符。
+            // 不拆分会导致白名单绕过：白名单命令 & 危险命令（如 `echo ok & rm -rf /etc`，
+            // POSIX 下 & 后的 rm -rf /etc 会照常执行）。
+            if !current.trim().is_empty() {
+                result.push(current.trim().to_string());
             }
-            current.push(ch);
+            current.clear();
+            continue;
         } else if ch == '|' {
             if let Some('|') = chars.peek() {
                 chars.next(); // 消费第二个 |
@@ -1531,6 +1529,24 @@ mod shell_selection_tests {
         ctx.set_shell_kind(ShellKind::PowerShell);
         // PowerShell 下反引号是转义符，不应误拦。
         assert!(dangerous_command_reason_for_context("echo `n", &ctx).is_none());
+    }
+
+    #[test]
+    fn single_ampersand_splits_command_chain_on_all_platforms() {
+        // 回归：单 & 在 POSIX sh 里是后台执行分隔符（`echo ok & rm -rf /etc` 中
+        // 后半段照常执行），在 Windows cmd 里是顺序执行分隔符。两者都必须拆分，
+        // 否则危险命令检测只看首段，「白名单命令 & 危险命令」可绕过硬拒。
+        assert_eq!(
+            split_command_chain("echo ok & rm -rf /etc"),
+            vec!["echo ok".to_string(), "rm -rf /etc".to_string()]
+        );
+        // 拆出的第二段必须被危险命令检测命中。
+        assert!(dangerous_command_reason_for_shell("echo ok & rm -rf /etc", false).is_some());
+        // && 仍作为整体分隔符，拆分后不应残留单个 &。
+        assert_eq!(
+            split_command_chain("echo ok && echo done"),
+            vec!["echo ok".to_string(), "echo done".to_string()]
+        );
     }
 
     #[test]

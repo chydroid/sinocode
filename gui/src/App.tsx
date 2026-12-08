@@ -45,7 +45,8 @@ export default function App() {
             if (pending) {
               toast(
                 "error",
-                `上次更新（v${pending.version}）未完成，安装未成功，请重新下载更新`,
+                // pending.version 来自 check_update 返回的 tag（形如 "v1.0.585"），已自带 v 前缀
+                `上次更新（${pending.version}）未完成，安装未成功，请重新下载更新`,
                 4000,
               );
               clearPending().catch(() => {});
