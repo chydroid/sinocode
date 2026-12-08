@@ -74,8 +74,23 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
   tRef.current = t;
   useEffect(() => {
     refreshStatus();
-    let unlisten: (() => void) | undefined;
+    let unlistenLogin: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
     let cancelled = false;
+
+    // 后端在钉钉/企微/ClawBot 断连或重连时 emit channel-status-changed。
+    // 不监听则 connected 停留在 mount 快照，后台状态变化后 UI 永久显示错误值。
+    listen<{ channel: string; connected: boolean }>("channel-status-changed", (event) => {
+      if (cancelled) return;
+      const { channel, connected: isConnected } = event.payload;
+      setConnected((prev) => ({ ...prev, [channel]: isConnected }));
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenStatus = fn;
+      })
+      .catch(() => undefined);
+
     listen<string>("clawbot-login-result", (event) => {
       if (cancelled) return;
       const payload = event.payload;
@@ -91,11 +106,12 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
       // 组件在 listen 的 promise resolve 前卸载时，cleanup 拿不到 unlisten；
       // 这里补一次取消，避免监听器永久残留并在卸载后执行 toast/setState。
       if (cancelled) fn();
-      else unlisten = fn;
+      else unlistenLogin = fn;
     });
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlistenLogin?.();
+      unlistenStatus?.();
     };
   }, []);
 

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
 import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
 import { I18nProvider } from "../i18n";
@@ -102,5 +103,45 @@ describe("消息渠道配置步骤", () => {
 
     fireEvent.click(screen.getByText("平台配置步骤"));
     expect(screen.queryByText(firstStep)).not.toBeInTheDocument();
+  });
+});
+
+describe("渠道连接状态实时同步", () => {
+  it("channel-status-changed 到达后即时更新状态，无需手动刷新", async () => {
+    type StatusHandler = (event: { payload: { channel: string; connected: boolean } }) => void;
+    let statusHandler: StatusHandler | undefined;
+    const listenMock = listen as unknown as ReturnType<typeof vi.fn>;
+    listenMock.mockImplementation((event: string, handler: StatusHandler) => {
+      if (event === "channel-status-changed") statusHandler = handler;
+      return Promise.resolve(() => Promise.resolve());
+    });
+    mockInvoke((cmd) => {
+      if (cmd === "message_channel_status") return Promise.resolve({ dingtalk: false });
+      if (cmd === "get_config") return Promise.resolve({ language: "zh-CN" });
+      return Promise.resolve(undefined);
+    });
+
+    render(
+      <I18nProvider>
+        <MessageChannelsSettingsSection
+          config={null}
+          onFieldChange={() => {}}
+          onSave={() => Promise.resolve()}
+        />
+      </I18nProvider>
+    );
+    fireEvent.click(screen.getAllByText("配置")[2]); // 钉钉
+    await screen.findByText(/连接状态/);
+    expect(statusHandler).toBeDefined();
+    expect(screen.getByText(/连接状态/)).toHaveTextContent("未连接");
+
+    // 后台 Stream 退出后重连成功，后端 emit channel-status-changed
+    await act(async () => {
+      statusHandler!({ payload: { channel: "dingtalk", connected: true } });
+    });
+    expect(screen.getByText(/连接状态/)).toHaveTextContent("已连接");
+
+    listenMock.mockReset();
+    listenMock.mockResolvedValue(() => Promise.resolve());
   });
 });
