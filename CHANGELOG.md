@@ -94,6 +94,30 @@ prompt cache）剥离全部断点、**重新计算 SigV4 签名**重试一次，
   `bedrock-cache-points`、`bedrock-cache-points-degrade`）；零引用模块 28 项
   与基线一致。
 
+### 修复 Windows + Git Bash 下 cmd 方言命令触发「B: 驱动器不存在」GUI 弹窗
+
+用户报告本机偶发一个标题为 `B: \` 的 GUI 小窗口（约 3 秒后自行消失）。取证定位到
+`run_command` 的单元测试：默认 shell 是 Git Bash，而测试写了 cmd 语法
+`start /b cmd /c "timeout /t 15 /nobreak" & echo windows_ready`。执行时命中 Git 的
+`/usr/bin/start`（其实现为 `"$COMSPEC" //c start ...`），MSYS 的参数路径转换把
+`/b`、`/c` 改写成 `B:/`、`C:/`，最终执行的命令是
+`cmd /c start B:/ cmd C:/ "timeout /t 15 /nobreak"`；cmd 的 `start` 找不到 `B:/`，
+于是弹出标题 `B:/` 的 GUI 错误框（用户记忆中为「B: 驱动器不存在」），随测试进程树
+回收而消失。同一机制还会让 `timeout /t`、`dir /s`、`taskkill /F` 等命令被 coreutils
+同名工具接管或被改写开关，静默给出错误结果或弹出窗口。
+
+修复：新增 `command_shell_invocation`，在 Windows + GitBash 且命令命中高置信度 cmd
+方言（`windows_cmd_dialect`：`start`/`taskkill`/`schtasks` 等 Windows 专属命令、
+`dir`/`copy`/`timeout` 等同名命令带 `/x` 开关、`.bat`/`.cmd` 目标、盘符路径、
+`%VAR%` 展开、`for /f`/`if exist` 等）时，直接 spawn `cmd.exe /D /C <命令>`，
+argv 不再经过 MSYS 改写；`/D` 同时关闭注册表 AutoRun。前台（流式/非流式）、
+OS 沙箱与后台 spawn 三条路径统一改用该入口；纯 POSIX 命令（`ls`、`find /tmp`、
+`$(...)`、`FOO=bar` 前缀赋值等）不受影响。
+
+测试：`part2.rs` 的分离子进程回归用例改用不依赖控制台的
+`start /b cmd /c "ping -n 15 127.0.0.1"`（`timeout` 在管道 stdin 下会立即退出），
+并新增 `ver` 走 cmd / `echo $HOME` 仍走 bash 的双向断言及方言识别单测。
+
 ## [1.0.639] — 2026-12-08
 
 ### 输入缓存命中率专项（第二轮）：已装载延迟工具指南不再污染 Tier1 前缀

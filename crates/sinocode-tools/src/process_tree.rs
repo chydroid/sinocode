@@ -202,13 +202,33 @@ pub async fn run_command_with_process_tree(
     cwd: &Path,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
+    run_command_with_process_tree_raw(program, args, None, cwd, timeout).await
+}
+
+/// 同 [`run_command_with_process_tree`]，但允许在 Windows 上追加一段**原样传递**
+/// 的命令行尾（不经过 argv 转义）。
+///
+/// 用于 `cmd.exe /D /S /C "<命令>"`：cmd 不认 `\"`，若把带引号的命令当作普通
+/// argv 传入，Rust 的转义会让 cmd 把 `\"ping ...\"` 整段当成程序名。非 Windows
+/// 平台忽略该参数（仅 Windows 的 cmd 方言路由会用到）。
+pub async fn run_command_with_process_tree_raw(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    raw_tail: Option<&str>,
+    cwd: &Path,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
     #[cfg(target_os = "windows")]
     {
-        run_command_windows(program, args, cwd, timeout).await
+        run_command_windows(program, args, raw_tail, cwd, timeout).await
     }
 
     #[cfg(not(target_os = "windows"))]
     {
+        debug_assert!(
+            raw_tail.is_none(),
+            "raw_tail 仅 Windows 支持（cmd 方言路由）"
+        );
         run_command_unix(program, args, cwd, timeout).await
     }
 }
@@ -385,11 +405,13 @@ mod windows_impl {
     pub async fn run_command_windows(
         program: impl AsRef<std::ffi::OsStr>,
         args: &[impl AsRef<std::ffi::OsStr>],
+        raw_tail: Option<&str>,
         cwd: &Path,
         timeout: Duration,
     ) -> IoResult<std::process::Output> {
         let program = program.as_ref().to_owned();
         let args: Vec<std::ffi::OsString> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+        let raw_tail = raw_tail.map(str::to_owned);
         let cwd = cwd.to_path_buf();
 
         tokio::task::spawn_blocking(move || {
@@ -400,6 +422,9 @@ mod windows_impl {
                 .current_dir(&cwd)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if let Some(raw) = raw_tail {
+                cmd.raw_arg(raw);
+            }
             // 仅使用 CREATE_NO_WINDOW，勿叠加 DETACHED_PROCESS（会与管道 stdio
             // 组合导致 cmd /C 挂起，见 R19）。
             const NO_CONSOLE_FLAGS: u32 = 0x08000000;

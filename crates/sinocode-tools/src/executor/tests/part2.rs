@@ -12,12 +12,13 @@ async fn test_run_command_timeout() {
     let registry = Arc::new(ToolRegistry::default());
     let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
-    // 使用 timeout 命令（Windows 自带），设置比 timeout 更短的超时来触发
-    // timeout /t 10 = 等 10 秒，我们设置 200ms 超时
+    // Windows 自带的 `timeout` 需要控制台输入，stdin 被重定向（管道）时会立即
+    // 报错退出，无法制造「长时间运行」；换用不依赖 stdin 的 ping（约 9 秒）。
+    // 命令由 Git Bash 执行（-n 无 `/`，不会被 MSYS 当路径改写）。
     let result = executor
         .execute(
             "run_command",
-            &serde_json::json!({"command": "timeout /t 10 /nobreak", "timeout_ms": 200}),
+            &serde_json::json!({"command": "ping -n 10 127.0.0.1", "timeout_ms": 200}),
         )
         .await;
 
@@ -45,9 +46,16 @@ async fn test_run_command_returns_early_on_detached_child() {
 
     // 命令：父进程(shell)立即退出，但派生一个后台子进程持有输出管道 > 宽限期。
     // Unix: sh -c 'sleep 30 & echo ready'  → 后台 sleep 继承 stdout 管道。
-    // Windows: cmd /C start /b cmd /c "timeout 15" & echo ready → 共享句柄。
+    // Windows: cmd /C start /b cmd /c "ping -n 15 127.0.0.1" & echo ready → 共享句柄。
+    //
+    // 2026-12-08：这条 cmd 方言命令在 Git Bash 下曾命中 MSYS 的 /usr/bin/start，
+    // `/b`、`/c` 被改写为 `B:/`、`C:/`，弹出了标题为 B:/ 的 GUI 错误框（即
+    // 「B: 驱动器不存在」弹窗的根因）。执行器现在会把 cmd 方言命令交给
+    // cmd.exe /D /C，此用例同时充当该路由的回归测试。
+    // 注意不能改用 `timeout`：它依赖控制台输入，stdin 为管道时会立即退出，
+    // 无法持续占用管道。
     let command = if cfg!(target_os = "windows") {
-        "start /b cmd /c \"timeout /t 15 /nobreak\" & echo windows_ready"
+        "start /b cmd /c \"ping -n 15 127.0.0.1\" & echo windows_ready"
     } else {
         "sleep 30 & echo unix_ready"
     };
@@ -77,6 +85,41 @@ async fn test_run_command_returns_early_on_detached_child() {
         elapsed_ms < 9000,
         "应在父进程退出后的宽限期附近提前返回（实测 {}ms），而不是阻塞到超时",
         elapsed_ms
+    );
+}
+
+/// 回归：Windows + Git Bash 下，cmd.exe 方言命令改由 cmd.exe 执行。
+///
+/// 2026-12-08「B: 弹窗」根因：Git Bash 把 `start /b cmd /c ...` 的开关改写为
+/// `B:/`、`C:/` 后交给 cmd，弹出 GUI 错误框。修复后这类命令直接 spawn
+/// `cmd.exe /D /C <命令>`；纯 POSIX 命令仍走 Git Bash，不得被误改道。
+#[cfg(windows)]
+#[tokio::test]
+async fn test_cmd_dialect_routes_to_cmd_exe() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    // `ver` 是 cmd 内建，Git Bash 下不存在；能被正确执行说明走了 cmd.exe。
+    let ver = executor
+        .execute("run_command", &serde_json::json!({"command": "ver"}))
+        .await
+        .expect("ver 应能执行");
+    assert!(ver.success, "cmd 方言命令应成功: {:?}", ver.error);
+    assert!(
+        ver.content.unwrap_or_default().contains("Windows"),
+        "ver 应输出 Windows 版本信息"
+    );
+
+    // `echo $HOME` 必须仍由 Git Bash 展开；若被误改为 cmd，会原样输出 `$HOME`。
+    let echo = executor
+        .execute("run_command", &serde_json::json!({"command": "echo $HOME"}))
+        .await
+        .expect("echo 应能执行");
+    assert!(echo.success, "echo 应成功: {:?}", echo.error);
+    assert!(
+        !echo.content.unwrap_or_default().contains("$HOME"),
+        "POSIX 命令不得被 cmd 方言路由误伤"
     );
 }
 

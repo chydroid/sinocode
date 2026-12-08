@@ -264,12 +264,8 @@ impl ToolExecutor {
         // 后台命令本身低频，开销可忽略。
         let _ = self.list_background_processes().await;
 
-        let (shell, shell_args) = run_command_shell_for(&self.context);
-
-        let mut child_cmd = command_no_window(&shell);
+        let mut child_cmd = command_invocation(&self.context, command).to_tokio_command();
         child_cmd
-            .args(&shell_args)
-            .arg(encoded_command_arg(&shell, command))
             .current_dir(cwd)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

@@ -1123,6 +1123,346 @@ pub(super) fn run_command_shell_for(context: &crate::types::ToolContext) -> (Str
     }
 }
 
+/// run_command 的启动方案。
+pub(super) enum CommandInvocation {
+    /// `<program> <args...>`：由目标 shell 解析命令文本（Git Bash / PowerShell /
+    /// POSIX sh）。命令文本已由 [`command_invocation`] 追加到 `args` 末尾。
+    Shell { program: String, args: Vec<String> },
+    /// Windows cmd.exe 方言：`<program> /D /S /C "<command>"`，命令行**原样**拼接。
+    ///
+    /// 不能走常规 argv：Rust 会把内层 `"` 转义成 `\"`，而 cmd 不认反斜杠转义，
+    /// 实测 `cmd /C start /b cmd /c \"ping ...\"` 直接报「不是内部或外部命令」。
+    /// `/S` 让 cmd 只剥最外层一对引号、其余原样执行；`/D` 关闭注册表 AutoRun。
+    CmdRaw { program: String, command: String },
+}
+
+impl CommandInvocation {
+    pub(super) fn program(&self) -> &str {
+        match self {
+            Self::Shell { program, .. } | Self::CmdRaw { program, .. } => program,
+        }
+    }
+
+    /// 构造 tokio 命令（参数已就绪；调用方继续设置 cwd / stdio / kill_on_drop）。
+    pub(super) fn to_tokio_command(&self) -> tokio::process::Command {
+        let mut cmd = command_no_window(self.program());
+        match self {
+            Self::Shell { args, .. } => {
+                cmd.args(args);
+            }
+            Self::CmdRaw { command, .. } => {
+                #[cfg(windows)]
+                append_raw_arg(&mut cmd, &format!("/D /S /C \"{command}\""));
+                #[cfg(not(windows))]
+                let _ = command;
+            }
+        }
+        cmd
+    }
+
+    /// 非流式（spawn_blocking）路径：`(program, argv, raw 尾)`。
+    pub(super) fn for_process_tree(&self) -> (String, Vec<String>, Option<String>) {
+        match self {
+            Self::Shell { program, args } => (program.clone(), args.clone(), None),
+            Self::CmdRaw { program, command } => (
+                program.clone(),
+                Vec::new(),
+                Some(format!("/D /S /C \"{command}\"")),
+            ),
+        }
+    }
+
+    /// 只接受 argv 的执行器（OS 沙箱）：CmdRaw 的引号语义无法安全表达，
+    /// 退回常规 shell（即修复前的行为），避免二次转义产生新错误。
+    pub(super) fn into_argv(
+        self,
+        context: &crate::types::ToolContext,
+        command: &str,
+    ) -> (String, Vec<String>) {
+        match self {
+            Self::Shell { program, args } => (program, args),
+            Self::CmdRaw { .. } => {
+                let (program, mut args) = run_command_shell_for(context);
+                args.push(encoded_command_arg(&program, command));
+                (program, args)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn append_raw_arg(cmd: &mut tokio::process::Command, raw: &str) {
+    use std::os::windows::process::CommandExt;
+    cmd.as_std_mut().raw_arg(raw);
+}
+
+/// 选择命令的启动方案。
+///
+/// 与 [`run_command_shell_for`] 的差别：Windows + Git Bash 下，若命令是
+/// cmd.exe 方言（见 [`windows_cmd_dialect`]），改由 `cmd.exe` 执行（见
+/// [`CommandInvocation::CmdRaw`]）。由 Rust 直接 spawn，argv 不经过 MSYS 的
+/// 参数路径转换，也不会命中 Git Bash 里的同名工具（`start` 脚本、coreutils 的
+/// `timeout`/`dir` 等）。
+pub(super) fn command_invocation(
+    context: &crate::types::ToolContext,
+    command: &str,
+) -> CommandInvocation {
+    #[cfg(windows)]
+    {
+        if context.shell_kind() == ShellKind::GitBash && windows_cmd_dialect(command) {
+            debug!(
+                "命令命中 cmd.exe 方言，改由 cmd.exe /D /S /C 执行（绕过 Git Bash MSYS 参数改写）: {}",
+                command
+            );
+            return CommandInvocation::CmdRaw {
+                program: windows_cmd_program(),
+                command: command.to_string(),
+            };
+        }
+    }
+    let (program, mut args) = run_command_shell_for(context);
+    args.push(encoded_command_arg(&program, command));
+    CommandInvocation::Shell { program, args }
+}
+
+/// cmd.exe 里存在、Git Bash 下不存在（或语义完全不同）的原生命令名。
+///
+/// 这些名字直接交给 cmd.exe 没有歧义：Git Bash 要么根本没有它们，要么同名
+/// 工具的行为与 Windows 用户的预期无关（如 `start` 是 Git 的 MSYS 包装脚本）。
+const CMD_ONLY_PROGRAMS: &[&str] = &[
+    "start",
+    "cmd",
+    "taskkill",
+    "tasklist",
+    "schtasks",
+    "reg",
+    "regedit",
+    "regsvr32",
+    "where",
+    "findstr",
+    "xcopy",
+    "robocopy",
+    "wmic",
+    "netsh",
+    "ipconfig",
+    "sfc",
+    "chkdsk",
+    "diskpart",
+    "fsutil",
+    "bcdedit",
+    "certutil",
+    "icacls",
+    "takeown",
+    "assoc",
+    "ftype",
+    "comp",
+    "compact",
+    "convert",
+    "defrag",
+    "driverquery",
+    "expand",
+    "label",
+    "mode",
+    "openfiles",
+    "pathping",
+    "print",
+    "recover",
+    "route",
+    "runas",
+    "setx",
+    "subst",
+    "systeminfo",
+    "title",
+    "tracert",
+    "vol",
+    "verify",
+    "wusa",
+    "shutdown",
+    "logoff",
+    "mklink",
+    "cipher",
+    "clip",
+    "color",
+    "tzutil",
+    "powercfg",
+    "chcp",
+    "cls",
+    "pause",
+    "choice",
+    "ver",
+    "msiexec",
+    "pnputil",
+];
+
+/// 与 Git Bash 同名工具冲突的 cmd 内建：仅在出现 `/x` 开关时才认定为 cmd 方言。
+///
+/// 例如 `timeout /t 10`（coreutils timeout 会把它当参数报错）、`dir /s`、
+/// `copy /y a b`（coreutils 没有 copy/move/del，本就会失败，改道后按 cmd 语义
+/// 正常工作）。不带开关的裸 `dir`、`timeout 10s` 仍按 POSIX 处理。
+const CMD_SHADOWED_PROGRAMS: &[&str] = &[
+    "dir", "copy", "move", "del", "erase", "ren", "rename", "md", "rd", "rmdir", "type", "attrib",
+    "timeout", "tree", "more",
+];
+
+/// 识别「高置信度的 cmd.exe 方言命令」。
+///
+/// # 背景（2026-12-08「B: 弹窗」实证）
+///
+/// 默认 shell 是 Git Bash，但模型/测试常按 Windows 文档写 cmd 语法：
+/// `start /b cmd /c "timeout /t 15 /nobreak"` 在执行时命中 Git 的
+/// `/usr/bin/start`（内部 `"$COMSPEC" //c start ...`），MSYS 参数路径转换把
+/// `/b` → `B:/`、`/c` → `C:/`，最终变成 `cmd /c start B:/ cmd C:/ ...`；
+/// cmd 的 `start` 找不到 `B:/`，弹出标题为 `B:/` 的 **GUI** 错误框（“找不到
+/// 文件/驱动器不存在”），随测试进程树回收而消失。`timeout /t`、`dir /s` 等
+/// 则被 coreutils 同名工具静默接管，输出错误结果。
+///
+/// 命中时由 [`command_invocation`] 改走 `cmd.exe`。识别刻意保守：
+/// 只认明确属于 cmd 的语法特征，带 `$()`/`${}`/反引号等 POSIX 展开的脚本
+/// 一律不改道。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_cmd_dialect(command: &str) -> bool {
+    let mut s = command.trim_start();
+    if s.is_empty() {
+        return false;
+    }
+    // POSIX/PS 专属展开语法出现时绝不改道（bash 的 `$(...)`、`${...}`、反引号）。
+    if s.contains("$(") || s.contains("${") || s.contains('`') {
+        return false;
+    }
+    // `FOO=bar cmd` 是 POSIX 前缀赋值。
+    if is_posix_env_prefix(s) {
+        return false;
+    }
+    // cmd 的行首 `@`（@echo off）。
+    if let Some(stripped) = s.strip_prefix('@') {
+        s = stripped.trim_start();
+    }
+    let (first, rest) = split_first_word(s);
+    let first = first.trim_matches('"');
+    if first.is_empty() {
+        return false;
+    }
+    let lower = first.to_ascii_lowercase();
+    if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+        return true;
+    }
+    // Windows 盘符/反斜杠路径（`.\gradlew.bat`、`C:\tools\app.exe`）在 Git Bash
+    // 下本就无法正确解析；行尾反斜杠是 bash 转义写法，排除。
+    if first.as_bytes().get(1) == Some(&b':') || (first.contains('\\') && !first.ends_with('\\')) {
+        return true;
+    }
+    let stem = lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&lower)
+        .trim_end_matches(".exe");
+    if CMD_ONLY_PROGRAMS.contains(&stem) {
+        return true;
+    }
+    if CMD_SHADOWED_PROGRAMS.contains(&stem) && rest_has_cmd_switch(rest) {
+        return true;
+    }
+    let keyword_hit = match stem {
+        "for" => rest_has_cmd_switch(rest),
+        "if" => rest
+            .split_whitespace()
+            .map(|w| w.to_ascii_lowercase())
+            .any(|w| matches!(w.as_str(), "exist" | "errorlevel" | "defined")),
+        "call" => rest.trim_start().starts_with(':'),
+        _ => false,
+    };
+    keyword_hit || contains_percent_var(command)
+}
+
+/// 切出第一个空白分隔的词；双引号内的空格不分割（Windows 路径常含空格）。
+fn split_first_word(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    let mut in_quotes = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => return (&s[..i], s[i..].trim_start()),
+            _ => {}
+        }
+    }
+    (s, "")
+}
+
+fn is_posix_env_prefix(s: &str) -> bool {
+    let Some(eq) = s.find('=') else {
+        return false;
+    };
+    let head = &s[..eq];
+    let mut chars = head.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    !s[eq + 1..].trim_start().is_empty()
+}
+
+fn rest_has_cmd_switch(rest: &str) -> bool {
+    rest.split_whitespace().any(is_cmd_switch_token)
+}
+
+/// 形如 `/s`、`/t:10`、`/?`、`/-y` 的 cmd 开关；`/tmp` 这类多字母 POSIX 路径
+/// 不会命中（字母前缀最多 2 个）。
+fn is_cmd_switch_token(token: &str) -> bool {
+    let t = token.trim_matches('"');
+    let Some(body) = t.strip_prefix('/') else {
+        return false;
+    };
+    if body == "?" {
+        return true;
+    }
+    let body = body.strip_prefix('-').unwrap_or(body);
+    let letters: String = body
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if letters.is_empty() || letters.len() > 2 {
+        return false;
+    }
+    let tail = &body[letters.len()..];
+    tail.is_empty() || (tail.starts_with(':') && !tail.contains('/'))
+}
+
+/// `%NAME%` 形式的环境变量展开是 cmd 专属语法（POSIX 用 `$NAME`/`${NAME}`）。
+/// 单字符名不算（避免误伤 `date +"%Y%m%d"` 这类格式串）。
+fn contains_percent_var(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            return false;
+        };
+        let name = &after[..end];
+        let mut chars = name.chars();
+        if let Some(first) = chars.next() {
+            if (first.is_ascii_alphabetic() || first == '_')
+                && name.len() >= 2
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return true;
+            }
+        }
+        rest = &after[end..];
+    }
+    false
+}
+
+#[cfg(windows)]
+fn windows_cmd_program() -> String {
+    std::env::var("COMSPEC")
+        .ok()
+        .filter(|p| std::path::Path::new(p).is_file())
+        .unwrap_or_else(|| "cmd.exe".to_string())
+}
+
 #[cfg(test)]
 mod shell_selection_tests {
     use super::*;
@@ -1191,6 +1531,43 @@ mod shell_selection_tests {
         ctx.set_shell_kind(ShellKind::PowerShell);
         // PowerShell 下反引号是转义符，不应误拦。
         assert!(dangerous_command_reason_for_context("echo `n", &ctx).is_none());
+    }
+
+    #[test]
+    fn cmd_dialect_detection_recognizes_windows_syntax() {
+        // 现场复现：Git Bash 把 /b、/c 改写成 B:/、C:/ 的那条命令
+        assert!(windows_cmd_dialect(
+            "start /b cmd /c \"timeout /t 15 /nobreak\" & echo windows_ready"
+        ));
+        assert!(windows_cmd_dialect("timeout /t 10 /nobreak"));
+        assert!(windows_cmd_dialect("dir /s /b *.rs"));
+        assert!(windows_cmd_dialect("copy /y a.txt b.txt"));
+        assert!(windows_cmd_dialect("del /q build\\*.obj"));
+        assert!(windows_cmd_dialect("taskkill /F /IM node.exe"));
+        assert!(windows_cmd_dialect("schtasks /query /tn X"));
+        assert!(windows_cmd_dialect(".\\scripts\\build.bat"));
+        assert!(windows_cmd_dialect("C:\\tools\\run.cmd"));
+        assert!(windows_cmd_dialect("echo %PATH%"));
+        assert!(windows_cmd_dialect(
+            "for /f \"delims=\" %i in (x.txt) do @echo %i"
+        ));
+        assert!(windows_cmd_dialect("if exist out.txt del out.txt"));
+        assert!(windows_cmd_dialect("call :deploy"));
+    }
+
+    #[test]
+    fn cmd_dialect_detection_leaves_posix_alone() {
+        assert!(!windows_cmd_dialect("ls -la"));
+        assert!(!windows_cmd_dialect("sleep 30 & echo ready"));
+        assert!(!windows_cmd_dialect("find /tmp -name '*.rs'"));
+        assert!(!windows_cmd_dialect("timeout 10s ./slow.sh"));
+        assert!(!windows_cmd_dialect("dir"));
+        assert!(!windows_cmd_dialect("date +\"%Y%m%d\""));
+        assert!(!windows_cmd_dialect("printf '%s\\n' ok"));
+        assert!(!windows_cmd_dialect("RUST_LOG=debug cargo run"));
+        assert!(!windows_cmd_dialect("echo $(whoami)"));
+        assert!(!windows_cmd_dialect("cat file.txt | grep foo"));
+        assert!(!windows_cmd_dialect("./gradlew test"));
     }
 }
 

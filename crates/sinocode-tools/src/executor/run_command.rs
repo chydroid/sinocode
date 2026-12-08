@@ -316,9 +316,9 @@ pub(super) async fn execute_run_command(
     if let Some(ref os_sandbox_config) = context.os_sandbox_config {
         if os_sandbox_config.enabled {
             tracing::info!("OS 沙箱已启用，使用沙箱执行命令");
-            // 将完整命令通过 shell 执行
-            let (shell, mut shell_args) = run_command_shell_for(context);
-            shell_args.push(encoded_command_arg(&shell, command));
+            // 沙箱接口只接受 argv；cmd 方言的原始引号无法安全表达，退回常规 shell。
+            let (shell, shell_args) =
+                command_invocation(context, command).into_argv(context, command);
             let shell_args: Vec<&str> = shell_args.iter().map(|s| s.as_str()).collect();
 
             let sandbox_started = std::time::Instant::now();
@@ -369,8 +369,10 @@ pub(super) async fn execute_run_command(
     // 使用进程树隔离执行命令，Windows 通过 Job Object 保证超时后
     // 整个进程树（包括 cmd /C 派生的孙子进程）被可靠回收。
 
-    // 根据操作系统与用户设置选择 shell（Windows 默认 Git Bash，见 run_command_shell_for）
-    let (shell, shell_prefix) = run_command_shell_for(context);
+    // 根据操作系统与用户设置选择启动方案（Windows 默认 Git Bash，见
+    // run_command_shell_for）；Windows + Git Bash 下命中 cmd.exe 方言时改走
+    // cmd.exe，避免 MSYS 改写 `/x` 开关。
+    let invocation = command_invocation(context, command);
 
     // 如果有流式输出回调且 stream_output 为 true，使用流式模式
     let has_output_callback = context
@@ -383,8 +385,7 @@ pub(super) async fn execute_run_command(
             command,
             &cwd,
             explicit_timeout_ms.map(std::time::Duration::from_millis),
-            &shell,
-            &shell_prefix,
+            &invocation,
             context,
             executor,
         )
@@ -412,8 +413,7 @@ pub(super) async fn execute_run_command(
     // 注意：run_command_with_process_tree 内部使用 spawn_blocking 同步等待，
     // 取消时 future 被 drop 但底层 spawn_blocking 任务会继续到完成（进程树在
     // timeout 后仍会被 Job Object 回收）。select! 让 Agent 立即响应取消。
-    let mut cmd_args = shell_prefix;
-    cmd_args.push(encoded_command_arg(&shell, command));
+    let (shell, cmd_args, raw_tail) = invocation.for_process_tree();
     let cmd_started = std::time::Instant::now();
     let cmd_result = tokio::select! {
         biased;
@@ -423,8 +423,8 @@ pub(super) async fn execute_run_command(
                 "命令被用户取消（执行中，进程树将在超时后由 Job Object 回收）".to_string(),
             ));
         }
-        r = crate::process_tree::run_command_with_process_tree(
-            &shell, &cmd_args, &cwd, effective_timeout
+        r = crate::process_tree::run_command_with_process_tree_raw(
+            &shell, &cmd_args, raw_tail.as_deref(), &cwd, effective_timeout
         ) => r,
     };
     let output = cmd_result.map_err(|e| {
@@ -609,17 +609,13 @@ pub(super) async fn execute_run_command_streaming(
     command: &str,
     cwd: &Path,
     user_timeout: Option<std::time::Duration>,
-    shell: &str,
-    shell_args: &[String],
+    invocation: &CommandInvocation,
     context: &ToolContext,
     executor: &ToolExecutor,
 ) -> ToolResult<ToolExecutionResult> {
     let started = std::time::Instant::now();
-    let mut cmd = command_no_window(shell);
-    cmd.args(shell_args)
-        .arg(encoded_command_arg(shell, command))
-        .current_dir(cwd)
-        .kill_on_drop(true);
+    let mut cmd = invocation.to_tokio_command();
+    cmd.current_dir(cwd).kill_on_drop(true);
 
     // 启动进程并纳入进程树隔离
     // 空闲超时配置（秒）：只要命令有输出/进程存活就继续等待，仅当连续 idle_secs 秒
