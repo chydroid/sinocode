@@ -222,6 +222,7 @@ impl ModelProvider for MockProvider {
                 finish_reason: "stop".to_string(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 total_tokens: 30,
@@ -932,6 +933,7 @@ impl ModelProvider for KeywordDelayedProvider {
                 finish_reason: "stop".to_string(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 total_tokens: 30,
@@ -1356,6 +1358,7 @@ async fn test_aborted_subagent_keeps_completed_round_accounting() {
                     finish_reason: "stop".to_string(),
                 }],
                 usage: Usage {
+                    cache_fields_reported: true,
                     prompt_tokens: 10,
                     completion_tokens: 20,
                     total_tokens: 30,

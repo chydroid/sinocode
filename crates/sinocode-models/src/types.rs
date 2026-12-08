@@ -994,6 +994,13 @@ pub struct Usage {
     /// 创建缓存所写入的 Token 数（首次缓存写入按 125% 计费）
     #[serde(default)]
     pub cache_creation_input_tokens: u32,
+
+    /// provider 是否**明确上报**了缓存字段（即使上报值为 0）。
+    ///
+    /// 用于区分「真的 0 命中」与「该网关压根不返回缓存字段」：前者是要修的问题，
+    /// 后者是观测盲区，混在一起会把命中率统计和后续归因带偏。手工构造的 usage
+    /// （Anthropic / Gemini / Bedrock 等显式解析缓存字段的链路）一律视为已上报。
+    pub cache_fields_reported: bool,
 }
 
 impl Usage {
@@ -1020,6 +1027,17 @@ impl Usage {
     /// 分母用账单口径（OpenAI 协议 prompt 已含缓存命中；Anthropic 三块并列求和），
     /// 见 [`Self::billable_input_tokens`]。
     pub fn log_cache_hit(&self, model: &str, provider: crate::provider::ProviderType) {
+        // 网关未上报缓存字段时不能打 0.0%——那会把"观测盲区"伪装成"缓存全失效"，
+        // 让后续归因（网关亲和 / 前缀抖动）建立在错误的基线上。
+        if !self.cache_fields_reported {
+            tracing::info!(
+                target: "cache",
+                model = %model,
+                prompt = self.prompt_tokens,
+                "输入缓存命中率 n/a（provider 未上报缓存字段，该请求不计入命中率统计）"
+            );
+            return;
+        }
         let billed = self.billable_input_tokens(provider) as f64;
         let ratio = if billed > 0.0 {
             self.cache_read_input_tokens as f64 / billed * 100.0
@@ -1081,16 +1099,19 @@ impl<'de> Deserialize<'de> for Usage {
             prompt_tokens: u32,
             completion_tokens: u32,
             total_tokens: u32,
-            cache_read_input_tokens: u32,
-            cache_creation_input_tokens: u32,
+            // 用 Option 保留「字段是否出现」：0 和「未上报」语义完全不同。
+            cache_read_input_tokens: Option<u32>,
+            cache_creation_input_tokens: Option<u32>,
             // OpenAI 的嵌套字段：prompt_tokens_details.cached_tokens
             prompt_tokens_details: Option<PromptTokensDetails>,
             // DeepSeek 的缓存字段：prompt_cache_hit_tokens（命中）/ prompt_cache_miss_tokens（未命中）
-            prompt_cache_hit_tokens: u32,
-            prompt_cache_miss_tokens: u32,
+            prompt_cache_hit_tokens: Option<u32>,
+            prompt_cache_miss_tokens: Option<u32>,
             // Anthropic 的别名（部分兼容 API 可能用这些字段名）
             input_tokens: Option<u32>,
             output_tokens: Option<u32>,
+            // 本结构自身序列化后的回读（会话快照 / 事件帧）：优先信任原值
+            cache_fields_reported: Option<bool>,
         }
 
         #[derive(serde::Deserialize, Default)]
@@ -1117,12 +1138,23 @@ impl<'de> Deserialize<'de> for Usage {
             prompt_tokens.saturating_add(completion_tokens)
         };
 
+        // 「上报了缓存字段」= 响应体里出现过任一缓存相关键（哪怕值为 0）。
+        // 本结构自身序列化后的回读（`cache_fields_reported` 已存在）优先信任原值。
+        let cache_fields_reported = raw.cache_fields_reported.unwrap_or_else(|| {
+            raw.cache_read_input_tokens.is_some()
+                || raw.cache_creation_input_tokens.is_some()
+                || raw.prompt_tokens_details.is_some()
+                || raw.prompt_cache_hit_tokens.is_some()
+                || raw.prompt_cache_miss_tokens.is_some()
+        });
+
         let mut usage = Usage {
             prompt_tokens,
             completion_tokens,
             total_tokens,
-            cache_read_input_tokens: raw.cache_read_input_tokens,
-            cache_creation_input_tokens: raw.cache_creation_input_tokens,
+            cache_read_input_tokens: raw.cache_read_input_tokens.unwrap_or(0),
+            cache_creation_input_tokens: raw.cache_creation_input_tokens.unwrap_or(0),
+            cache_fields_reported,
         };
 
         // 合并 OpenAI 的 prompt_tokens_details.cached_tokens
@@ -1130,7 +1162,7 @@ impl<'de> Deserialize<'de> for Usage {
             usage.merge_openai_cached_tokens(details.cached_tokens);
         }
         // 合并 DeepSeek 的 prompt_cache_hit_tokens（命中缓存的部分即为 cache read）
-        usage.merge_openai_cached_tokens(raw.prompt_cache_hit_tokens);
+        usage.merge_openai_cached_tokens(raw.prompt_cache_hit_tokens.unwrap_or(0));
 
         Ok(usage)
     }
@@ -1731,6 +1763,7 @@ mod tests {
     #[test]
     fn test_usage_with_cache_fields_roundtrip() {
         let usage = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 1000,
             completion_tokens: 500,
             total_tokens: 1500,
@@ -1744,6 +1777,35 @@ mod tests {
         assert_eq!(deserialized.total_tokens, 1500);
         assert_eq!(deserialized.cache_read_input_tokens, 800);
         assert_eq!(deserialized.cache_creation_input_tokens, 200);
+        assert!(deserialized.cache_fields_reported);
+    }
+
+    /// 缓存字段「是否出现」必须可观测：网关不回缓存字段时命中率是盲区，
+    /// 不能被当成「真的 0 命中」（v1.0.640）。
+    #[test]
+    fn test_usage_cache_fields_reported_distinguishes_absent_from_zero() {
+        // 未带任何缓存字段：不是「0 命中」，而是「没上报」
+        let absent: Usage = serde_json::from_str(
+            r#"{"prompt_tokens":1000,"completion_tokens":10,"total_tokens":1010}"#,
+        )
+        .unwrap();
+        assert!(!absent.cache_fields_reported);
+        assert_eq!(absent.cache_read_input_tokens, 0);
+
+        // OpenAI 明确上报 cached_tokens=0：是「真的 0 命中」
+        let zero: Usage = serde_json::from_str(
+            r#"{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}"#,
+        )
+        .unwrap();
+        assert!(zero.cache_fields_reported);
+        assert_eq!(zero.cache_read_input_tokens, 0);
+
+        // DeepSeek 的 prompt_cache_hit_tokens 存在（哪怕 0）同样算已上报
+        let deepseek: Usage = serde_json::from_str(
+            r#"{"prompt_tokens":1000,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":1000}"#,
+        )
+        .unwrap();
+        assert!(deepseek.cache_fields_reported);
     }
 
     #[test]
@@ -1960,6 +2022,7 @@ mod tests {
 
         // Anthropic：input=900 + cache_read=10000 + cache_creation=500 = 11400
         let anthropic = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 900,
             completion_tokens: 300,
             total_tokens: 1200,
@@ -1974,6 +2037,7 @@ mod tests {
         // OpenAI：prompt_tokens=10900 已包含 cached_tokens=10000（映射在 cache_read
         // 字段中），账单口径必须仍为 10900，不能再加缓存部分。
         let openai = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 10_900,
             completion_tokens: 300,
             total_tokens: 11_200,
@@ -1986,6 +2050,7 @@ mod tests {
 
         // 无缓存时两协议口径一致
         let no_cache = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 500,
             completion_tokens: 100,
             total_tokens: 600,

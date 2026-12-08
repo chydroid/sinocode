@@ -488,11 +488,14 @@ impl AgentLoop {
         // 注入当前实际使用的模型名，避免模型虚构自身身份
         // 在构建阶段即解析（与 step_infer 的 route 决策一致），使模型能如实回答
         // "当前用的什么模型 / 你是什么模型" 之类的问题。
+        // 与 step_infer / 实际请求路径共用 `route_for_session`：显示的模型必须
+        // 就是本轮真正会用的模型（粘性命中也一致），否则提示词里的「当前模型」
+        // 会在简单/复杂轮之间跳变，且与实际请求不符。
         let resolved_model = match &self.router {
             Some(router) => {
                 let ui = self.last_user_input.clone().unwrap_or_default();
                 router
-                    .route(&ui)
+                    .route_for_session(&ui)
                     .map(|(_, m)| m)
                     .unwrap_or_else(|_| self.model_name().to_string())
             }

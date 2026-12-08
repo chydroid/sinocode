@@ -475,7 +475,9 @@ pub struct ProviderEntry {
     ///   （`supports_reasoning_effort` 随之为 false，core 不再选阶梯值）；
     /// - `stream_options = true|false`：显式控制 `stream_options:{include_usage}`——
     ///   `true` 压过 host 白名单强制发送，`false` 压过 `send_stream_options`
-    ///   强制不发送（探测降级仍生效，网关拒绝后不会再发）。
+    ///   强制不发送（探测降级仍生效，网关拒绝后不会再发）；
+    /// - `cache_points = false`：Bedrock Converse 不发送显式 `cachePoint` 断点
+    ///   （模型/区域不支持时用；探测降级仍生效，被拒后自动停发 6h 再重试）。
     ///
     /// 白名单外的键在构造 provider 时 `warn!`（拼错的开关名不该静默失效）。
     /// 未配置的键走各字段的既有默认。
@@ -2077,6 +2079,7 @@ api_key_env = "OPENAI_API_KEY"
 # [general.providers.compat]
 # reasoning_effort = false         # 网关不认 reasoning_effort 字段时关闭
 # stream_options = true            # 显式控制 stream_options:{include_usage}
+# cache_points = false             # Bedrock 模型不支持 cachePoint 时关闭提示缓存断点
 
 # [[general.providers]]
 # name = "deepseek"
@@ -2518,9 +2521,19 @@ fn apply_compat_switches(
                     if *on { "on" } else { "off" }.to_string(),
                 );
             }
+            "cache_points" => {
+                if !*on {
+                    provider_config
+                        .extra
+                        .insert("compat_cache_points".to_string(), "off".to_string());
+                } else {
+                    // 显式 true 清掉可能残留的 off（同键幂等）
+                    provider_config.extra.remove("compat_cache_points");
+                }
+            }
             other => {
                 warn!(
-                    "提供商 {} 的 compat 开关 '{}' 不在白名单（reasoning_effort / stream_options），已忽略",
+                    "提供商 {} 的 compat 开关 '{}' 不在白名单（reasoning_effort / stream_options / cache_points），已忽略",
                     entry.name, other
                 );
             }
@@ -3838,6 +3851,18 @@ stream_options = true
         assert!(!pc.extra.contains_key("compat_reasoning_effort"));
         // 未知键不进 extra
         assert!(!pc.extra.contains_key("typo_key"));
+
+        // cache_points=false → off（Bedrock 不支持显式断点时关闭）；true 幂等清除
+        entry.compat.clear();
+        entry.compat.insert("cache_points".to_string(), false);
+        let pc = provider_config_with_cache(ProviderConfig::bedrock(), &entry, &[]);
+        assert_eq!(
+            pc.extra.get("compat_cache_points").map(String::as_str),
+            Some("off")
+        );
+        entry.compat.insert("cache_points".to_string(), true);
+        let pc = provider_config_with_cache(ProviderConfig::bedrock(), &entry, &[]);
+        assert!(!pc.extra.contains_key("compat_cache_points"));
     }
 
     /// 测试清洗历史版本污染的 __sinocode_auto__ 内部标记

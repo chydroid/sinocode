@@ -1616,7 +1616,7 @@ pub(crate) fn record_aux_usage(
         provider_type.clone(),
     )
     .unwrap_or(0.0);
-    crate::usage_accounting::record_usage(
+    crate::usage_accounting::record_usage_with_cache_report(
         &format!("aux:{}", kind),
         model,
         provider_type.as_str(),
@@ -1625,6 +1625,7 @@ pub(crate) fn record_aux_usage(
         u.cache_read_input_tokens,
         u.cache_creation_input_tokens,
         cost,
+        u.cache_fields_reported,
     );
 }
 

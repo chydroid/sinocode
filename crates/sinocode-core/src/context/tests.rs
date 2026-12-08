@@ -3082,6 +3082,7 @@ async fn test_compact_with_llm_cache_aligned_request_form() {
                     finish_reason: "stop".to_string(),
                 }],
                 usage: Usage {
+                    cache_fields_reported: true,
                     prompt_tokens: 10,
                     completion_tokens: 5,
                     total_tokens: 15,
@@ -3514,6 +3515,7 @@ fn test_compaction_event_usage_from_model_usage() {
     use sinocode_models::types::Usage;
 
     let u = Usage {
+        cache_fields_reported: true,
         prompt_tokens: 500,
         completion_tokens: 100,
         total_tokens: 600,
@@ -3785,6 +3787,7 @@ async fn test_compact_with_llm_shrink_validation_rejects_oversized_summary() {
                     finish_reason: "stop".to_string(),
                 }],
                 usage: Usage {
+                    cache_fields_reported: true,
                     prompt_tokens: 30,
                     completion_tokens: 3000,
                     total_tokens: 3030,

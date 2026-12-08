@@ -361,7 +361,10 @@ impl AgentLoop {
             // 能力判断使用（B1：必须用**实际路由** provider，而非启动期默认 provider）。
             // 不能读 get_last_route_info()——用户显式选模型时 find_provider_for_model
             // 成功路径不写该字段，只有自动选择/回退才写，用它判断会漏掉常见场景。
-            let (route_provider_name, model) = match router.route(&user_input_owned) {
+            // 会话级粘性路由（v1.0.641）：同会话沿用上次模型，避免按每轮输入的
+            // 复杂度在 simple/medium/complex 之间切换——每切一次就换一个 provider
+            // 缓存命名空间，该轮输入 100% miss。
+            let (route_provider_name, model) = match router.route_for_session(&user_input_owned) {
                 Ok((provider, model)) => (Some(provider), model),
                 Err(_) => (None, self.model_name().to_string()),
             };

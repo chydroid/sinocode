@@ -326,6 +326,9 @@ impl ModelProvider for WenxinProvider {
                     .to_string(),
             }],
             usage: Usage {
+                // 文心一言协议没有缓存用量字段：命中率统计必须按「未上报」处理，
+                // 否则 0 会被误当成「真 0 命中」拉低整体命中率。
+                cache_fields_reported: false,
                 prompt_tokens: token_u32(Some(&usage), "prompt_tokens"),
                 completion_tokens: token_u32(Some(&usage), "completion_tokens"),
                 total_tokens: token_u32(Some(&usage), "total_tokens"),
@@ -504,6 +507,8 @@ impl WenxinSseStream {
             let u = &wenxin_chunk["usage"];
             if !u.is_null() {
                 Some(Usage {
+                    // 同非流式：文心协议不返回缓存用量字段
+                    cache_fields_reported: false,
                     prompt_tokens: token_u32(Some(u), "prompt_tokens"),
                     completion_tokens: token_u32(Some(u), "completion_tokens"),
                     total_tokens: token_u32(Some(u), "total_tokens"),

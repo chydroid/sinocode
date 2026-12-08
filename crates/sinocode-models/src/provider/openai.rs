@@ -3,6 +3,86 @@
 // =============================================================================
 
 use super::*;
+use std::sync::atomic::AtomicU64;
+
+/// 400 探测中可单独降级的可选增强字段。
+///
+/// 变体顺序即**探测优先级**：先放弃只影响用量统计的 `stream_options`，最后才放弃
+/// 影响输入缓存命中率的会话路由键。两者必须能独立禁用——旧实现把它们一起剥、
+/// 一起永久禁用，网关只拒绝 `stream_options` 时路由键会被连带误杀。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionalField {
+    StreamOptions,
+    PromptCacheKey,
+}
+
+impl OptionalField {
+    fn json_key(self) -> &'static str {
+        match self {
+            Self::StreamOptions => "stream_options",
+            Self::PromptCacheKey => "prompt_cache_key",
+        }
+    }
+
+    /// 错误文案中可能出现的字段名/别名（大小写不敏感子串匹配）。
+    fn error_hints(self) -> &'static [&'static str] {
+        match self {
+            Self::StreamOptions => &["stream_options", "stream options", "include_usage"],
+            Self::PromptCacheKey => &[
+                "prompt_cache_key",
+                "prompt cache key",
+                "cache routing key",
+                "metadata.user_id",
+            ],
+        }
+    }
+}
+
+/// 当前请求体实际携带的可选字段（按探测优先级排序）。
+fn optional_fields_in_body(body: &serde_json::Value) -> Vec<OptionalField> {
+    let mut fields = Vec::with_capacity(2);
+    if body.get(OptionalField::StreamOptions.json_key()).is_some() {
+        fields.push(OptionalField::StreamOptions);
+    }
+    if body.get(OptionalField::PromptCacheKey.json_key()).is_some() {
+        fields.push(OptionalField::PromptCacheKey);
+    }
+    fields
+}
+
+/// 决定逐个字段试探的顺序：错误文案点名了某个字段就先试它，否则按固定优先级。
+///
+/// 文案匹配只是**加分项**——错误文案经 `summarize_http_body` 折叠截断，国内网关
+/// 也常用纯中文描述；匹配不到就退回固定顺序，不影响正确性，最多多一次 400 往返。
+fn probe_order(body: &serde_json::Value, err: &str) -> Vec<OptionalField> {
+    let mut fields = optional_fields_in_body(body);
+    if fields.len() < 2 {
+        return fields;
+    }
+    let lower = err.to_ascii_lowercase();
+    let hinted = fields
+        .iter()
+        .find(|f| f.error_hints().iter().any(|h| lower.contains(h)))
+        .copied();
+    if let Some(field) = hinted {
+        fields.retain(|f| *f != field);
+        fields.insert(0, field);
+    }
+    fields
+}
+
+/// 认证/凭证类失败判定（SCNet 等网关会用 400 + "Authorization格式错误" 冒充参数错误）。
+fn is_auth_failure(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authorization")
+        || err.contains("401")
+        || err.contains("认证")
+        || err.contains("鉴权")
+        || lower.contains("api key")
+        || err.contains("apikey")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication")
+}
 
 /// 引擎 logprob 模式（OpenEnv Harbor 启动探测的三态结论）。
 ///
@@ -42,14 +122,15 @@ pub struct OpenAiProvider {
     /// 必须把这份头显式烘焙进每次 Request，否则重试请求会丢失认证信息。
     default_headers: reqwest::header::HeaderMap,
 
-    /// 缓存 stream_options 支持状态：一旦流式请求因 400 移除该参数重试成功，置 false，
-    /// 此后该 provider 的所有流式请求不再发送 stream_options，避免每次都多一次 400 往返。
-    stream_options_ok: AtomicBool,
+    /// `stream_options` 探测降级的冷却截止时刻（Unix 秒，0 = 从未降级）。
+    /// 400 且「只移除该字段重试成功」后写入 `now + 6h`：冷却期内不发，过期后自动
+    /// 重新探测一次，避免一次偶发 400 让本进程永久失去精确用量统计。
+    stream_options_disabled_until: AtomicU64,
 
-    /// 缓存路由键（`prompt_cache_key`）支持状态：一旦请求因网关不识别该字段返回 400，
-    /// 移除重试成功后置 false，此后该 provider 的所有请求不再发送路由键，避免每次
-    /// 都多一次注定失败的往返。与 `stream_options_ok` 同款「探测降级」机制。
-    prompt_cache_key_ok: AtomicBool,
+    /// 会话缓存路由键 `prompt_cache_key` 探测降级的冷却截止时刻，语义同上。
+    /// v1.0.640：此前是永久 bool；一次误导性 400 就会让本进程内所有会话永久失去
+    /// 缓存亲和（同会话请求散列到不同缓存区），改为冷却后可自愈。
+    prompt_cache_key_disabled_until: AtomicU64,
 
     /// 结构化输出能力档位（构造时按端点声明；`chat`/`chat_stream` 入口据此
     /// 显式拒绝越档请求，`build_request_body` 只在档位覆盖时写 `response_format`）。
@@ -75,14 +156,51 @@ impl OpenAiProvider {
             .filter(|s| !s.is_empty())
     }
 
+    /// 该可选字段当前是否处于探测降级冷却期。
+    fn optional_field_disabled(&self, field: OptionalField) -> bool {
+        let until = match field {
+            OptionalField::StreamOptions => &self.stream_options_disabled_until,
+            OptionalField::PromptCacheKey => &self.prompt_cache_key_disabled_until,
+        }
+        .load(Ordering::Relaxed);
+        until != 0 && probe_now_secs() < until
+    }
+
+    /// 确认网关不接受该字段：进入冷却期（`now + 6h`），期间停发，过期后自动重探。
+    fn disable_optional_field(&self, field: OptionalField) {
+        let until = probe_now_secs().saturating_add(OPTIONAL_FIELD_PROBE_COOLDOWN_SECS);
+        match field {
+            OptionalField::StreamOptions => self
+                .stream_options_disabled_until
+                .store(until, Ordering::Relaxed),
+            OptionalField::PromptCacheKey => self
+                .prompt_cache_key_disabled_until
+                .store(until, Ordering::Relaxed),
+        }
+    }
+
+    /// 仅用于单测：模拟已确认不支持（永不过期）。
+    #[cfg(test)]
+    fn disable_optional_field_for_test(&self, field: OptionalField) {
+        match field {
+            OptionalField::StreamOptions => self
+                .stream_options_disabled_until
+                .store(u64::MAX, Ordering::Relaxed),
+            OptionalField::PromptCacheKey => self
+                .prompt_cache_key_disabled_until
+                .store(u64::MAX, Ordering::Relaxed),
+        }
+    }
+
     /// 缓存路由键三档门控（对标 Pi 的 promptCacheKeyMode）
     ///
     /// - `disabled`：从不发送；
     /// - `enabled`：有键就发（用户显式知情）；
     /// - `auto`（缺省）：有键即发——官方 openai.com 与 OpenAI 兼容网关（Magpie /
     ///   workbuddy 等代理实测可用，支持按 key 做缓存亲和）都受益。未探测过的网关首次
-    ///   请求如返回 400，`chat`/`chat_stream` 会移除该字段重试一次并永久降级
-    ///   （`prompt_cache_key_ok`），后续请求不再发送，不重复多一次失败往返。
+    ///   请求如返回 400，请求层会**只移除该字段**重试；仅当它确实是 400 的原因才进入
+    ///   6h 冷却（`prompt_cache_key_disabled_until`），不会再因别的字段（如
+    ///   `stream_options`）被拒而被连带误杀。
     ///   此前「非官方域一律不发」的保守口径让 v1.0.561 接好的会话稳定键在网关上实际
     ///   从未上线，同会话请求被散列到不同缓存区，是输入缓存命中率的主要缺口。
     ///
@@ -97,10 +215,9 @@ impl OpenAiProvider {
         if mode == "disabled" {
             return None;
         }
-        // 400 探测降级对 auto/enabled 一视同仁：一旦确认网关不识别该字段，
-        // 继续发送只会每次多一次注定失败的 400 往返。探测标志由请求层在
-        // 「移除字段重试成功」后置 false。
-        if !self.prompt_cache_key_ok.load(Ordering::Relaxed) {
+        // 探测降级对 auto/enabled 一视同仁：确认网关不识别该字段后，冷却期内继续
+        // 发送只会多一次注定失败的 400 往返。冷却过期会自动重新探测一次。
+        if self.optional_field_disabled(OptionalField::PromptCacheKey) {
             return None;
         }
         let key = request_key
@@ -182,7 +299,7 @@ impl OpenAiProvider {
         // 误导性 400）；但对已知兼容的官方/主流端点默认开启，以拿到精确的末帧 usage，
         // 否则这些协议下流式轮次的 token 统计整轮归零（只能靠上层粗估兜底）。
         // 优先级：Provider 显式配置 send_stream_options > host 白名单；
-        // 自动探测（stream_options_ok）对任意来源的开启都生效，遇 400 即永久降级。
+        // 自动探测对任意来源的开启都生效，确认被拒后进入 6h 冷却、过期自动重探。
         const STREAM_USAGE_HOST_ALLOWLIST: &[&str] = &[
             "api.openai.com",
             "api.deepseek.com",
@@ -229,7 +346,7 @@ impl OpenAiProvider {
                 .any(|h| self.config.base_url.to_lowercase().contains(h));
             // §8.7 compat.stream_options 三态：on 强制发送（压过 host 白名单）、
             // off 强制关闭（压过 send_stream_options 与白名单）、未配置走既有逻辑
-            // （探测降级 stream_options_ok 仍生效——网关拒绝后三个分支都不再发）。
+            // （探测降级仍生效——网关拒绝后三个分支都在冷却期内停发）。
             let compat_stream = self
                 .config
                 .extra
@@ -240,7 +357,7 @@ impl OpenAiProvider {
                 Some("off") => false,
                 _ => self.config.send_stream_options || host_allows_stream_usage,
             };
-            if self.stream_options_ok.load(Ordering::Relaxed) && send_stream_options {
+            if !self.optional_field_disabled(OptionalField::StreamOptions) && send_stream_options {
                 body["stream_options"] = serde_json::json!({"include_usage": true});
             }
         }
@@ -419,8 +536,8 @@ impl OpenAiProvider {
             config,
             client,
             default_headers: headers,
-            stream_options_ok: AtomicBool::new(true),
-            prompt_cache_key_ok: AtomicBool::new(true),
+            stream_options_disabled_until: AtomicU64::new(0),
+            prompt_cache_key_disabled_until: AtomicU64::new(0),
             logprob_mode: tokio::sync::OnceCell::new(),
         })
     }
@@ -432,6 +549,91 @@ impl OpenAiProvider {
     ) -> Self {
         self.structured_output_support = support;
         self
+    }
+
+    /// 发送请求；若因可选增强字段返回 400，逐字段**独立**探测降级。
+    ///
+    /// 契约（v1.0.640）：每次探测只让一个字段缺席，其余原样。只有「去掉该字段后
+    /// 重试成功」才禁用该字段；失败则立刻恢复它再试下一个。旧实现把 `stream_options`
+    /// 与 `prompt_cache_key` 一起剥、一起永久禁用——网关只拒绝 `stream_options` 时
+    /// 会话稳定路由键被连带误杀，同会话请求散列到不同缓存区。
+    ///
+    /// 所有探测都失败时**不禁用任何字段**，上抛原始 400（后续请求仍按原始 body 发送），
+    /// 避免把「上下文超长 / 模型名错误」这类无关 400 误归因到可选字段。
+    /// `chat()` 与 `chat_stream()` 共用本方法，两条发送链路同口径。
+    async fn send_with_optional_field_probe(
+        &self,
+        url: &str,
+        body: &mut serde_json::Value,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> ModelResult<reqwest::Response> {
+        let first = request_with_retry(
+            &self.client,
+            &self.default_headers,
+            self.client.post(url).json(&*body),
+            DEFAULT_MAX_RETRIES,
+            self.config.retry_on_rate_limit,
+            cancel,
+        )
+        .await;
+        let first_err = match first {
+            Ok(resp) => return Ok(resp),
+            Err(e) => e,
+        };
+        let err_msg = format!("{first_err}");
+        if !(err_msg.contains("400") || err_msg.contains("Bad Request")) {
+            return Err(first_err);
+        }
+        let plan = probe_order(body, &err_msg);
+        if plan.is_empty() {
+            return Err(first_err);
+        }
+
+        let mut last_err = String::new();
+        for field in plan {
+            let key = field.json_key();
+            let removed = match body.as_object_mut().and_then(|m| m.remove(key)) {
+                Some(v) => v,
+                None => continue,
+            };
+            let retried = request_with_retry(
+                &self.client,
+                &self.default_headers,
+                self.client.post(url).json(&*body),
+                DEFAULT_MAX_RETRIES,
+                self.config.retry_on_rate_limit,
+                cancel,
+            )
+            .await;
+            match retried {
+                Ok(resp) => {
+                    self.disable_optional_field(field);
+                    tracing::info!(
+                        "已适配提供商的可选字段限制（后续请求不再携带 {}，其余字段保留）；原始响应: {}",
+                        key, err_msg
+                    );
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    // 该字段不是（唯一）真凶：恢复后继续试下一个，保证每次只差一个字段
+                    last_err = format!("{e}");
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert(key.to_string(), removed);
+                    }
+                }
+            }
+        }
+
+        // 全部探测失败：SCNet 等网关会用 400 + "Authorization格式错误" 冒充参数错误，
+        // 这里只记诊断日志，错误本体仍上抛给上层做 provider 故障切换。
+        let diag = format!("{err_msg} | 逐字段探测后: {last_err}");
+        if is_auth_failure(&diag) {
+            tracing::warn!(
+                "提供商 API 调用的认证/凭证失败（逐字段探测后确认，不重试同一坏 Key）: {}",
+                diag
+            );
+        }
+        Err(first_err)
     }
 
     /// 入口处校验结构化输出档位
@@ -467,50 +669,11 @@ impl ModelProvider for OpenAiProvider {
             self.config.base_url
         );
 
-        // 非流式路径同样做 400 探测降级：网关若不认识 prompt_cache_key，
-        // 移除该字段重试一次并永久降级，避免每次请求都多一次注定失败的往返。
-        // 与流式路径口径一致，两条发送链路对缓存路由键的处理必须同构。
-        let response = match request_with_retry(
-            &self.client,
-            &self.default_headers,
-            self.client.post(&url).json(&body),
-            DEFAULT_MAX_RETRIES,
-            self.config.retry_on_rate_limit,
-            request.cancel_token.as_ref(),
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                let err_msg = format!("{e}");
-                let had_cache_key = body.get("prompt_cache_key").is_some();
-                if (err_msg.contains("400") || err_msg.contains("Bad Request")) && had_cache_key {
-                    body.as_object_mut().map(|m| m.remove("prompt_cache_key"));
-                    let retried = request_with_retry(
-                        &self.client,
-                        &self.default_headers,
-                        self.client.post(&url).json(&body),
-                        DEFAULT_MAX_RETRIES,
-                        self.config.retry_on_rate_limit,
-                        request.cancel_token.as_ref(),
-                    )
-                    .await;
-                    match retried {
-                        Ok(resp) => {
-                            self.prompt_cache_key_ok.store(false, Ordering::Relaxed);
-                            tracing::info!(
-                                "已适配提供商的缓存路由键限制（非流式，后续请求不再携带 prompt_cache_key）；原始响应: {}",
-                                err_msg
-                            );
-                            resp
-                        }
-                        Err(e2) => return Err(e2),
-                    }
-                } else {
-                    return Err(e);
-                }
-            }
-        };
+        // 非流式路径同样走 400 逐字段探测（本路径 body 不含 stream_options，
+        // 因此只有 prompt_cache_key 一个候选），与流式路径共用同一实现、口径一致。
+        let response = self
+            .send_with_optional_field_probe(&url, &mut body, request.cancel_token.as_ref())
+            .await?;
 
         // A2: 非流式同样要能拿到引擎 token id。裸 `response.json::<ChatResponse>()`
         // 会把 vLLM/SGLang 附带的 `prompt_token_ids` / `choices[].token_ids` /
@@ -597,107 +760,18 @@ impl ModelProvider for OpenAiProvider {
             body.get("tools").is_some()
         );
 
+        // 400 可选字段探测由 `send_with_optional_field_probe` 统一处理：逐字段独立
+        // 重试，只禁用确实导致 400 的那一个。`stream_options` 与 `prompt_cache_key`
+        // 绝不再一起剥、一起永久禁用——否则网关仅拒绝 stream_options 时会话缓存
+        // 路由键会被连带误杀（v1.0.640）。
         let response_result = tokio::time::timeout(
             std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
-            request_with_retry(
-                &self.client,
-                &self.default_headers,
-                self.client.post(&url).json(&body),
-                DEFAULT_MAX_RETRIES,
-                self.config.retry_on_rate_limit,
-                request.cancel_token.as_ref(),
-            ),
+            self.send_with_optional_field_probe(&url, &mut body, request.cancel_token.as_ref()),
         )
         .await;
-
-        // 如果因请求参数（如 stream_options / prompt_cache_key）不被支持而返回 400，
-        // 先移除不被支持的参数重试一次。SCNet 等聚合网关对"不支持的请求参数"会返回
-        // 误导性的 "Authorization格式错误" 400，其文案看似认证失败、实为参数性问题。
-        // 因此对 400 一律先尝试移除可降级的可选字段重试一次，以区分两种情况：
-        //
-        //   重试成功 → 确认为参数性问题，按字段永久禁用（各自有探测标志），后续不再携带；
-        //   重试仍失败 → 再判定是否为认证/凭证类失败并上抛，供上层切换备用提供商。
         let response = match response_result {
             Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => {
-                let err_msg = format!("{e}");
-                let is_bad_request = err_msg.contains("400") || err_msg.contains("Bad Request");
-                // 本次请求携带的可降级可选字段：任一存在才值得去掉重试，否则 400 与
-                // 参数无关（模型名/上下文/tool schema 等），原样重发只会多一次注定失败的往返。
-                let had_stream_options = body.get("stream_options").is_some();
-                let had_cache_key = body.get("prompt_cache_key").is_some();
-                if is_bad_request && (had_stream_options || had_cache_key) {
-                    if had_stream_options {
-                        body.as_object_mut().map(|m| m.remove("stream_options"));
-                    }
-                    if had_cache_key {
-                        body.as_object_mut().map(|m| m.remove("prompt_cache_key"));
-                    }
-
-                    let retried = tokio::time::timeout(
-                        std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
-                        request_with_retry(
-                            &self.client,
-                            &self.default_headers,
-                            self.client.post(&url).json(&body),
-                            DEFAULT_MAX_RETRIES,
-                            self.config.retry_on_rate_limit,
-                            request.cancel_token.as_ref(),
-                        ),
-                    )
-                    .await;
-
-                    match retried {
-                        Ok(Ok(resp)) => {
-                            // 重试成功才能确认是参数性问题：此时才永久禁用被移除的字段，
-                            // 避免一次无关的 400 让后续所有请求都丢掉这些可选增强。
-                            if had_stream_options {
-                                self.stream_options_ok.store(false, Ordering::Relaxed);
-                                tracing::info!(
-                                    "已适配提供商的流式参数限制（后续请求不再携带 stream_options）；原始响应: {}",
-                                    err_msg
-                                );
-                            }
-                            if had_cache_key {
-                                self.prompt_cache_key_ok.store(false, Ordering::Relaxed);
-                                tracing::info!(
-                                    "已适配提供商的缓存路由键限制（后续请求不再携带 prompt_cache_key）；原始响应: {}",
-                                    err_msg
-                                );
-                            }
-                            resp
-                        }
-                        Ok(Err(e2)) => {
-                            let err2 = format!("{e2}");
-                            let lower2 = err2.to_lowercase();
-                            let is_auth_failure = lower2.contains("authorization")
-                                || err2.contains("401")
-                                || err2.contains("认证")
-                                || err2.contains("鉴权")
-                                || lower2.contains("api key")
-                                || err2.contains("apikey")
-                                || lower2.contains("unauthorized")
-                                || lower2.contains("authentication");
-                            if is_auth_failure {
-                                tracing::warn!(
-                                    "提供商 API 调用的认证/凭证失败（重试后确认，不重试同一坏 Key）: {}",
-                                    err2
-                                );
-                                return Err(e2);
-                            }
-                            return Err(e2);
-                        }
-                        Err(_elapsed) => {
-                            return Err(ModelError::TimeoutError(format!(
-                                "流式推理超时（{}秒）",
-                                STREAM_TIMEOUT_SECS
-                            )));
-                        }
-                    }
-                } else {
-                    return Err(e);
-                }
-            }
+            Ok(Err(e)) => return Err(e),
             Err(_elapsed) => {
                 return Err(ModelError::TimeoutError(format!(
                     "流式推理超时（{}秒）",
@@ -1907,6 +1981,116 @@ mod tests {
         c
     }
 
+    /// 400 探测计划：默认先放弃只影响用量统计的 `stream_options`，保住会话路由键；
+    /// 错误文案点名字段时先试被点名的那个（v1.0.640）。
+    #[test]
+    fn optional_field_probe_order_protects_cache_key_by_default() {
+        let both = serde_json::json!({
+            "stream_options": {"include_usage": true},
+            "prompt_cache_key": "sinocode-session-abc",
+        });
+        assert_eq!(
+            probe_order(&both, "HTTP 400: unsupported parameter"),
+            vec![OptionalField::StreamOptions, OptionalField::PromptCacheKey]
+        );
+        assert_eq!(
+            probe_order(&both, "HTTP 400: Unknown argument: prompt_cache_key"),
+            vec![OptionalField::PromptCacheKey, OptionalField::StreamOptions]
+        );
+        assert_eq!(
+            probe_order(&both, "HTTP 400: unrecognized stream_options"),
+            vec![OptionalField::StreamOptions, OptionalField::PromptCacheKey]
+        );
+
+        // 只带其中一个字段时不做多余探测
+        let only_key = serde_json::json!({"prompt_cache_key": "k"});
+        assert_eq!(
+            probe_order(&only_key, "HTTP 400: prompt_cache_key"),
+            vec![OptionalField::PromptCacheKey]
+        );
+        assert!(probe_order(&serde_json::json!({"model": "m"}), "HTTP 400").is_empty());
+    }
+
+    /// 冷却期过后必须自动恢复发送，不能像旧 bool 那样一次 400 永久杀死能力。
+    #[test]
+    fn optional_field_cooldown_expires_and_resumes() {
+        let p = OpenAiProvider::new(cfg("https://api.openai.com/v1", &[])).unwrap();
+        let req = ChatRequest::new("m1", vec![ChatMessage::user("hi")])
+            .with_prompt_cache_key("sinocode-session-abc");
+        p.prompt_cache_key_disabled_until
+            .store(probe_now_secs() + 3600, Ordering::Relaxed);
+        p.stream_options_disabled_until
+            .store(probe_now_secs() + 3600, Ordering::Relaxed);
+        let body = p.build_request_body(&req, true);
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("stream_options").is_none());
+
+        // 冷却过期（截止时刻早于 now）→ 两条字段都恢复发送
+        p.prompt_cache_key_disabled_until
+            .store(probe_now_secs().saturating_sub(1), Ordering::Relaxed);
+        p.stream_options_disabled_until
+            .store(probe_now_secs().saturating_sub(1), Ordering::Relaxed);
+        let body = p.build_request_body(&req, true);
+        assert_eq!(body["prompt_cache_key"], "sinocode-session-abc");
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    /// 前缀缓存不变量（**请求体字节级**）：同一会话连续两轮，第二轮的 `messages`
+    /// 数组必须以第一轮为逐字节前缀，且两个可选字段的携带口径两轮一致。
+    ///
+    /// 这是比 `cache_tracker` 在线诊断更硬的闸门：任何"在历史中段插入/改写内容"
+    /// 的改动（动态 system 误留原位、few-shot 重排、每轮重建系统消息等）都会让
+    /// 本测试失败，不必等到线上账本命中率掉下去才发现。
+    #[test]
+    fn request_body_messages_are_byte_prefix_stable_across_turns() {
+        let p = OpenAiProvider::new(cfg("https://api.openai.com/v1", &[])).unwrap();
+        let keyed = |messages: Vec<ChatMessage>| {
+            ChatRequest::new("m1", messages).with_prompt_cache_key("sinocode-session-abc")
+        };
+
+        let mut messages = vec![
+            ChatMessage::system("STATIC TIER1"),
+            ChatMessage::system("SEMI TIER2"),
+            ChatMessage::user("第一问"),
+        ];
+        let first = p.build_request_body(&keyed(messages.clone()), true);
+        let first_msgs = first["messages"].as_array().unwrap().clone();
+
+        // 第二轮：助手回答 + 工具调用 + 工具结果 + 逐轮变化的动态后缀 + 新用户输入
+        messages.push(ChatMessage::assistant_with_tools(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "list_directory".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        ));
+        messages.push(ChatMessage::tool_result("c1", "[]"));
+        let mut dynamic = ChatMessage::system("ITER-2 动态后缀");
+        dynamic.name = Some(DYNAMIC_SYSTEM_NAME.to_string());
+        messages.push(dynamic);
+        messages.push(ChatMessage::user("第二问"));
+
+        let second = p.build_request_body(&keyed(messages), true);
+        let second_msgs = second["messages"].as_array().unwrap();
+
+        assert!(second_msgs.len() > first_msgs.len());
+        for (i, m) in first_msgs.iter().enumerate() {
+            assert_eq!(
+                &second_msgs[i], m,
+                "第 {i} 条消息字节漂移，按最长公共前缀匹配的自动缓存会在此处失效"
+            );
+        }
+        // 可选字段口径跨轮一致：400 探测只允许逐字段降级，不允许随轮次抖动
+        assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
+        assert_eq!(first["stream_options"], second["stream_options"]);
+        // 动态后缀只落在当轮末条 user，不进入历史
+        assert_eq!(second_msgs[2]["content"], "第一问");
+    }
+
     /// 三档门控（对标 Pi promptCacheKeyMode）：auto 有键即发（400 探测降级）、
     /// enabled 放行、disabled 从不发；请求级键优先于配置级键。
     #[test]
@@ -1976,7 +2160,7 @@ mod tests {
     fn resolve_prompt_cache_key_stops_after_gateway_rejects() {
         // auto：探测降级后停发
         let p = OpenAiProvider::new(cfg("https://open.bigmodel.cn/api/paas/v4", &[])).unwrap();
-        p.prompt_cache_key_ok.store(false, Ordering::Relaxed);
+        p.disable_optional_field_for_test(OptionalField::PromptCacheKey);
         assert_eq!(
             p.resolve_prompt_cache_key(Some("sinocode-session-abc")),
             None
@@ -1988,7 +2172,7 @@ mod tests {
             &[("prompt_cache_key_mode", "enabled")],
         ))
         .unwrap();
-        p.prompt_cache_key_ok.store(false, Ordering::Relaxed);
+        p.disable_optional_field_for_test(OptionalField::PromptCacheKey);
         assert_eq!(
             p.resolve_prompt_cache_key(Some("sinocode-session-abc")),
             None
@@ -2000,7 +2184,7 @@ mod tests {
             &[("prompt_cache_key_mode", "disabled")],
         ))
         .unwrap();
-        p.prompt_cache_key_ok.store(false, Ordering::Relaxed);
+        p.disable_optional_field_for_test(OptionalField::PromptCacheKey);
         assert_eq!(
             p.resolve_prompt_cache_key(Some("sinocode-session-abc")),
             None
@@ -2066,7 +2250,7 @@ mod tests {
 
         // 探测降级后：auto + 网关停发，避免每次请求都多一次注定失败的 400 往返
         let p = OpenAiProvider::new(cfg("https://open.bigmodel.cn/api/paas/v4", &[])).unwrap();
-        p.prompt_cache_key_ok.store(false, Ordering::Relaxed);
+        p.disable_optional_field_for_test(OptionalField::PromptCacheKey);
         assert!(p
             .build_request_body(&req, true)
             .get("prompt_cache_key")

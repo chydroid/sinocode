@@ -144,6 +144,7 @@ impl ModelProvider for ScriptedProvider {
                 finish_reason: finish_reason.to_string(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: turn.prompt_tokens,
                 completion_tokens: turn.completion_tokens,
                 total_tokens: turn.prompt_tokens + turn.completion_tokens,
@@ -243,6 +244,7 @@ impl ModelProvider for ScriptedProvider {
                 finish_reason: Some(finish_reason.to_string()),
             }],
             usage: Some(Usage {
+                cache_fields_reported: true,
                 prompt_tokens: turn.prompt_tokens,
                 completion_tokens: turn.completion_tokens,
                 total_tokens: turn.prompt_tokens + turn.completion_tokens,

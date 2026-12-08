@@ -85,6 +85,76 @@ user（本来每轮就变化）。另外 Anthropic/Gemini 的动态后缀定位�
   `cargo metadata --locked` / GUI `npm run typecheck` + `npm run test`（726 passed）
   全绿。
 
+---
+
+# 第二轮（v1.0.640）
+
+## 1. 流式 400 探测误杀会话路由键（已修）
+
+**缺口**：`chat_stream` 遇 400 时把 `stream_options` 与 `prompt_cache_key`
+**一起**剥掉重试，成功后两个一起永久禁用。触发前提是三选一的
+`stream_options` 发送条件（host 白名单 / `send_stream_options` /
+`compat.stream_options=on`）叠加「网关拒绝的其实是 `stream_options`」。
+
+**为什么是高优而不是暂缓**：v1.0.638 刚把「网关首次携带会话路由键」定为本轮
+最高收益；这个结构会在某类网关上把它原地清零，且失败是静默的（只有一条 info
+日志）。若不先修，发布后账本复核会把「路由键没效果」错误归因为网关上游轮换。
+
+**修复**：`send_with_optional_field_probe`（`openai.rs`），`chat()` /
+`chat_stream()` 共用。单字段独立试探，只禁用确实导致 400 的那一个；顺序由错误
+文案点名优先，否则先放弃只影响用量统计的 `stream_options`；全失败不禁用任何
+字段并上抛原始错误。
+
+## 2. 探测降级改为 6h 冷却（已修）
+
+`stream_options_disabled_until` / `prompt_cache_key_disabled_until: AtomicU64`
+存冷却截止时刻（0 = 从未降级）。冷却期内停发，过期自动重探，避免一次偶发 400
+或网关灰度升级后本进程永久失去能力。
+
+## 3. 账本区分「未上报」与「真 0 命中」（已修）
+
+`Usage.cache_fields_reported` + JSONL `cache_reported: Option<bool>`：
+- `true`：provider 明确上报缓存字段（哪怕值为 0）→ 计入命中率分母；
+- `false`：未上报 → 观测盲区，不计入；
+- `None`：v1.0.640 之前的旧记录，未知。
+
+`log_cache_hit` 在未上报时打 `n/a`。**后续复核账本时先按 `cache_reported`
+过滤**，再判断 `auto/*` 的真实命中率——上一轮 43% 零命中里可能有盲区。
+
+## 4. 前缀字节不变量回归（已加）
+
+- OpenAI：`request_body_messages_are_byte_prefix_stable_across_turns`
+- Anthropic：`test_anthropic_history_content_stable_across_turns`
+
+## 5. 压缩请求共用会话路由键（已修）
+
+`cache_tracker::session_cache_key` 成为路由键唯一格式化点；`AgentLoop` 与
+`compact_with_llm` 共用。
+
+## 6. 会话级路由粘性（已修）
+
+`route_default` 每轮按用户输入复杂度在 `simple/medium/complex/exploration`
+之间选模型；只要这几档不是同一个模型，每次切换就换一个 provider 缓存命名空间，
+该轮输入 100% miss。
+
+修复：`ModelRouter::route_for_session` + `sticky_route`，`route()` 语义不变。
+`route_and_chat` / `route_and_chat_stream` / `step_infer` / `step_prompt` 统一走
+粘性版本。失效条件：用户显式换模型、目标模型不可解析、提供商冷却、故障恢复
+（`set_auto_recovery_override`）、配置变更（`set_router_config`）。
+
+## 7. Bedrock Converse 显式 `cachePoint`（已修）
+
+Converse 只在请求体显式插入 `{"cachePoint":{"type":"default"}}` 时才走提示缓存；
+此前完全没插，命中率结构性为 0。修复：`converse_body`（流式/非流式共用）在
+`system` / `toolConfig.tools` / `messages` 末尾各插 1 个断点；被 ValidationException
+拒绝时剥离断点、**重算 SigV4 签名**重试，并进入 6h 冷却。`compat_cache_points=false`
+显式关闭。
+
+## 本轮仍不做
+
+- Anthropic 1h TTL 默认化：cache write 计费翻倍，只做建议。
+- 子代理与父会话共享同一路由键的粒度：等 `cache_reported` 账本数据能区分后再谈。
+
 ## 后续观察
 
 发布后用 TUI/REPL 的 `缓存命中 N%` 展示（v1.0.635 落地）和

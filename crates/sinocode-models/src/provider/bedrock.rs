@@ -3,6 +3,7 @@
 // =============================================================================
 
 use super::*;
+use std::sync::atomic::AtomicU64;
 
 /// AWS SigV4 签名结果
 struct SigV4Signature {
@@ -103,6 +104,13 @@ pub struct BedrockProvider {
     /// `request_with_retry` 重试会切到不带 default_headers 的 fresh client，
     /// 必须把这份头显式烘焙进每次 Request，否则重试请求会丢失认证信息。
     default_headers: reqwest::header::HeaderMap,
+
+    /// `cachePoint` 探测降级的冷却截止时刻（Unix 秒，0 = 从未降级）。
+    ///
+    /// Converse 的提示缓存是**显式**的：不插 `cachePoint` 就完全不走缓存（该模型
+    /// 命中率结构性为 0）。部分模型/区域不支持该字段会返回 ValidationException，
+    /// 因此首次失败后剥离 `cachePoint` 重试并进入 6h 冷却，过期再探测。
+    cache_points_disabled_until: AtomicU64,
 }
 
 impl BedrockProvider {
@@ -136,7 +144,235 @@ impl BedrockProvider {
             config,
             client,
             default_headers: headers,
+            cache_points_disabled_until: AtomicU64::new(0),
         })
+    }
+
+    /// 当前是否应携带提示缓存断点。
+    ///
+    /// `compat_cache_points = off` 优先（用户/运维在实测拒绝时显式关闭）；
+    /// 否则按探测冷却判断（确认被拒后 6h 内不发，过期自动重探）。
+    fn cache_points_enabled(&self) -> bool {
+        if self
+            .config
+            .extra
+            .get("compat_cache_points")
+            .map(String::as_str)
+            == Some("off")
+        {
+            return false;
+        }
+        let until = self.cache_points_disabled_until.load(Ordering::Relaxed);
+        until == 0 || probe_now_secs() >= until
+    }
+
+    /// 仅用于单测：把冷却截止时刻设成指定值（模拟冷却过期）。
+    #[cfg(test)]
+    pub(super) fn set_cache_points_cooldown_for_test(&self, until_epoch_secs: u64) {
+        self.cache_points_disabled_until
+            .store(until_epoch_secs, Ordering::Relaxed);
+    }
+
+    /// 确认模型/区域不支持 `cachePoint`：进入冷却期（`now + 6h`）。
+    pub(super) fn disable_cache_points(&self) {
+        let until = probe_now_secs().saturating_add(OPTIONAL_FIELD_PROBE_COOLDOWN_SECS);
+        self.cache_points_disabled_until
+            .store(until, Ordering::Relaxed);
+    }
+
+    /// 在 Converse 请求体上插入显式提示缓存断点（最多 3 个，低于 4 上限）。
+    ///
+    /// 位置顺序对应 Converse 的缓存层级：`system`（Tier1/Tier2 稳定前缀）→
+    /// `toolConfig.tools`（工具 schema）→ `messages` 末尾（滚动覆盖对话历史）。
+    /// 不插断点就等于完全不用缓存——这是此前 Bedrock 路径命中率结构性为 0 的根因。
+    pub(super) fn insert_cache_points(body: &mut serde_json::Value) {
+        let point = serde_json::json!({"cachePoint": {"type": "default"}});
+        if let Some(system) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
+            if !system.is_empty() {
+                system.push(point.clone());
+            }
+        }
+        if let Some(tools) = body
+            .get_mut("toolConfig")
+            .and_then(|v| v.get_mut("tools"))
+            .and_then(|v| v.as_array_mut())
+        {
+            if !tools.is_empty() {
+                tools.push(point.clone());
+            }
+        }
+        if let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
+            if !messages.is_empty() {
+                messages.push(point);
+            }
+        }
+    }
+
+    /// 移除请求体中所有 `cachePoint` 元素，返回是否真的移除了。
+    pub(super) fn strip_cache_points(body: &mut serde_json::Value) -> bool {
+        let mut removed = false;
+        if let Some(system) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
+            let before = system.len();
+            system.retain(|item| item.get("cachePoint").is_none());
+            removed |= system.len() != before;
+        }
+        if let Some(tools) = body
+            .get_mut("toolConfig")
+            .and_then(|v| v.get_mut("tools"))
+            .and_then(|v| v.as_array_mut())
+        {
+            let before = tools.len();
+            tools.retain(|item| item.get("cachePoint").is_none());
+            removed |= tools.len() != before;
+        }
+        if let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
+            let before = messages.len();
+            messages.retain(|item| item.get("cachePoint").is_none());
+            removed |= messages.len() != before;
+        }
+        removed
+    }
+
+    /// 错误是否明确指向 `cachePoint` / 提示缓存不被支持。
+    ///
+    /// 必须同时是 400/ValidationException 且文案提到缓存：不能凭「任意 400」就剥断点，
+    /// 否则鉴权/模型名之类的错误会让缓存被误关。
+    pub(super) fn is_cache_point_rejection(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        let mentions_cache = lower.contains("cachepoint")
+            || lower.contains("cache point")
+            || lower.contains("prompt caching")
+            || lower.contains("prompt cache");
+        let bad_request = err.contains("400")
+            || lower.contains("validationexception")
+            || lower.contains("bad request");
+        mentions_cache && bad_request
+    }
+
+    /// 构造 Converse 请求体（`chat` / `chat_stream` 共用）。
+    ///
+    /// **影响前缀缓存的字段必须在两条发送路径上完全同口径**：`cachePoint` 的插入
+    /// 位置、`system`/`tools` 的结构一旦流式与非流式分叉，同会话两类请求就会落到
+    /// 不同缓存前缀。
+    pub(super) fn converse_body(&self, request: &ChatRequest) -> serde_json::Value {
+        let (messages, system) = self.convert_messages(&request.messages);
+        let mut body = serde_json::json!({
+            "messages": messages,
+            "inferenceConfig": {
+                "maxTokens": request.max_tokens.unwrap_or(4096),
+            },
+        });
+        if let Some(sys) = system {
+            body["system"] = sys;
+        }
+        if let Some(ref tools) = request.tools {
+            if !tools.is_empty() {
+                body["toolConfig"] = serde_json::json!({
+                    "tools": Self::convert_tools(tools),
+                });
+            }
+        }
+        if let Some(temperature) = request.temperature {
+            body["inferenceConfig"]["temperature"] =
+                serde_json::json!(round_temperature(temperature));
+        }
+        if self.cache_points_enabled() {
+            Self::insert_cache_points(&mut body);
+        }
+        body
+    }
+
+    /// 序列化 + SigV4 签名 + 发送一次（重试交给 `request_with_retry`）。
+    ///
+    /// 签名绑定 body 字节，因此每次改动 body（如剥离 `cachePoint`）都必须重新走
+    /// 本函数重新签名，不能复用旧签。
+    async fn post_signed_converse(
+        &self,
+        model: &str,
+        stream: bool,
+        body: &serde_json::Value,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> ModelResult<reqwest::Response> {
+        let url = self.converse_url(model, stream);
+        let body_bytes =
+            serde_json::to_vec(body).map_err(|e| ModelError::ParseError(e.to_string()))?;
+        let access_key = self.config.api_key.as_deref().unwrap_or("");
+        let secret_key = self.config.secret_key.as_deref().unwrap_or("");
+        let region = self.region();
+        let action = if stream {
+            "converse-stream"
+        } else {
+            "converse"
+        };
+        let uri = format!("/model/{}/{}", model, action);
+        let sig = sign_aws_request(access_key, secret_key, region, "POST", &uri, &body_bytes);
+        let builder = self
+            .client
+            .post(&url)
+            .header("Authorization", &sig.authorization)
+            .header("x-amz-date", &sig.amz_date)
+            .header("x-amz-content-sha256", &sig.content_sha256)
+            .body(body_bytes);
+
+        if stream {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
+                request_with_retry(
+                    &self.client,
+                    &self.default_headers,
+                    builder,
+                    DEFAULT_MAX_RETRIES,
+                    self.config.retry_on_rate_limit,
+                    cancel,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                ModelError::TimeoutError(format!("流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
+            })?
+        } else {
+            request_with_retry(
+                &self.client,
+                &self.default_headers,
+                builder,
+                DEFAULT_MAX_RETRIES,
+                self.config.retry_on_rate_limit,
+                cancel,
+            )
+            .await
+        }
+    }
+
+    /// 发送 Converse 请求；若明确因 `cachePoint` 被拒，剥离断点重签重试一次。
+    ///
+    /// 全失败时上抛**原始**错误（更贴近用户实际请求），不改变既有错误语义。
+    async fn send_converse(
+        &self,
+        model: &str,
+        stream: bool,
+        body: &mut serde_json::Value,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> ModelResult<reqwest::Response> {
+        let first = self.post_signed_converse(model, stream, body, cancel).await;
+        let first_err = match first {
+            Ok(resp) => return Ok(resp),
+            Err(e) => e,
+        };
+        let err_msg = format!("{first_err}");
+        if !Self::is_cache_point_rejection(&err_msg) || !Self::strip_cache_points(body) {
+            return Err(first_err);
+        }
+        match self.post_signed_converse(model, stream, body, cancel).await {
+            Ok(resp) => {
+                self.disable_cache_points();
+                tracing::info!(
+                    "已适配 Bedrock 提示缓存限制（后续请求不再携带 cachePoint，冷却过期后重试）；原始响应: {}",
+                    err_msg
+                );
+                Ok(resp)
+            }
+            Err(_) => Err(first_err),
+        }
     }
 
     /// 从 base_url 提取 AWS 区域
@@ -371,42 +607,12 @@ impl ModelProvider for BedrockProvider {
         let model = if request.model.is_empty() {
             self.config.default_model.clone()
         } else {
-            request.model
+            // 不能在构造 body 前把 request.model move 走：`converse_body(&request)`
+            // 还要借整个 request。
+            request.model.clone()
         };
-        let url = self.converse_url(&model, false);
-        let (messages, system) = self.convert_messages(&request.messages);
-
-        let mut body = serde_json::json!({
-            "messages": messages,
-            "inferenceConfig": {
-                "maxTokens": request.max_tokens.unwrap_or(4096),
-            },
-        });
-
-        if let Some(sys) = system {
-            body["system"] = sys;
-        }
-
-        if let Some(ref tools) = request.tools {
-            if !tools.is_empty() {
-                body["toolConfig"] = serde_json::json!({
-                    "tools": Self::convert_tools(tools),
-                });
-            }
-        }
-
-        if let Some(temperature) = request.temperature {
-            body["inferenceConfig"]["temperature"] =
-                serde_json::json!(round_temperature(temperature));
-        }
-
-        let body_bytes =
-            serde_json::to_vec(&body).map_err(|e| ModelError::ParseError(e.to_string()))?;
-        let access_key = self.config.api_key.as_deref().unwrap_or("");
-        let secret_key = self.config.secret_key.as_deref().unwrap_or("");
-        let region = self.region();
-        let uri = format!("/model/{}/converse", model);
-        let sig = sign_aws_request(access_key, secret_key, region, "POST", &uri, &body_bytes);
+        // 共用构造器（含提示缓存断点），流式/非流式同口径。
+        let mut body = self.converse_body(&request);
 
         tracing::debug!(
             "Bedrock Converse API 请求: {} ({} 条消息)",
@@ -414,20 +620,9 @@ impl ModelProvider for BedrockProvider {
             request.messages.len()
         );
 
-        let response = request_with_retry(
-            &self.client,
-            &self.default_headers,
-            self.client
-                .post(&url)
-                .header("Authorization", &sig.authorization)
-                .header("x-amz-date", &sig.amz_date)
-                .header("x-amz-content-sha256", &sig.content_sha256)
-                .body(body_bytes),
-            DEFAULT_MAX_RETRIES,
-            self.config.retry_on_rate_limit,
-            request.cancel_token.as_ref(),
-        )
-        .await?;
+        let response = self
+            .send_converse(&model, false, &mut body, request.cancel_token.as_ref())
+            .await?;
 
         let bedrock_response: serde_json::Value = tokio::time::timeout(
             std::time::Duration::from_secs(BODY_READ_TIMEOUT_SECS),
@@ -473,6 +668,15 @@ impl ModelProvider for BedrockProvider {
             .unwrap_or_default();
 
         let usage = bedrock_response["usage"].clone();
+        // 只有响应体真的带了缓存字段才算已上报（字段缺失 ≠ 真 0 命中）。
+        let cache_reported = [
+            "cacheReadInputTokens",
+            "cacheWriteInputTokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .any(|k| usage.get(k).is_some());
         let response_id = bedrock_response["ResponseMetadata"]["RequestId"]
             .as_str()
             .unwrap_or("unknown")
@@ -494,6 +698,7 @@ impl ModelProvider for BedrockProvider {
                 finish_reason: map_anthropic_finish_reason(bedrock_response["stopReason"].as_str()),
             }],
             usage: Usage {
+                cache_fields_reported: cache_reported,
                 prompt_tokens: token_u32(Some(&usage), "inputTokens"),
                 completion_tokens: token_u32(Some(&usage), "outputTokens"),
                 total_tokens: token_u32(Some(&usage), "totalTokens"),
@@ -533,42 +738,13 @@ impl ModelProvider for BedrockProvider {
         let model = if request.model.is_empty() {
             self.config.default_model.clone()
         } else {
-            request.model
+            // 不能在构造 body 前把 request.model move 走：`converse_body(&request)`
+            // 还要借整个 request。
+            request.model.clone()
         };
-        let url = self.converse_url(&model, true);
-        let (messages, system) = self.convert_messages(&request.messages);
-
-        let mut body = serde_json::json!({
-            "messages": messages,
-            "inferenceConfig": {
-                "maxTokens": request.max_tokens.unwrap_or(4096),
-            },
-        });
-
-        if let Some(sys) = system {
-            body["system"] = sys;
-        }
-
-        if let Some(ref tools) = request.tools {
-            if !tools.is_empty() {
-                body["toolConfig"] = serde_json::json!({
-                    "tools": Self::convert_tools(tools),
-                });
-            }
-        }
-
-        if let Some(temperature) = request.temperature {
-            body["inferenceConfig"]["temperature"] =
-                serde_json::json!(round_temperature(temperature));
-        }
-
-        let body_bytes =
-            serde_json::to_vec(&body).map_err(|e| ModelError::ParseError(e.to_string()))?;
-        let access_key = self.config.api_key.as_deref().unwrap_or("");
-        let secret_key = self.config.secret_key.as_deref().unwrap_or("");
-        let region = self.region();
-        let uri = format!("/model/{}/converse-stream", model);
-        let sig = sign_aws_request(access_key, secret_key, region, "POST", &uri, &body_bytes);
+        // 与 chat() 共用同一个构造器：cachePoint / system / tools 的结构不能分叉，
+        // 否则同会话的流式与非流式请求会落到不同缓存前缀。
+        let mut body = self.converse_body(&request);
 
         tracing::debug!(
             "Bedrock Converse Stream API 请求: {} ({} 条消息)",
@@ -576,26 +752,9 @@ impl ModelProvider for BedrockProvider {
             request.messages.len()
         );
 
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(STREAM_TIMEOUT_SECS),
-            request_with_retry(
-                &self.client,
-                &self.default_headers,
-                self.client
-                    .post(&url)
-                    .header("Authorization", &sig.authorization)
-                    .header("x-amz-date", &sig.amz_date)
-                    .header("x-amz-content-sha256", &sig.content_sha256)
-                    .body(body_bytes),
-                DEFAULT_MAX_RETRIES,
-                self.config.retry_on_rate_limit,
-                request.cancel_token.as_ref(),
-            ),
-        )
-        .await
-        .map_err(|_| {
-            ModelError::TimeoutError(format!("流式推理超时（{}秒）", STREAM_TIMEOUT_SECS))
-        })??;
+        let response = self
+            .send_converse(&model, true, &mut body, request.cancel_token.as_ref())
+            .await?;
 
         let byte_stream = response.bytes_stream().boxed();
         let sse_stream = BedrockSseStream::new(byte_stream);
@@ -813,6 +972,15 @@ impl BedrockSseStream {
                         Some(&parsed["usage"]),
                         "cache_creation_input_tokens",
                     ));
+                // 只有响应体真的带了缓存字段才算已上报（字段缺失 ≠ 真 0 命中）
+                let cache_reported = [
+                    "cacheReadInputTokens",
+                    "cacheWriteInputTokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ]
+                .iter()
+                .any(|k| parsed["usage"].get(k).is_some());
                 Some(Ok(ChatStreamChunk {
                     capture_warnings: Vec::new(),
                     capture_logprob_mode: None,
@@ -832,6 +1000,7 @@ impl BedrockSseStream {
                         finish_reason: self.stop_reason.clone(),
                     }],
                     usage: Some(Usage {
+                        cache_fields_reported: cache_reported,
                         prompt_tokens: self.input_tokens,
                         completion_tokens: self.output_tokens,
                         total_tokens: total,

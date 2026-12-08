@@ -43,6 +43,22 @@ pub(super) fn push_sse_bytes(pending: &mut Vec<u8>, buffer: &mut String, bytes: 
     buffer.push_str(&text.replace("\r\n", "\n"));
 }
 
+/// 「可选增强能力」探测降级后的**冷却时长**：冷却期内不发送，过期后自动放行一次
+/// 重新探测。
+///
+/// 共用给 OpenAI 兼容协议的可选字段（`stream_options` / `prompt_cache_key`）与
+/// Bedrock Converse 的 `cachePoint`——它们都是「网关/模型可能不支持、但支持时
+/// 明显提升体验」的能力，用永久 bool 会让一次偶发 400 永久废掉能力。
+pub(super) const OPTIONAL_FIELD_PROBE_COOLDOWN_SECS: u64 = 6 * 60 * 60;
+
+/// 当前 Unix 秒（探测冷却时钟；取不到系统时间时返回 0，等价于「不冷却」）。
+pub(super) fn probe_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// 将 u64 安全转换为 u32：超 u32::MAX 时饱和到 u32::MAX，避免 wrap-around。
 ///
 /// 模型用量统计通常远低于 u32::MAX，但服务端偶尔会返回非整型/异常大整数

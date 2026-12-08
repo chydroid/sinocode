@@ -204,6 +204,26 @@ $contracts = @(
         note = '热重载必须按 SessionStop → 重建 → SessionStart 通知扩展，并带上与 startup/resume 可区分的 reason'
     },
     @{
+        id = 'openai-optional-field-probe'; needle = 'send_with_optional_field_probe('; minHits = 2
+        note = '400 可选字段必须逐字段独立探测（chat / chat_stream 共用）：退回「一起剥、一起永久禁用」会让网关只拒 stream_options 时会话缓存路由键被连带误杀'
+    },
+    @{
+        id = 'session-cache-key-shared'; needle = 'session_cache_key('; minFiles = 2
+        note = '会话缓存路由键必须由唯一格式化点生成：AgentLoop 主路径与压缩等辅助请求共用，避免格式漂移让同会话请求散列到不同缓存区'
+    },
+    @{
+        id = 'session-route-stickiness'; needle = 'route_for_session('; minFiles = 3
+        note = '同会话必须沿用已选模型：路由决策（router 定义）与两条生产调用点（step_infer 能力判定 / step_prompt 当前模型展示）缺一处就会退化成按轮复杂度切模型、逐轮换缓存命名空间'
+    },
+    @{
+        id = 'bedrock-cache-points'; needle = 'Self::insert_cache_points('; minHits = 1
+        note = 'Bedrock Converse 缓存是显式的：不带 cachePoint 命中率结构性为 0；构造器必须真正插入断点'
+    },
+    @{
+        id = 'bedrock-cache-points-degrade'; needle = 'Self::strip_cache_points('; minHits = 1
+        note = '模型/区域不支持 cachePoint 时必须剥离断点重签重试并进入冷却，不能整条请求失败'
+    },
+    @{
         id = 'provider-observation-request'; needle = '.observe_provider_request('; minFiles = 2
         note = 'provider 请求观测必须同时接在 stream_inference.rs（主循环）与 run_single.rs::infer_stream（子代理单轮），缺一路即插件只看到半截请求链'
     },

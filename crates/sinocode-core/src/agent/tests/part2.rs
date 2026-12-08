@@ -3570,6 +3570,7 @@ async fn test_run_ask_user_timed_returns_pending() {
             finish_reason: "tool_calls".to_string(),
         }],
         usage: Usage {
+            cache_fields_reported: true,
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
@@ -7307,6 +7308,7 @@ impl ModelProvider for TokenIdStreamProvider {
             model: "vllm-mock".to_string(),
             choices: vec![],
             usage: Some(Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 3,
                 completion_tokens: 2,
                 total_tokens: 5,

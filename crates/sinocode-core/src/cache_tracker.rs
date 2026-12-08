@@ -24,6 +24,15 @@ use tracing::{debug, info, warn};
 /// 前缀哈希历史记录的最大条数
 const MAX_HISTORY: usize = 10;
 
+/// 会话稳定缓存路由键的**唯一格式化点**（OpenAI `prompt_cache_key` /
+/// Anthropic `metadata.user_id`）。
+///
+/// `AgentLoop::prompt_cache_key()` 与压缩等辅助请求必须用同一格式，否则同一会话
+/// 的请求会被网关散列到不同缓存区（多一份手写 `format!` 就是一次漂移风险）。
+pub(crate) fn session_cache_key(session_id: &str) -> String {
+    format!("sinocode-session-{session_id}")
+}
+
 /// 工具 schema 的确定性指纹（C2，对齐 Reasonix `CaptureShape` 的 ToolsHash）
 ///
 /// 工具列表是 provider 前缀缓存的一部分（Reasonix 的 PrefixShape 同时哈希

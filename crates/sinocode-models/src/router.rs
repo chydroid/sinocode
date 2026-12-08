@@ -252,6 +252,15 @@ pub struct ModelRouter {
     /// 用 `Arc<Mutex<..>>` 包裹使 [ModelRouter::clone] 出来的路由器（子代理等）
     /// 共享同一份缓存，避免克隆体各刷各的。
     catalog_cache: Arc<Mutex<HashMap<String, CachedCatalog>>>,
+
+    /// 会话级路由粘性：最近一次自动路由选定的 `(provider, model)`。
+    ///
+    /// 自动路由（`route_default`）按**每轮用户输入**的复杂度在
+    /// simple/medium/complex/exploration 之间选模型。每换一次模型就换一个
+    /// provider 缓存命名空间，该轮输入 100% miss——一个「简单→复杂→简单」
+    /// 交替的会话命中率可以接近 0。`route_for_session` 在本字段命中时直接沿用，
+    /// 只有显式换模型、目标模型不可用/提供商冷却、故障恢复或配置变更才失效。
+    sticky_route: Mutex<Option<(String, String)>>,
 }
 
 impl Clone for ModelRouter {
@@ -278,6 +287,8 @@ impl Clone for ModelRouter {
         cloned.user_override_is_explicit = self.user_override_is_explicit;
         // P1-1：克隆体共享动态目录缓存（同 providers、同鉴权，缓存可安全复用）
         cloned.catalog_cache = self.catalog_cache.clone();
+        // 路由粘性是**会话级**状态：克隆体（子代理/不同会话）从空开始，
+        // 避免把父会话的模型选择强加到另一条会话上。
         cloned
     }
 }
@@ -294,7 +305,66 @@ impl ModelRouter {
             last_route_info: Mutex::new(None),
             user_override_is_explicit: false,
             catalog_cache: Arc::new(Mutex::new(HashMap::new())),
+            sticky_route: Mutex::new(None),
         }
+    }
+
+    /// 会话级路由：自动路由选定后**沿用同一模型**，避免按每轮输入的复杂度来回切。
+    ///
+    /// 与 [`Self::route`] 的唯一差异就是粘性：`route()` 语义保持不变（每次按当前
+    /// 输入重新判断），供需要「每次重新决策」的调用方使用。
+    ///
+    /// 粘性失效条件（任一满足即重新路由）：
+    /// - 用户**显式**换模型（`user_override_is_explicit`）；
+    /// - 上次选定的模型无法再解析到提供商（模型被删 / 提供商下线）；
+    /// - 该提供商进入冷却（不能为了粘性硬打失败网关）。
+    ///
+    /// 自动恢复（`set_auto_recovery_override`）与配置变更会主动清除粘性，
+    /// 保证故障切换能立刻生效。
+    pub fn route_for_session(&self, user_input: &str) -> ModelResult<(String, String)> {
+        // 用户显式选择永远优先：换模型必须立刻生效，不能被粘性覆盖。
+        if self.user_override_is_explicit {
+            self.clear_sticky_route();
+            return self.route(user_input);
+        }
+
+        let sticky = self
+            .sticky_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((provider, model)) = sticky {
+            // 粘性命中要求「提供商仍在、仍认领该模型、未冷却」，然后**原样沿用**。
+            // 不能再用 `find_provider_for_model_with_policy` 重新排序解析：同一模型
+            // 被多个 provider 认领时，冷却状态一变排序结果就漂移，静默换 provider
+            // 等于换一个缓存命名空间，粘性就白做了。
+            let usable = !crate::provider_health::should_skip_provider(&provider)
+                && self.providers.get(&provider).is_some_and(|p| {
+                    p.is_model_available(&model) || self.is_model_known_for(&provider, &model)
+                });
+            if usable {
+                // 命中粘性也要清掉上一轮的回退提示，避免上层读到陈旧 route_info
+                *self
+                    .last_route_info
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                return Ok((provider, model));
+            }
+            self.clear_sticky_route();
+        }
+
+        let routed = self.route(user_input)?;
+        self.set_sticky_route(&routed);
+        Ok(routed)
+    }
+
+    /// 清除会话级路由粘性（用户换模型 / 故障恢复 / 配置变更时调用）。
+    pub fn clear_sticky_route(&self) {
+        *self.sticky_route.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn set_sticky_route(&self, route: &(String, String)) {
+        *self.sticky_route.lock().unwrap_or_else(|e| e.into_inner()) = Some(route.clone());
     }
 
     /// 按请求中指定的模型解析提供商并发起**流式**推理。
@@ -569,6 +639,8 @@ impl ModelRouter {
     pub fn set_user_override(&mut self, model: Option<String>) {
         self.config.user_override = model;
         self.user_override_is_explicit = true;
+        // 换模型必须立刻生效，粘性不得把旧模型钉回去
+        self.clear_sticky_route();
     }
 
     /// 写入**自动恢复**的模型覆盖（顺序链在失败后切换候选）。
@@ -580,6 +652,9 @@ impl ModelRouter {
     pub fn set_auto_recovery_override(&mut self, model: Option<String>) {
         self.config.user_override = model;
         self.user_override_is_explicit = false;
+        // 故障恢复的核心诉求就是「换一个试试」：粘性若把旧模型钉住，
+        // 恢复会被下一轮 route_for_session 静默撤销。
+        self.clear_sticky_route();
     }
 
     /// 还原一次「临时覆盖」之前保存的 override，**连同其显式语义**一起还原。
@@ -594,6 +669,8 @@ impl ModelRouter {
     pub fn restore_user_override(&mut self, model: Option<String>, explicit: bool) {
         self.config.user_override = model;
         self.user_override_is_explicit = explicit;
+        // 还原后重新按当前选择决策，不沿用旧粘性
+        self.clear_sticky_route();
     }
 
     /// 获取当前的用户模型覆盖设置
@@ -630,6 +707,8 @@ impl ModelRouter {
             // 新配置自带的 user_override（配置文件里的选择）按显式选择处理。
             self.user_override_is_explicit = self.config.user_override.is_some();
         }
+        // 配置变更可能改了 simple/medium/complex 指向，旧粘性不再可信
+        self.clear_sticky_route();
     }
 
     /// 获取路由配置的引用（用于在 send_message 中复制到 cloned_router）
@@ -1513,7 +1592,9 @@ impl ModelRouter {
         user_input: &str,
         mut request: ChatRequest,
     ) -> ModelResult<ChatResponse> {
-        let (provider_name, model_name) = self.route(user_input)?;
+        // 会话级粘性：同会话沿用上次模型，避免按本轮输入复杂度来回切换
+        // （每切一次换一个缓存命名空间）。显式换模型/冷却/故障恢复仍会立即生效。
+        let (provider_name, model_name) = self.route_for_session(user_input)?;
 
         // 设置请求中的模型为路由选择的模型
         request.model = model_name;
@@ -1927,7 +2008,9 @@ impl ModelRouter {
         mut request: ChatRequest,
     ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
     {
-        let (provider_name, model_name) = self.route(user_input)?;
+        // 同 route_and_chat：流式主路径同样走会话级粘性，否则同一会话的
+        // 流式请求仍会按每轮复杂度换模型、击穿前缀缓存。
+        let (provider_name, model_name) = self.route_for_session(user_input)?;
         let provider = self.providers.get(&provider_name).ok_or_else(|| {
             crate::error::ModelError::ApiError(format!("提供商 {} 未注册", provider_name))
         })?;
@@ -2111,8 +2194,12 @@ impl ModelRouter {
     /// 获取路由决策信息（不执行推理）
     ///
     /// 返回路由选择的提供商名称和模型名称，供调用方显示路由信息。
+    ///
+    /// 走会话级粘性（[`Self::route_for_session`]）：CLI/UI 预告的模型必须就是
+    /// 本轮实际请求用的模型，否则用户会在「简单→复杂」轮之间看到模型名跳变，
+    /// 而实际请求其实一直沿用首次选定的那个。
     pub fn route_info(&self, user_input: &str) -> ModelResult<(String, String)> {
-        self.route(user_input)
+        self.route_for_session(user_input)
     }
 
     /// 判断给定模型是否支持图像输入（供前端在发送图片前给出提示）
@@ -2334,6 +2421,7 @@ mod tests {
                         finish_reason: "stop".to_string(),
                     }],
                     usage: Usage {
+                        cache_fields_reported: true,
                         prompt_tokens: 10,
                         completion_tokens: 20,
                         total_tokens: 30,
@@ -2358,6 +2446,7 @@ mod tests {
                         finish_reason: "stop".to_string(),
                     }],
                     usage: Usage {
+                        cache_fields_reported: true,
                         prompt_tokens: 10,
                         completion_tokens: 20,
                         total_tokens: 30,
@@ -2474,6 +2563,112 @@ mod tests {
         let (provider, model) = router.route("hi").unwrap();
         assert_eq!(provider, "openai");
         assert_eq!(model, "gpt-5-mini"); // 简单任务 → simple_model
+    }
+
+    /// 会话级路由粘性（v1.0.641）：自动路由不能按每轮输入的复杂度来回切模型——
+    /// 每切一次就换一个 provider 缓存命名空间，该轮输入 100% miss。
+    #[test]
+    fn test_route_for_session_keeps_model_across_complexity_switch() {
+        let mut router = ModelRouter::new();
+        // provider 名刻意不叫 "openai"：provider_health 是进程级全局状态，
+        // 其它单测可能把它标成冷却，粘性校验会因此偶发失效。
+        router.add_provider(
+            "sticky-test",
+            Arc::new(MockProvider::new("gpt-5.4", "你好")),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            medium_model: "gpt-5".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            exploration_model: "gpt-5-mini".to_string(),
+            user_override: None,
+            ..Default::default()
+        });
+
+        // 首轮简单任务：按复杂度选 simple_model
+        assert_eq!(router.route_for_session("你好").unwrap().1, "gpt-5-mini");
+        // 下一轮复杂任务：粘性沿用 simple_model，不切到 complex_model
+        assert_eq!(
+            router.route_for_session("帮我重构整个系统架构").unwrap().1,
+            "gpt-5-mini",
+            "同会话必须沿用已选模型，不能按本轮复杂度切走"
+        );
+        // 对照：裸 route() 语义不变，每次重新判断
+        assert_eq!(router.route("帮我重构整个系统架构").unwrap().1, "gpt-5.4");
+
+        // 用户显式换模型：立即生效并打破粘性
+        router.set_user_override(Some("gpt-5.4".to_string()));
+        assert_eq!(router.route_for_session("你好").unwrap().1, "gpt-5.4");
+    }
+
+    #[test]
+    fn test_route_for_session_auto_recovery_override_clears_stickiness() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "sticky-test",
+            Arc::new(MockProvider::new("gpt-5.4", "ok")),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(router.route_for_session("你好").unwrap().1, "gpt-5-mini");
+
+        // 故障恢复写入新模型 → 粘性必须失效，否则下一轮会把恢复静默撤销
+        router.set_auto_recovery_override(Some("recovered-model".to_string()));
+        assert_eq!(
+            router.route_for_session("你好").unwrap().1,
+            "recovered-model"
+        );
+    }
+
+    /// 粘性命中必须原样沿用 `(provider, model)`：同一模型被多个 provider 认领时，
+    /// 冷却/新增 regimen 会让排序结果漂移，静默换 provider 等于换缓存命名空间。
+    #[test]
+    fn test_route_for_session_does_not_drift_when_new_provider_appears() {
+        let mut router = ModelRouter::new();
+        router.add_provider("zeta", Arc::new(MockProvider::new("m-shared", "ok")), None);
+        router.set_router_config(RouterConfig {
+            simple_model: "m-shared".to_string(),
+            ..Default::default()
+        });
+        let first = router.route_for_session("你好").unwrap();
+        assert_eq!(first.0, "zeta");
+
+        // 之后加入一个按名称排序更靠前、也认领同一模型的提供商
+        router.add_provider("alpha", Arc::new(MockProvider::new("m-shared", "ok")), None);
+        let second = router.route_for_session("你好").unwrap();
+        assert_eq!(
+            second, first,
+            "粘性不得因新提供商加入而静默漂移到别的 provider"
+        );
+
+        // 对照：裸 route() 会按排序重新选择 alpha
+        assert_eq!(router.route("你好").unwrap().0, "alpha");
+    }
+
+    #[test]
+    fn test_route_for_session_clear_resumes_complexity_routing() {
+        let mut router = ModelRouter::new();
+        router.add_provider(
+            "sticky-test",
+            Arc::new(MockProvider::new("gpt-5.4", "ok")),
+            None,
+        );
+        router.set_router_config(RouterConfig {
+            simple_model: "gpt-5-mini".to_string(),
+            complex_model: "gpt-5.4".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(router.route_for_session("你好").unwrap().1, "gpt-5-mini");
+        router.clear_sticky_route();
+        assert_eq!(
+            router.route_for_session("帮我重构整个系统架构").unwrap().1,
+            "gpt-5.4",
+            "清除粘性后应恢复按复杂度选路"
+        );
     }
 
     #[test]

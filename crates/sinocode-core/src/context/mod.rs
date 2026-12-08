@@ -3850,7 +3850,14 @@ impl ContextManager {
         ];
 
         let request = ChatRequest {
-            prompt_cache_key: None,
+            // 压缩摘要请求与主会话同路由键：这不是为了复用**前缀**（summarizer 的
+            // system 与主会话不同，命中不了），而是让同一会话的辅助请求落到同一缓存
+            // 区，避免它们被散列到别处挤占/污染其它会话的缓存（v1.0.640）。
+            prompt_cache_key: self
+                .session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(crate::cache_tracker::session_cache_key),
             model: model.to_string(),
             messages: summary_messages,
             tools: None, // 摘要任务严禁工具

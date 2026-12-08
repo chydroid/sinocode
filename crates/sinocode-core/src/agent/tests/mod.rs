@@ -52,6 +52,7 @@ impl MockProvider {
                     finish_reason: "stop".to_string(),
                 }],
                 usage: Usage {
+                    cache_fields_reported: true,
                     prompt_tokens: 10,
                     completion_tokens: 20,
                     total_tokens: 30,
@@ -76,6 +77,7 @@ impl MockProvider {
                     finish_reason: "stop".to_string(),
                 }],
                 usage: Usage {
+                    cache_fields_reported: true,
                     prompt_tokens: 10,
                     completion_tokens: 20,
                     total_tokens: 30,
@@ -114,6 +116,7 @@ impl MockProvider {
                     finish_reason: "tool_calls".to_string(),
                 }],
                 usage: Usage {
+                    cache_fields_reported: true,
                     prompt_tokens: 10,
                     completion_tokens: 20,
                     total_tokens: 30,
@@ -171,6 +174,7 @@ impl MockQueueProvider {
                 finish_reason: "stop".to_string(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 total_tokens: 30,
@@ -202,6 +206,7 @@ impl MockQueueProvider {
                 finish_reason: "tool_calls".to_string(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 total_tokens: 30,
@@ -232,6 +237,7 @@ impl MockQueueProvider {
                 finish_reason: "tool_calls".to_string(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 10,
                 completion_tokens: 20,
                 total_tokens: 30,
@@ -307,6 +313,7 @@ fn multi_tool_call_response(calls: &[(&str, &str)]) -> ChatResponse {
             finish_reason: "tool_calls".to_string(),
         }],
         usage: Usage {
+            cache_fields_reported: true,
             prompt_tokens: 10,
             completion_tokens: 20,
             total_tokens: 30,

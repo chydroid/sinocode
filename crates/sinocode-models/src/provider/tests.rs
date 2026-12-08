@@ -466,6 +466,74 @@ fn test_anthropic_relocate_dynamic_and_history_breakpoint() {
     assert_eq!(converted[0]["content"].as_str(), Some("第一轮输入"));
 }
 
+/// 消息的语义内容投影：字符串直取，多块数组拼接 text 块。
+///
+/// 断点标记会把字符串 content 升级成单元素数组（`[{"type":"text","text":...}]`），
+/// 逐轮滚动的断点位置属设计行为，不该被当成"内容漂移"。
+fn message_content_text(value: &serde_json::Value) -> String {
+    match &value["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// 前缀缓存不变量（Anthropic 链路）：跨轮时除「当轮末条（承载动态后缀）」外，
+/// 历史消息**内容**必须逐条一致；中段运行时 system 不得留在历史里污染字节。
+#[test]
+fn test_anthropic_history_content_stable_across_turns() {
+    let provider = AnthropicProvider::new(ProviderConfig::anthropic("test-key"))
+        .expect("Anthropic provider 应能创建");
+    let build = |msgs: &[ChatMessage], dynamic: &str| {
+        let mut converted = provider.convert_messages(msgs, false);
+        let mid = AnthropicProvider::hoist_leading_system_messages(&mut converted);
+        let dynamic_text = match (dynamic.is_empty(), mid.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => dynamic.to_string(),
+            (true, false) => mid,
+            (false, false) => format!("{dynamic}\n\n{mid}"),
+        };
+        AnthropicProvider::relocate_dynamic_system(&mut converted, &dynamic_text, None);
+        converted
+    };
+
+    let mut msgs = vec![
+        ChatMessage::system("STATIC"),
+        dynamic_system_msg("ITER-1"),
+        ChatMessage::user("问1"),
+        ChatMessage::assistant("答1"),
+        ChatMessage::user("问2"),
+    ];
+    let first = build(&msgs, "ITER-1");
+
+    msgs.push(ChatMessage::assistant("答2"));
+    msgs.push(ChatMessage::system("重复工具提醒"));
+    msgs.push(ChatMessage::user("问3"));
+    let second = build(&msgs, "ITER-2");
+
+    // 除当轮末条外，历史消息内容（忽略滚动断点标记）必须逐条一致
+    let stable = first.len().saturating_sub(1);
+    assert!(stable >= 2, "用例应覆盖至少两条稳定历史消息");
+    for i in 0..stable {
+        assert_eq!(
+            first[i]["role"], second[i]["role"],
+            "第 {i} 条历史消息角色漂移"
+        );
+        assert_eq!(
+            message_content_text(&first[i]),
+            message_content_text(&second[i]),
+            "第 {i} 条历史消息内容漂移，前缀缓存会在此处失效"
+        );
+    }
+    // 中段运行时 system 不得留在历史里，也不得污染已形成的 user 消息
+    assert!(second.iter().all(|m| m["role"] != "system"));
+    assert_eq!(second[2]["content"], "问2", "历史 user 应保持字节纯净");
+}
+
 #[test]
 fn test_anthropic_relocate_dynamic_appends_to_tool_result_user() {
     // 自主循环续跑：末条是 tool 结果（转换后为 role=user 的 tool_result），
@@ -1521,6 +1589,147 @@ fn test_bedrock_contract_consistency() {
         find_in_content(&|b| b["toolResult"]["toolUseId"] == "call_1"),
         "toolResult 必须与调用配对"
     );
+}
+
+// ----- Bedrock Converse 显式提示缓存断点（v1.0.641）-----
+// Converse 的缓存是显式的：不插 `cachePoint` 就完全不走缓存（命中率结构性为 0）。
+// 这些测试锁定断点的位置、数量、剥离与「被拒后冷却」的行为。
+
+fn bedrock_provider_for_test(extra: &[(&str, &str)]) -> BedrockProvider {
+    let mut cfg = ProviderConfig::bedrock();
+    cfg.api_key = Some("test-key".to_string());
+    cfg.secret_key = Some("test-secret".to_string());
+    for (k, v) in extra {
+        cfg.extra.insert(k.to_string(), v.to_string());
+    }
+    BedrockProvider::new(cfg).expect("Bedrock provider 应能创建")
+}
+
+fn bedrock_tool_for_test(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function".to_string(),
+        function: FunctionDefinition {
+            name: name.to_string(),
+            description: "测试工具".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        },
+        cache_control: None,
+    }
+}
+
+fn bedrock_request_for_test(with_tools: bool) -> ChatRequest {
+    let mut req = ChatRequest::new(
+        "claude-3-5-sonnet",
+        vec![
+            ChatMessage::system("STATIC SYSTEM"),
+            ChatMessage::user("第一问"),
+            ChatMessage::assistant("第一答"),
+            ChatMessage::user("第二问"),
+        ],
+    );
+    if with_tools {
+        req = req.with_tools(vec![bedrock_tool_for_test("read_file")]);
+    }
+    req
+}
+
+fn count_cache_points_in_array(value: &serde_json::Value) -> usize {
+    value
+        .as_array()
+        .map(|arr| arr.iter().filter(|b| b.get("cachePoint").is_some()).count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn test_bedrock_converse_body_inserts_cache_points_at_three_levels() {
+    let provider = bedrock_provider_for_test(&[]);
+    let body = provider.converse_body(&bedrock_request_for_test(true));
+
+    let system = &body["system"];
+    assert_eq!(
+        count_cache_points_in_array(system),
+        1,
+        "system 末尾应有 1 个 cachePoint: {system}"
+    );
+    assert!(
+        system.as_array().unwrap().last().unwrap()["cachePoint"]["type"] == "default",
+        "system 断点必须是最后一个元素"
+    );
+
+    let tools = &body["toolConfig"]["tools"];
+    assert_eq!(
+        count_cache_points_in_array(tools),
+        1,
+        "tools 末尾应有 1 个 cachePoint: {tools}"
+    );
+
+    let messages = &body["messages"];
+    assert_eq!(
+        count_cache_points_in_array(messages),
+        1,
+        "messages 末尾应有 1 个 cachePoint: {messages}"
+    );
+    assert_eq!(
+        body.to_string().matches("cachePoint").count(),
+        3,
+        "总共 3 个断点（低于 Converse 的 4 个上限）"
+    );
+}
+
+#[test]
+fn test_bedrock_converse_body_respects_compat_off() {
+    let provider = bedrock_provider_for_test(&[("compat_cache_points", "off")]);
+    let body = provider.converse_body(&bedrock_request_for_test(true));
+    assert_eq!(
+        body.to_string().matches("cachePoint").count(),
+        0,
+        "compat_cache_points=off 时必须完全不带断点"
+    );
+}
+
+#[test]
+fn test_bedrock_cache_points_resume_after_cooldown() {
+    let provider = bedrock_provider_for_test(&[]);
+    provider.disable_cache_points();
+    let body = provider.converse_body(&bedrock_request_for_test(true));
+    assert_eq!(body.to_string().matches("cachePoint").count(), 0);
+
+    // 冷却到期（截止时刻早于 now）→ 自动恢复发送
+    provider.set_cache_points_cooldown_for_test(probe_now_secs().saturating_sub(1));
+    let body = provider.converse_body(&bedrock_request_for_test(true));
+    assert_eq!(body.to_string().matches("cachePoint").count(), 3);
+}
+
+#[test]
+fn test_bedrock_strip_cache_points_removes_all_levels() {
+    let provider = bedrock_provider_for_test(&[]);
+    let mut body = provider.converse_body(&bedrock_request_for_test(true));
+    assert!(BedrockProvider::strip_cache_points(&mut body));
+    assert_eq!(body.to_string().matches("cachePoint").count(), 0);
+    assert!(
+        !BedrockProvider::strip_cache_points(&mut body),
+        "已无断点时返回 false（避免误判为「剥离生效」）"
+    );
+    // 剥离不得破坏原有消息/工具结构
+    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(body["toolConfig"]["tools"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn test_bedrock_cache_point_rejection_requires_cache_signal() {
+    assert!(BedrockProvider::is_cache_point_rejection(
+        "HTTP 400: ValidationException: This model does not support the cachePoint field"
+    ));
+    assert!(BedrockProvider::is_cache_point_rejection(
+        "HTTP 400: prompt caching is not supported for this model"
+    ));
+    // 与缓存无关的 400 不能剥离断点（否则鉴权/模型名错误会把缓存误关）
+    assert!(!BedrockProvider::is_cache_point_rejection(
+        "HTTP 400: ValidationException: The model ID is invalid"
+    ));
+    assert!(!BedrockProvider::is_cache_point_rejection(
+        "HTTP 500: cachePoint"
+    ));
 }
 
 #[test]

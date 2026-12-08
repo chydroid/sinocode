@@ -358,7 +358,7 @@ impl AgentLoop {
     pub(crate) fn prompt_cache_key(&self) -> String {
         self.cache_key
             .get_or_init(|| match self.session_id.as_deref() {
-                Some(s) if !s.trim().is_empty() => format!("sinocode-session-{s}"),
+                Some(s) if !s.trim().is_empty() => crate::cache_tracker::session_cache_key(s),
                 _ => {
                     let nanos = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

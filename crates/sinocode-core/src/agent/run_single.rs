@@ -51,7 +51,7 @@ impl AgentLoop {
             .clone()
             .unwrap_or_else(|| "__default__".to_string());
         let input_u32 = u32::try_from(input).unwrap_or(u32::MAX);
-        crate::usage_accounting::record_usage(
+        crate::usage_accounting::record_usage_with_cache_report(
             &sess_key,
             model_name,
             self.provider.provider_type().as_str(),
@@ -60,6 +60,7 @@ impl AgentLoop {
             u.cache_read_input_tokens,
             u.cache_creation_input_tokens,
             cost_value,
+            u.cache_fields_reported,
         );
         (input, output, est_cost)
     }

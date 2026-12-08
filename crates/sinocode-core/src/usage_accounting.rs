@@ -84,6 +84,12 @@ pub struct DailyUsageRecord {
     /// 本次请求成本（USD）
     #[serde(default)]
     pub cost_usd: f64,
+    /// provider 是否明确上报了缓存字段（`None` = 旧记录 / 未知）。
+    ///
+    /// `Some(false)` 的行不能算进"命中率 0%"：那是观测盲区（网关不返回缓存字段），
+    /// 而不是缓存真的失效。聚合脚本必须据此过滤，否则会把盲区误判成缺陷。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_reported: Option<bool>,
 }
 
 impl DailyUsageRecord {
@@ -98,6 +104,7 @@ impl DailyUsageRecord {
         cache_hit: u32,
         cache_miss: u32,
         cost_usd: f64,
+        cache_reported: bool,
     ) -> Self {
         // 记账归一：当 provider 未上报 cache_miss（恒为 0）但输入超过缓存命中时，
         // 派生 cache_miss = prompt - cache_hit，使 hit + miss == prompt 自洽（缓存读 +
@@ -121,6 +128,7 @@ impl DailyUsageRecord {
             requests: 1,
             turn: false,
             cost_usd,
+            cache_reported: Some(cache_reported),
         }
     }
 }
@@ -307,7 +315,11 @@ fn invalidate_rollup_cache() {
 }
 const ROLLUP_TTL_SECS: u64 = 30;
 
-/// 追加一条权威用量记录到对应日期的 JSONL，返回回执。
+/// 追加一条权威用量记录（缓存字段上报状态未知，按「已上报」记账）。
+///
+/// 仅用于「本来就不涉及缓存字段」的调用方；真实推理路径必须用
+/// [`record_usage_with_cache_report`] 传入 provider 的上报状态，否则命中率统计
+/// 会把「网关不返回缓存字段」的请求算成「缓存全失效」。
 /// 失败时返回 None（不阻塞调用方热循环）。
 #[allow(clippy::too_many_arguments)] // 与 DailyUsageRecord 字段一一对应，拆结构体会让调用点更啰嗦
 pub fn record_usage(
@@ -320,8 +332,37 @@ pub fn record_usage(
     cache_miss: u32,
     cost_usd: f64,
 ) -> Option<AppendReceipt> {
+    record_usage_with_cache_report(
+        source, model, provider, prompt, completion, cache_hit, cache_miss, cost_usd, true,
+    )
+}
+
+/// 追加一条权威用量记录，并带上「provider 是否上报了缓存字段」。
+///
+/// 该标志写入 JSONL 的 `cache_reported`，供聚合脚本把「观测盲区」从命中率分母里
+/// 剔除；退回 [`record_usage`] 会让所有请求都当成已上报。
+#[allow(clippy::too_many_arguments)]
+pub fn record_usage_with_cache_report(
+    source: &str,
+    model: &str,
+    provider: &str,
+    prompt: u32,
+    completion: u32,
+    cache_hit: u32,
+    cache_miss: u32,
+    cost_usd: f64,
+    cache_reported: bool,
+) -> Option<AppendReceipt> {
     let rec = DailyUsageRecord::new(
-        source, model, provider, prompt, completion, cache_hit, cache_miss, cost_usd,
+        source,
+        model,
+        provider,
+        prompt,
+        completion,
+        cache_hit,
+        cache_miss,
+        cost_usd,
+        cache_reported,
     );
     append_record(&rec)
 }
@@ -851,17 +892,47 @@ mod tests {
     fn test_cache_miss_derived_when_provider_omits() {
         // provider 未上报 cache_miss（传 0）但命中 < 输入：派生 miss = prompt - cache_hit，
         // 使 hit + miss == prompt 自洽，命中率分母不虚增。
-        let r = DailyUsageRecord::new("s", "agnes-3.0-flash", "openai", 47838, 100, 40960, 0, 0.0);
+        let r = DailyUsageRecord::new(
+            "s",
+            "agnes-3.0-flash",
+            "openai",
+            47838,
+            100,
+            40960,
+            0,
+            0.0,
+            true,
+        );
         assert_eq!(r.cache_miss, 47838 - 40960);
         assert_eq!(r.cache_hit + r.cache_miss, r.prompt);
         // 头部无缓存命中（首请求）时 miss 回退为整段输入
-        let r0 = DailyUsageRecord::new("s", "agnes-3.0-flash", "openai", 47098, 50, 0, 0, 0.0);
+        let r0 =
+            DailyUsageRecord::new("s", "agnes-3.0-flash", "openai", 47098, 50, 0, 0, 0.0, true);
         assert_eq!(r0.cache_hit, 0);
         assert_eq!(r0.cache_miss, 47098);
         // provider 显式上报了 miss>0：信任上报值，不做覆盖
-        let rx = DailyUsageRecord::new("s", "m", "openai", 1000, 10, 700, 250, 0.0);
+        let rx = DailyUsageRecord::new("s", "m", "openai", 1000, 10, 700, 250, 0.0, true);
         assert_eq!(rx.cache_miss, 250);
         assert_eq!(rx.cache_hit + rx.cache_miss, 950);
+    }
+
+    /// 账本必须能区分「网关没上报缓存字段」与「真的 0 命中」：
+    /// `cache_reported=false` 的行不能计入命中率分母（v1.0.640）。
+    #[test]
+    fn test_usage_record_carries_cache_reported_flag() {
+        let r = DailyUsageRecord::new("s", "m", "p", 100, 10, 50, 50, 0.0, false);
+        let line = serde_json::to_string(&r).unwrap();
+        assert!(
+            line.contains("\"cache_reported\":false"),
+            "应落盘上报状态: {line}"
+        );
+
+        // 旧记录没有该字段：读回为 None（未知），不得默认成「已上报」
+        let old: DailyUsageRecord = serde_json::from_str(
+            r#"{"ts":1,"source":"s","model":"m","provider":"p","prompt":10,"completion":1,"cache_hit":0,"cache_miss":10}"#,
+        )
+        .unwrap();
+        assert_eq!(old.cache_reported, None);
     }
 
     #[test]

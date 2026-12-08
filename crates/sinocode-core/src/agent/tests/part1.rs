@@ -4301,6 +4301,7 @@ fn test_account_inference_usage_anthropic_cache_included() {
     // "不翻倍"，两种结果都应满足 billable 契约。这里直接调用 Usage 的口径方法做断言，
     // 再验证记账后 state 增量与账单口径一致。
     let u = Usage {
+        cache_fields_reported: true,
         prompt_tokens: 900,
         completion_tokens: 300,
         total_tokens: 1200,
@@ -6974,6 +6975,7 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
                 finish_reason: "tool_calls".into(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,
@@ -7003,6 +7005,7 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
             finish_reason: "stop".into(),
         }],
         usage: Usage {
+            cache_fields_reported: true,
             prompt_tokens: 1,
             completion_tokens: 1,
             total_tokens: 2,
@@ -7058,6 +7061,7 @@ async fn test_repeat_tool_advisory_reaches_model_in_full_permission_mode() {
                 finish_reason: "tool_calls".into(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,
@@ -7153,6 +7157,7 @@ async fn test_repeat_tool_advisory_reaches_model_on_executor_doom_path() {
                 finish_reason: "tool_calls".into(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,
@@ -7246,6 +7251,7 @@ async fn test_low_output_nudge_includes_task_plan_anchor() {
                 finish_reason: "tool_calls".into(),
             }],
             usage: Usage {
+                cache_fields_reported: true,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,

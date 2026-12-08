@@ -1,3 +1,99 @@
+## [1.0.640] — 2026-12-08
+
+### 输入缓存命中率专项（第三轮）：探测降级、路由粘性与 Bedrock 显式断点
+
+v1.0.639 曾把「流式 400 探测连带禁用 `stream_options` 与 `prompt_cache_key`」
+记为「触发条件窄、暂缓」。复核后推翻该结论：v1.0.638 刚把「网关首次带上会话
+路由键」当成本轮最高收益，而这个探测结构会在特定网关上把它**原地清零**，
+属于必须先修的口径缺陷，而不是可以等等的小概率。
+
+#### 1｜流式 400 探测逐字段独立降级（最高优先）
+
+`chat_stream` 此前对 400 的处理是「把 `stream_options` 和 `prompt_cache_key`
+一起剥掉重试，成功就两个一起永久禁用」。只要网关拒绝的其实是 `stream_options`
+（白名单 host 回归、或用户给聚合网关开了 `compat.stream_options=on`），会话稳定
+路由键就会被连带误杀——此后本进程中该 provider 的所有会话都不再携带
+`prompt_cache_key`，同会话请求散列到不同缓存区。
+
+修复：抽出 `send_with_optional_field_probe`，由 `chat()` 与 `chat_stream()`
+共用。每次探测**只让一个字段缺席**，其余原样；只有「去掉该字段后重试成功」才
+禁用该字段，失败立即恢复再试下一个。顺序由错误文案点名优先（匹配
+`stream_options` / `include_usage` / `prompt_cache_key` 等），匹配不到则先放弃
+只影响用量统计的 `stream_options`。全部探测失败时不禁用任何字段、上抛**原始**
+400，避免把上下文超长这类无关错误误归因到可选字段。
+
+#### 2｜探测降级从「永久 bool」改为 6h 冷却
+
+原先两个 `AtomicBool` 一旦置 false 就永久停发，网关哪天升级支持也恢复不了，
+长驻 GUI 进程里等于永久丢能力。改为记录「冷却截止时刻」：冷却期内停发，过期后
+自动放行一次重新探测。代价是最多每 6h 多一次 400 往返。
+
+#### 3｜账本区分「未上报缓存字段」与「真的 0 命中」
+
+此前 `Usage.cache_read_input_tokens == 0` 无法区分「网关没返回缓存字段」与
+「确实一次都没命中」，审计里 43% 的零命中请求可能混有观测盲区。现在
+`Usage.cache_fields_reported`（OpenAI 看 `prompt_tokens_details` /
+`prompt_cache_hit_tokens` 是否出现，出现即视为已上报，哪怕值为 0）随
+`cache_reported` 落 `~/.sinocode/usage` JSONL；`log_cache_hit` 在未上报时打
+`n/a` 而不是 `0.0%`。旧记录缺该字段读回为 `None`（未知），不默认成已上报。
+
+#### 4｜前缀字节不变量回归（请求体级）
+
+新增两条比 `cache_tracker` 在线诊断更硬的闸门：
+- OpenAI `build_request_body`：同会话连续两轮，第二轮的 `messages` 必须以第一轮
+  为逐字节前缀，且两个可选字段的携带口径跨轮一致；
+- Anthropic 发送链路：跨轮时除「当轮末条（承载动态后缀）」外，历史消息**内容**
+  必须逐条一致，中段运行时 system 不得留在历史里。
+
+#### 5｜压缩摘要请求共用会话路由键
+
+`compact_with_llm` 的 `ChatRequest.prompt_cache_key` 此前恒为 `None`。改为取
+`cache_tracker::session_cache_key`（新增的唯一格式化点，`AgentLoop` 主路径同步
+改用它，避免两处 `format!` 漂移）。这不是为了复用前缀（summarizer 的 system 与
+主会话不同），而是让同会话的辅助请求落到同一缓存区。
+
+#### 6｜会话级路由粘性：不再按每轮输入复杂度切模型
+
+`route_default` 每轮按用户输入的复杂度在 `simple/medium/complex/exploration`
+之间选模型。只要这几档不是同一个模型，每次切换就换一个 provider 缓存命名空间，
+该轮输入 100% miss——一个「简单→复杂→简单」交替的会话命中率可以接近 0。
+
+修复：`ModelRouter` 增加会话级粘性 `sticky_route` 与 `route_for_session()`
+（`route()` 语义保持不变）。`route_and_chat` / `route_and_chat_stream` 与
+`step_infer` / `step_prompt` 统一走粘性版本：一旦本会话选定模型，后续轮次沿用，
+直到用户**显式**换模型、目标模型不可解析、提供商进入冷却、故障恢复
+（`set_auto_recovery_override`）或配置变更（`set_router_config`）主动清除。
+「显示的当前模型」与「实际请求的模型」因此在两条路径上始终一致。
+
+#### 7｜Bedrock Converse 补显式 `cachePoint`（结构性 0 → 可缓存）
+
+Converse 的提示缓存是**显式**的：请求体不插 `{"cachePoint":{"type":"default"}}`
+就完全不走缓存——Bedrock 路径此前命中率结构性为 0（usage 层早已在解析
+`cacheReadInputTokens`，只差发送侧）。
+
+修复：抽出 `converse_body`（`chat`/`chat_stream` 共用，断点位置不能分叉），在
+`system` 末尾、`toolConfig.tools` 末尾、`messages` 末尾各插 1 个断点（共 3 个，
+低于 4 上限）。模型/区域不支持时（ValidationException 且文案提到 cachePoint /
+prompt cache）剥离全部断点、**重新计算 SigV4 签名**重试一次，成功后进入 6h 冷却
+（与 OpenAI 可选字段共用 `util` 的冷却时钟）。`compat_cache_points = false`
+供实测拒绝时显式关闭。签名发生在 body 构造之后，故无需改动 SigV4 实现。
+
+#### 验证
+
+- 新增真实 HTTP 回归 `sinocode-models/tests/cache_probe_field_isolation.rs`
+  （裸 `TcpListener` mock，逐条断言请求体）：只拒 `stream_options` 时重试仍带
+  路由键、只拒路由键时仍带 `stream_options`、错误文案决定探测顺序、
+  与可选字段无关的 400 不禁用任何字段、非流式同口径。
+- 新增 `probe_order` 纯函数单测、冷却过期恢复单测、前缀字节不变量两条、
+  `cache_fields_reported` 三态单测、账本 `cache_reported` 落盘/回读单测。
+- 新增路由粘性单测（复杂度切换沿用、显式换模型立即生效、故障恢复清除粘性、
+  `clear_sticky_route` 恢复按复杂度选路）与 Bedrock `cachePoint` 单测
+  （三层位置/数量、`compat_cache_points=off`、剥离、冷却恢复、错误文案判定）。
+- 接线契约 163 条全绿（新增 `openai-optional-field-probe`、
+  `session-cache-key-shared`、`session-route-stickiness`、
+  `bedrock-cache-points`、`bedrock-cache-points-degrade`）；零引用模块 28 项
+  与基线一致。
+
 ## [1.0.639] — 2026-12-08
 
 ### 输入缓存命中率专项（第二轮）：已装载延迟工具指南不再污染 Tier1 前缀

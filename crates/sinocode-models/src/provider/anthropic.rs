@@ -780,6 +780,7 @@ impl ModelProvider for AnthropicProvider {
 
         // 逐请求缓存命中日志（非流式）：用量在此处一次性解析完成
         let usage_final = Usage {
+            cache_fields_reported: true,
             prompt_tokens: token_u32(Some(&usage), "input_tokens"),
             completion_tokens: token_u32(Some(&usage), "output_tokens"),
             total_tokens: saturating_u32(
@@ -1219,6 +1220,7 @@ impl AnthropicSseStream {
                     // 在 message_delta 事件中不存在（Anthropic SSE 规范），使用从
                     // message_start 事件中提取并存储的值。
                     Some(Usage {
+                        cache_fields_reported: true,
                         prompt_tokens: input_tokens,
                         completion_tokens: output_tokens,
                         total_tokens: input_tokens.saturating_add(output_tokens),

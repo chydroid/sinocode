@@ -415,6 +415,9 @@ impl GeminiProvider {
                 finish_reason,
             }],
             usage: Usage {
+                // Gemini 只在**真的命中**时才带 `cachedContentTokenCount`；字段缺失
+                // 表示未上报（不能当成「真 0 命中」计入命中率分母）。
+                cache_fields_reported: usage_meta.get("cachedContentTokenCount").is_some(),
                 prompt_tokens,
                 completion_tokens,
                 total_tokens: if total_tokens > 0 {
@@ -775,6 +778,8 @@ impl GeminiSseStream {
 
         // 提取 usage
         let usage = parsed.get("usageMetadata").map(|um| Usage {
+            // 同上：只有响应体真的带了 `cachedContentTokenCount` 才算已上报。
+            cache_fields_reported: um.get("cachedContentTokenCount").is_some(),
             prompt_tokens: token_u32(Some(um), "promptTokenCount"),
             completion_tokens: token_u32(Some(um), "candidatesTokenCount"),
             total_tokens: token_u32(Some(um), "totalTokenCount"),

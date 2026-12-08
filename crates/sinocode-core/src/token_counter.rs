@@ -885,6 +885,7 @@ mod tests {
 
     fn usage(prompt: u32, completion: u32) -> Usage {
         Usage {
+            cache_fields_reported: true,
             prompt_tokens: prompt,
             completion_tokens: completion,
             ..Default::default()
@@ -1029,6 +1030,7 @@ mod tests {
         use sinocode_models::types::Usage;
 
         let anthropic_usage = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 1_000,
             completion_tokens: 50,
             total_tokens: 1_050,
@@ -1041,6 +1043,7 @@ mod tests {
         assert_eq!(sample.actual, 5_500, "Anthropic = prompt + read + creation");
 
         let openai_usage = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 5_500,
             completion_tokens: 50,
             total_tokens: 5_550,
@@ -1059,6 +1062,7 @@ mod tests {
         use sinocode_models::types::Usage;
 
         let empty = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
@@ -1068,6 +1072,7 @@ mod tests {
         assert!(calibration_sample(0, &empty, &ProviderType::OpenAI).is_none());
         assert!(calibration_sample(100, &empty, &ProviderType::OpenAI).is_none());
         let ok = Usage {
+            cache_fields_reported: true,
             prompt_tokens: 100,
             completion_tokens: 0,
             total_tokens: 100,

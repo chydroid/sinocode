@@ -194,6 +194,7 @@ impl ModelProvider for ReplayProvider {
 
 fn to_response(spec: &ResponseSpec) -> ChatResponse {
     let usage = Usage {
+        cache_fields_reported: true,
         prompt_tokens: 10,
         completion_tokens: 20,
         total_tokens: 30,
