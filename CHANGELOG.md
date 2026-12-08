@@ -1,5 +1,43 @@
 ## [1.0.640] — 2026-12-08
 
+### Bedrock 缓存断点按模型族取舍 + 源码体积闸门放宽到 9000 行
+
+#### 1｜`cachePoint` 字段按模型族取舍（修复上一版遗留）
+
+上一版（`875682b3`）修正了历史断点的**位置**，但仍无条件往 `system` /
+`toolConfig.tools` / `messages` 三处各插一个断点。AWS 文档「Supported models,
+Regions, and explicit caching limits」明确这三处**不是所有模型都接受**：
+
+| 模型族 | system | messages | tools |
+| --- | --- | --- | --- |
+| Claude（含推理配置文件 / ARN） | ✓ | ✓ | ✓ |
+| Amazon Nova | ✓ | ✓ | ✗ |
+| Amazon Ergo | ✓ | ✗ | ✓ |
+| OpenAI GPT | ✗ | ✗ | ✗（Converse 不支持显式缓存） |
+
+对 Nova / Ergo / GPT 插错字段 → ValidationException 400 → 现有「剥离断点重试 +
+6h 冷却」兜底会把**整条链路**的缓存剥光，这些模型依旧结构性 0 命中，还每 6h
+白付一次注定失败的往返。
+
+修复：新增 `CachePointFields::for_model`（用包含匹配，兼容裸模型 id / 跨区推理
+配置文件 / ARN），`converse_body(request, model)` 按模型族只插被接受的字段；
+一个都不支持（OpenAI GPT）时请求体里根本不出现 `cachePoint`。未识别模型保持
+Claude 口径（最宽），真不支持时仍由 400 剥离兜底，行为与修复前一致。
+
+验证：新增 4 条单测（模型族判定含 ARN / 推理配置文件、Nova 无 tools 断点、
+Ergo 无 messages 断点、GPT 零断点），`cargo test -p sinocode-models --lib bedrock`
+13 passed。
+
+#### 2｜源码体积闸门：测试文件 8000 → 9000 行，普通源码 7500 → 9000 行
+
+`part2.rs` 达 7967 行，离 8000 上限只剩 33 行；`f8822f76` 刚拆出的空间又被新
+用例吃掉，发布随时会被闸门拦下。按维护者要求把统一上限提到 9000：
+`check-file-sizes.ps1` 的 `default_max_lines` / `test_max_lines` 与
+`file-size-baseline.json` 同步改为 9000。
+
+**已拆分过的大文件仍保留各自更严的棘轮值**（如 `gui/src/components/Settings.tsx`
+5378）——棘轮只收紧不放松，避免拆分成果被上限放宽顺手抹掉。
+
 ### 修复「后端还在跑、停止按钮却消失」：非终态不得发 `AgentStreamEvent::Error`
 
 #### 现象

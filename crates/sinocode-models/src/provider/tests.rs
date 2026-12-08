@@ -1643,7 +1643,7 @@ fn count_cache_points_in_array(value: &serde_json::Value) -> usize {
 #[test]
 fn test_bedrock_converse_body_inserts_cache_points_at_three_levels() {
     let provider = bedrock_provider_for_test(&[]);
-    let body = provider.converse_body(&bedrock_request_for_test(true));
+    let body = provider.converse_body(&bedrock_request_for_test(true), "claude-3-5-sonnet");
 
     let system = &body["system"];
     assert_eq!(
@@ -1702,7 +1702,7 @@ fn test_bedrock_converse_body_inserts_cache_points_at_three_levels() {
 #[test]
 fn test_bedrock_cache_point_never_pollutes_messages_array() {
     let provider = bedrock_provider_for_test(&[]);
-    let body = provider.converse_body(&bedrock_request_for_test(true));
+    let body = provider.converse_body(&bedrock_request_for_test(true), "claude-3-5-sonnet");
     for (idx, msg) in body["messages"].as_array().unwrap().iter().enumerate() {
         assert!(
             msg.get("role").is_some() && msg.get("content").is_some(),
@@ -1715,10 +1715,106 @@ fn test_bedrock_cache_point_never_pollutes_messages_array() {
     }
 }
 
+/// 断点字段必须按模型族取舍：插了模型不接受的字段同样 400，随后整条链路的
+/// 缓存会被剥离并进入 6h 冷却（等于该模型永远不缓存）。
+///
+/// 依据 AWS 文档「Supported models, Regions, and explicit caching limits」：
+/// Nova 不收 `tools`、Ergo 不收 `messages`、OpenAI GPT 在 Converse 上完全不支持
+/// 显式缓存。
+#[test]
+fn test_bedrock_cache_point_fields_by_model_family() {
+    use crate::provider::bedrock::CachePointFields;
+
+    let claude = CachePointFields::for_model("anthropic.claude-sonnet-5-5");
+    assert!(claude.system && claude.tools && claude.messages);
+
+    // 跨区推理配置文件 / ARN 里也含模型名，必须同样识别
+    let claude_profile = CachePointFields::for_model("us.anthropic.claude-sonnet-5-5");
+    assert!(claude_profile.system && claude_profile.tools && claude_profile.messages);
+    let claude_arn = CachePointFields::for_model(
+        "arn:aws:bedrock:us-east-1::inference-profile/us.anthropic.claude-opus-5",
+    );
+    assert!(claude_arn.system && claude_arn.tools && claude_arn.messages);
+
+    let nova = CachePointFields::for_model("amazon.nova-pro-v1:0");
+    assert!(
+        nova.system && nova.messages && !nova.tools,
+        "Nova 不支持 tools 断点"
+    );
+
+    let ergo = CachePointFields::for_model("amazon.ergo-1.0");
+    assert!(
+        ergo.system && ergo.tools && !ergo.messages,
+        "Ergo 不支持 messages 断点"
+    );
+
+    let gpt = CachePointFields::for_model("openai.gpt-6.1-sol");
+    assert!(
+        gpt.is_empty(),
+        "Converse 对 OpenAI GPT 不支持显式缓存，一个断点都不能插"
+    );
+
+    // 未识别模型按 Claude 口径（最宽）：真不支持时由 400 剥离兜底
+    let unknown = CachePointFields::for_model("some-vendor-model-v1");
+    assert!(unknown.system && unknown.tools && unknown.messages);
+}
+
+/// Nova：只插 `system` + 历史断点，`tools` 里不得出现 `cachePoint`。
+#[test]
+fn test_bedrock_converse_body_nova_skips_tools_checkpoint() {
+    let provider = bedrock_provider_for_test(&[]);
+    let body = provider.converse_body(&bedrock_request_for_test(true), "amazon.nova-pro-v1:0");
+
+    assert_eq!(count_cache_points_in_array(&body["system"]), 1);
+    assert_eq!(
+        count_cache_points_in_array(&body["toolConfig"]["tools"]),
+        0,
+        "Nova 不接受 tools 断点，插了必 400: {}",
+        body["toolConfig"]["tools"]
+    );
+    let last = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        count_cache_points_in_array(&last["content"]),
+        1,
+        "历史断点仍应插在最后一条消息的 content 末尾"
+    );
+    assert_eq!(body.to_string().matches("cachePoint").count(), 2);
+}
+
+/// Ergo：只插 `system` + `tools`，`messages` 里不得出现 `cachePoint`。
+#[test]
+fn test_bedrock_converse_body_ergo_skips_messages_checkpoint() {
+    let provider = bedrock_provider_for_test(&[]);
+    let body = provider.converse_body(&bedrock_request_for_test(true), "amazon.ergo-1.0");
+
+    assert_eq!(count_cache_points_in_array(&body["system"]), 1);
+    assert_eq!(count_cache_points_in_array(&body["toolConfig"]["tools"]), 1);
+    for msg in body["messages"].as_array().unwrap() {
+        assert_eq!(
+            count_cache_points_in_array(&msg["content"]),
+            0,
+            "Ergo 不接受 messages 断点: {msg}"
+        );
+    }
+    assert_eq!(body.to_string().matches("cachePoint").count(), 2);
+}
+
+/// OpenAI GPT 走 Converse 时不支持显式缓存：请求体里一个 `cachePoint` 都不能有。
+#[test]
+fn test_bedrock_converse_body_openai_emits_no_cache_points() {
+    let provider = bedrock_provider_for_test(&[]);
+    let body = provider.converse_body(&bedrock_request_for_test(true), "openai.gpt-6.1-sol");
+    assert_eq!(
+        body.to_string().matches("cachePoint").count(),
+        0,
+        "GPT 在 Converse 上不支持显式缓存，插断点只会换来 400 + 6h 冷却"
+    );
+}
+
 #[test]
 fn test_bedrock_converse_body_respects_compat_off() {
     let provider = bedrock_provider_for_test(&[("compat_cache_points", "off")]);
-    let body = provider.converse_body(&bedrock_request_for_test(true));
+    let body = provider.converse_body(&bedrock_request_for_test(true), "claude-3-5-sonnet");
     assert_eq!(
         body.to_string().matches("cachePoint").count(),
         0,
@@ -1730,19 +1826,19 @@ fn test_bedrock_converse_body_respects_compat_off() {
 fn test_bedrock_cache_points_resume_after_cooldown() {
     let provider = bedrock_provider_for_test(&[]);
     provider.disable_cache_points();
-    let body = provider.converse_body(&bedrock_request_for_test(true));
+    let body = provider.converse_body(&bedrock_request_for_test(true), "claude-3-5-sonnet");
     assert_eq!(body.to_string().matches("cachePoint").count(), 0);
 
     // 冷却到期（截止时刻早于 now）→ 自动恢复发送
     provider.set_cache_points_cooldown_for_test(probe_now_secs().saturating_sub(1));
-    let body = provider.converse_body(&bedrock_request_for_test(true));
+    let body = provider.converse_body(&bedrock_request_for_test(true), "claude-3-5-sonnet");
     assert_eq!(body.to_string().matches("cachePoint").count(), 3);
 }
 
 #[test]
 fn test_bedrock_strip_cache_points_removes_all_levels() {
     let provider = bedrock_provider_for_test(&[]);
-    let mut body = provider.converse_body(&bedrock_request_for_test(true));
+    let mut body = provider.converse_body(&bedrock_request_for_test(true), "claude-3-5-sonnet");
     assert!(BedrockProvider::strip_cache_points(&mut body));
     assert_eq!(body.to_string().matches("cachePoint").count(), 0);
     assert!(

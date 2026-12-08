@@ -88,6 +88,70 @@ fn sign_aws_request(
     }
 }
 
+/// Converse 的缓存断点字段按**模型族**不同，插了不被接受的字段会 400。
+///
+/// 依据 AWS 文档「Supported models, Regions, and explicit caching limits」的
+/// *Fields that accept prompt cache checkpoints* 一列：
+///
+/// | 模型族 | system | messages | tools |
+/// | --- | --- | --- | --- |
+/// | Claude（`anthropic.*` / 推理配置文件 / ARN） | ✓ | ✓ | ✓ |
+/// | Amazon Nova | ✓ | ✓ | ✗ |
+/// | Amazon Ergo | ✓ | ✗ | ✓ |
+/// | OpenAI GPT（`openai.*`） | ✗ | ✗ | ✗（Converse 不支持显式缓存） |
+///
+/// 未识别的模型按 Claude 口径（最宽）处理：真不支持时由「400 → 剥离 → 6h 冷却」
+/// 兜底，行为与修复前一致，不会把请求打死。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CachePointFields {
+    pub system: bool,
+    pub tools: bool,
+    pub messages: bool,
+}
+
+impl CachePointFields {
+    /// 按模型 id 判定允许的断点字段。
+    ///
+    /// 用「包含」而非前缀匹配：Bedrock 的模型 id 可能是裸模型
+    /// （`anthropic.claude-sonnet-5`）、跨区推理配置文件
+    /// （`us.anthropic.claude-sonnet-5`）或完整 ARN。
+    pub(super) fn for_model(model: &str) -> Self {
+        let m = model.trim().to_ascii_lowercase();
+        if m.contains("openai.") || m.contains("gpt-") {
+            // GPT-5.6+ 在 Bedrock 上只支持 Responses / InvokeModel 的显式断点，
+            // Converse 明确不支持；任何字段都会 ValidationException。
+            Self {
+                system: false,
+                tools: false,
+                messages: false,
+            }
+        } else if m.contains("nova") {
+            Self {
+                system: true,
+                tools: false,
+                messages: true,
+            }
+        } else if m.contains("ergo") {
+            Self {
+                system: true,
+                tools: true,
+                messages: false,
+            }
+        } else {
+            Self {
+                system: true,
+                tools: true,
+                messages: true,
+            }
+        }
+    }
+
+    /// 一个字段都不支持（连 `cachePoint` 都不该出现在请求体里）。
+    pub(super) fn is_empty(&self) -> bool {
+        !self.system && !self.tools && !self.messages
+    }
+}
+
 /// AWS Bedrock API 提供商
 ///
 /// 通过 AWS Bedrock Converse API 访问 Claude 等模型。
@@ -191,30 +255,39 @@ impl BedrockProvider {
     /// 元素必须带 `role` + `content`，把裸 `{"cachePoint":…}` 追加进 `messages` 会
     /// 直接 400（缺 role/content），随后触发剥离重试 + 6h 冷却，缓存永远不生效。
     /// 因此历史断点必须追加到**最后一条消息的 `content` 数组**末尾。
-    pub(super) fn insert_cache_points(body: &mut serde_json::Value) {
+    ///
+    /// **断点字段按模型族不同**（见 [`CachePointFields::for_model`]）：插了模型
+    /// 不接受的字段同样会 400，进而把整条链路的缓存剥光并进入 6h 冷却。
+    pub(super) fn insert_cache_points(body: &mut serde_json::Value, fields: CachePointFields) {
         let point = serde_json::json!({"cachePoint": {"type": "default"}});
-        if let Some(system) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
-            if !system.is_empty() {
-                system.push(point.clone());
+        if fields.system {
+            if let Some(system) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
+                if !system.is_empty() {
+                    system.push(point.clone());
+                }
             }
         }
-        if let Some(tools) = body
-            .get_mut("toolConfig")
-            .and_then(|v| v.get_mut("tools"))
-            .and_then(|v| v.as_array_mut())
-        {
-            if !tools.is_empty() {
-                tools.push(point.clone());
+        if fields.tools {
+            if let Some(tools) = body
+                .get_mut("toolConfig")
+                .and_then(|v| v.get_mut("tools"))
+                .and_then(|v| v.as_array_mut())
+            {
+                if !tools.is_empty() {
+                    tools.push(point.clone());
+                }
             }
         }
-        if let Some(content) = body
-            .get_mut("messages")
-            .and_then(|v| v.as_array_mut())
-            .and_then(|msgs| msgs.last_mut())
-            .and_then(|m| m.get_mut("content"))
-            .and_then(|v| v.as_array_mut())
-        {
-            content.push(point);
+        if fields.messages {
+            if let Some(content) = body
+                .get_mut("messages")
+                .and_then(|v| v.as_array_mut())
+                .and_then(|msgs| msgs.last_mut())
+                .and_then(|m| m.get_mut("content"))
+                .and_then(|v| v.as_array_mut())
+            {
+                content.push(point);
+            }
         }
     }
 
@@ -273,7 +346,11 @@ impl BedrockProvider {
     /// **影响前缀缓存的字段必须在两条发送路径上完全同口径**：`cachePoint` 的插入
     /// 位置、`system`/`tools` 的结构一旦流式与非流式分叉，同会话两类请求就会落到
     /// 不同缓存前缀。
-    pub(super) fn converse_body(&self, request: &ChatRequest) -> serde_json::Value {
+    ///
+    /// `model` 必须是**本轮实际请求的模型**（调用点已解析过默认值）：断点字段按
+    /// 模型族取舍（Nova 不收 `tools`、Ergo 不收 `messages`、OpenAI GPT 在 Converse
+    /// 上完全不支持显式缓存），插错字段会 400 并把整条缓存链路剥光。
+    pub(super) fn converse_body(&self, request: &ChatRequest, model: &str) -> serde_json::Value {
         let (messages, system) = self.convert_messages(&request.messages);
         let mut body = serde_json::json!({
             "messages": messages,
@@ -296,7 +373,10 @@ impl BedrockProvider {
                 serde_json::json!(round_temperature(temperature));
         }
         if self.cache_points_enabled() {
-            Self::insert_cache_points(&mut body);
+            let fields = CachePointFields::for_model(model);
+            if !fields.is_empty() {
+                Self::insert_cache_points(&mut body, fields);
+            }
         }
         body
     }
@@ -631,7 +711,7 @@ impl ModelProvider for BedrockProvider {
             request.model.clone()
         };
         // 共用构造器（含提示缓存断点），流式/非流式同口径。
-        let mut body = self.converse_body(&request);
+        let mut body = self.converse_body(&request, &model);
 
         tracing::debug!(
             "Bedrock Converse API 请求: {} ({} 条消息)",
@@ -763,7 +843,7 @@ impl ModelProvider for BedrockProvider {
         };
         // 与 chat() 共用同一个构造器：cachePoint / system / tools 的结构不能分叉，
         // 否则同会话的流式与非流式请求会落到不同缓存前缀。
-        let mut body = self.converse_body(&request);
+        let mut body = self.converse_body(&request, &model);
 
         tracing::debug!(
             "Bedrock Converse Stream API 请求: {} ({} 条消息)",
