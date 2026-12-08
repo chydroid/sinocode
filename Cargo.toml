@@ -252,7 +252,7 @@ opt-level = 1
 [profile.dev.package."sinocode-tools"]
 opt-level = 3
 
-# ── 正则表达式引擎（ripgrep 核心，grep/glob 工具高频使用）──
+# ── 正则表达式引擎（regex 系 crate，供正则检索/降级路径使用）──
 [profile.dev.package."regex"]
 opt-level = 3
 [profile.dev.package."regex-automata"]
