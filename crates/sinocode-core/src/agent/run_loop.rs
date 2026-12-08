@@ -1799,9 +1799,13 @@ impl AgentLoop {
                                 "step_execute 未能在 {}s 兜底上限内返回，已强制中止工具执行（原工具 future 被丢弃、进程树由 Drop 回收）",
                                 TOOL_PHASE_WALL_SECS
                             );
+                            // 发 `Warning` 而非 `Error`：下面会补发 dangling
+                            // ToolCallFinished 并回到下一轮 BuildingPrompt 继续，
+                            // 属可恢复。GUI 把 `error` 当终态，会藏掉停止按钮、
+                            // 写死 interruptReason，让仍在跑的后端无法中止。
                             let _ = self
                                 .event_tx
-                                .send(AgentStreamEvent::Error(format!(
+                                .send(AgentStreamEvent::Warning(format!(
                                     "工具执行超过 {}s 兜底上限，系统已强制终止本次操作并恢复（可能是命令挂起或被守护进程阻塞）。",
                                     TOOL_PHASE_WALL_SECS
                                 )))

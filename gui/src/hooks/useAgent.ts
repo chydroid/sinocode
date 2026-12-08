@@ -8,6 +8,7 @@ import {
   notifyQuestion,
 } from "../services/notification";
 import { applyAccentColor } from "../services/accentColor";
+import { shouldResumeRunning } from "../utils/agentRunningState";
 
 // Agent event types matching backend AgentStreamEvent
 export interface AgentEvent {
@@ -312,7 +313,24 @@ export function useAgent() {
             push(streamEvent);
             break;
           case "inference_start":
-            // 推理开始事件：仅用于状态指示，不产生显示项，无需 push
+            // 推理开始事件：仅用于状态指示，不产生显示项，无需 push。
+            //
+            // 但必须顺手把运行态**重新同步**为 true：后端存在「先发 error、
+            // 随后继续下一轮推理」的可恢复路径（后台看护 kill 后台命令、单次
+            // 推理超时、工具调用全无效、工具阶段兜底超时等）。`case "error"`
+            // 会 `setIsRunning(false)`，而停止按钮只在 `isRunning` 时渲染
+            // （ChatPanel 的「终止LLM执行」按钮），于是用户看到「后端还在跑、
+            // 按钮却没了」，停不下来只能强杀进程。
+            // 2026-12-08 21:2x 会话实证：看护 kill 后台 publish.ps1 后 UI 认为
+            // 已停止，实际 loop 又跑了 20+ 轮工具调用。
+            //
+            // `manualStopRef` 门禁：用户点过停止后不得被迟到事件复活，
+            // 否则 spinner 与按钮会永久挂在「运行中」。
+            if (shouldResumeRunning(isRunningRef.current, manualStopRef.current)) {
+              isRunningRef.current = true;
+              lastSendTimeRef.current = Date.now();
+              setIsRunning(true);
+            }
             break;
           case "token":
             push(streamEvent);

@@ -1051,9 +1051,13 @@ impl AgentLoop {
                 );
                 warn!("{}", timeout_msg);
 
+                // 发 `Warning` 而不是 `Error`：本次超时**不终止**本轮（下面会回到
+                // BuildingPrompt 继续推理）。GUI 把 `error` 当终态处理，会把停止
+                // 按钮藏掉并写死 `interruptReason`，让用户对着仍在运行的后端无
+                // 法中止——只有真正结束任务的分支才允许发 `Error`。
                 let _ = self
                     .event_tx
-                    .send(AgentStreamEvent::Error(timeout_msg.clone()))
+                    .send(AgentStreamEvent::Warning(timeout_msg.clone()))
                     .await;
 
                 // 添加超时提示消息，让模型有机会调整策略

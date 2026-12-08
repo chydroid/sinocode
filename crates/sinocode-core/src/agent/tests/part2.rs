@@ -3820,9 +3820,14 @@ async fn test_all_invalid_tool_aggregates_did_you_mean() {
     let drain = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while let Some(event) = event_rx.recv().await {
             match event {
-                // 只认目标事件：run 期间可能还有其它 Error（如 provider 队列耗尽），
-                // 无差别捕获会让最后一个 Error 覆盖掉前面那条，断言变成假阴性。
-                AgentStreamEvent::Error(msg) if msg.contains("所有工具调用均无效") => {
+                // 只认目标事件：run 期间可能还有其它事件，
+                // 无差别捕获会让最后一个覆盖掉前面那条，断言变成假阴性。
+                //
+                // 这里断言的是 `Warning` 而非 `Error`：全无效是**可恢复**的
+                // （注入强纠正后回到 BuildingPrompt 继续），而 GUI 把任何
+                // `error` 事件当终态（会 `setIsRunning(false)`、藏掉停止按钮），
+                // 非终态路径发 `Error` 会让「后端还在跑、前端已认为停止」。
+                AgentStreamEvent::Warning(msg) if msg.contains("所有工具调用均无效") => {
                     error_msg = Some(msg);
                 }
                 AgentStreamEvent::Done { .. } => break,
@@ -3833,7 +3838,7 @@ async fn test_all_invalid_tool_aggregates_did_you_mean() {
     .await;
 
     assert!(drain.is_ok(), "事件循环应正常结束（未超时）");
-    let msg = error_msg.expect("全无效时应发出 Error 事件通知 UI");
+    let msg = error_msg.expect("全无效时应发出 Warning 事件通知 UI");
     assert!(
         msg.contains("特别提示（按名称相似度匹配到的真实工具）: read_file"),
         "全无效强纠正应聚合定向建议并指向 read_file，实际: {}",

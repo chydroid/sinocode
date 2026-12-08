@@ -1404,10 +1404,16 @@ impl AgentLoop {
                     self.state.all_invalid_tool_runs
                 );
 
-                // 发送 Error 事件通知 UI
+                // 发送 Warning 事件通知 UI。
+                //
+                // 不能用 `Error`：这条路径是**可恢复**的——注入强纠正提示后立刻
+                // 回到 BuildingPrompt 继续下一轮。而 GUI 把任何 `error` 事件当作
+                // 终态（`useAgent.ts` 的 `case "error"` 会 `setIsRunning(false)`），
+                // 于是停止按钮消失、`interruptReason` 被误设为「执行异常中断」，
+                // 用户看着后端继续跑却停不下来。终态才允许发 `Error`。
                 let _ = self
                     .event_tx
-                    .send(AgentStreamEvent::Error(format!(
+                    .send(AgentStreamEvent::Warning(format!(
                         "所有工具调用均无效（第 {} 次）：模型返回的工具名均未在注册表中找到。{}{}",
                         self.state.all_invalid_tool_runs, names_list, aggregated_suggestion
                     )))

@@ -1,5 +1,49 @@
 ## [1.0.640] — 2026-12-08
 
+### 修复「后端还在跑、停止按钮却消失」：非终态不得发 `AgentStreamEvent::Error`
+
+#### 现象
+
+用户报告：SinoCode 仍在持续执行（界面上的工具调用一条条在加），但输入框右侧
+（图片上传按钮右边）的「终止LLM执行」按钮**不见了**，无法中止，只能强杀进程。
+
+#### 根因（两层，缺一不可）
+
+1. **后端把可恢复事件当成了 `Error`**：`AgentStreamEvent::Error` 的语义是
+   「本轮终止」，但以下三处发完 `Error` 后会**继续下一轮**：
+   - `step_infer.rs` 单次推理超时（未达 3 次上限）→ 回到 BuildingPrompt 重试；
+   - `step_decide.rs` 工具名全无效（可恢复）→ 注入强纠正后继续；
+   - `run_loop.rs` 工具阶段兜底超时 → 补发 dangling 结束事件后继续。
+   （v1.0.639 的后台看护 kill 分支同样发 `Error`，已在 `0cc81228` 改为普通
+   `AsyncToolOutcome::failure`；本次补齐剩下三处。）
+2. **前端把任何 `error` 当终态**：`useAgent.ts` 的 `case "error"` 会
+   `setIsRunning(false)` 并写死 `interruptReason`，而停止按钮只在 `isRunning`
+   时渲染（`ChatPanel.tsx`），于是按钮消失、spinner 停转，后端却仍在迭代。
+
+2026-12-08 21:2x 会话实证（`session_202612081919315410001`）：看护 kill 后台
+`publish.ps1` 发了 `Error`，此后 loop 又跑了 20+ 轮工具调用（事件序列里
+`Error` 之后紧跟 `System`/`ToolExecuted`/`IterationProgress`），用户全程无停止
+按钮可用。
+
+#### 修复
+
+- 上述三处非终态路径改发 `AgentStreamEvent::Warning`（前端黄字提示，不改变
+  运行态），并就地写明「只有真正结束任务的分支才允许发 `Error`」；
+- 前端兜底：`inference_start` 到达时用 `shouldResumeRunning(isRunning, manualStop)`
+  把运行态同步回 true——后端每一轮推理都会发该事件，因此「先 error、后继续」
+  时按钮会自动回来；用户点过停止（`manualStop`）则不得被迟到事件复活，
+  避免 spinner 永久挂住。
+
+#### 验证
+
+- `test_all_invalid_tool_aggregates_did_you_mean` 断言改为 `Warning`
+  （若有人改回 `Error` 该用例立刻失败）；
+- 新增 `gui/src/utils/agentRunningState.test.ts`：非终态 error 后恢复运行态、
+  运行中保持幂等、手工停止后不复活；
+- `cargo test -p sinocode-core --lib all_invalid_tool_aggregates`、
+  `cargo clippy -p sinocode-core --all-targets -- -D warnings`、
+  `cd gui && npm run typecheck` 全绿。
+
 ### 流式空闲超时：第一次自愈不再全程静默，改发中性提示
 
 #### 现象（2026-12-08 19:59 会话实证）
