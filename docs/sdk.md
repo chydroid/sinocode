@@ -15,7 +15,7 @@
 
 | crate | 可复用的入口 |
 |---|---|
-| `sinocode-core` | `build_engine(EngineSpec)`、`AgentLoop`、上下文/会话/任务图、`Trajectory` |
+| `sinocode-core` | `build_engine(EngineSpec)`、`AgentLoop`、上下文/会话/任务图、`Trajectory`；`AcceptanceSpec` / `set_acceptance_spec`（确定性验收判据：命令退出码 + 文件断言，在 Goal Gate 收尾前执行。不进入 `create_goal` 的模型可见 schema，也不随目标历史恢复，宿主需每轮显式注入） |
 | `sinocode-models` | `ModelRouter`、`ModelProvider` trait、模型目录/定价/失败切换 |
 | `sinocode-tools` | `ToolRegistry`、`ToolExecutor`、`ToolHandler`、`ToolContext`、`Tool` |
 | `sinocode-sandbox` | `SandboxGuard`、权限与审计 |

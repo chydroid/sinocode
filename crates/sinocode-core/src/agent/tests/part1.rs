@@ -7557,6 +7557,107 @@ async fn test_goal_gate_allows_completion_after_successful_verification() {
     );
 }
 
+// ── P1：宿主声明的确定性验收器（AcceptanceSpec） ──
+
+/// 文件验收失败必须拦下收尾；同一正文复读（无新工作）则经闩锁放行。
+#[tokio::test]
+async fn acceptance_file_gate_blocks_then_latch_releases_after_fix() {
+    use crate::goal_evaluator::{AcceptanceFile, AcceptanceSpec};
+
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 4;
+    agent.state.work_tool_call_count = 4;
+
+    let temp = tempfile::tempdir().unwrap();
+    agent.set_project_root(temp.path().to_path_buf());
+    agent.set_acceptance_spec(Some(AcceptanceSpec {
+        commands: vec![],
+        files: vec![AcceptanceFile {
+            path: "out.txt".to_string(),
+            exists: Some(true),
+            content_contains: None,
+        }],
+    }));
+
+    let content = "<summary-start>\n已完成：目标文件已生成，任务完成。\n</summary-end>";
+    match agent.goal_gate_check(content).await {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(hint.contains("out.txt"), "验收提示应点名缺失的文件: {hint}");
+            assert!(
+                hint.contains("验收未通过"),
+                "验收提示应明确说明未通过验收: {hint}"
+            );
+        }
+        other => panic!("文件验收未通过时必须拦截完成，得到 {:?}", other),
+    }
+
+    // 拦截后模型只复读同一份总结、没有新工具工作 → 放行，避免无限复读。
+    assert_eq!(
+        agent.goal_gate_check(content).await,
+        GoalGateVerdict::Completed,
+        "验收拦截后无新工作应经闩锁放行"
+    );
+
+    // 模型补做工作（work_tool_call_count 增长）并创建文件后 → 验收通过。
+    std::fs::write(temp.path().join("out.txt"), "ok\n").unwrap();
+    agent.state.work_tool_call_count += 1;
+    assert_eq!(
+        agent.goal_gate_check(content).await,
+        GoalGateVerdict::Completed,
+        "文件满足验收后应放行"
+    );
+}
+
+/// 验收命令失败必须拦下，且执行验收本身不得计入工具调用序列。
+#[tokio::test]
+async fn acceptance_command_failure_blocks_without_recording_tool_call() {
+    use crate::goal_evaluator::AcceptanceSpec;
+
+    let temp = tempfile::tempdir().unwrap();
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: temp.path().to_string_lossy().to_string(),
+        skip_approval: true,
+        permission_mode: Arc::new(std::sync::RwLock::new("full".to_string())),
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        context,
+    ));
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(MockProvider::new_with_text_response("测试")),
+        executor,
+    );
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 3;
+    agent.set_project_root(temp.path().to_path_buf());
+    agent.set_acceptance_spec(Some(AcceptanceSpec {
+        // 跨平台必然失败：cmd 与 sh 都找不到该可执行文件。
+        commands: vec!["nonexistent_binary_for_acceptance_xyz".to_string()],
+        files: vec![],
+    }));
+
+    let before = agent.state.tool_call_count;
+    let content = "<summary-start>\n已完成：任务完成。\n</summary-end>";
+    match agent.goal_gate_check(content).await {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("nonexistent_binary_for_acceptance_xyz"),
+                "验收提示应点名失败的命令: {hint}"
+            );
+        }
+        other => panic!("验收命令失败时必须拦截完成，得到 {:?}", other),
+    }
+    assert_eq!(
+        agent.state.tool_call_count, before,
+        "验收命令由宿主声明，不得作为模型工具调用进入 tool_sequence"
+    );
+}
+
 #[test]
 fn summary_sanity_flags_language_bad_ref_and_speculation() {
     let provider = MockProvider::new_with_text_response("测试");

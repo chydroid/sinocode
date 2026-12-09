@@ -1,6 +1,6 @@
-## [未发布] — 2026-12-09
+## [1.0.641] — 2026-12-09
 
-### 守卫提示一次性投递 + 后台作业轮询豁免 + 提示词去重 + 缓存命中率根因定位 + 离线 harness 变体
+### 守卫提示一次性投递 + 后台作业轮询豁免 + 提示词去重 + 缓存命中率根因定位 + 离线 harness 变体 + Goal Gate 验收器
 
 #### 1｜守卫提示从「历史」改为「当轮一次性投递」（复读事故）
 
@@ -112,23 +112,70 @@ Skills 元数据的改动在离线评估里完全不可观测，此前也没有�
 拒绝路径。注意 PreToolUse 拒绝**不会**让工具从 `tool_sequence` 消失（拒绝发生在
 `ToolCallStarted` 之后），所以断言落在失败计数/文件状态上。
 
+#### 6｜Goal Gate 验收器（`AcceptanceSpec`）
+
+**根因**：`last_verification_failed` 只覆盖 `is_verification_command` 白名单里的
+构建/测试/lint 命令（`heuristics.rs`）。宿主显式声明的验收命令（如
+`node scripts/check.js`）不在白名单里，跑完也不会被 Goal Gate 消费；文件级验收
+则完全没有确定性判据。结果是「改了文件 / 跑了自定义检查却宣布完成」只能靠 LLM
+judge，而 judge 可被关闭、也会误判。
+
+**实现**：
+
+- 新增 `AcceptanceSpec { commands, files }` 与
+  `AcceptanceFile { path, exists, content_contains }`（`goal_evaluator.rs`），
+  供给方为 `GoalCondition.acceptance` 与 `EvalCase.acceptance`。刻意**不**进入
+  `create_goal` 的模型可见参数（token 预算），因此也无法随 `create_goal` 历史
+  恢复——权威来源是 `AgentLoop` 运行时字段与宿主 setter。
+- `goal_gate_check` 在启发式返回 `Completed` 后、`should_judge_stop` / LLM judge
+  **之前**执行验收：文件断言相对 `project_root` 直接读盘；命令经
+  `executor.execute("run_command", ...)` 执行，以 `details.exit_code` 判定。
+  **不复用** `record_verification_outcome` 的白名单——宿主声明的命令可能是
+  白名单外的脚本，走白名单会被静默忽略，验收形同虚设。
+- 验收失败复用 `record_summary_gate_block` + `gate_block_repeat_without_progress`
+  闩锁：模型补做工作后会被重新拦；无新工作则放行，避免环境性失败（缺依赖等）
+  把模型锁成死循环。hint 点名失败命令/退出码与文件期望，并要求通过验收后再
+  输出总结。
+- **只以退出码判定通过**（`classify_acceptance_command`）：`run_command` 非 0
+  退出仍返回 `success: true`，退出码只在 `details.exit_code`，因此不能用
+  `success` 当验收结论。被转入后台（`background: true` / 无退出码）、审批被拒
+  （`RequiresApproval` / `PermissionDenied`）与执行器报错都判「无法确认」而非
+  通过或失败：hint 单独提示「这不是模型可自行修复的失败」，且**不**置位
+  `last_verification_failed`——该标记只代表「命令确实跑了并以非 0 退出」，否则
+  下一轮启发式会误报构建/测试失败。命令全部通过时反向清掉陈旧标记。
+- `acceptance_spec` 生命周期跟宿主：`/goal clear` 只清用户目标条件，不撤销宿主
+  注入的验收（需显式 `set_acceptance_spec(None)`）。
+- 验收调用不写消息历史、不进 `tool_sequence`：`ToolExecutor::execute` 本身不发
+  工具事件，与模型调用工具相互独立。
+
+**验证**：core 新增 `acceptance_file_gate_blocks_then_latch_releases_after_fix`、
+`acceptance_command_failure_blocks_without_recording_tool_call`、
+`test_acceptance_command_classification_uses_exit_code`（覆盖退出码 0/非 0、
+转后台、审批被拒、权限拒绝、无退出码报错六种归类）；evals 新增
+`acceptance_gate_blocks_completion_until_file_verifier_passes`（脚本写
+`wrong.txt`、验收要求 `expected.txt` → 模型被拦后请求第 3 轮，脚本耗尽，终态
+Error）与对照组 `acceptance_gate_passes_when_verifier_is_satisfied`（写
+`expected.txt` → Done）。接线契约 `goal-gate-acceptance-run`（`minHits=2`）与
+`goal-gate-acceptance-supply`（`minFiles=2`）防调用点/供给方被删。
+
 #### 验证
 
 `cargo check --workspace --all-targets` / `cargo clippy --workspace --all-targets
 -- -D warnings` / `cargo test --workspace --no-fail-fast` / `cargo test -p
-sinocode-core --lib agent::`（712 passed）/ `cargo test -p sinocode-tools --lib
+sinocode-core --lib agent::`（715 passed）/ `cargo test -p sinocode-tools --lib
 registry::`（38 passed，全 crate 814 passed）/ `cargo test -p sinocode-core --test
 token_diagnostic` / `cargo test -p sinocode-tools --test mcp_conformance` /
 `cargo metadata --locked` / `cargo fmt --all -- --check` /
-`pwsh ./scripts/check-wiring.ps1`（166 契约 + 4 发布链，零引用 28/28）/
+`pwsh ./scripts/check-wiring.ps1`（168 契约 + 4 发布链，零引用 28/28）/
 `pwsh ./scripts/check-docs.ps1` 全绿。
 
 离线 harness 变体（第 5 项）另跑：`cargo check -p sinocode-evals --all-targets` /
 `cargo test -p sinocode-evals`（8 harness + 27 lib）/ `cargo clippy -p
 sinocode-evals -p sinocode-plugins --all-targets -- -D warnings` /
 `cargo test -p sinocode-plugins --lib skills`（11 passed）/ `--lib runtime::`
-（31 passed）/ `pwsh ./scripts/check-wiring.ps1`（166 契约，新增
-`eval-harness-variant-wired` 与 `eval-harness-package-load` 两条防接线被删）。
+（31 passed）/ `pwsh ./scripts/check-wiring.ps1`（168 契约，新增
+`eval-harness-variant-wired` / `eval-harness-package-load` 与
+`goal-gate-acceptance-run` / `goal-gate-acceptance-supply` 四条防接线被删）。
 
 ---
 

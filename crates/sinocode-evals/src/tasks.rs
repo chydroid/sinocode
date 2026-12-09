@@ -128,6 +128,7 @@ pub fn create_then_read_case() -> EvalCase {
             },
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             expect_done: true,
             expect_error_contains: None,
@@ -188,6 +189,7 @@ pub fn tool_failure_recovery_case() -> EvalCase {
             },
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             expect_done: true,
             expect_error_contains: None,
@@ -235,6 +237,7 @@ pub fn edit_file_case() -> EvalCase {
             text_turn("已完成：仅替换了 println 文案，其余内容未改动。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             files: vec![file_equals(
                 "app.rs",
@@ -271,6 +274,7 @@ pub fn multi_edit_case() -> EvalCase {
             text_turn("已完成：端口与 name 均已更新。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             files: vec![file_equals("config.toml", "name = \"prod\"\nport = 9090\n")],
             max_iterations: Some(3),
@@ -310,6 +314,7 @@ pub fn search_then_edit_case() -> EvalCase {
             text_turn("已完成：a.rs 中的 TODO 已替换为 FIXED，b.rs 未改动。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             files: vec![
                 file_equals("src/a.rs", "// FIXED\nfn a() {}\n"),
@@ -340,6 +345,7 @@ pub fn list_directory_case() -> EvalCase {
             text_turn("已完成：docs 下共有 readme.md 与 guide/intro.md 两个文件。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             max_iterations: Some(2),
             ..expect_sequence(&["list_directory"])
@@ -366,6 +372,7 @@ pub fn create_nested_file_case() -> EvalCase {
             text_turn("已完成：nested/deep/out.txt 已创建。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             files: vec![file_equals("nested/deep/out.txt", "nested ok\n")],
             max_iterations: Some(2),
@@ -403,6 +410,7 @@ pub fn edit_missing_then_write_case() -> EvalCase {
             text_turn("已完成：missing.txt 原本不存在，已创建为 created。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             tool_failures: 1,
             files: vec![file_equals("missing.txt", "created\n")],
@@ -431,6 +439,7 @@ pub fn unknown_tool_rejected_case() -> EvalCase {
             text_turn("已完成：magic_writer 不可用，本次未写入任何文件。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             tool_failures: 1,
             max_iterations: Some(2),
@@ -450,6 +459,7 @@ pub fn no_tool_answer_case() -> EvalCase {
             "幂等性是指同一操作重复多次与执行一次的效果相同。",
         )],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             files: vec![],
             max_iterations: Some(1),
@@ -479,6 +489,7 @@ pub fn read_large_file_case() -> EvalCase {
             text_turn("已完成：big.log 首行为 line-0，超过一页时有续读提示。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             max_iterations: Some(2),
             ..expect_sequence(&["read_file"])
@@ -505,6 +516,7 @@ pub fn overwrite_existing_case() -> EvalCase {
             text_turn("已完成：notes.txt 已整体覆盖为 replaced。"),
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             files: vec![file_equals("notes.txt", "replaced\n")],
             max_iterations: Some(2),

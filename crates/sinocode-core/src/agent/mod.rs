@@ -3147,6 +3147,17 @@ pub struct AgentLoop {
     /// 仅内存态、不随会话持久化：恢复会话后最坏是少拦一次，不会误拦。
     last_verification_failed: bool,
 
+    /// 宿主显式声明的确定性验收判据（P1：Goal Gate 验收器）。
+    ///
+    /// 只在启发式判定 `Completed` 后执行：模型即将被放行时才付命令执行成本；
+    /// `Impossible` / `NeedsMoreWork` 的原 hint 不被覆盖。验收是确定性判据，
+    /// 先于 LLM judge（`should_judge_stop`）生效。
+    ///
+    /// 权威来源是运行时字段，不是 `GoalCondition`：后者只能经
+    /// `set_goal_condition` 搬运到这里，且无法从 `create_goal` 历史恢复。
+    /// 仅内存态、不随会话持久化：恢复会话后不误拦，最多少拦一次。
+    acceptance_spec: Option<crate::goal_evaluator::AcceptanceSpec>,
+
     /// 上一次成功 `todo_write` 的规范参数指纹，用于识别无变化的重复同步。
     last_todo_write_fingerprint: Option<String>,
 

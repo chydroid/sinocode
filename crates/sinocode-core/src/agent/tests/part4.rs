@@ -85,6 +85,83 @@ fn test_redirected_output_path_recognizes_shell_redirection() {
     );
 }
 
+/// 验收命令归类：只有拿到 `exit_code` 才能判通过/失败。
+///
+/// 这是 P1 自审发现的坑：`run_command` 对非 0 退出也返回 `success: true`
+/// （退出码只在 details 里），被自动转后台时更是 `exit_code: null` +
+/// `background: true`。若以 `success` 为准则，后台命令会被误判成验收通过。
+#[test]
+fn test_acceptance_command_classification_uses_exit_code() {
+    use crate::agent::goal_gate::{classify_acceptance_command, AcceptanceCommandOutcome};
+    use sinocode_tools::error::ToolError;
+    use sinocode_tools::types::ToolExecutionResult;
+
+    let with_exit = |code: i64, background: bool| {
+        ToolExecutionResult::success("run_command", "out").with_details(serde_json::json!({
+            "kind": "command",
+            "exit_code": code,
+            "background": background,
+        }))
+    };
+
+    assert_eq!(
+        classify_acceptance_command("cargo test", &Ok(with_exit(0, false))),
+        AcceptanceCommandOutcome::Passed,
+        "退出码 0 才算验收通过"
+    );
+    assert_eq!(
+        classify_acceptance_command("cargo test", &Ok(with_exit(1, false))),
+        AcceptanceCommandOutcome::Failed("命令 `cargo test`：退出码 1".to_string()),
+        "非 0 退出码必须判失败（success 字段此时仍为 true，不能作依据）"
+    );
+
+    // 被转入后台：进程还在跑，没有退出码，绝不能算通过。
+    let backgrounded =
+        ToolExecutionResult::success("run_command", "已转后台").with_details(serde_json::json!({
+            "kind": "command",
+            "exit_code": null,
+            "background": true,
+        }));
+    match classify_acceptance_command("long_build", &Ok(backgrounded)) {
+        AcceptanceCommandOutcome::Unverified(msg) => {
+            assert!(msg.contains("后台"), "应说明被转后台: {msg}");
+        }
+        other => panic!("转后台必须判「无法确认」而非通过/失败，得到 {other:?}"),
+    }
+
+    // 审批被拒：命令根本没执行，重试只会撞同一堵墙，且不能算失败（模型无可修）。
+    match classify_acceptance_command(
+        "deploy",
+        &Err(ToolError::RequiresApproval("需要审批".to_string())),
+    ) {
+        AcceptanceCommandOutcome::Unverified(msg) => {
+            assert!(msg.contains("审批"), "应说明需要审批: {msg}");
+        }
+        other => panic!("审批被拒必须判「无法确认」，得到 {other:?}"),
+    }
+    match classify_acceptance_command(
+        "deploy",
+        &Err(ToolError::PermissionDenied("策略拒绝".to_string())),
+    ) {
+        AcceptanceCommandOutcome::Unverified(_) => {}
+        other => panic!("权限拒绝必须判「无法确认」，得到 {other:?}"),
+    }
+
+    // 执行器报错、没有退出码：同样无法确认。
+    match classify_acceptance_command(
+        "x",
+        &Ok(ToolExecutionResult::failure(
+            "run_command",
+            "执行器内部错误",
+        )),
+    ) {
+        AcceptanceCommandOutcome::Unverified(msg) => {
+            assert!(msg.contains("执行器内部错误"), "应带上原始错误: {msg}");
+        }
+        other => panic!("无退出码的失败结果必须判「无法确认」，得到 {other:?}"),
+    }
+}
+
 /// 看护 kill 分支不得再走整轮错误事件通路：前端收到 error 会把后台命令失败
 /// 当成「任务中断」，在输入框上方渲染粗体黄字横幅，且该提示不进聊天记录。
 /// 失败只允许经 `AsyncToolOutcome::failure` 回填成普通 tool_result。

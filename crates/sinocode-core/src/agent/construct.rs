@@ -232,6 +232,7 @@ impl AgentLoop {
             task_event_sink: None,
             current_task_id: None,
             last_verification_failed: false,
+            acceptance_spec: None,
             last_todo_write_fingerprint: None,
             last_emitted_task_phase: std::sync::Mutex::new(None),
             initial_images: Vec::new(),
@@ -638,11 +639,36 @@ impl AgentLoop {
     /// 注册后：(a) judge prompt 携带目标条件；(b) 目标存在本身视作收尾
     /// 仲裁的启用条件（用户明确要求 gate 把关，见 goal_gate::should_judge_stop）。
     pub fn set_goal_condition(&mut self, goal: crate::goal_evaluator::GoalCondition) {
+        // acceptance 只作为宿主传参通道：搬运到运行时字段。无法从 `create_goal`
+        // 历史恢复（验收刻意不进入模型可见 schema），因此门禁读取的权威来源
+        // 是 `self.acceptance_spec`，而不是 `GoalEvaluator` 里的 GoalCondition。
+        if let Some(spec) = goal.acceptance.as_ref().filter(|s| !s.is_empty()) {
+            self.acceptance_spec = Some(spec.clone());
+        }
         let evaluator = self.goal_evaluator.get_or_insert_with(GoalEvaluator::new);
         evaluator.set_goal(goal);
     }
 
+    /// 声明确定性验收判据（P1：Goal Gate 验收器）。
+    ///
+    /// 供给方是宿主 API（CLI/GUI/SDK）与离线评估 runner。验收在模型即将收尾
+    /// （启发式 `Completed`）时执行，失败则拦截并注入补救提示；空规格或 None
+    /// 等价于不启用。刻意不放进 `create_goal` 的模型可见参数：那会推高
+    /// always-on / 工具描述 token 预算，且无法随历史可靠恢复。
+    pub fn set_acceptance_spec(&mut self, spec: Option<crate::goal_evaluator::AcceptanceSpec>) {
+        self.acceptance_spec = spec.filter(|s| !s.is_empty());
+    }
+
+    /// 当前宿主声明的验收判据（测试与宿主查询用）。
+    pub fn acceptance_spec(&self) -> Option<&crate::goal_evaluator::AcceptanceSpec> {
+        self.acceptance_spec.as_ref()
+    }
+
     /// 清除用户注册的目标条件（/goal clear）
+    ///
+    /// **不会**清除宿主声明的验收判据：`acceptance_spec` 由宿主独立注入
+    /// （见 [`Self::set_acceptance_spec`]），生命周期跟宿主，不随 `/goal clear`
+    /// 消失。要撤销验收请显式调用 `set_acceptance_spec(None)`。
     pub fn clear_goal_condition(&mut self) {
         if let Some(evaluator) = self.goal_evaluator.as_mut() {
             evaluator.clear_goal();

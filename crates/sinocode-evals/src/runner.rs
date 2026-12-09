@@ -69,6 +69,8 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
 
     let mut agent = AgentLoop::new(config, provider_dyn, executor);
     agent.set_project_root(workdir_path.clone());
+    // P1: 宿主声明的确定性验收判据（模型收尾前执行；None = 不启用）。
+    agent.set_acceptance_spec(case.acceptance.clone());
     // P0: 以 case_id 作为轨迹/训练侧车的 session id，便于导出器按 case 关联 reward。
     agent.set_session_id(case.id.clone());
 
@@ -792,6 +794,7 @@ mod tests {
             fixture_files: Vec::new(),
             turns: Vec::new(),
             harness: None,
+            acceptance: None,
             expect: Expectations::default(),
         }
     }

@@ -57,6 +57,47 @@ pub struct CriterionEvaluation {
     pub evidence: String,
 }
 
+/// 验收判据：由宿主显式声明、在模型即将收尾时确定性执行。
+///
+/// 与 `success_criteria`（自然语言，交给 LLM judge）不同，这里的每一项都能被
+/// 程序直接判定：命令的退出码、文件是否存在/包含指定片段。Goal Gate 在启发式
+/// 判定 `Completed` 之后、LLM judge 之前执行它，因此「未通过验收却宣布完成」
+/// 会被确定性拦下，不依赖 judge 是否被配置或是否愿意配合。
+///
+/// **不进入模型可见工具 schema**：`create_goal` 的参数是模型可写的，把验收
+/// 塞进去会推高 always-on / 工具描述 token 预算。权威供给方是宿主 API
+/// （AgentLoop 的运行时 setter）、`GoalCondition.acceptance` 与
+/// `EvalCase.acceptance`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptanceSpec {
+    /// 必须成功执行的验收命令（退出码 0 才算通过）
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// 必须满足的文件断言（相对 project_root）
+    #[serde(default)]
+    pub files: Vec<AcceptanceFile>,
+}
+
+impl AcceptanceSpec {
+    /// 是否没有任何可执行判据（空规格等价于不启用验收）。
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.files.is_empty()
+    }
+}
+
+/// 单条文件验收断言（相对 `project_root`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptanceFile {
+    /// 相对项目根目录的路径
+    pub path: String,
+    /// 期望存在性（None 表示不检查）
+    #[serde(default)]
+    pub exists: Option<bool>,
+    /// 期望文件内容包含该子串（None 表示不检查）
+    #[serde(default)]
+    pub content_contains: Option<String>,
+}
+
 /// 目标停止条件定义
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoalCondition {
@@ -74,6 +115,13 @@ pub struct GoalCondition {
     pub evaluation_count: usize,
     /// 是否已完成
     pub completed: bool,
+    /// 可选的确定性验收判据。
+    ///
+    /// 只作为**宿主传参通道**：`set_goal_condition` 会把它搬运到 AgentLoop 的
+    /// 运行时字段。它**不随 `create_goal` 历史恢复**——`restore_goal_condition_from_history`
+    /// 只能从模型工具参数重建目标，而验收刻意不进入模型可见 schema。
+    #[serde(default)]
+    pub acceptance: Option<AcceptanceSpec>,
 }
 
 impl GoalCondition {
@@ -87,6 +135,7 @@ impl GoalCondition {
             max_iterations: 50,
             evaluation_count: 0,
             completed: false,
+            acceptance: None,
         }
     }
 
@@ -104,6 +153,7 @@ impl GoalCondition {
             max_iterations: 30,
             evaluation_count: 0,
             completed: false,
+            acceptance: None,
         }
     }
 
@@ -118,6 +168,7 @@ impl GoalCondition {
             max_iterations: 20,
             evaluation_count: 0,
             completed: false,
+            acceptance: None,
         }
     }
 
@@ -131,6 +182,7 @@ impl GoalCondition {
             max_iterations: 50,
             evaluation_count: 0,
             completed: false,
+            acceptance: None,
         }
     }
 

@@ -111,6 +111,7 @@ async fn script_turns_exhausted_gives_clear_error() {
             completion_tokens: 5,
         }],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             expect_done: false, // 耗尽时以 Error 终态结束
             expect_error_contains: Some("脚本轮次耗尽".to_string()),
@@ -340,6 +341,7 @@ fn write_once_case(id: &str, file_name: &str) -> EvalCase {
             },
         ],
         harness: None,
+        acceptance: None,
         expect: Expectations {
             tool_sequence: vec!["write_file".to_string()],
             files: vec![FileExpectation {
@@ -349,6 +351,104 @@ fn write_once_case(id: &str, file_name: &str) -> EvalCase {
                 content_equals: Some("hello\n".to_string()),
                 has_bom: None,
             }],
+            ..Expectations::default()
+        },
+    }
+}
+
+/// 9) P1 验收器：模型改了别的文件、未满足验收却宣布完成 → 收尾被拦，
+///    脚本没有第 3 轮 → 终态 Error。这是「被拦」的确定性证据。
+#[tokio::test]
+async fn acceptance_gate_blocks_completion_until_file_verifier_passes() {
+    let outcome = run_case(&acceptance_case("acceptance-blocked", "wrong.txt"))
+        .await
+        .expect("运行器本身不应 panic");
+
+    assert!(
+        outcome.success,
+        "被验收拦下后脚本耗尽是预期终态: {:#?}",
+        outcome.checks
+    );
+    assert!(
+        outcome
+            .checks
+            .iter()
+            .any(|c| c.name == "expect_error_contains" && c.passed),
+        "应命中「脚本轮次耗尽」而非 Done: {:#?}",
+        outcome.checks
+    );
+}
+
+/// 10) 对照组：脚本写入的正是验收要求的文件 → 验收通过，正常 Done。
+#[tokio::test]
+async fn acceptance_gate_passes_when_verifier_is_satisfied() {
+    let outcome = run_case(&acceptance_case("acceptance-passed", "expected.txt"))
+        .await
+        .expect("运行器本身不应 panic");
+
+    assert!(
+        outcome.success,
+        "满足验收时应正常收尾: {:#?}",
+        outcome.checks
+    );
+    assert!(
+        outcome
+            .checks
+            .iter()
+            .any(|c| c.name == "expect_done" && c.passed),
+        "满足验收后应以 Done 结束: {:#?}",
+        outcome.checks
+    );
+}
+
+/// 构造「写一个文件 → 文本收尾」的验收用例：
+/// - `written` 是脚本实际写入的文件；
+/// - 验收固定要求 `expected.txt` 存在，因此只有对照组能通过。
+fn acceptance_case(id: &str, written: &str) -> EvalCase {
+    use sinocode_core::goal_evaluator::{AcceptanceFile, AcceptanceSpec};
+
+    EvalCase {
+        id: id.to_string(),
+        description: "Goal Gate 验收器：未满足验收不得宣布完成".to_string(),
+        prompt: "创建验收要求的文件。".to_string(),
+        fixture_files: vec![],
+        turns: vec![
+            ScriptedTurn {
+                text: String::new(),
+                tool_calls: vec![ScriptedToolCall {
+                    id: "call-write-1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({
+                        "file_path": format!("${{WORKDIR}}/{written}"),
+                        "content": "hello\n"
+                    }),
+                }],
+                prompt_tokens: 100,
+                completion_tokens: 20,
+            },
+            // 收尾正文必须 >30 字节且带强完成信号，否则规则 5「回复过短」
+            // 会先拦，脚本就得多备一轮，无法证明拦截来自验收器。
+            ScriptedTurn {
+                text: "已完成：目标文件已写入，任务完成。".to_string(),
+                tool_calls: vec![],
+                prompt_tokens: 120,
+                completion_tokens: 20,
+            },
+        ],
+        harness: None,
+        acceptance: Some(AcceptanceSpec {
+            commands: vec![],
+            files: vec![AcceptanceFile {
+                path: "expected.txt".to_string(),
+                exists: Some(true),
+                content_contains: None,
+            }],
+        }),
+        expect: Expectations {
+            // 负向用例以脚本耗尽（Error）为预期终态；对照组由默认 expect_done 覆盖。
+            expect_done: written == "expected.txt",
+            expect_error_contains: (written != "expected.txt").then(|| "脚本轮次耗尽".to_string()),
+            tool_sequence: vec!["write_file".to_string()],
             ..Expectations::default()
         },
     }

@@ -36,6 +36,14 @@ pub struct EvalCase {
     /// Hook 与进程内扩展会改变工具执行结果。None 表示保持基线行为。
     #[serde(default)]
     pub harness: Option<HarnessVariant>,
+    /// 可选的确定性验收判据（P1）。
+    ///
+    /// 由 runner 在 `set_project_root` 之后注入 `AgentLoop`。与 `expect.files`
+    /// 的区别：`expect` 是**运行结束后的断言**，验收是**模型收尾前的门禁**——
+    /// 未通过会拦回循环并注入补救提示，因此能确定性验证「改了文件却没跑验收
+    /// 就宣称完成」会被拦下，而不是只做事后判定。
+    #[serde(default)]
+    pub acceptance: Option<sinocode_core::goal_evaluator::AcceptanceSpec>,
 }
 
 /// 评估变体：给同一条 case 叠加 harness 侧的确定性差异

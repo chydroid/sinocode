@@ -854,6 +854,17 @@ $contracts = @(
         # （均在 .gitignore 内），不显式走 PluginCompatLayer 则该包永远不生效。
         id = 'eval-harness-package-load'; needle = 'PluginCompatLayer::new(dir.clone())'; minFiles = 1
         note = 'HarnessVariant.package_dir 必须经 PluginCompatLayer 显式加载被跟踪插件包；退回自动发现会让 plugins/harness 的 hooks/skills 静默不生效'
+    },
+    @{
+        # P1 验收器：定义与 goal_gate_check 的调用点必须在同一文件（goal_gate.rs）。
+        # 删掉调用 = AcceptanceSpec 只存在于数据结构，验收永远不会执行。
+        id = 'goal-gate-acceptance-run'; needle = 'run_acceptance'; minHits = 2
+        note = 'AcceptanceSpec 必须在 Goal Gate 收尾路径被真实调用；只定义不调用等于验收器未接线'
+    },
+    @{
+        # 供给方：core 定义公开 setter + evals runner 在 run 之前注入 case.acceptance。
+        id = 'goal-gate-acceptance-supply'; needle = 'set_acceptance_spec'; minFiles = 2
+        note = '宿主 API（construct.rs）与离线评估 runner 必须都能注入验收判据；少一处则对应入口的验收静默失效'
     }
 )
 

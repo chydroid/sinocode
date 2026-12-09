@@ -77,6 +77,75 @@ pub(super) fn background_watchdog_silent_limit_reached(silent_checks: u32) -> bo
     silent_checks >= BACKGROUND_WATCH_MAX_SILENT_CHECKS
 }
 
+/// 单条验收命令的判定结果。
+///
+/// 刻意区分「失败」与「无法确认」：前者是命令真的跑了并返回非 0，模型可以
+/// 修；后者是命令根本没拿到退出码（审批被拒、超时转后台、执行器报错），
+/// 模型重跑同一个调用只会反复撞墙，且不应污染 `last_verification_failed`
+/// 这条「最近一次构建/测试以非 0 退出码结束」的白名单口径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AcceptanceCommandOutcome {
+    /// 退出码 0
+    Passed,
+    /// 命令执行完毕但退出码非 0
+    Failed(String),
+    /// 没拿到退出码，无法判定通过与否
+    Unverified(String),
+}
+
+/// 把 `run_command` 的返回值归类成验收结论（纯函数，便于确定性单测）。
+///
+/// `run_command` 的契约（`attach_command_contract`）是：命令即使非 0 退出也返回
+/// `success: true`，退出码只放在 `details.exit_code`；被转入后台时
+/// `exit_code: null` + `background: true` + `background_id: Some(_)`。
+/// 因此**只能**以 `exit_code` 为权威，`success` 不能当作验收通过。
+pub(super) fn classify_acceptance_command(
+    command: &str,
+    result: &sinocode_tools::error::ToolResult<ToolExecutionResult>,
+) -> AcceptanceCommandOutcome {
+    let result = match result {
+        Ok(result) => result,
+        // 审批被拒：当前上下文没有审批通道（脚本/子代理/后台），重试必然再撞。
+        Err(ToolError::RequiresApproval(msg) | ToolError::PermissionDenied(msg)) => {
+            return AcceptanceCommandOutcome::Unverified(format!(
+                "命令 `{command}`：未执行（需要审批，当前上下文无法确认：{msg}）"
+            ));
+        }
+        // 超时/执行器错误：命令没有给出退出码，验收无法确认。
+        Err(e) => {
+            return AcceptanceCommandOutcome::Unverified(format!(
+                "命令 `{command}`：无法确认（{e}）"
+            ));
+        }
+    };
+
+    let details = result.details.as_ref();
+    let backgrounded = details
+        .and_then(|d| d.get("background"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || result.background_id.is_some();
+
+    match details
+        .and_then(|d| d.get("exit_code"))
+        .and_then(|v| v.as_i64())
+    {
+        Some(0) if !backgrounded => AcceptanceCommandOutcome::Passed,
+        Some(code) if !backgrounded => {
+            AcceptanceCommandOutcome::Failed(format!("命令 `{command}`：退出码 {code}"))
+        }
+        // 超时/空闲超时被自动转后台：进程仍在跑，此刻没有退出码，不能算通过。
+        _ if backgrounded => AcceptanceCommandOutcome::Unverified(format!(
+            "命令 `{command}`：无法确认（超过前台时限被转入后台，尚未产生退出码；\
+             请缩短该命令或拆分后再验收）"
+        )),
+        _ => AcceptanceCommandOutcome::Unverified(format!(
+            "命令 `{command}`：无法确认（{}）",
+            result.error.as_deref().unwrap_or("未返回退出码")
+        )),
+    }
+}
+
 /// 从命令字符串里保守地提取「显式输出重定向」的目标路径。
 ///
 /// `pwsh publish.ps1 > .sinocode/publish.log 2>&1` 这类命令的 stdout/stderr 被
@@ -342,13 +411,157 @@ impl AgentLoop {
             GoalGateVerdict::NeedsMoreWork(ref hint) if self.config.goal_judge_model.is_some() => {
                 self.goal_gate_judge(content, hint).await
             }
-            // 启发式要放行，但收尾不像规范总结：交给 judge 复核，避免"默认放行"
-            // 把半截推演当最终答复（2026-10-29 21:11 事故）。
-            GoalGateVerdict::Completed if self.should_judge_stop(content) => {
-                self.goal_gate_judge_before_stop(content).await
+            // 启发式要放行：先跑宿主声明的确定性验收，再决定是否交给 judge。
+            //
+            // 验收必须排在 `should_judge_stop` 之前——它是确定性判据，不能被
+            // LLM 的「我认为完成了」绕过；同时只在模型真要被放行时才付命令
+            // 执行成本（Impossible / NeedsMoreWork 的原 hint 保持不动）。
+            GoalGateVerdict::Completed => {
+                if let Some(hint) = self.run_acceptance().await {
+                    // 与其它收尾拦截共用防复读闩锁：模型修完再收尾是期望行为；
+                    // 若验收永远过不了（例如环境缺依赖）且模型没有新工作，
+                    // 放行停止，避免把模型锁死成死循环。
+                    if self.gate_block_repeat_without_progress() {
+                        warn!(
+                            "Goal Gate 验收拦截后无新工具工作，强制放行以避免重复总结: {}",
+                            hint
+                        );
+                        return GoalGateVerdict::Completed;
+                    }
+                    self.record_summary_gate_block();
+                    warn!(
+                        "Goal Gate 验收未通过（第 {}/{} 次反应），注入补救提示",
+                        self.state.goal_gate_react_count, MAX_GOAL_REACT
+                    );
+                    return GoalGateVerdict::NeedsMoreWork(hint);
+                }
+                // 启发式要放行、验收也通过，但收尾不像规范总结：交给 judge
+                // 复核，避免"默认放行"把半截推演当最终答复（2026-10-29 21:11 事故）。
+                if self.should_judge_stop(content) {
+                    self.goal_gate_judge_before_stop(content).await
+                } else {
+                    GoalGateVerdict::Completed
+                }
             }
             _ => verdict,
         }
+    }
+
+    /// 执行宿主声明的验收判据（P1：Goal Gate 确定性层扩展）。
+    ///
+    /// 返回 `Some(hint)` 表示验收失败（调用方负责记账/闩锁），`None` 表示通过
+    /// 或未声明验收。两条判据都直接读事实：
+    /// - 文件：相对 `project_root` 解析，`exists` / `content_contains` 不符即失败；
+    /// - 命令：直接用执行器跑 `run_command`，退出码 0 才算通过。
+    ///
+    /// **不复用 `record_verification_outcome`**：后者只认
+    /// `is_verification_command` 白名单（cargo/npm test 等）。验收命令由宿主
+    /// 显式声明，可能是 `node scripts/check.js` 这类不在白名单里的命令，走
+    /// 白名单会被静默忽略，验收就形同虚设。
+    ///
+    /// 验收调用不进入消息历史 / `tool_sequence`：`ToolExecutor::execute` 本身
+    /// 不发工具事件、不写消息，与模型调用工具的路径相互独立。
+    async fn run_acceptance(&mut self) -> Option<String> {
+        let spec = self.acceptance_spec.clone()?;
+        if spec.is_empty() {
+            return None;
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // ── 文件断言 ──
+        for file in &spec.files {
+            let candidate = std::path::Path::new(&file.path);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                self.project_root.join(candidate)
+            };
+
+            if let Some(want_exists) = file.exists {
+                let actual_exists = tokio::fs::metadata(&full).await.is_ok();
+                if want_exists != actual_exists {
+                    failures.push(format!(
+                        "文件 `{}`：期望{}，实际{}",
+                        file.path,
+                        if want_exists { "存在" } else { "不存在" },
+                        if actual_exists { "存在" } else { "不存在" },
+                    ));
+                }
+            }
+
+            if let Some(needle) = &file.content_contains {
+                match tokio::fs::read_to_string(&full).await {
+                    Ok(content) if content.contains(needle) => {}
+                    Ok(_) => failures.push(format!(
+                        "文件 `{}`：内容未包含期望片段 `{}`",
+                        file.path, needle
+                    )),
+                    Err(e) => {
+                        failures.push(format!("文件 `{}`：无法读取以校验内容（{e}）", file.path))
+                    }
+                }
+            }
+        }
+
+        // ── 命令断言 ──
+        // 先 clone Arc，避免 `&mut self` 与执行 future 的借用冲突。
+        let executor = self.executor.clone();
+        let mut command_failed = false;
+        let mut unverified: Vec<String> = Vec::new();
+        for command in &spec.commands {
+            let args = serde_json::json!({ "command": command });
+            match classify_acceptance_command(
+                command,
+                &executor.execute("run_command", &args).await,
+            ) {
+                AcceptanceCommandOutcome::Passed => {}
+                AcceptanceCommandOutcome::Failed(msg) => {
+                    command_failed = true;
+                    failures.push(msg);
+                }
+                // 没拿到退出码（审批被拒 / 转后台 / 执行器报错）≠ 命令失败：
+                // 单独收集，不置 `last_verification_failed`（见下方记账说明）。
+                AcceptanceCommandOutcome::Unverified(msg) => unverified.push(msg),
+            }
+        }
+
+        if failures.is_empty() && unverified.is_empty() {
+            if !spec.commands.is_empty() {
+                // 验收命令全部通过，清掉可能陈旧的失败标记，避免下一轮误拦。
+                self.last_verification_failed = false;
+            }
+            return None;
+        }
+
+        // 只有「命令确实执行并失败」才更新白名单口径的验证标记。纯文件断言失败、
+        // 或命令根本没跑（审批被拒/转后台）时置位，下一轮启发式会误报「最近一次
+        // 构建/测试/检查命令以非 0 退出码结束」，与事实不符。
+        if !spec.commands.is_empty() {
+            self.last_verification_failed = command_failed;
+        }
+
+        let has_repairable = !failures.is_empty();
+        let mut items = failures;
+        items.extend(unverified.iter().cloned());
+        let mut hint = format!(
+            "【验收未通过】宿主声明的验收判据未满足：\n- {}",
+            items.join("\n- ")
+        );
+        if has_repairable {
+            hint.push_str(
+                "\n\n请先按上述失败项修复：命令失败的重跑该命令至退出码 0；\
+                 文件不符的创建或修正对应文件。通过验收后再输出最终总结，\
+                 不要只改测试文案或宣称完成。",
+            );
+        }
+        if !unverified.is_empty() {
+            hint.push_str(
+                "\n\n标注「无法确认」的项不是模型可自行修复的失败：不要重复同一调用撞墙；\
+                 若命令需要审批，请由宿主在主对话中执行，或在总结里明确说明验收未能执行。",
+            );
+        }
+        Some(hint)
     }
 
     /// 启发式判定"可停止"后，是否应让 LLM judge 复核一次。
