@@ -1,3 +1,95 @@
+## [未发布] — 2026-12-09
+
+### 守卫提示一次性投递 + 后台作业轮询豁免 + 提示词去重 + 缓存命中率根因定位
+
+#### 1｜守卫提示从「历史」改为「当轮一次性投递」（复读事故）
+
+**根因**：2026-12-09 09:10–09:22 会话里，模型在 09:17:59–09:22:34 之间把
+「系统提醒是陈旧的」复读了 25 次。四条行为守卫（只读打转 churn、低产出收敛、
+首次落笔停滞、重复调用自纠偏）都用 `messages.push(ChatMessage::system(..))`
+把提示**永久写进历史**：提示描述的是"当时"的计数（「已连续约 612 秒、18 轮只读，
+尚未修改任何文件」），编辑成功之后断言已过期，但文本仍在每一轮请求里；模型
+每轮先花一整轮反驳它，再干活。
+
+**修复**：
+
+- 新增 `AgentLoop::push_guard_nudge` / `clear_guard_nudges` + 瞬态字段
+  `pending_guard_nudges`：守卫写入待投递队列，`step_prompt` 组装 Tier3 动态
+  后缀时 drain，**只投递一轮**，不落历史。
+- 同一族提示按「数字归一后的指纹」（`guard_nudge_fingerprint`）在一次 run 内
+  只投递一次：阈值是持续区间，秒数/轮数逐轮变化，按原文去重等于定时复读。
+- 出现成功写操作（`task_mutation_observed`）时清空待投递队列与指纹，并把
+  低产出计数/阶段归零 —— 此前的计数只在"非低产出轮"重置，编辑成功后仍带着
+  编辑前的旧计数继续累加，会在真正推进之后继续判"尚未修改任何文件"。
+
+#### 2｜后台作业轮询不再被当成"只读空转"
+
+**根因**：`job_list` / `job_output` 注册为 `RiskLevel::Low`（只读），但不在
+`is_wait_polling_tool` 名单里。等一个 75 秒的 `cargo test` 时模型轮询 20+ 轮，
+每轮都计入低产出与只读打转，触发上面那批发过期提示；`.sinocode/background/bg-N.log`
+的官方轮询读取也只豁免了 churn、没豁免低产出。
+
+**修复**：`is_wait_polling_tool` 增加 `job_list` / `job_output` / `job_status`；
+低产出判定把"本批全是读后台日志"也视为等待轮询；`finalize_tool_call` 不再把
+`job_*` 调用写进重复签名窗口（保留 `read_tool_result` / `check_command` 计数——
+它们轮询不存在的批次仍是病态循环）。全量重建/编译等待仍由后台 deadline 与
+总超时兜底。
+
+**配套的可观测性修复**（同一会话里另外两处空转）：
+
+- 后台启动回执改口：首选 `job_output(id)`（可分页、带退出码），`read_file`
+  日志降为兜底；命令含 `|` 时追加告警——`cargo test 2>&1 | tail -40` 的 stdout
+  被管道进程吃掉，**进程退出前日志只有表头**，原回执却写着"实时追加"，模型据此
+  空轮询了 6 轮。`run_command` 指南同步补两条：后台命令别接 tail/head；
+  同一 target 不要并发跑两个 cargo（实测互抢 build lock）。
+- Git 快照标题去掉“可能已过时”的自我否定措辞（改为“补充信息；有冲突时以工具
+  实测为准”），避免模型每轮把「过时/stale」当成需要处理的任务。
+
+#### 3｜提示词去重与大模型减负
+
+- `DEFAULT_SYSTEM_PROMPT`：删除与「Working principles」重复的 `## Save tokens`
+  整段（失败的分类处理并入原则 7），压缩原则 1/2/5/6 的长句；保留全部被回归
+  测试钉住的契约（`shall I`、`never retry unchanged`、`Tool-use iron rules`、
+  总结三要素等）。
+- `<tool_usage_guidelines>`：只有 guidelines、没有 snippet 的工具
+  （`run_command` / `todo_write`）此前**没有工具名头**，bullet 被挂到上一个
+  工具名下（`run_command` 的「删除/移动前先 search_files」被读成 read_file 的
+  指南）。已补 `**name**:` 头并加回归测试。
+- `edit_file` schema：`edits[]` 与顶层单编辑字段的重复长描述压回短句，
+  重复描述不再各占一份 token。
+- 量测（`cargo test -p sinocode-core --test token_diagnostic -- --nocapture`）：
+  greeting 基线本地估算 **8681 → 8485** token（静态 4965→4833、工具 3202→3138）。
+  静态段 +153 来自本次新增的两条 `run_command` 指南（后台命令别接 tail/head、
+  同一 target 不要并发跑两个 cargo），去重/压缩净减约 350，合计 -196。
+
+#### 4｜输入缓存命中率 49% 的根因：网关路由组 `routing: rotate`
+
+**结论**：不是提示词前缀抖动。magpie 的 `auto/hy4flash-free` 组配置为
+`routing: rotate`，相邻请求轮流落到 `workbuddy` / `workbuddy-ai` /
+`opencode-zen-free`（各自独立缓存命名空间）；trace 里该类请求恒为
+`affinity.kept=null, why="new-turn"`。受控探针：同前缀 4 次请求，rotate 组
+`cached_tokens` 恒为 0；单成员 `workbuddy/hy4flash-free` 命中 99.7%，
+`order` 组 `agnes-3.0-flash` 命中 99.9%。`prompt_cache_key` 在 magpie 上不参与
+会话识别（它认 `x-session-id` 等头），故 v1.0.638/1.0.640 的路由键优化对
+本地网关的 rotate 组无效。
+
+**修复建议/验证方法**：把该组 routing 改为 `order`，或在 SinoCode 里直接指定
+组内单成员模型（`magpie/workbuddy/hy4flash-free`）。完整证据、逐日命中率、
+零命中聚类与服务端逐请求账本见 `docs/cache-hit-rate-audit-2026-12-09.md`。
+
+#### 验证
+
+`cargo check --workspace --all-targets` / `cargo clippy --workspace --all-targets
+-- -D warnings` / `cargo test --workspace --no-fail-fast` / `cargo test -p
+sinocode-core --lib agent::`（712 passed）/ `cargo test -p sinocode-tools --lib
+registry::`（38 passed，全 crate 814 passed）/ `cargo test -p sinocode-core --test
+token_diagnostic` / `cargo test -p sinocode-tools --test mcp_conformance` /
+`cargo metadata --locked` / `cargo fmt --all -- --check` /
+`pwsh ./scripts/check-wiring.ps1`（164 契约 + 4 发布链，零引用 28/28）/
+`pwsh ./scripts/check-docs.ps1` 全绿。
+
+---
+
 ## [1.0.640] — 2026-12-08
 
 ### Bedrock 缓存断点按模型族取舍 + 源码体积闸门放宽到 9000 行

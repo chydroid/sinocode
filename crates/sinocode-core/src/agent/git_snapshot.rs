@@ -72,7 +72,7 @@ pub(super) async fn collect_git_snapshot(root: &Path) -> Option<String> {
     };
 
     let mut block = format!(
-        "\n\n=== Git 快照（补充信息，非权威，可能已过时）===\n\
+        "\n\n=== Git 快照（补充信息；有冲突时以工具实测为准）===\n\
          分支: {} | {}\n",
         branch, status_line
     );

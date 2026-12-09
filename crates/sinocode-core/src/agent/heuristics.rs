@@ -623,8 +623,28 @@ pub(super) const MAX_AUTO_CONTINUE_NUDGES: u32 = 1;
 pub(super) fn is_wait_polling_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_tool_result" | "session_tool_result" | "check_command" | "kill_background_command"
+        "read_tool_result"
+            | "session_tool_result"
+            | "check_command"
+            | "kill_background_command"
+            // 框架自带的作业控制三件套：await 后台编译/测试时模型就是在等结果。
+            // 2026-12-09 会话实证：模型等 `cargo test` 期间连续 `job_list`/`job_output`
+            // 轮询 20+ 轮，两个工具都是 Low 风险（=只读），于是被当成"只读空转"
+            // 计入低产出与只读打转，每隔几轮注入一条过期守卫提示，模型再花一整轮
+            // 回复「系统提醒是陈旧的」——等一个 75 秒的测试烧掉了 25 轮上下文。
+            | "job_list"
+            | "job_output"
     )
+}
+
+/// 是否为框架自带的**后台作业控制**工具（`job_list` / `job_output`）。
+///
+/// 与 [`is_wait_polling_tool`] 分开：`read_tool_result` / `check_command` 的
+/// 空轮询本身可能是病态循环（2026-11-16 会话 27 次轮询不存在的批次），仍需
+/// 计入重复调用/打转；而 `job_list`/`job_output` 是等真实后台进程的官方姿势，
+/// 反复查同一个作业属于正常推进，不应进重复签名窗口。
+pub(super) fn is_background_job_tool(name: &str) -> bool {
+    matches!(name, "job_list" | "job_output")
 }
 
 /// 是否为「记账/等待类」工具：调用它们不代表任务有实质进展。
@@ -1958,9 +1978,9 @@ pub(super) fn recent_tool_results_are_informative(messages: &[ChatMessage]) -> b
 
 /// 框架自己写出、会持续追加的后台命令日志路径。
 ///
-/// `read_file` 这类日志是官方引导的进度查看方式（回执里就写着「查看进度:
-/// read_file 读日志（实时追加）」），不能被「相同参数重复读」提示当成静态
-/// 源码的重复读取（2026-12-06 00:08 会话：轮询 `bg-1.log` 第 3 次即被提示）。
+/// 回执首选 `job_output`，`read_file` 读日志是兜底且官方认可的进度查看方式
+/// （日志随进程推进而增长），不能被「相同参数重复读」提示当成静态源码的重复
+/// 读取（2026-12-06 00:08 会话：轮询 `bg-1.log` 第 3 次即被提示）。
 pub(super) fn is_background_log_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     normalized.contains(".sinocode/background/") && normalized.ends_with(".log")
@@ -2194,8 +2214,35 @@ pub(super) fn build_low_output_nudge(stage: u8, rounds: u64) -> String {
     }
 }
 
-/// 单次 run 内最多注入多少次「完全相同工具调用」自纠偏提示。
+/// 守卫提示的去重指纹：数字归一后取哈希。
 ///
+/// 守卫阈值是「持续区间」而不是一次性事件（例如「已连续约 N 秒、M 轮只读」），
+/// 每秒的数字都在变。若按原文去重，同一条提示会每隔几轮换一次数字重新投递，
+/// 模型仍把它读成新的指令并逐轮复述。把连续数字折叠成 `#` 后，同一族的提示
+/// 共享一个指纹，一次 run 内只投递一次。
+pub(super) fn guard_nudge_fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut in_digits = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                '#'.hash(&mut hasher);
+            }
+            in_digits = true;
+        } else {
+            in_digits = false;
+            if ch.is_whitespace() {
+                ' '.hash(&mut hasher);
+            } else {
+                ch.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// 单次 run 内最多注入多少次「完全相同工具调用」自纠偏提示。///
 /// 对标 ZCode `ModelAnomalyGuardConfig.maxBudgetWarningsPerTurn`（默认 3）与
 /// DSH `repeat-tool-reminder` 的 `[3, 5, 8]` 梯度：提示是给模型的自纠偏信号，
 /// 不是无限复读的日志。超过次数后不再注入，避免守卫本身把上下文变成噪音。

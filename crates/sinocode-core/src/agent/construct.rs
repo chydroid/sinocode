@@ -221,6 +221,10 @@ impl AgentLoop {
             event_rx: Some(event_rx),
             messages: Vec::new(),
             pending_think_only_nudge: None,
+            pending_guard_nudges: Vec::new(),
+            guard_nudges_emitted: std::collections::HashSet::new(),
+            guard_nudges_delivered: 0,
+            last_delivered_guard_nudge: None,
             think_only_model_switched: false,
             compaction_summary_carried: false,
             messages_mirror: None,
@@ -368,6 +372,41 @@ impl AgentLoop {
                 }
             })
             .clone()
+    }
+
+    /// 投递一条**一次性**行为守卫提示（重复工具 / 只读打转 / 低产出 / 首次落笔）。
+    ///
+    /// 与直接 `messages.push(ChatMessage::system(..))` 的区别：不写历史，只在下一
+    /// 次推理的动态后缀里出现一轮，然后消失。历史里留存的守卫提示会逐轮复读
+    /// （2026-12-09 会话：同一条过期断言被模型回复了 25 次「系统提醒是陈旧的」）。
+    ///
+    /// 同一族提示（数字归一后同一文本）在一次 run 内只投递一次：阈值是一个
+    /// 区间而不是事件，计数器越过阈值后会一直在阈值之上，不去重就是定时复读。
+    pub(crate) fn push_guard_nudge(&mut self, nudge: impl Into<String>) {
+        let nudge = nudge.into();
+        if nudge.trim().is_empty() {
+            return;
+        }
+        let fingerprint = super::heuristics::guard_nudge_fingerprint(&nudge);
+        if !self.guard_nudges_emitted.insert(fingerprint) {
+            debug!("守卫提示已在本 run 投递过，跳过重复投递");
+            return;
+        }
+        // 同一轮最多携带三条：低产出提示（Inferring 阶段）+ churn + 重复调用提示
+        // 可能落在同一次组装窗口里；再多就让动态后缀变成噪音，也让模型难以挑出动作。
+        if self.pending_guard_nudges.len() >= 3 {
+            self.pending_guard_nudges.remove(0);
+        }
+        self.pending_guard_nudges.push(nudge);
+    }
+
+    /// 清空尚未投递的守卫提示与去重指纹。
+    ///
+    /// 出现**成功写操作**时调用：此时"尚未修改任何文件"族断言已经过期，继续
+    /// 投递会让模型花整轮反驳（2026-12-09 会话 09:18–09:22 实证）。
+    pub(crate) fn clear_guard_nudges(&mut self) {
+        self.pending_guard_nudges.clear();
+        self.guard_nudges_emitted.clear();
     }
 
     /// 获取当前状态

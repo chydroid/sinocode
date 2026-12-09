@@ -1061,15 +1061,24 @@ pub(super) fn format_background_launch(
     match (&launch.pid, &launch.log_path) {
         (Some(pid), Some(log)) => {
             msg.push_str(&format!(
-                "\n输出日志: {}\n查看进度: read_file 读上面的日志文件（实时追加，不受截断影响）\n\
+                "\n输出日志: {}\n查看进度: 首选 job_output(id={}) 读输出（可分页、带退出码）；read_file 读日志为兜底\n\
                  查看存活: tasklist /FI \"PID eq {}\"（Windows）或 ps -p {}（Unix）\n\
                  终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix，负号表示整组）",
                 log.display(),
+                launch.id,
                 pid,
                 pid,
                 pid,
                 pid
             ));
+            // 管道过滤会让 stdout 在进程退出前不落盘（`... | tail -40` 实测日志只有
+            // 表头，模型以为任务没开始，连续空轮询）。这里是唯一能提前告知的时机。
+            if command.contains('|') {
+                msg.push_str(
+                    "\n⚠ 命令含管道（|）：stdout 会先被管道进程吃掉，日志在命令结束前通常为空。\
+                     等进度请用 job_output，或去掉 tail/head 之类的管道再后台运行。",
+                );
+            }
         }
         (Some(pid), None) => {
             msg.push_str(&format!(
@@ -2177,4 +2186,31 @@ mod system_mutation_tests {
         assert!(classify_system_mutation("git status").is_none());
         assert!(classify_system_mutation("Get-ChildItem").is_none());
     }
+}
+
+#[test]
+fn background_launch_receipt_warns_about_pipe_and_points_to_job_output() {
+    use super::*;
+    use std::path::PathBuf;
+    let launch = BackgroundLaunch {
+        id: 7,
+        pid: Some(1234),
+        log_path: Some(PathBuf::from("D:/proj/.sinocode/background/bg-7.log")),
+    };
+    let plain = format_background_launch(&launch, "cargo test", &PathBuf::from("D:/proj"));
+    assert!(
+        plain.contains("job_output(id=7)"),
+        "回执应首选 job_output（可分页、带退出码），实际: {plain}"
+    );
+    assert!(!plain.contains("命令含管道"), "无管道命令不应出现管道告警");
+
+    let piped = format_background_launch(
+        &launch,
+        "cargo test 2>&1 | tail -40",
+        &PathBuf::from("D:/proj"),
+    );
+    assert!(
+        piped.contains("命令含管道"),
+        "含管道时必须在启动回执里警告日志不会实时落盘: {piped}"
+    );
 }

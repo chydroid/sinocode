@@ -132,6 +132,9 @@ impl AgentLoop {
 
         // v1.0.389：重置本轮"是否发生过写操作"标记（同 run()），作为 auto_review 门槛
         self.task_mutation_observed = false;
+        // 守卫提示去重与待投递队列按 run 重置（同 run()）
+        self.guard_nudges_emitted.clear();
+        self.pending_guard_nudges.clear();
         // 未补回的改动失败按轮次结账（同 run()）
         self.pending_failed_mutations.clear();
 

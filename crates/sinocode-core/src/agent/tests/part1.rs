@@ -6482,6 +6482,10 @@ fn test_is_wait_polling_tool() {
     assert!(is_wait_polling_tool("session_tool_result"));
     assert!(is_wait_polling_tool("check_command"));
     assert!(is_wait_polling_tool("kill_background_command"));
+    // 2026-12-09 会话：等 `cargo test` 期间连续 job_list/job_output 轮询 20+ 轮，
+    // 两者都是 Low 风险（只读），此前漏在名单外 → 被当成只读空转反复告警。
+    assert!(is_wait_polling_tool("job_list"));
+    assert!(is_wait_polling_tool("job_output"));
     assert!(!is_wait_polling_tool("read_file"));
     assert!(!is_wait_polling_tool("run_command"));
     assert!(!is_wait_polling_tool("edit_file"));
@@ -7018,12 +7022,18 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
     agent.config.max_iterations = 60;
     let _ = agent.run_turn("审计一下".to_string()).await;
 
+    // 守卫提示走一次性通道（window 后 drain 到 Tier3），不再作为独立 system
+    // 消息留在历史里；这里钉住「投递确实发生」+「历史里没有可复读的过期断言」。
     assert!(
-        agent
+        agent.guard_nudges_delivered >= 1,
+        "churn 收敛提示必须经一次性通道投递给模型"
+    );
+    assert!(
+        !agent
             .messages
             .iter()
             .any(|m| m.role == "system" && m.content.as_text().contains("你已连续多次只读")),
-        "churn 收敛提示必须进入消息历史（模型可见）"
+        "守卫提示不得作为 system 消息永久留在历史（否则模型逐轮复读「系统提醒是陈旧的」）"
     );
 }
 
@@ -7104,23 +7114,20 @@ async fn test_repeat_tool_advisory_reaches_model_in_full_permission_mode() {
 
     let _ = agent.run_turn("读一下".to_string()).await;
 
-    let advisory_msgs = agent
-        .messages
-        .iter()
-        .filter(|m| {
-            m.role == "system"
-                && m.content
-                    .as_text()
-                    .contains("以完全相同的参数连续调用 `read_file`")
-        })
-        .count();
     assert_eq!(
         agent.repeat_tool_advisory_count, MAX_REPEAT_TOOL_ADVISORIES,
         "自纠偏提示必须按 run 封顶"
     );
     assert_eq!(
-        advisory_msgs, MAX_REPEAT_TOOL_ADVISORIES,
-        "自纠偏提示必须进入模型可见历史，且不超过配额（全权模式此前是静默放行）"
+        agent.guard_nudges_delivered, MAX_REPEAT_TOOL_ADVISORIES,
+        "自纠偏提示必须逐条投递给模型（一次性通道），且不超过配额（全权模式此前是静默放行）"
+    );
+    assert!(
+        !agent.messages.iter().any(|m| m.role == "system"
+            && m.content
+                .as_text()
+                .contains("以完全相同的参数连续调用 `read_file`")),
+        "自纠偏提示不得留在历史里被逐轮复读"
     );
 }
 
@@ -7207,14 +7214,16 @@ async fn test_repeat_tool_advisory_reaches_model_on_executor_doom_path() {
         agent.repeat_tool_advisory_count, 1,
         "执行器 doom 路径必须消耗一次自纠偏提示配额"
     );
+    assert_eq!(
+        agent.guard_nudges_delivered, 1,
+        "WaitingApproval 路径也必须把自纠偏提示经一次性通道送达模型"
+    );
     assert!(
-        agent.messages.iter().any(|m| {
-            m.role == "system"
-                && m.content
-                    .as_text()
-                    .contains("以完全相同的参数连续调用 `read_file`")
-        }),
-        "WaitingApproval 路径也必须把自纠偏提示送入模型可见历史"
+        !agent.messages.iter().any(|m| m.role == "system"
+            && m.content
+                .as_text()
+                .contains("以完全相同的参数连续调用 `read_file`")),
+        "自纠偏提示不得留在历史里"
     );
 }
 
@@ -7295,15 +7304,14 @@ async fn test_low_output_nudge_includes_task_plan_anchor() {
 
     let _ = agent.run_turn("改 /model".to_string()).await;
 
+    let delivered = agent
+        .last_delivered_guard_nudge
+        .as_deref()
+        .expect("低产出收敛提示必须经一次性通道投递给模型");
     assert!(
-        agent.messages.iter().any(|m| {
-            m.role == "system"
-                && m.content
-                    .as_text()
-                    .contains("已外化的任务清单（直接按未完成项执行，不要重新规划）")
-                && m.content.as_text().contains("定位 /model 选择逻辑")
-        }),
-        "stage-0 收敛提示必须携带已外化的任务清单"
+        delivered.contains("已外化的任务清单（直接按未完成项执行，不要重新规划）")
+            && delivered.contains("定位 /model 选择逻辑"),
+        "stage-0 收敛提示必须携带已外化的任务清单，实际: {delivered}"
     );
 }
 
@@ -7631,5 +7639,137 @@ async fn test_goal_gate_blocks_english_summary_for_chinese_goal() {
         matches!(verdict, GoalGateVerdict::NeedsMoreWork(_)),
         "中文任务下的英文总结必须被 Goal Gate 拦截: {:?}",
         verdict
+    );
+}
+
+/// 2026-12-09 会话：等一个 75 秒的 `cargo test` 期间，模型用框架自带的
+/// `job_list` / `job_output` 轮询 20+ 轮。两者都是 Low 风险（只读），此前
+/// 不在等待类名单里 → 被当成"只读空转"计入低产出与只读打转，每隔几轮注入
+/// 一条过期守卫提示，模型再花整轮回复「系统提醒是陈旧的」。
+#[test]
+fn background_job_polling_tools_are_wait_polling() {
+    for name in [
+        "job_list",
+        "job_output",
+        "check_command",
+        "read_tool_result",
+    ] {
+        assert!(
+            is_wait_polling_tool(name),
+            "{name} 属于等待轮询，不应计入只读空转"
+        );
+    }
+    // 真正会改变工作区的调用不能被豁免
+    assert!(!is_wait_polling_tool("edit_file"));
+    assert!(!is_wait_polling_tool("run_command"));
+}
+
+/// 守卫提示去重指纹：数字归一（阈值是区间，秒数/轮数逐轮变化）。
+#[test]
+fn guard_nudge_fingerprint_collapses_digits() {
+    assert_eq!(
+        guard_nudge_fingerprint("已连续 612 秒、18 轮只读"),
+        guard_nudge_fingerprint("已连续 1204 秒、30 轮只读")
+    );
+    assert_ne!(
+        guard_nudge_fingerprint("已连续 612 秒、18 轮只读"),
+        guard_nudge_fingerprint("你刚以完全相同的参数连续调用 read_file 6 次")
+    );
+}
+
+/// 回归（2026-12-09）：成功写操作**之后**的守卫提示仍必须被投递。
+///
+/// `task_mutation_observed` 在整个 run 内保持 true。若在每轮 Executing 都按它
+/// 清空 pending，则写操作之后 Deciding 刚推入的 churn/重复提示会在下一次
+/// `step_prompt` drain 之前被误删——守卫从此静默失效。本用例先 edit_file 成功，
+/// 再交替重读两个文件触发 churn，断言提示确实经一次性通道投递。
+#[tokio::test]
+async fn guard_nudge_after_mutation_is_still_delivered() {
+    use sinocode_models::types::{ChatResponse, Choice, Usage};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn tool_resp(name: &str, args: &str) -> ChatResponse {
+        static N: AtomicU32 = AtomicU32::new(0);
+        ChatResponse {
+            capture: Default::default(),
+            id: "m".into(),
+            model: "mm".into(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant_with_tools(
+                    "",
+                    vec![sinocode_models::types::ToolCall {
+                        id: format!("call_{}", N.fetch_add(1, Ordering::Relaxed)),
+                        call_type: "function".into(),
+                        function: sinocode_models::types::FunctionCall {
+                            name: name.into(),
+                            arguments: args.into(),
+                        },
+                    }],
+                ),
+                finish_reason: "tool_calls".into(),
+            }],
+            usage: Usage {
+                cache_fields_reported: true,
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                ..Default::default()
+            },
+            thinking: None,
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a.rs");
+    let b = temp.path().join("b.rs");
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    let args_a = serde_json::json!({ "file_path": a.to_string_lossy() }).to_string();
+    let args_b = serde_json::json!({ "file_path": b.to_string_lossy() }).to_string();
+    let edit_args = serde_json::json!({
+        "file_path": a.to_string_lossy(),
+        "old_str": "fn a() {}",
+        "new_str": "fn a() { /* changed */ }"
+    })
+    .to_string();
+
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    let mut responses = vec![tool_resp("edit_file", &edit_args)];
+    // 交替重读两个文件：避开 doom_loop 的连续同签名判定，同时让每个目标达到
+    // churn 阈值（各 6 次）。顺序决定两目标计数最终都 >= 6。
+    for _ in 0..6 {
+        responses.push(tool_resp("read_file", &args_a));
+        responses.push(tool_resp("read_file", &args_b));
+    }
+    responses.push(MockQueueProvider::text_response("完成"));
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 40;
+    agent.config.max_low_output_iterations = 0;
+    agent.config.max_consecutive_no_content_iterations = 100;
+    // edit_file 是 Medium 风险：全权模式免审批，聚焦"提示是否被误删"。
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    let _ = agent.run_turn("改一下再复查".to_string()).await;
+
+    assert!(
+        agent.guard_nudges_delivered >= 1,
+        "写操作之后触发的守卫提示必须仍被投递（不得每轮 Executing 清空 pending）"
+    );
+    assert!(
+        agent
+            .last_delivered_guard_nudge
+            .as_deref()
+            .unwrap_or("")
+            .contains("只读"),
+        "投递的应是 churn 收敛提示，实际: {:?}",
+        agent.last_delivered_guard_nudge
     );
 }

@@ -284,15 +284,26 @@ impl AgentLoop {
         let tool_name: &str = &tc.function.name;
 
         // 记录工具签名用于循环检测（与 Executor 层 Doom Loop 同一身份函数，
-        // 含 offset/limit、old_str/new_str 等区分参数，避免翻页读/连续编辑误判）
-        let signature = sinocode_tools::executor::normalize_tool_identity(
-            tool_name,
-            args,
-            &self.executor.context().working_dir,
-        );
-        self.state.recent_tool_signatures.push_back(signature);
-        if self.state.recent_tool_signatures.len() > RECENT_TOOL_SIGNATURE_WINDOW {
-            self.state.recent_tool_signatures.pop_front();
+        // 含 offset/limit、old_str/new_str 等区分参数，避免翻页读/连续编辑误判）。
+        //
+        // 等待轮询类工具（job_list / job_output / read_tool_result / check_command）
+        // 不入窗口：等后台编译/测试时反复查同一作业就是正常推进（DSH 的
+        // 「作业完成会通知，不要 busy-poll」是提示，不是禁止）。否则 20 多轮
+        // 陈旧的「重复调用」自纠偏提示就会顶到 MAX_REPEAT_TOOL_ADVISORIES，
+        // 模型逐轮花在解释「我在等测试」上（2026-12-09 会话实证）。
+        //
+        // 只豁免 job_*：read_tool_result / check_command 的空轮询本身可能是
+        // 病态循环（2026-11-16 会话 27 次轮询不存在的批次），仍需计数。
+        if !super::super::heuristics::is_background_job_tool(tool_name) {
+            let signature = sinocode_tools::executor::normalize_tool_identity(
+                tool_name,
+                args,
+                &self.executor.context().working_dir,
+            );
+            self.state.recent_tool_signatures.push_back(signature);
+            if self.state.recent_tool_signatures.len() > RECENT_TOOL_SIGNATURE_WINDOW {
+                self.state.recent_tool_signatures.pop_front();
+            }
         }
 
         match result {

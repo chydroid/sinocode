@@ -415,7 +415,7 @@ impl AgentLoop {
         }
         let stage = self.repeat_tool_advisory_count as u8;
         let reminder = build_repeat_tool_reminder(stage, tool_name, repeat_count);
-        self.messages.push(ChatMessage::system(&reminder));
+        self.push_guard_nudge(reminder);
         self.repeat_tool_advisory_count += 1;
     }
 
@@ -469,7 +469,7 @@ impl AgentLoop {
                      要么立即修改文件推进任务，要么明确输出最终结论并结束。",
                     display_target
                 );
-                self.messages.push(ChatMessage::system(&hint));
+                self.push_guard_nudge(hint);
                 // 清空窗口，避免每轮都重复注入同一提示
                 self.state.recent_tool_signatures.clear();
             }

@@ -132,11 +132,12 @@ impl ToolExecutor {
                 let howto = match (bg_pid, bg_log) {
                     (Some(pid), Some(log)) => format!(
                         "\nPID: {}\n输出日志: {}\n\
-                         查看进度: read_file 读日志（实时追加）\n\
+                         查看进度: 首选 job_output(id={})；read_file 读日志为兜底\n\
                          查看存活: tasklist /FI \"PID eq {}\"（Windows）或 ps -p {}（Unix）\n\
                          终止进程: taskkill /PID {} /T（Windows）或 kill -TERM -{}（Unix）",
                         pid,
                         log.display(),
+                        bg_id,
                         pid,
                         pid,
                         pid,

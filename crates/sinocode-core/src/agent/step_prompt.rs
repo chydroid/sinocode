@@ -611,6 +611,16 @@ impl AgentLoop {
             dynamic_parts.push(nudge);
         }
 
+        // 行为守卫提示（重复工具 / 只读打转 / 低产出 / 首次落笔停滞）同样走
+        // Tier3 动态后缀，且**只投递一轮**：守卫在 Deciding/Executing 里写入
+        // pending，这里 drain 后即永久消失。历史里不再留任何守卫断言——
+        // 2026-12-09 会话里模型把留在历史里的过期断言逐轮复述了 25 次。
+        for nudge in self.pending_guard_nudges.drain(..) {
+            self.guard_nudges_delivered += 1;
+            self.last_delivered_guard_nudge = Some(nudge.clone());
+            dynamic_parts.push(nudge);
+        }
+
         // 4. System-reminder 注入（防止自主循环中的"乐观停止"）
         // 在自主循环模式（max_iterations > 1）下每轮注入"继续工作"提醒。
         // v1.0.388：iteration=0 不再注入。首轮还没有任何工具结果可"继续"，

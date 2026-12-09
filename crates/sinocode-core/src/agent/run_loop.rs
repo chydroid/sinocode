@@ -673,6 +673,10 @@ impl AgentLoop {
         self.readonly_calls_without_parallel = 0;
         // v1.0.389：重置本轮"是否发生过写操作"标记，作为 auto_review 的触发门槛
         self.task_mutation_observed = false;
+        // 守卫提示的投递去重指纹按 run 重置：新用户输入可能正是"继续/修复"，
+        // 同一族提示应允许在新任务里重新出现一次。
+        self.guard_nudges_emitted.clear();
+        self.pending_guard_nudges.clear();
         // 规则 3.7「只给方案不落地」的拦截配额按 run 归零：新用户输入后应重新允许拦一次。
         self.plan_only_stop_blocked = false;
         // 未补回的改动失败按轮次结账：上一轮的失败不该拦住这一轮的新任务收尾。
@@ -923,8 +927,14 @@ impl AgentLoop {
                 // 后台子代理可能已经完成过写操作（apply_async_completion →
                 // impl_finalize 置位 task_mutation_observed），这里必须同步，否则
                 // 主循环仍以为「没落笔」，会在后台任务结束后误报停滞。
-                if self.task_mutation_observed {
+                // 与前台路径同口径：只在首次观测到写操作时复位计数并作废
+                // 「尚未落笔」族提示。
+                if self.task_mutation_observed && !first_mutation_seen {
                     first_mutation_seen = true;
+                    low_output_iterations = 0;
+                    low_output_nudge_stage = 0;
+                    low_output_seen_targets.clear();
+                    self.clear_guard_nudges();
                 }
                 // 后台任务完成是有效推进：重新计时，避免把等待/轮询时长算成空转。
                 mutation_stall_started = std::time::Instant::now();
@@ -988,7 +998,7 @@ impl AgentLoop {
                             "首次写操作停滞守卫：{}s / {} 轮仍无成功写操作，注入收敛提示",
                             elapsed, rounds
                         );
-                        self.messages.push(ChatMessage::system(&nudge));
+                        self.push_guard_nudge(nudge);
                     }
                     super::heuristics::MutationStallAction::Recover => {
                         let reason = format!(
@@ -1567,10 +1577,16 @@ impl AgentLoop {
                             .unwrap_or(0);
                         // 轮询等待类工具（长编译/长批次期间的 check_command 等）不算
                         // "只读空转"：模型是在等真实任务完成，不是在反复推导。
-                        let iter_polling_only = !iter_tools.is_empty()
+                        // 框架自己引导的 `.sinocode/background/bg-N.log` 进度读取同理：
+                        // 日志随进程推进而增长，逐次读它是官方建议的等待方式。
+                        let iter_polling_only = (!iter_tools.is_empty()
                             && iter_tools
                                 .iter()
-                                .all(|(name, _)| is_wait_polling_tool(name));
+                                .all(|(name, _)| is_wait_polling_tool(name)))
+                            || self
+                                .last_inference_tool_calls
+                                .as_deref()
+                                .is_some_and(super::heuristics::is_background_log_poll);
                         if iter_polling_only {
                             low_output_iterations = 0;
                             low_output_nudge_stage = 0;
@@ -1685,7 +1701,8 @@ impl AgentLoop {
                                 // 以 system 角色注入：user 角色会被 resolve_root_task_goal
                                 // 当作"最近一条用户指令"回溯成继续包装器的目标（2026-11-16
                                 // 01:08 会话：nudge 以 user 入史后目标回溯被污染）。
-                                self.messages.push(ChatMessage::system(&nudge));
+                                // 走一次性守卫通道：只投递一轮，不留进历史被逐轮复读。
+                                self.push_guard_nudge(nudge);
                                 low_output_nudge_stage = low_output_nudge_stage.saturating_add(1);
                                 info!(
                                     "低产出空转守卫：连续低产出迭代达 {}，已注入第 {} 阶段收敛提示（累计 {}）",
@@ -1848,8 +1865,22 @@ impl AgentLoop {
                     // 首次成功写操作出现后，本次 run 内不再启用「迟迟不落笔」守卫。
                     // `task_mutation_observed` 只在 MUTATING_TOOL_NAMES 成功时置位
                     // （impl_finalize.rs），与权限/审批结果一致。
-                    if self.task_mutation_observed {
+                    //
+                    // 只在**首次**观测到写操作的那一轮做复位：该标记整轮 run 内保持
+                    // true，若每轮都清空 pending，后续轮次里刚推入的守卫提示会在
+                    // 下一次 step_prompt drain 之前被误删。
+                    if self.task_mutation_observed && !first_mutation_seen {
                         first_mutation_seen = true;
+                        // 成功落笔是**确定性推进**：低产出/只读取证类计数必须归零，
+                        // 否则"还没有任何文件改动"的守卫会带着编辑前的旧计数继续
+                        // 累加，在真正推进之后仍判定停滞（2026-12-09 会话：09:16:40
+                        // 已成功改文件，09:18–09:22 仍反复注入"尚未修改任何文件"）。
+                        low_output_iterations = 0;
+                        low_output_nudge_stage = 0;
+                        low_output_seen_targets.clear();
+                        mutation_stall_advisory_sent = false;
+                        // 已投递/待投递的"尚未落笔"族提示全部作废。
+                        self.clear_guard_nudges();
                     }
                     info!("Executing 步骤完成，当前状态={:?}", self.state.state);
                 }

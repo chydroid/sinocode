@@ -566,6 +566,12 @@ impl ToolRegistry {
             let mut entry = String::new();
             if let Some(s) = snippet {
                 entry.push_str(&format!("**{}**: {}\n", tool.name, s));
+            } else if !guidelines.is_empty() {
+                // 只有 guidelines、没有 snippet 的工具（run_command / todo_write 等）
+                // 也必须带工具名头。否则这些 bullet 会挂在**上一个工具**名下——
+                // 实测 `run_command` 的「删除/移动前先 search_files」被读成了
+                // read_file 的指南，`todo_write` 的参数契约则完全无归属。
+                entry.push_str(&format!("**{}**:\n", tool.name));
             }
             for g in guidelines {
                 entry.push_str(&format!("  - {}\n", g));
@@ -1304,21 +1310,21 @@ impl ToolRegistry {
                     "file_path": {"type": "string", "description": "绝对路径（必填）"},
                     "edits": {
                         "type": "array",
-                        "description": "批量编辑（与 old_str/new_str 二选一）：每条基于原文件匹配、须唯一且不重叠，全部校验通过后原子写入；同文件多处不相邻改动优先用本参数",
+                        "description": "批量编辑（与 old_str/new_str 二选一）：多条对原文件匹配、唯一不重叠，全部校验通过后原子写入；同文件多处不相邻改动优先用本参数",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "old_str": {"type": "string", "description": "旧内容（逐字精确含缩进空白换行，须在文件内唯一）"},
-                                "new_str": {"type": "string", "description": "新内容；删除显式传空串 \"\""},
-                                "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
+                                "old_str": {"type": "string", "description": "旧内容（逐字，唯一）"},
+                                "new_str": {"type": "string", "description": "新内容（删除传空串 \"\"）"},
+                                "start_line": {"type": "integer", "description": "1-based 行号（多匹配时缩范围）"},
                                 "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"}
                             },
                             "required": ["old_str", "new_str"]
                         }
                     },
-                    "old_str": {"type": "string", "description": "单编辑旧内容（与 edits 二选一，必填，逐字精确含缩进空白换行，须在文件内唯一）"},
-                    "new_str": {"type": "string", "description": "单编辑新内容（与 edits 二选一，必填，省略即失败；删除显式传空串 \"\"）"},
-                    "start_line": {"type": "integer", "description": "1-based 行号，多匹配时缩小范围"},
+                    "old_str": {"type": "string", "description": "单编辑旧内容（与 edits 二选一；必填、逐字唯一）"},
+                    "new_str": {"type": "string", "description": "单编辑新内容（与 edits 二选一；必填，删除传空串 \"\"）"},
+                    "start_line": {"type": "integer", "description": "1-based 行号（多匹配时缩范围）"},
                     "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
                     "then_run": {"type": "object", "description": "替换后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
                 },
@@ -1396,6 +1402,8 @@ impl ToolRegistry {
             .with_usage_guidelines([
                 "删除/移动前先 search_files 确认路径；批量/递归用 shell 语法，勿逐文件循环调用",
                 "命令由「环境信息」的 Shell 直接执行（Windows 默认 Git Bash，可在设置切 PowerShell）：勿再嵌套一层同壳调用（外层会展开 $变量）；字面 $ 用单引号",
+                "后台命令别把输出管道给 tail/head（进程退出前日志为空，读它只会空转）；要看进度用 job_output，省略管道",
+                "同一 target 下不要并发跑两个 cargo 编译/测试：抢 build lock 会互相阻塞（实测两轮都卡在 Blocking waiting for file lock）",
             ])
             .with_output_schema(serde_json::json!({
                 "type": "object",

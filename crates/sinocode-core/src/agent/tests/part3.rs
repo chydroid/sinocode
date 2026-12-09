@@ -898,3 +898,77 @@ async fn idle_timeout_first_is_soft_notice_second_terminates() {
         "自愈阶段不得用警告色打扰用户"
     );
 }
+
+// ===================================================================
+// 行为守卫提示：一次性投递（2026-12-09 复读事故回归）
+// ===================================================================
+
+/// 2026-12-09 09:17–09:22 会话：守卫提示被 `messages.push` 永久留在历史里，
+/// 模型逐轮读到过期断言「你已连续多次只读…始终没有实际文件改动」，同一句
+/// 「系统提醒是陈旧的」复读 25 次。守卫提示必须只出现在**当轮** Tier3 动态
+/// 后缀，历史里留下任何独立 system 副本都算回归。
+#[tokio::test]
+async fn guard_nudge_lands_only_in_tier3_dynamic_suffix() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    let nudge = "（系统守卫提示）你已连续多轮只读，尚未修改任何文件";
+    agent.push_guard_nudge(nudge);
+    agent.messages.push(ChatMessage::user("继续".to_string()));
+    agent.step_build_prompt().await.unwrap();
+
+    assert!(
+        agent.pending_guard_nudges.is_empty(),
+        "待投递队列必须在组装时被消费，不得残留到下一轮"
+    );
+    let systems: Vec<&ChatMessage> = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .collect();
+    let tier3 = systems
+        .iter()
+        .find(|m| m.name.as_deref() == Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME))
+        .expect("Tier3 必须带 sinocode_dynamic 标记");
+    assert!(
+        tier3.content.as_text().contains(nudge),
+        "守卫提示必须落在 Tier3 动态后缀"
+    );
+    assert_eq!(
+        systems.len(),
+        3,
+        "守卫提示不得作为独立 system 消息落进历史（应恰好 Tier1/2/3 三条）"
+    );
+}
+
+/// 守卫阈值是持续区间而不是一次性事件：数字每轮都在变（「已连续 612 秒、
+/// 18 轮」→「已连续 1204 秒、30 轮」）。按原文去重会换皮复读，数字归一后
+/// 必须判定为同一族，一次 run 内只投递一次。
+#[test]
+fn guard_nudge_dedupes_same_family_across_changing_numbers() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    agent.push_guard_nudge("（系统守卫提示）已连续约 612 秒、18 轮只读探索");
+    agent.push_guard_nudge("（系统守卫提示）已连续约 1204 秒、30 轮只读探索");
+    assert_eq!(
+        agent.pending_guard_nudges.len(),
+        1,
+        "同一族守卫提示（仅数字不同）在一次 run 内只投递一次"
+    );
+    // 文案族不同（低产出 vs 重复工具）仍应各自投递，不能误合并
+    agent.push_guard_nudge("（系统守卫提示）你刚以完全相同的参数连续调用 `read_file` 6 次");
+    assert_eq!(agent.pending_guard_nudges.len(), 2);
+}
+
+/// 成功写操作后，`clear_guard_nudges` 必须同时清掉待投递队列与去重指纹：
+/// 断言已过期，且后续新任务里同一族提示仍应能再次触发。
+#[test]
+fn clear_guard_nudges_resets_pending_and_fingerprints() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    agent.push_guard_nudge("（系统守卫提示）尚未修改任何文件");
+    agent.clear_guard_nudges();
+    assert!(agent.pending_guard_nudges.is_empty());
+    agent.push_guard_nudge("（系统守卫提示）尚未修改任何文件");
+    assert_eq!(
+        agent.pending_guard_nudges.len(),
+        1,
+        "清空指纹后同一文案应可重新投递"
+    );
+}

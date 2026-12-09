@@ -1140,3 +1140,22 @@ fn tool_list_generation_tracks_mcp_lifecycle() {
     registry.unregister_mcp_tools("ghost");
     assert_eq!(registry.tool_list_generation(), before);
 }
+/// 回归（2026-12-09 提示词审计）：只有 guidelines、没有 snippet 的工具
+/// （run_command / todo_write）必须自带 `**工具名**:` 头。此前它们没有头，
+/// bullet 被挂到**上一个工具**名下——run_command 的「删除/移动前先
+/// search_files」读成了 read_file 的指南，todo_write 的参数契约完全无归属。
+#[test]
+fn system_prompt_section_labels_guideline_only_tools() {
+    let r = ToolRegistry::new();
+    r.register_builtin_tools().unwrap();
+    let section = r.system_prompt_section();
+    for tool in r.all() {
+        if tool.system_prompt_snippet.is_none() && !tool.usage_guidelines.is_empty() {
+            assert!(
+                section.contains(&format!("**{}**:", tool.name)),
+                "只有 guidelines 的工具 {} 缺少名字头，指南会被挂到别的工具名下",
+                tool.name
+            );
+        }
+    }
+}
