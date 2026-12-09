@@ -2115,20 +2115,31 @@ impl CheckpointCallbackWrapper {
         user_message: &str,
         conversation: &[serde_json::Value],
     ) -> Option<usize> {
-        let round_index = {
+        // GUI 路径下每条用户消息都会新建一个 CheckpointCallbackWrapper（见
+        // chat.rs::send_message_impl），其内存注册表初始为空；若继续用 reg.len()
+        // 作轮次号，则每轮都会得到 0，前端点第 N 轮回退时 find_round_checkpoint(N)
+        // 必然落空。改以持久化检查点的 round_index 最大值 +1 作为下一轮次号，
+        // 保证跨消息、跨 wrapper 单调递增（清理旧检查点后也不会重号）。
+        let round_index = self
+            .inner
+            .list_checkpoints()
+            .iter()
+            .filter_map(|meta| meta.round_index)
+            .max()
+            .map_or(0, |max| max + 1);
+
+        {
             let mut reg = self
                 .round_checkpoints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let idx = reg.len();
             reg.push(RoundCheckpointInfo {
-                round_index: idx,
-                checkpoint_id: String::new(), // 占位，创建成功后填充
+                round_index,
+                checkpoint_id: String::new(), // 占位，创建成功后由全量重建填充
                 message_count: conversation.len(),
                 user_message: user_message.to_string(),
             });
-            idx
-        };
+        }
 
         let desc = format!("本轮聊天开始（D{}）", round_index + 1);
         match self
@@ -2137,13 +2148,9 @@ impl CheckpointCallbackWrapper {
             .await
         {
             Ok(checkpoint_id) => {
-                let mut reg = self
-                    .round_checkpoints
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = reg.get_mut(round_index) {
-                    entry.checkpoint_id = checkpoint_id.clone();
-                }
+                // 以持久化结果为准全量重建注册表：新建 wrapper 的内存表
+                // 初始只有当前一轮，不重建会导致历史轮次 find_round_checkpoint 落空。
+                self.rebuild_round_checkpoints_from_storage();
                 info!("已创建轮次检查点 D{}: {}", round_index + 1, checkpoint_id);
                 Some(round_index)
             }
@@ -2197,9 +2204,8 @@ impl CheckpointCallbackWrapper {
             .round_checkpoints
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !reg.is_empty() {
-            return; // 已有数据，无需重建
-        }
+        // 不再因 reg 非空而跳过：create_round_checkpoint 在新建 wrapper 上
+        // 只压入了当前一轮的占位项，必须全量重建才能覆盖历史轮次。
         let checkpoints = self.inner.list_checkpoints();
         let mut rebuilt: Vec<RoundCheckpointInfo> = checkpoints
             .into_iter()
@@ -2286,6 +2292,52 @@ mod tests {
         .unwrap();
 
         (project_dir, storage_dir, manager)
+    }
+
+    /// 回归：GUI 每条用户消息都会新建 CheckpointCallbackWrapper（内存注册表为空），
+    /// 轮次号必须跨 wrapper 递增，否则前端点第 N 轮回退时找不到目标检查点。
+    #[tokio::test]
+    async fn test_round_checkpoint_index_across_fresh_wrappers() {
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = TempDir::new().unwrap();
+        let mk_manager = || {
+            CheckpointManager::new(
+                project_dir.path().to_path_buf(),
+                storage_dir.path().to_path_buf(),
+                10,
+            )
+            .unwrap()
+        };
+        let conversation = vec![serde_json::json!({"role": "user", "content": "q"})];
+
+        // 模拟三条用户消息：每条都在发送时新建 wrapper（GUI 路径的真实行为）。
+        // 必须在上一次 checkpoint 持久化之后再建 manager，使其 new() 加载到最新索引。
+        let first = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            first.create_round_checkpoint("q1", &conversation).await,
+            Some(0)
+        );
+
+        let second = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            second.create_round_checkpoint("q2", &conversation).await,
+            Some(1)
+        );
+
+        let third = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            third.create_round_checkpoint("q3", &conversation).await,
+            Some(2)
+        );
+
+        // 回退侧拿到的是最新 wrapper，重建后必须能按 0/1/2 找到各自检查点
+        let rewind_side = super::CheckpointCallbackWrapper::new(mk_manager());
+        rewind_side.rebuild_round_checkpoints_from_storage();
+        let r0 = rewind_side.find_round_checkpoint(0).expect("round 0");
+        let r1 = rewind_side.find_round_checkpoint(1).expect("round 1");
+        let r2 = rewind_side.find_round_checkpoint(2).expect("round 2");
+        assert_ne!(r0.checkpoint_id, r1.checkpoint_id);
+        assert_ne!(r1.checkpoint_id, r2.checkpoint_id);
     }
 
     /// 测试检查点管理器初始化
