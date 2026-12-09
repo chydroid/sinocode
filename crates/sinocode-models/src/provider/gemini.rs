@@ -619,6 +619,27 @@ impl ModelProvider for GeminiProvider {
 /// Gemini 流式响应格式为 SSE，每个 data 行包含一个完整的
 /// GenerateContentResponse JSON 对象。
 ///
+/// 依据「本轮完整文本」计算应向前端吐出的增量，并同步更新累积文本。
+///
+/// - 新文本以上一轮累积为前缀：增量 = 去掉前缀后的尾部，累积追加该尾部。
+/// - 否则（网关改写/重置）：整段都是增量，累积直接置为新文本。
+///
+/// 两种分支都令 `accumulated` 精确等于 `new_full`，避免旧实现「先赋值再 push」
+/// 导致累积翻倍、后续 `starts_with` 永久失配、同一段被反复吐出的 bug。
+fn text_increment(accumulated: &mut String, new_full: &str) -> String {
+    if new_full.is_empty() {
+        return String::new();
+    }
+    if new_full.starts_with(accumulated.as_str()) {
+        let inc = new_full[accumulated.len()..].to_string();
+        accumulated.push_str(&inc);
+        inc
+    } else {
+        *accumulated = new_full.to_string();
+        new_full.to_string()
+    }
+}
+
 /// 流式响应中的 candidates 数组包含增量内容，每个 chunk 可能：
 /// - 包含新的文本片段
 /// - 包含 functionCall
@@ -795,22 +816,7 @@ impl GeminiSseStream {
             .collect::<Vec<_>>()
             .join("");
 
-        let incremental_text = if !new_full_text.is_empty() {
-            // 如果 new_full_text 以 accumulated_text 开头，取增量
-            if new_full_text.starts_with(&self.accumulated_text) {
-                new_full_text[self.accumulated_text.len()..].to_string()
-            } else {
-                // 重置累积文本
-                self.accumulated_text = new_full_text.clone();
-                new_full_text.clone()
-            }
-        } else {
-            String::new()
-        };
-
-        if !incremental_text.is_empty() {
-            self.accumulated_text.push_str(&incremental_text);
-        }
+        let incremental_text = text_increment(&mut self.accumulated_text, &new_full_text);
 
         // 构建输出
         if incremental_text.is_empty()
@@ -940,6 +946,29 @@ mod tests {
 
     fn request() -> ChatRequest {
         ChatRequest::new("gemini-2.5-pro", vec![ChatMessage::user("输出 JSON")])
+    }
+
+    /// 回归：累积文本必须与本轮完整文本精确相等。
+    /// 旧实现在「重置」分支先赋值再 push 同一段，得到 `new+new`，
+    /// 之后 starts_with 永久失配、同一段被反复吐出。
+    #[test]
+    fn text_increment_keeps_accumulated_equal_to_full_text() {
+        let mut acc = String::new();
+        // 首次：整段即增量
+        assert_eq!(text_increment(&mut acc, "你好"), "你好");
+        assert_eq!(acc, "你好");
+        // 续片：只吐增量
+        assert_eq!(text_increment(&mut acc, "你好世界"), "世界");
+        assert_eq!(acc, "你好世界");
+        // 网关改写文本（不以累积为前缀）：整段重新吐，累积精确重置而非翻倍
+        assert_eq!(text_increment(&mut acc, "重写文本"), "重写文本");
+        assert_eq!(acc, "重写文本", "重置后累积必须等于新文本，不能是 new+new");
+        // 重置后再次续片仍正确去重
+        assert_eq!(text_increment(&mut acc, "重写文本续"), "续");
+        assert_eq!(acc, "重写文本续");
+        // 空文本不产生增量、不破坏累积
+        assert_eq!(text_increment(&mut acc, ""), "");
+        assert_eq!(acc, "重写文本续");
     }
 
     /// 默认路径不得出现结构化输出字段：wire 字节与旧版一致。
