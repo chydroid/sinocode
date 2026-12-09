@@ -233,6 +233,8 @@ impl AgentLoop {
             current_task_id: None,
             last_verification_failed: false,
             acceptance_spec: None,
+            acceptance_gate_blocks: 0,
+            acceptance_gate_tool_count: 0,
             last_todo_write_fingerprint: None,
             last_emitted_task_phase: std::sync::Mutex::new(None),
             initial_images: Vec::new(),

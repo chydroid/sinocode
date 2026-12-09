@@ -3158,6 +3158,14 @@ pub struct AgentLoop {
     /// 仅内存态、不随会话持久化：恢复会话后不误拦，最多少拦一次。
     acceptance_spec: Option<crate::goal_evaluator::AcceptanceSpec>,
 
+    /// 验收门禁专属防复读闩锁（12-09 bug 修复）。
+    ///
+    /// 刻意与 `strong_summary_gate_blocks` 分离：后者被 todo 未清零、中间进度等
+    /// 启发式规则共用，验收若复用它，首次失败会被其它规则提前 arm 的闩锁误判为
+    /// 「无新工作的复读」而静默放行，使确定性验收形同虚设。
+    acceptance_gate_blocks: u32,
+    acceptance_gate_tool_count: u64,
+
     /// 上一次成功 `todo_write` 的规范参数指纹，用于识别无变化的重复同步。
     last_todo_write_fingerprint: Option<String>,
 

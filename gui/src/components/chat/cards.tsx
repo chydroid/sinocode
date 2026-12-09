@@ -380,13 +380,23 @@ export const SummaryChangesCard = memo(function SummaryChangesCard({
     refresh();
     // 监听后端广播：会话文件变更发生变化时刷新（联动编辑器/其他入口的接受/还原操作）
     let unlisten: (() => void) | null = null;
+    let cancelled = false;
     const setup = async () => {
-      unlisten = await listen("session-changes-updated", () => {
+      const un = await listen("session-changes-updated", () => {
         refresh();
       });
+      // 12-09 bug：await 期间 effect 可能已被 cleanup / 依赖变化重跑；此时
+      // cleanup 读到的 unlisten 仍为 null，若不在这里自注销，监听器会泄漏并
+      // 持有过期的 refresh 闭包。
+      if (cancelled) {
+        un();
+        return;
+      }
+      unlisten = un;
     };
     setup().catch(() => {});
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, [refresh, interactive, cachedSnapshot]);

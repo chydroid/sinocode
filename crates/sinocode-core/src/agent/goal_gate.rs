@@ -345,6 +345,24 @@ impl AgentLoop {
         self.state.goal_gate_react_count += 1;
     }
 
+    /// 验收门禁专属闩锁：仅当验收自身此前拦截过、且此后无新有效工作才放行。
+    ///
+    /// 刻意不复用 [`Self::gate_block_repeat_without_progress`]（读
+    /// `strong_summary_gate_blocks`）：后者被 todo 未清零、中间进度等启发式规则
+    /// 共用，验收首次失败会被它们提前 arm 的闩锁误判为「无新工作的复读」而静默
+    /// 放行，确定性验收形同虚设（12-09 bug）。
+    pub(super) fn acceptance_block_repeat_without_progress(&self) -> bool {
+        self.acceptance_gate_blocks > 0
+            && self.state.work_tool_call_count <= self.acceptance_gate_tool_count
+    }
+
+    fn record_acceptance_gate_block(&mut self) {
+        self.acceptance_gate_blocks += 1;
+        self.acceptance_gate_tool_count = self.state.work_tool_call_count;
+        // 沿用全局反应上限，避免验收永远过不了时无限循环。
+        self.state.goal_gate_react_count += 1;
+    }
+
     /// 会话中是否出现过**真实**工具结果。
     ///
     /// 推理期间 `self.messages` 是「真实历史 + prompt 装配段」的混合体：
@@ -418,17 +436,19 @@ impl AgentLoop {
             // 执行成本（Impossible / NeedsMoreWork 的原 hint 保持不动）。
             GoalGateVerdict::Completed => {
                 if let Some(hint) = self.run_acceptance().await {
-                    // 与其它收尾拦截共用防复读闩锁：模型修完再收尾是期望行为；
+                    // 用验收专属闩锁（12-09 bug）：模型修完再收尾是期望行为；
                     // 若验收永远过不了（例如环境缺依赖）且模型没有新工作，
-                    // 放行停止，避免把模型锁死成死循环。
-                    if self.gate_block_repeat_without_progress() {
+                    // 放行停止，避免把模型锁死成死循环。不能读共享的
+                    // `strong_summary_gate_blocks`——它会被本轮先前的 todo 未完成
+                    // 等启发式拦截提前 arm，使验收首次失败被误判为复读而放行。
+                    if self.acceptance_block_repeat_without_progress() {
                         warn!(
                             "Goal Gate 验收拦截后无新工具工作，强制放行以避免重复总结: {}",
                             hint
                         );
                         return GoalGateVerdict::Completed;
                     }
-                    self.record_summary_gate_block();
+                    self.record_acceptance_gate_block();
                     warn!(
                         "Goal Gate 验收未通过（第 {}/{} 次反应），注入补救提示",
                         self.state.goal_gate_react_count, MAX_GOAL_REACT

@@ -7611,6 +7611,51 @@ async fn acceptance_file_gate_blocks_then_latch_releases_after_fix() {
     );
 }
 
+/// 12-09 bug：验收首次失败不能被其它启发式规则提前 arm 的共享闩锁静默放行。
+///
+/// 复现：本轮先因 todo 未清零被规则 7.8 拦截（arm 了 `strong_summary_gate_blocks`），
+/// 模型只调 todo_write 清 todo（bookkeeping，不增 work count），随后验收失败。
+/// 旧实现用 `gate_block_repeat_without_progress()` 看到 blocks>0 且无新工作 →
+/// 直接 Completed，确定性验收从未真正拦下。
+#[tokio::test]
+async fn acceptance_first_failure_not_swallowed_by_heuristic_shared_latch() {
+    use crate::goal_evaluator::{AcceptanceFile, AcceptanceSpec};
+
+    let temp = tempfile::tempdir().unwrap();
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 4;
+    agent.state.work_tool_call_count = 4;
+    agent.set_project_root(temp.path().to_path_buf());
+    agent.set_acceptance_spec(Some(AcceptanceSpec {
+        commands: vec![],
+        files: vec![AcceptanceFile {
+            path: "out.txt".to_string(),
+            exists: Some(true),
+            content_contains: None,
+        }],
+    }));
+
+    // 模拟规则 7.8 在本轮早先已 arm 共享闩锁（todo 未清零被拦一次）。
+    agent.record_summary_gate_block();
+    assert!(agent.gate_block_repeat_without_progress());
+
+    let content = "<summary-start>\n已完成：任务完成。\n</summary-end>";
+    // 旧实现在这里因共享闩锁直接返回 Completed；修复后验收首次失败必须拦下。
+    match agent.goal_gate_check(content).await {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("验收未通过"),
+                "验收失败应注入补救提示: {hint}"
+            );
+            assert!(hint.contains("out.txt"), "应点名缺失文件: {hint}");
+        }
+        other => panic!("验收首次失败被共享闩锁静默放行，得到 {:?}", other),
+    }
+}
+
 /// 验收命令失败必须拦下，且执行验收本身不得计入工具调用序列。
 #[tokio::test]
 async fn acceptance_command_failure_blocks_without_recording_tool_call() {

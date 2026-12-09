@@ -156,6 +156,10 @@ impl JsonRpcResponse {
 struct McpToolDefinition {
     name: String,
     description: String,
+    // MCP 协议（tools/list）标准字段名为 inputSchema（驼峰）；客户端
+    // `mcp::McpTool` 与 conformance 基线均按此解析。缺少 rename 会发出
+    // snake_case 的 input_schema，导致外部客户端读不到工具参数 schema。
+    #[serde(rename = "inputSchema")]
     input_schema: serde_json::Value,
 }
 
@@ -575,7 +579,12 @@ mod tests {
             }),
         };
         let json = serde_json::to_string(&tool).unwrap();
-        assert!(json.contains("\"input_schema\""));
+        // 12-09 bug：必须输出 MCP 标准字段名 inputSchema，而非 snake_case。
+        assert!(json.contains("\"inputSchema\""), "实际序列化: {json}");
+        assert!(
+            !json.contains("\"input_schema\""),
+            "不得输出 snake_case 字段名: {json}"
+        );
         assert!(json.contains("\"read_file\""));
     }
 
@@ -688,7 +697,12 @@ mod tests {
         let first_tool = &tools[0];
         assert!(first_tool["name"].is_string());
         assert!(first_tool["description"].is_string());
-        assert!(first_tool["input_schema"].is_object());
+        // 12-09 bug：tools/list 必须按 MCP 规范返回 inputSchema。
+        assert!(
+            first_tool["inputSchema"].is_object(),
+            "tools/list 应含 inputSchema，实际: {first_tool}"
+        );
+        assert!(first_tool["input_schema"].is_null());
     }
 
     #[tokio::test]
