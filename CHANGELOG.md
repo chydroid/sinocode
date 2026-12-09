@@ -1,6 +1,6 @@
 ## [未发布] — 2026-12-09
 
-### 守卫提示一次性投递 + 后台作业轮询豁免 + 提示词去重 + 缓存命中率根因定位
+### 守卫提示一次性投递 + 后台作业轮询豁免 + 提示词去重 + 缓存命中率根因定位 + 离线 harness 变体
 
 #### 1｜守卫提示从「历史」改为「当轮一次性投递」（复读事故）
 
@@ -77,6 +77,41 @@
 组内单成员模型（`magpie/workbuddy/hy4flash-free`）。完整证据、逐日命中率、
 零命中聚类与服务端逐请求账本见 `docs/cache-hit-rate-audit-2026-12-09.md`。
 
+#### 5｜离线评估可做 harness 开/关 A/B（`EvalCase.harness`）
+
+**问题**：`ScriptedProvider` 按轮次返回脚本、**不读 `ChatRequest`**，所以提示词 /
+Skills 元数据的改动在离线评估里完全不可观测，此前也没有任何机制给同一用例叠加
+"harness 开"与"harness 关"再比对结果——想验证一条守卫/提示改动是否真的改变行为，
+只能靠人工看真实会话。
+
+**实现**：
+
+- `EvalCase` 新增 `#[serde(default)] harness: Option<HarnessVariant>`；
+  `HarnessVariant { package_dir: Option<String>, deny_tools: Vec<String> }`
+  描述"叠加什么"：一个可跟踪的插件包目录 + 一份进程内工具拒绝名单。
+- `runner.rs::apply_harness_variant` 在 `agent.run(prompt)` **之前**装配：
+  `package_dir` 经 `PluginCompatLayer` 显式 `load_hooks` / `load_skills` 注入
+  `HookManager` 与 Skills 摘要；`deny_tools` 注册为进程内 `sdk::Extension`
+  （PreToolUse 返回 `Deny`）；最后 `set_hook_manager` 交给 `AgentLoop`。
+  退回自动发现不行——普通插件扫描只认 `.sinocode` / `.claude`（都在
+  `.gitignore` 内），被跟踪的包永远加载不到，故必须显式走 `PluginCompatLayer`。
+- 新增被跟踪的 `plugins/harness/` 插件包（`.claude-plugin/plugin.json` +
+  `hooks/hooks.json` 的 `PreToolUse` → `echo deny` + 一个 Skill），供离线用例
+  引用而不依赖本机私有目录。
+- `PluginRuntime::skill_metadata_summary` 的三层降级逻辑抽成纯函数
+  `render_skill_metadata_summary(&[Skill])`，供 runner 直接复用（不构造整个
+  `PluginRuntime`）。
+- `SkillMetadata.disable_model_invocation` 补 `alias = "disable-model-invocation"`，
+  让连字符键（Claude 生态常见写法）也能解析。
+
+**验证**：`crates/sinocode-evals/tests/harness.rs` 新增 A/B 契约
+`harness_variant_flips_same_case_outcome`：同一条 case 跑两遍，基线
+`tool_failures == 0` 且文件存在，变体（插件包 + `deny_tools`）`tool_failures == 1`
+且文件不存在，断言两者失败数不等——这就是"开/关 harness 结果确实不同"。
+`harness_variant_deny_tools_alone_is_effective` 单独覆盖不依赖 shell 的进程内
+拒绝路径。注意 PreToolUse 拒绝**不会**让工具从 `tool_sequence` 消失（拒绝发生在
+`ToolCallStarted` 之后），所以断言落在失败计数/文件状态上。
+
 #### 验证
 
 `cargo check --workspace --all-targets` / `cargo clippy --workspace --all-targets
@@ -85,8 +120,15 @@ sinocode-core --lib agent::`（712 passed）/ `cargo test -p sinocode-tools --li
 registry::`（38 passed，全 crate 814 passed）/ `cargo test -p sinocode-core --test
 token_diagnostic` / `cargo test -p sinocode-tools --test mcp_conformance` /
 `cargo metadata --locked` / `cargo fmt --all -- --check` /
-`pwsh ./scripts/check-wiring.ps1`（164 契约 + 4 发布链，零引用 28/28）/
+`pwsh ./scripts/check-wiring.ps1`（166 契约 + 4 发布链，零引用 28/28）/
 `pwsh ./scripts/check-docs.ps1` 全绿。
+
+离线 harness 变体（第 5 项）另跑：`cargo check -p sinocode-evals --all-targets` /
+`cargo test -p sinocode-evals`（8 harness + 27 lib）/ `cargo clippy -p
+sinocode-evals -p sinocode-plugins --all-targets -- -D warnings` /
+`cargo test -p sinocode-plugins --lib skills`（11 passed）/ `--lib runtime::`
+（31 passed）/ `pwsh ./scripts/check-wiring.ps1`（166 契约，新增
+`eval-harness-variant-wired` 与 `eval-harness-package-load` 两条防接线被删）。
 
 ---
 

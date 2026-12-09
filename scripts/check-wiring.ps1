@@ -841,6 +841,19 @@ $contracts = @(
         # needle 带 `AgentStreamEvent::System(` 前缀，避免与同文件里的纯函数定义撞车。
         id = 'stream-idle-soft-notice'; needle = 'AgentStreamEvent::System(idle_timeout_soft_notice('; minFiles = 1
         note = 'collect_stream 首次 idle 超时必须以 System（灰色信息框）告知「还在等、最多再等多久」；删掉就退回全程静默'
+    },
+    @{
+        # P0 离线 A/B：ScriptedProvider 不读 ChatRequest，提示词/Skills 改动在离线
+        # 评估里不可观测；唯一能翻转结果的拦截面是 PreToolUse，所以 runner 必须在
+        # agent.run 之前真实装配变体。定义与调用同在 runner.rs，按命中行数计。
+        id = 'eval-harness-variant-wired'; needle = 'apply_harness_variant'; minHits = 2
+        note = 'case.rs 定义 HarnessVariant + runner.rs 定义并调用装配函数；删掉调用等于变体只存在于数据结构，开/关 harness 跑出同一结果'
+    },
+    @{
+        # 仓库内被跟踪的 harness 包必须显式加载：普通插件发现只扫 .sinocode/.claude
+        # （均在 .gitignore 内），不显式走 PluginCompatLayer 则该包永远不生效。
+        id = 'eval-harness-package-load'; needle = 'PluginCompatLayer::new(dir.clone())'; minFiles = 1
+        note = 'HarnessVariant.package_dir 必须经 PluginCompatLayer 显式加载被跟踪插件包；退回自动发现会让 plugins/harness 的 hooks/skills 静默不生效'
     }
 )
 

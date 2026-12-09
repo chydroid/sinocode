@@ -5,7 +5,10 @@
 use serde_json::json;
 use sinocode_evals::stress_tasks::stress_suite;
 use sinocode_evals::tasks::{create_then_read_case, offline_suite};
-use sinocode_evals::{run_case, run_suite, EvalCase, Expectations, ScriptedToolCall, ScriptedTurn};
+use sinocode_evals::{
+    run_case, run_suite, EvalCase, Expectations, FileExpectation, HarnessVariant, ScriptedToolCall,
+    ScriptedTurn, TranscriptEventKind,
+};
 use std::io::Cursor;
 
 /// 1) 离线任务集全部跑通，且报告含全部 5 项指标
@@ -107,6 +110,7 @@ async fn script_turns_exhausted_gives_clear_error() {
             prompt_tokens: 10,
             completion_tokens: 5,
         }],
+        harness: None,
         expect: Expectations {
             expect_done: false, // 耗尽时以 Error 终态结束
             expect_error_contains: Some("脚本轮次耗尽".to_string()),
@@ -174,7 +178,183 @@ async fn runner_error_is_isolated_to_single_case() {
     );
 }
 
-/// 6) 复杂代码任务压测集全部跑通（多文件编排/冲突恢复/门禁/批量编辑/同批去重）
+/// 6) harness 变体开关对**同一 case** 产生可观测差异（离线 A/B 契约）
+///
+/// `ScriptedProvider` 按轮次返回脚本、不读 `ChatRequest`，因此提示词与 Skills
+/// 元数据在离线评估里不可观测；唯一能改变结果的拦截面是 PreToolUse。这里用
+/// 同一条 case 跑两遍——`harness: None` 与开启变体——断言：
+/// - 基线：`write_file` 成功、目标文件存在、0 次工具失败；
+/// - 变体：目标文件**不存在**、`tool_failures == 1`、工具结果里带拒绝文案。
+///
+/// 注意：PreToolUse 拒绝**不会**把工具从 `tool_sequence` 里去掉（拒绝在
+/// `ToolCallStarted` 之后、执行之前发生），所以断言必须落在失败计数/文件状态上，
+/// 不能断言 `tool_sequence` 变短。
+#[tokio::test]
+async fn harness_variant_flips_same_case_outcome() {
+    // 单工具写文件 → 文本收尾。变体拒绝后工具结果已配对，仍能进入下一轮正常结束。
+    let base = write_once_case("harness-ab-write-file", "out.txt");
+
+    // 基线：文件应被创建、无失败
+    let baseline = run_case(&base).await.expect("基线运行失败");
+    assert_eq!(
+        baseline.transcript.tool_sequence(),
+        vec!["write_file".to_string()],
+        "基线应调用一次 write_file"
+    );
+    assert_eq!(baseline.metrics.tool_failures, 0, "基线不应有工具失败");
+    assert!(
+        baseline.success,
+        "基线应按断言判通过: {:#?}",
+        baseline.checks
+    );
+
+    // 变体：插件包（echo deny）+ 进程内拒绝名单同时拦截 write_file
+    let mut variant_case = base.clone();
+    variant_case.id = "harness-ab-write-file-variant".to_string();
+    variant_case.harness = Some(HarnessVariant {
+        package_dir: Some("plugins/harness".to_string()),
+        deny_tools: vec!["write_file".to_string()],
+    });
+    variant_case.expect = Expectations {
+        tool_sequence: vec!["write_file".to_string()],
+        // 文件必须不存在（拒绝生效的直接证据）
+        files: vec![FileExpectation {
+            path: "out.txt".into(),
+            exists: Some(false),
+            content_contains: None,
+            content_equals: None,
+            has_bom: None,
+        }],
+        // 拒绝会配对一次失败结果
+        tool_failures: 1,
+        ..Expectations::default()
+    };
+
+    let variant = run_case(&variant_case).await.expect("变体运行失败");
+    assert_eq!(
+        variant.metrics.tool_failures, 1,
+        "变体应产生 1 次工具失败: {:#?}",
+        variant.checks
+    );
+    // 拒绝文案出现在 ToolResult 事件里
+    let denied = variant.transcript.events.iter().any(|e| {
+        matches!(
+            &e.kind,
+            TranscriptEventKind::ToolResult {
+                success: false,
+                error_message: Some(msg),
+                ..
+            } if msg.contains("PreToolUse")
+        )
+    });
+    assert!(denied, "工具结果应带 PreToolUse 拒绝文案");
+    // 文件断言通过 = 文件确实没被创建
+    assert!(
+        variant
+            .checks
+            .iter()
+            .any(|c| c.name == "file:out.txt" && c.passed),
+        "变体应通过「文件不存在」断言: {:#?}",
+        variant.checks
+    );
+    assert!(
+        variant.success,
+        "变体按预期断言应判通过: {:#?}",
+        variant.checks
+    );
+
+    // 同一 case、仅 harness 开关不同 → 结果不同（这就是 A/B 的意义）
+    assert_ne!(
+        baseline.metrics.tool_failures, variant.metrics.tool_failures,
+        "开/关 harness 的工具失败数必须不同"
+    );
+}
+
+/// 7) 进程内 deny_tools 单独生效（不依赖插件包，也不经 shell）
+#[tokio::test]
+async fn harness_variant_deny_tools_alone_is_effective() {
+    let mut case = write_once_case("harness-deny-tools-only", "only.txt");
+    // 只开进程内拒绝，不给插件包
+    case.harness = Some(HarnessVariant {
+        package_dir: None,
+        deny_tools: vec!["write_file".to_string()],
+    });
+    case.expect = Expectations {
+        tool_sequence: vec!["write_file".to_string()],
+        files: vec![FileExpectation {
+            path: "only.txt".into(),
+            exists: Some(false),
+            content_contains: None,
+            content_equals: None,
+            has_bom: None,
+        }],
+        tool_failures: 1,
+        ..Expectations::default()
+    };
+
+    let outcome = run_case(&case).await.expect("运行器不应报错");
+    assert_eq!(
+        outcome.metrics.tool_failures, 1,
+        "deny_tools 应拦下一次 write_file: {:#?}",
+        outcome.checks
+    );
+    assert!(
+        outcome
+            .checks
+            .iter()
+            .any(|c| c.name == "file:only.txt" && c.passed),
+        "write_file 被拒后 only.txt 不应存在: {:#?}",
+        outcome.checks
+    );
+    assert!(outcome.success, "变体按断言应判通过: {:#?}", outcome.checks);
+}
+
+/// 构造「写一个文件 → 文本收尾」的最小 case（供 A/B 两遍复用）
+fn write_once_case(id: &str, file_name: &str) -> EvalCase {
+    EvalCase {
+        id: id.to_string(),
+        description: "同一 case 开/关 harness 变体的差异".to_string(),
+        prompt: format!("创建 {file_name}。"),
+        fixture_files: vec![],
+        turns: vec![
+            ScriptedTurn {
+                text: String::new(),
+                tool_calls: vec![ScriptedToolCall {
+                    id: "call-write-1".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({
+                        "file_path": format!("${{WORKDIR}}/{file_name}"),
+                        "content": "hello\n"
+                    }),
+                }],
+                prompt_tokens: 100,
+                completion_tokens: 20,
+            },
+            // 收尾正文必须 >30 字节且带完成信号，否则 Goal Gate 规则 5
+            // （「回复过短」）会拦下并要求继续工作，脚本就得多备一轮响应。
+            ScriptedTurn {
+                text: "已完成：目标文件已写入，任务完成。".to_string(),
+                tool_calls: vec![],
+                prompt_tokens: 120,
+                completion_tokens: 20,
+            },
+        ],
+        harness: None,
+        expect: Expectations {
+            tool_sequence: vec!["write_file".to_string()],
+            files: vec![FileExpectation {
+                path: file_name.into(),
+                exists: Some(true),
+                content_contains: None,
+                content_equals: Some("hello\n".to_string()),
+                has_bom: None,
+            }],
+            ..Expectations::default()
+        },
+    }
+}
+
+/// 8) 复杂代码任务压测集全部跑通（多文件编排/冲突恢复/门禁/批量编辑/同批去重）
 #[tokio::test]
 async fn stress_suite_passes() {
     let cases = stress_suite();

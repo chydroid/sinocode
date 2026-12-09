@@ -20,7 +20,7 @@
 | `sinocode-tools` | `ToolRegistry`、`ToolExecutor`、`ToolHandler`、`ToolContext`、`Tool` |
 | `sinocode-sandbox` | `SandboxGuard`、权限与审计 |
 | `sinocode-plugins` | `PluginRuntime`、`HookManager`、Skills/Hooks/Commands、一等扩展 SDK |
-| `sinocode-evals` | `run_case` / `run_suite` / `EvalReport` / `offline_suite()`（离线评测框架） |
+| `sinocode-evals` | `run_case` / `run_suite` / `EvalReport` / `offline_suite()` / `HarnessVariant`（离线评测框架；`EvalCase.harness` 给同一用例叠加插件包与进程内工具拒绝，做开/关 harness 的离线 A/B） |
 
 ## 3. 最小嵌入骨架（示意，非可直接编译的示例）
 

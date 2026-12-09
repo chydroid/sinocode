@@ -115,6 +115,7 @@ fn deep_cross_file_rename_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：两个文件均已改名为 new_name，复核搜索无残留。"),
         ],
+        harness: None,
         expect: Expectations {
             files: vec![
                 FileExpectation {
@@ -190,6 +191,7 @@ fn deep_batch_edit_atomicity_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：name 与 port 均已更新。"),
         ],
+        harness: None,
         expect: Expectations {
             tool_failures: 1,
             files: vec![tasks::file_equals(
@@ -232,6 +234,7 @@ fn deep_crlf_preservation_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：beta 已改为 BETA，换行风格未变。"),
         ],
+        harness: None,
         expect: Expectations {
             files: vec![tasks::file_equals("crlf.txt", "alpha\r\nBETA\r\ngamma\r\n")],
             max_iterations: Some(3),
@@ -284,6 +287,7 @@ fn deep_ambiguous_match_disambiguation_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：只把第二个函数里的 println 改成了 y。"),
         ],
+        harness: None,
         expect: Expectations {
             tool_failures: 1,
             files: vec![FileExpectation {
@@ -343,6 +347,7 @@ fn deep_paged_read_then_remote_edit_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：最后一行已改为 line-2999-fixed，其余行未动。"),
         ],
+        harness: None,
         expect: Expectations {
             files: vec![FileExpectation {
                 path: "big.log".into(),
@@ -388,6 +393,7 @@ fn deep_mixed_eol_segment_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：只改了 x1/x2，LF 段落仍是 LF，CRLF 段落仍是 CRLF。"),
         ],
+        harness: None,
         expect: Expectations {
             files: vec![tasks::file_equals(
                 "mixed.txt",
@@ -433,6 +439,7 @@ fn deep_mixed_eol_batch_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：两条编辑分别落在 LF / CRLF 段落，换行均保持原样。"),
         ],
+        harness: None,
         expect: Expectations {
             files: vec![tasks::file_equals(
                 "mixed_batch.txt",
@@ -472,6 +479,7 @@ fn deep_single_line_split_eol_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：只拆分了 x 行，新换行沿用该行的 LF，CRLF 段落未变。"),
         ],
+        harness: None,
         expect: Expectations {
             files: vec![tasks::file_equals("split.txt", "a\r\nb\r\nx1\nx2\nc\r\n")],
             max_iterations: Some(3),
@@ -509,6 +517,7 @@ fn deep_write_preserves_bom_case() -> EvalCase {
             )]),
             tasks::text_turn("已完成：内容已整体替换，原有 UTF-8 BOM 保留。"),
         ],
+        harness: None,
         expect: Expectations {
             files: vec![tasks::file_with_bom("bom.txt", "first\nsecond\n")],
             max_iterations: Some(3),

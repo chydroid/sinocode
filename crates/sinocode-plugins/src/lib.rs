@@ -54,8 +54,8 @@ pub use resolution::{
     resolve_sourced, Conflict, DotDir, ResolutionReport, ResourceKind, ResourceSource, Sourced,
 };
 pub use runtime::{
-    ConversationMessage, HookExecutionResult, PluginRuntime, PluginRuntimeSkillLoader,
-    SkillContext, SkillExecutionResult,
+    render_skill_metadata_summary, ConversationMessage, HookExecutionResult, PluginRuntime,
+    PluginRuntimeSkillLoader, SkillContext, SkillExecutionResult,
 };
 pub use skills::{Skill, SkillContent, SkillMetadata};
 pub use subagents::{

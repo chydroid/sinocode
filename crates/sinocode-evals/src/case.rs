@@ -29,6 +29,25 @@ pub struct EvalCase {
     pub turns: Vec<ScriptedTurn>,
     /// 期望与断言
     pub expect: Expectations,
+    /// 可选的 harness 变体（hook / 插件包 / 进程内拦截）。
+    ///
+    /// 用于「同一任务、开/关 harness」的离线 A/B：`ScriptedProvider` 不看
+    /// 请求体，所以 Skills 元数据与提示词改动在离线评估里不可观测，只有
+    /// Hook 与进程内扩展会改变工具执行结果。None 表示保持基线行为。
+    #[serde(default)]
+    pub harness: Option<HarnessVariant>,
+}
+
+/// 评估变体：给同一条 case 叠加 harness 侧的确定性差异
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HarnessVariant {
+    /// 仓库内插件包目录（相对仓库根，如 `plugins/harness`；也接受绝对路径）。
+    /// 会加载该包的 `hooks/hooks.json` 与 `skills/`。
+    #[serde(default)]
+    pub package_dir: Option<String>,
+    /// 进程内 PreToolUse 拒绝名单（确定性、跨平台、不经 shell）
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
 }
 
 /// 一轮脚本化模型响应

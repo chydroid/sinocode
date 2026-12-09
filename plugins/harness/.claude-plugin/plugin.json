@@ -1,0 +1,6 @@
+{
+  "name": "sinocode-harness",
+  "version": "0.1.0",
+  "description": "SinoCode 离线评估 harness 包：为 eval 变体（harness 开/关 A/B）提供可跟踪的 Hook 与 Skill 定义。",
+  "skills": ["./skills/harness-guard"]
+}

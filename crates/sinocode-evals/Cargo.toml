@@ -29,6 +29,7 @@ regex = { workspace = true }
 # workspace 内部 crate
 sinocode-core = { path = "../sinocode-core" }
 sinocode-models = { path = "../sinocode-models" }
+sinocode-plugins = { path = "../sinocode-plugins" }
 sinocode-tools = { path = "../sinocode-tools" }
 
 # 离线任务在临时目录中执行

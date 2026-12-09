@@ -23,7 +23,9 @@ pub use admission::{
     CostEstimate, IssueKind, ScreeningVerdict,
 };
 pub use canary::{canary_suite, evaluate as evaluate_canary, CanaryFailure, CanaryReport};
-pub use case::{EvalCase, Expectations, FileExpectation, ScriptedToolCall, ScriptedTurn};
+pub use case::{
+    EvalCase, Expectations, FileExpectation, HarnessVariant, ScriptedToolCall, ScriptedTurn,
+};
 pub use export::{
     collect_redactions, export_training_traces, scrub_value, ExportOptions, ExportSummary,
 };

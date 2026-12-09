@@ -1033,121 +1033,7 @@ impl PluginRuntime {
     /// 超限时逐级降级（完整元数据 → 描述首句 → 纯名称），保证技能再多也不会
     /// 把系统提示撑爆或挤掉真正的行为规则。
     pub fn skill_metadata_summary(&self) -> String {
-        if self.plugin.skills.is_empty() {
-            return "当前没有可用的 Skill。".to_string();
-        }
-
-        const DESC_MAX_CHARS: usize = 250;
-        const TOTAL_BUDGET_CHARS: usize = 20_000;
-        const HEADER: &str = "## 可用的 Skills\n\n";
-        const FOOTER: &str = "\n只用上面列出的 Skills，不臆造技能名。\
-             要看完整内容（工作流/清单），用 read_file 读 `skill://<技能名>` 按需加载；\
-             任务与某技能的描述或触发词匹配时，先读完整内容再动手，不凭摘要臆测流程。";
-
-        fn truncate_chars(s: &str, max: usize) -> String {
-            if s.chars().count() <= max {
-                s.to_string()
-            } else {
-                let cut: String = s.chars().take(max).collect();
-                format!("{cut}…")
-            }
-        }
-
-        fn assemble(lines: &[String]) -> String {
-            format!("{HEADER}{}{FOOTER}", lines.join("\n"))
-        }
-
-        // 第 1 档：完整元数据（描述/标签/触发词）
-        let full: Vec<String> = self
-            .plugin
-            .skills
-            .iter()
-            .map(|skill| {
-                let meta = &skill.metadata;
-                let mut line = format!(
-                    "- **{}**: {}",
-                    meta.name,
-                    truncate_chars(&meta.description, DESC_MAX_CHARS)
-                );
-                if !meta.tags.is_empty() {
-                    line.push_str(&format!(" [标签: {}]", meta.tags.join(", ")));
-                }
-                if !meta.triggers.is_empty() {
-                    line.push_str(&format!(" [触发词: {}]", meta.triggers.join(", ")));
-                }
-                if meta.disable_model_invocation {
-                    line.push_str(" (需手动触发)");
-                }
-                line
-            })
-            .collect();
-        let summary = assemble(&full);
-        if summary.chars().count() <= TOTAL_BUDGET_CHARS {
-            return summary;
-        }
-
-        // 第 2 档：只留描述首句（≤100 字符），丢弃标签与触发词
-        let brief: Vec<String> = self
-            .plugin
-            .skills
-            .iter()
-            .map(|skill| {
-                let meta = &skill.metadata;
-                let head = meta
-                    .description
-                    .split(['。', '.', '\n'])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let desc = if head.is_empty() {
-                    truncate_chars(&meta.description, 100)
-                } else {
-                    truncate_chars(&head, 100)
-                };
-                let mut line = format!("- **{}**: {}", meta.name, desc);
-                if meta.disable_model_invocation {
-                    line.push_str(" (需手动触发)");
-                }
-                line
-            })
-            .collect();
-        let summary = assemble(&brief);
-        if summary.chars().count() <= TOTAL_BUDGET_CHARS {
-            tracing::debug!(
-                "Skills 清单超预算，已降级为描述首句（{} 个技能）",
-                brief.len()
-            );
-            return summary;
-        }
-
-        // 第 3 档：纯名称，仍超预算则截断并说明总数
-        let total = self.plugin.skills.len();
-        let mut names = String::from(HEADER);
-        let mut listed = 0usize;
-        for skill in &self.plugin.skills {
-            let name = &skill.metadata.name;
-            // 预留分隔符、截断提示与 FOOTER 的空间（预留量大于尾部实际长度，
-            // 保证最终整段仍落在 TOTAL_BUDGET_CHARS 以内）
-            if names.chars().count() + name.chars().count() + 256 > TOTAL_BUDGET_CHARS {
-                break;
-            }
-            if listed > 0 {
-                names.push('、');
-            }
-            names.push_str(name);
-            listed += 1;
-        }
-        if listed < total {
-            names.push_str(&format!(
-                "\n\n（共 {total} 个 Skill，仅列出前 {listed} 个）"
-            ));
-        }
-        names.push_str(FOOTER);
-        tracing::warn!(
-            "Skills 清单超出 {TOTAL_BUDGET_CHARS} 字符预算，已降级为纯名称列表（{listed}/{total}）"
-        );
-        names
+        render_skill_metadata_summary(&self.plugin.skills)
     }
 
     // =========================================================================
@@ -1407,6 +1293,128 @@ impl PluginRuntime {
         let resources = self.dynamic_resources();
         render_dynamic_resources(&resources)
     }
+}
+
+/// 把一组 Skill 渲染为可注入系统提示的元数据摘要。
+///
+/// 从 `PluginRuntime::skill_metadata_summary` 抽出的纯函数：离线评测需要
+/// 渲染「只加载了一个插件包」的 Skill 清单，而不必构造完整的 `PluginRuntime`。
+///
+/// 清单常驻静态前缀，必须设预算：单个描述截到 250 字符，整段限 20k 字符；
+/// 超限时逐级降级（完整元数据 → 描述首句 → 纯名称），保证技能再多也不会
+/// 把系统提示撑爆或挤掉真正的行为规则。
+pub fn render_skill_metadata_summary(skills: &[Skill]) -> String {
+    if skills.is_empty() {
+        return "当前没有可用的 Skill。".to_string();
+    }
+
+    const DESC_MAX_CHARS: usize = 250;
+    const TOTAL_BUDGET_CHARS: usize = 20_000;
+    const HEADER: &str = "## 可用的 Skills\n\n";
+    const FOOTER: &str = "\n只用上面列出的 Skills，不臆造技能名。\
+         要看完整内容（工作流/清单），用 read_file 读 `skill://<技能名>` 按需加载；\
+         任务与某技能的描述或触发词匹配时，先读完整内容再动手，不凭摘要臆测流程。";
+
+    fn truncate_chars(s: &str, max: usize) -> String {
+        if s.chars().count() <= max {
+            s.to_string()
+        } else {
+            let cut: String = s.chars().take(max).collect();
+            format!("{cut}…")
+        }
+    }
+
+    fn assemble(lines: &[String]) -> String {
+        format!("{HEADER}{}{FOOTER}", lines.join("\n"))
+    }
+
+    // 第 1 档：完整元数据（描述/标签/触发词）
+    let full: Vec<String> = skills
+        .iter()
+        .map(|skill| {
+            let meta = &skill.metadata;
+            let mut line = format!(
+                "- **{}**: {}",
+                meta.name,
+                truncate_chars(&meta.description, DESC_MAX_CHARS)
+            );
+            if !meta.tags.is_empty() {
+                line.push_str(&format!(" [标签: {}]", meta.tags.join(", ")));
+            }
+            if !meta.triggers.is_empty() {
+                line.push_str(&format!(" [触发词: {}]", meta.triggers.join(", ")));
+            }
+            if meta.disable_model_invocation {
+                line.push_str(" (需手动触发)");
+            }
+            line
+        })
+        .collect();
+    let summary = assemble(&full);
+    if summary.chars().count() <= TOTAL_BUDGET_CHARS {
+        return summary;
+    }
+
+    // 第 2 档：只留描述首句（≤100 字符），丢弃标签与触发词
+    let brief: Vec<String> = skills
+        .iter()
+        .map(|skill| {
+            let meta = &skill.metadata;
+            let head = meta
+                .description
+                .split(['。', '.', '\n'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let desc = if head.is_empty() {
+                truncate_chars(&meta.description, 100)
+            } else {
+                truncate_chars(&head, 100)
+            };
+            let mut line = format!("- **{}**: {}", meta.name, desc);
+            if meta.disable_model_invocation {
+                line.push_str(" (需手动触发)");
+            }
+            line
+        })
+        .collect();
+    let summary = assemble(&brief);
+    if summary.chars().count() <= TOTAL_BUDGET_CHARS {
+        tracing::debug!(
+            "Skills 清单超预算，已降级为描述首句（{} 个技能）",
+            brief.len()
+        );
+        return summary;
+    }
+
+    // 第 3 档：纯名称，仍超预算则截断并说明总数
+    let total = skills.len();
+    let mut names = String::from(HEADER);
+    let mut listed = 0usize;
+    for skill in skills {
+        let name = &skill.metadata.name;
+        // 预留分隔符、截断提示与 FOOTER 的空间（预留量大于尾部实际长度，
+        // 保证最终整段仍落在 TOTAL_BUDGET_CHARS 以内）
+        if names.chars().count() + name.chars().count() + 256 > TOTAL_BUDGET_CHARS {
+            break;
+        }
+        if listed > 0 {
+            names.push('、');
+        }
+        names.push_str(name);
+        listed += 1;
+    }
+    if listed < total {
+        names.push_str(&format!(
+            "\n\n（共 {total} 个 Skill，仅列出前 {listed} 个）"
+        ));
+    }
+    names.push_str(FOOTER);
+    tracing::warn!(
+        "Skills 清单超出 {TOTAL_BUDGET_CHARS} 字符预算，已降级为纯名称列表（{listed}/{total}）"
+    );
+    names
 }
 
 // =============================================================================

@@ -25,7 +25,10 @@ pub struct SkillMetadata {
     pub version: String,
 
     /// 是否禁止模型自动调用（有副作用的 Skill 应设为 true）
-    #[serde(default)]
+    ///
+    /// 兼容 Claude Code 前端的连字符写法 `disable-model-invocation`：
+    /// 未加 alias 时该键会被 serde 静默忽略，导致「声明了禁止自动调用却仍被调用」。
+    #[serde(default, alias = "disable-model-invocation")]
     pub disable_model_invocation: bool,
 
     /// 分类标签
@@ -171,7 +174,7 @@ struct SkillMetadataPartial {
     description: Option<String>,
     #[serde(default)]
     version: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "disable-model-invocation")]
     disable_model_invocation: Option<bool>,
     #[serde(default)]
     tags: Option<Vec<String>>,
@@ -319,6 +322,52 @@ mod tests {
         let loaded = SkillContent::load(&meta).expect("GBK SKILL.md 应能加载");
         assert_eq!(loaded.metadata.name, "gbk-skill");
         assert!(loaded.body.contains("帮助用户"));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Claude Code 前端使用连字符键 `disable-model-invocation`；
+    /// 未加 `serde(alias)` 时该键被静默忽略，禁止自动调用的声明形同虚设。
+    #[test]
+    fn test_hyphenated_disable_model_invocation_is_parsed() {
+        // 1) 完整 SkillMetadata（插件清单直接反序列化路径）
+        let meta: SkillMetadata = serde_yaml::from_str(
+            "name: dangerous\ndescription: 有副作用\ndisable-model-invocation: true\n",
+        )
+        .expect("连字符键应能被 SkillMetadata 解析");
+        assert!(
+            meta.disable_model_invocation,
+            "disable-model-invocation: true 必须生效"
+        );
+
+        // 2) 下划线旧写法仍然生效（别名不取代原名）
+        let legacy: SkillMetadata =
+            serde_yaml::from_str("name: legacy\ndescription: d\ndisable_model_invocation: true\n")
+                .expect("下划线键仍应可解析");
+        assert!(legacy.disable_model_invocation);
+
+        // 3) 按需加载路径：SkillContent::load 从 SKILL.md front matter 重新解析
+        let dir = std::env::temp_dir().join("sinocode_test_skill_hyphen_key");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("SKILL.md");
+        std::fs::write(
+            &path,
+            "---\nname: hyphen\ndescription: 连字符键\nversion: 2.0.0\ndisable-model-invocation: true\n---\n# Body\n",
+        )
+        .unwrap();
+
+        let base = SkillMetadata {
+            file_path: path.clone(),
+            ..Default::default()
+        };
+        let loaded = SkillContent::load(&base).expect("带连字符键的 SKILL.md 应能加载");
+        assert_eq!(loaded.metadata.name, "hyphen");
+        assert_eq!(loaded.metadata.version, "2.0.0");
+        assert!(
+            loaded.metadata.disable_model_invocation,
+            "SKILL.md 中的 disable-model-invocation 必须覆盖默认值"
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);

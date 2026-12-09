@@ -5,7 +5,7 @@
 // 收集 AgentStreamEvent 转录为 Transcript，再对 Expectations 逐条求值。
 // =============================================================================
 
-use crate::case::{EvalCase, Expectations, FileExpectation};
+use crate::case::{EvalCase, Expectations, FileExpectation, HarnessVariant};
 use crate::metrics::{CaseOutcome, CheckResult, EvalMetrics, EvalReport};
 use crate::scripted_provider::ScriptedProvider;
 use crate::transcript::{Transcript, TranscriptRecorder};
@@ -71,6 +71,11 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
     agent.set_project_root(workdir_path.clone());
     // P0: 以 case_id 作为轨迹/训练侧车的 session id，便于导出器按 case 关联 reward。
     agent.set_session_id(case.id.clone());
+
+    // 4.5) harness 变体装配（None = 保持基线，零行为差异）
+    if let Some(variant) = &case.harness {
+        apply_harness_variant(&mut agent, variant, &workdir_path).await?;
+    }
 
     // 5) 订阅事件并运行
     let receiver = agent.subscribe().expect("AgentLoop 事件接收器应可取用");
@@ -148,6 +153,99 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
         error: run_error.or(capture_fatal),
         transcript,
     })
+}
+
+/// 给单条 case 装配 harness 变体（P0：离线 A/B 的可观测差异来源）
+///
+/// 为什么需要它：`ScriptedProvider` 按轮次返回脚本响应、**不读** `ChatRequest`，
+/// 因此提示词与 Skills 元数据的改动在离线评估里完全不可观测。能改变评估结果的
+/// 只有「工具执行前」的拦截面——即 `HookManager` 的 PreToolUse 判定。本函数把
+/// 变体落到三处：
+///
+/// 1. **插件包**（`package_dir`）：用 `PluginCompatLayer` 显式加载仓库内被跟踪
+///    的 `hooks/hooks.json` 与 `skills/`。普通发现只扫 `.sinocode/` / `.claude/`
+///    （均在 .gitignore 内），仓库里的 harness 包必须显式加载才有生产调用点。
+/// 2. **进程内拒绝**（`deny_tools`）：注册一个 `sdk::Extension`，命中名单的工具在
+///    PreToolUse 阶段被确定性拒绝——跨平台、不经 shell，适合做 CI 断言。
+/// 3. **Skills 元数据**：把加载到的 Skills 渲染成摘要注入系统提示（与 GUI/CLI
+///    装配同一入口 `render_skill_metadata_summary`）。
+async fn apply_harness_variant(
+    agent: &mut AgentLoop,
+    variant: &HarnessVariant,
+    workdir: &Path,
+) -> anyhow::Result<()> {
+    use sinocode_plugins::compat::PluginCompatLayer;
+    use sinocode_plugins::hooks::HookManager;
+    use sinocode_plugins::render_skill_metadata_summary;
+
+    let mut manager = HookManager::new();
+    manager.set_project_root(workdir.to_path_buf());
+
+    // 1) + 3) 仓库内被跟踪的插件包
+    if let Some(package_dir) = &variant.package_dir {
+        let dir = resolve_package_dir(package_dir);
+        if !dir.is_dir() {
+            anyhow::bail!("harness 插件包目录不存在: {}", dir.display());
+        }
+        let layer = PluginCompatLayer::new(dir.clone());
+        for hook in layer.load_hooks(&dir).await? {
+            manager.register(hook);
+        }
+        let skills = layer.load_skills(&dir).await;
+        if !skills.is_empty() {
+            agent.set_skills_metadata(render_skill_metadata_summary(&skills));
+        }
+    }
+
+    // 2) 进程内确定性拒绝（与插件包可叠加）
+    if !variant.deny_tools.is_empty() {
+        manager.register_extension(Arc::new(DenyToolsExtension {
+            id: "harness_deny".to_string(),
+            tools: variant.deny_tools.clone(),
+        }));
+    }
+
+    agent.set_hook_manager(Arc::new(tokio::sync::RwLock::new(manager)));
+    Ok(())
+}
+
+/// 解析 `HarnessVariant.package_dir`：相对路径按**仓库根**解析（不是进程 CWD），
+/// 这样从任意目录跑 `cargo test` 都能命中被跟踪的 `plugins/harness`。
+fn resolve_package_dir(package_dir: &str) -> std::path::PathBuf {
+    let p = Path::new(package_dir);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
+}
+
+/// PreToolUse 拒绝扩展：命中名单的工具一律 Deny（确定性、无 shell、跨平台）
+struct DenyToolsExtension {
+    id: String,
+    tools: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl sinocode_plugins::sdk::Extension for DenyToolsExtension {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn pre_tool_use(
+        &self,
+        tool_name: &str,
+        _args: &serde_json::Value,
+        _session_id: Option<&str>,
+    ) -> sinocode_plugins::sdk::ExtensionHookOutcome {
+        use sinocode_plugins::sdk::ExtensionHookOutcome;
+        if self.tools.iter().any(|t| t == tool_name) {
+            ExtensionHookOutcome::Deny {
+                reason: format!("harness 变体禁止调用工具 '{tool_name}'"),
+            }
+        } else {
+            ExtensionHookOutcome::Silent
+        }
+    }
 }
 
 /// 成功 rollout 之后的训练样本体检（E2「capture 校验失败视为致命」）。
@@ -693,6 +791,7 @@ mod tests {
             prompt: "p".to_string(),
             fixture_files: Vec::new(),
             turns: Vec::new(),
+            harness: None,
             expect: Expectations::default(),
         }
     }

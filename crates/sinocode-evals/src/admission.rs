@@ -259,6 +259,7 @@ mod tests {
             }],
             // 注意：`Expectations` 的 Rust 侧 `Default` 是 false，而 serde 缺省是
             // true（`default_true`），测试里显式写 true 才与 TOML 反序列化口径一致。
+            harness: None,
             expect: Expectations {
                 expect_done: true,
                 ..Expectations::default()
