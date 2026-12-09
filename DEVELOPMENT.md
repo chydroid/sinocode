@@ -42,6 +42,7 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 
 - **测试通过**：`cargo test --workspace --lib` 全部通过，每次迭代需进行多轮验证（渲染、功能、按钮响应等）
 - **Lint 干净**：`cargo clippy --workspace --all-targets -- -D warnings` 零警告
+- **上传前预检**：`pwsh scripts/preflight.ps1`（发布前加 `-Full`）。脚本按 CI 命令矩阵复刻 clippy（含 `-D warnings` 与 extension-wasm 组合），并通过 WSL 在 Linux cfg 上重跑——Windows 本机看不到 `cfg(not(windows))` 分支，只在 CI 报红的平台死代码必须在这里提前发现
 - **前端类型检查**：`cd gui && npx tsc --noEmit` 无错误
 - **版本一致性**：全部 Cargo.toml + package.json + tauri.conf.json 版本号统一
 - **变更记录**：每个发布版本在 [CHANGELOG.md](CHANGELOG.md) 记录修复/新增/变更要点

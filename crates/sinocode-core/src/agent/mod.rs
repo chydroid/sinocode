@@ -3437,6 +3437,17 @@ pub struct AgentLoop {
     /// 本用户轮次是否已尝试采集 Git 快照（区分「未采集」与「采集结果为空」）
     git_snapshot_loaded: bool,
 
+    /// 上一次注入 Tier3 的 checkpoint 重建上下文指纹（内容未变时不重复注入）。
+    ///
+    /// `memory_checkpoint` 的内容只在压缩时写入，若每轮都把同一份全文重新拼进
+    /// 动态后缀，模型会反复把压缩前的旧进度摘要当成当前状态来"纠正"。
+    /// 2026-12-09 21:20 会话实证：压缩写入的 checkpoint 说「Bug 2/Bug 3 尚未修改」，
+    /// 而实际改动早已落地，模型随后在 ~70 个连续轮次里以
+    /// “The checkpoint memory is stale — …” 复述同一件事。压缩本身已把同一份
+    /// 摘要作为 trailing user 消息写进历史，因此系统提示只需在内容**变化后**
+    /// 投递一次；每轮构建提示词用指纹比对去重。
+    last_injected_checkpoint_fingerprint: Option<String>,
+
     /// 模型覆盖（可选，由前端模型选择器传入，优先于 provider.default_model）
     ///
     /// 用户在输入框选择模型后，此字段被设置为该模型名，

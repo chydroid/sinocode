@@ -1,3 +1,88 @@
+## [1.0.642] — 2026-12-09
+
+### 重复文本三处根因修复（检查点记忆 / 后台作业轮询 / 折叠摘要）+ CI 平台 cfg 死代码与上传前预检
+
+#### 1｜检查点记忆改为「内容变化才投递一次」（21:20 起「The checkpoint memory is stale」复读）
+
+**根因**：`step_prompt` 的 Tier3 动态后缀在**每一轮**都调用
+`CheckpointManager::build_rebuild_context()`，把压缩时刻写下的检查点摘要重新塞给模型。
+摘要文本逐轮不变，模型据此把「检查点记忆是陈旧的」当成每轮都要处理的待办，
+在一次会话里连续复读同一句话（2026-12-09 20:57 会话，21:20 起大面积出现）。
+
+**修复**：
+
+- 新增瞬态字段 `last_injected_checkpoint_fingerprint`：按检查点全文指纹去重，
+  同一内容只投递一次；检查点内容变化时（再次压缩写入新摘要）才重新投递一次。
+- 投递时附带口径说明：「以上『会话检查点』是压缩时刻写入的历史摘要，不是当前状态；
+  与工具实测冲突时一律以工具输出为准，不要为核对本摘要而重复执行工具。」
+- `clear_checkpoint`（run_loop / run_single 两条路径）同步重置指纹，清理后仍可再次投递。
+
+#### 2｜`job_output` 跨迭代轮询去重（同一条作业结果被当成新输出反复回灌）
+
+**根因**：`job_output` 渲染串含 `已运行={Ns}`，每次轮询秒数不同；`finalize_tool_call`
+的重复签名窗口没有把 `job_output` 计入。等一个后台作业期间模型轮询 105 次，
+每次都把只差运行秒数的全文结果重新写回上下文，形成「结果永远有新变化」的假象，
+并连带触发上一版的守卫/收敛提示。
+
+**修复**：
+
+- `normalize_poll_volatile` 把 `已运行约 N` / `已运行=N` 的秒数归一为占位符，
+  再参与指纹比较。
+- `finalize_tool_call` 为 `job_output` 增加按 `job:{id}` 的跨迭代去重状态：
+  输出未变时抑制回灌（运行中 / 已退出两种措辞分别说明现状），输出变化或首次读取
+  照常放行；抑制文本**不**写「立即结束本轮回复」——后台作业阻塞属性为 false，
+  诱导模型收尾会让 `settle_all_async_tools` 放弃监视仍在运行的作业。
+
+#### 3｜折叠摘要不再把「过期元评论」当实质进展写进锚定摘要
+
+**根因**：压缩折叠（collapse）选 `[本区间末尾进展]` 时只要求
+`is_substantive_progress`（≥200 字，或含结论词，或含 `file:line`）。模型关于
+「检查点记忆是陈旧的」的元评论恰好含 conclusion 词，被当作实质进展写入锚定摘要；
+锚定摘要在后续压缩中逐字节冻结，于是这条过期评论被永久复读（该会话共 77 条
+相关助手消息、27 种变体）。
+
+**修复**：
+
+- 新增 `is_stale_memory_claim` 判定（英文 `checkpoint` + `stale`；中文
+  「检查点」+ 过期/陈旧/过时），只用于**排除**：`collect_findings`、首/末条
+  助手消息选择、`[本区间末尾进展]` 兜底搜索都跳过这类行；不删除任何历史，
+  不改变消息内容与序列化字节。
+- 回归测试覆盖检测函数与「折叠摘要不重植过期评论」。
+
+**验证**：`cargo fmt --all -- --check` 通过；`cargo clippy -p sinocode-core
+--all-targets -- -D warnings` 零告警；`cargo test -p sinocode-core --lib`
+2721 passed / 0 failed；新增 4 条回归测试（检查点只投递一次、`job_output`
+轮询去重、过期评论检测、折叠摘要排除）全部通过。
+
+### CI 平台 cfg 死代码 + 上传前预检
+
+#### `Clippy` / `Feature Combos（extension-wasm）` 双红：`CommandInvocation::CmdRaw` 只在 Windows 构造
+
+**根因**：`crates/sinocode-tools/src/executor/search_shell.rs` 把 `CmdRaw` 变体声明在所有平台，
+但只有 `command_invocation` 的 `#[cfg(windows)]` 分支会构造它。本机（Windows）编译看得见构造点，
+`cargo clippy ... -- -D warnings` 全绿；GitHub runner（Linux）不编译 `cfg(windows)` 分支，
+该变体成为「never constructed」，在 `-D warnings` 下直接 error。两个 job 同根因。
+同一轮构建还暴露 `sinocode-tools` 已不再引用 `sinocode-models`（`cargo::unused_dependencies`）。
+
+**修复**：
+
+- `CommandInvocation::CmdRaw` 及其 match 分支用 `#[cfg(windows)]` 收口，非 Windows 只保留
+  `Shell` 一种构造方式；`into_argv` 在非 Windows 显式消费形参，调用点签名保持不变。
+- 移除 `crates/sinocode-tools/Cargo.toml` 中已无引用的 `sinocode-models` 依赖，
+  `Cargo.lock` 同步收敛。
+
+**证据**：WSL Ubuntu 上先复现原错误（`variant CmdRaw is never constructed`），
+修复后 `CARGO_TARGET_DIR=target-linux-wsl cargo clippy --workspace --all-targets
+--exclude sinocode-gui -- -D warnings` 全 workspace 零 warning 通过。
+
+**防回归**：
+
+- 新增 `scripts/preflight.ps1`：按 CI 命令矩阵复刻 clippy（`-D warnings`、extension-wasm
+  组合）、`cargo metadata --locked`、接线/文档/体积棘轮，并用 WSL 在 Linux cfg 上重跑同一批
+  clippy；WSL 缺失直接失败（`-SkipLinux` 为无 WSL 机器的逃生阀）。
+- `publish.ps1` 质量门改为调用该预检（旧门不带 `-D warnings`，warning 永不阻断）；
+  `AGENTS.md` §2、`CONTRIBUTING.md`、`DEVELOPMENT.md` 同步为「推送前必跑」。
+
 ## [1.0.641] — 2026-12-09
 
 ### 守卫提示一次性投递 + 后台作业轮询豁免 + 提示词去重 + 缓存命中率根因定位 + 离线 harness 变体 + Goal Gate 验收器

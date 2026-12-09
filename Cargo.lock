@@ -6247,7 +6247,7 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "sinocode-cli"
-version = "1.0.641"
+version = "1.0.642"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6343,7 +6343,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-gui"
-version = "1.0.641"
+version = "1.0.642"
 dependencies = [
  "async-trait",
  "axum",
@@ -6511,7 +6511,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "similar",
- "sinocode-models",
  "sinocode-sandbox",
  "tempfile",
  "thiserror 2.0.21",
@@ -6526,7 +6525,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-watchdog"
-version = "1.0.641"
+version = "1.0.642"
 dependencies = [
  "chrono",
  "dirs 5.0.1",

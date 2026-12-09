@@ -554,6 +554,9 @@ impl AgentLoop {
                 warn!("清除遗留 checkpoint 失败（忽略，下次压缩时会覆盖）: {}", e);
             }
         }
+        // 与新任务同时复位注入指纹：本次 run 的 checkpoint 只从压缩时刻重新写入，
+        // 旧指纹若保留会让「内容恰好相同」的新 checkpoint 被误判为已投递。
+        self.last_injected_checkpoint_fingerprint = None;
 
         // G16: 防休眠守卫
         // 在自主循环模式（max_iterations > 1）下，启动防休眠守卫防止系统休眠。

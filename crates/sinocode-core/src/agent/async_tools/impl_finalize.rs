@@ -949,6 +949,57 @@ impl AgentLoop {
             }
         }
 
+        // v1.0.642：`job_output` 跨迭代轮询去重。
+        //
+        // 2026-12-09 21:20 会话实证：后台 `cargo test` 的 stdout 经管道缓冲，
+        // 完成前始终为空，模型连续 73 次用同一参数轮询同一作业；每次结果只差
+        // 「已运行=Ns」，其余逐字相同，把 ~42KB 相同文本灌进历史。
+        // 按作业 id 记录归一化后的指纹：内容（状态/输出字节数/输出正文）一变即
+        // 自动放行并重置计数；连续读到相同内容时替换为一句「没有新输出」提示。
+        //
+        // 注意**不能**像 `read_tool_result` 那样要求「立即结束本轮回复」：后台
+        // 命令是 blocking=false，收尾时不存在可等待的阻塞任务，模型若直接收尾，
+        // `settle_all_async_tools` 会放弃看护、真实结果不再回填。此处只抑制
+        // 重复内容、控制上下文膨胀，不改变「继续等待」的推进方式。
+        if !poll_suppressed && success && tool_name == "job_output" {
+            let job_key = args.get("id").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            });
+            if let Some(job_id) = job_key {
+                let fingerprint =
+                    Self::tool_result_fingerprint(&Self::normalize_poll_volatile(&result_content));
+                let key = format!("job:{job_id}");
+                let prev = self.poll_repeat_state.get(&key).cloned();
+                let repeat = match prev {
+                    Some((prev_fp, n)) if prev_fp == fingerprint => Some(n + 1),
+                    _ => None,
+                };
+                let count = repeat.unwrap_or(1);
+                self.poll_repeat_state.insert(key, (fingerprint, count));
+                if repeat.is_some() {
+                    let running = result_content.contains("状态=running");
+                    result_content = if running {
+                        format!(
+                            "[重复轮询已抑制（后台作业 #{} 自上次读取以来没有新输出，且仍在运行；\
+                             相同内容已第 {} 次读取，不再重复注入）。作业完成时系统会把真实结果\
+                             自动回填到原调用并通知你；期间请避免连续轮询同一作业，\
+                             可先推进其它可独立开展的工作。]",
+                            job_id, count
+                        )
+                    } else {
+                        format!(
+                            "[重复轮询已抑制（后台作业 #{} 已结束，状态 / 退出码 / 输出与上次读取\
+                             完全一致，已第 {} 次读取）。结果已完整返回，请基于已有结果继续，\
+                             无需重复读取。]",
+                            job_id, count
+                        )
+                    };
+                    poll_suppressed = true;
+                }
+            }
+        }
+
         // B2：同轮重复工具结果指纹去重（对齐 Reasonix `dedupeProviderVisibleResult`）。
         // 同一推理轮内已出现字节一致的成功输出时，后续结果替换为一行去重标记
         // （完整内容按首次 tool_call_id 保留在全局 store，供 read_tool_result 恢复）。

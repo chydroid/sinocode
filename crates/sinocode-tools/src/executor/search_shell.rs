@@ -1140,13 +1140,21 @@ pub(super) enum CommandInvocation {
     /// 不能走常规 argv：Rust 会把内层 `"` 转义成 `\"`，而 cmd 不认反斜杠转义，
     /// 实测 `cmd /C start /b cmd /c \"ping ...\"` 直接报「不是内部或外部命令」。
     /// `/S` 让 cmd 只剥最外层一对引号、其余原样执行；`/D` 关闭注册表 AutoRun。
+    ///
+    /// 只在 Windows 上编译：非 Windows 的 [`command_invocation`] 永远返回
+    /// [`CommandInvocation::Shell`]，若让该变体在所有平台存在，Linux/macOS 构建
+    /// 会因「variant is never constructed」在 `-D warnings` 下直接失败
+    /// （2026-12-09 CI 事故：本机 Windows 编译看不到，Linux runner 全红）。
+    #[cfg(windows)]
     CmdRaw { program: String, command: String },
 }
 
 impl CommandInvocation {
     pub(super) fn program(&self) -> &str {
         match self {
-            Self::Shell { program, .. } | Self::CmdRaw { program, .. } => program,
+            Self::Shell { program, .. } => program,
+            #[cfg(windows)]
+            Self::CmdRaw { program, .. } => program,
         }
     }
 
@@ -1157,11 +1165,9 @@ impl CommandInvocation {
             Self::Shell { args, .. } => {
                 cmd.args(args);
             }
+            #[cfg(windows)]
             Self::CmdRaw { command, .. } => {
-                #[cfg(windows)]
                 append_raw_arg(&mut cmd, &format!("/D /S /C \"{command}\""));
-                #[cfg(not(windows))]
-                let _ = command;
             }
         }
         cmd
@@ -1171,6 +1177,7 @@ impl CommandInvocation {
     pub(super) fn for_process_tree(&self) -> (String, Vec<String>, Option<String>) {
         match self {
             Self::Shell { program, args } => (program.clone(), args.clone(), None),
+            #[cfg(windows)]
             Self::CmdRaw { program, command } => (
                 program.clone(),
                 Vec::new(),
@@ -1186,8 +1193,13 @@ impl CommandInvocation {
         context: &crate::types::ToolContext,
         command: &str,
     ) -> (String, Vec<String>) {
+        // 仅 Windows 的 CmdRaw 分支需要 context/command；非 Windows 上只有 Shell
+        // 一种构造方式，显式消费形参以保持调用点签名统一（否则 unused_variables）。
+        #[cfg(not(windows))]
+        let _ = (context, command);
         match self {
             Self::Shell { program, args } => (program, args),
+            #[cfg(windows)]
             Self::CmdRaw { .. } => {
                 let (program, mut args) = run_command_shell_for(context);
                 args.push(encoded_command_arg(&program, command));
@@ -1206,10 +1218,10 @@ fn append_raw_arg(cmd: &mut tokio::process::Command, raw: &str) {
 /// 选择命令的启动方案。
 ///
 /// 与 [`run_command_shell_for`] 的差别：Windows + Git Bash 下，若命令是
-/// cmd.exe 方言（见 [`windows_cmd_dialect`]），改由 `cmd.exe` 执行（见
-/// [`CommandInvocation::CmdRaw`]）。由 Rust 直接 spawn，argv 不经过 MSYS 的
-/// 参数路径转换，也不会命中 Git Bash 里的同名工具（`start` 脚本、coreutils 的
-/// `timeout`/`dir` 等）。
+/// cmd.exe 方言（见 [`windows_cmd_dialect`]），改由 `cmd.exe` 执行（即
+/// `CommandInvocation::CmdRaw`，该变体只在 Windows 上编译）。由 Rust 直接
+/// spawn，argv 不经过 MSYS 的参数路径转换，也不会命中 Git Bash 里的同名工具
+/// （`start` 脚本、coreutils 的 `timeout`/`dir` 等）。
 pub(super) fn command_invocation(
     context: &crate::types::ToolContext,
     command: &str,

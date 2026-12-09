@@ -2484,6 +2484,29 @@ impl ContextManager {
         trimmed.split_whitespace().any(Self::is_file_line_reference)
     }
 
+    /// 是否在断言「检查点 / 记忆 / git 快照已过期」这类**关于记忆状态的元评论**。
+    ///
+    /// 2026-12-09 21:20 会话实证（v1.0.641，`session_202612092056145490000`）：
+    /// 压缩写入的检查点被每轮重新注入后，模型连续 77 条 assistant 消息以
+    /// "The checkpoint memory is stale — …" 开头，同义变体 27 种。注入本身已改为
+    /// 内容指纹一次性投递（`step_prompt.rs`），但折叠摘要存在**第二条续命路径**：
+    /// 这些句子都含 "confirmed" / "verified"，过了 [`Self::is_substantive_progress`]
+    /// 的结论词口径，于是被当作「本区间末尾进展」写进下一次压缩摘要
+    /// （该会话 13:26:17 的 reset 实测命中）。而锚定摘要在后续压缩里字节不变、
+    /// 长期存活——一旦这句话被写进去，即使检查点文件早已消失，模型仍会读到
+    /// 「记忆过期」并继续复读。
+    ///
+    /// 判定刻意从宽（同句提及 checkpoint 且提及 stale），只用于**不把元评论当成
+    /// 进展摘进摘要**，不删除任何历史消息：命中代价仅是退回上一条实质结论。
+    fn is_stale_memory_claim(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        if lower.contains("checkpoint") && lower.contains("stale") {
+            return true;
+        }
+        // 中文口径：检查点 + 过期/陈旧/过时。
+        text.contains("检查点") && ["过期", "陈旧", "过时"].iter().any(|w| text.contains(w))
+    }
+
     /// 是否为 `file:line` 形式的行号引用（`README.md:12`、`src/a/b.ts:7`）。
     ///
     /// 要求冒号前 token 形如路径（含 `/`、`\`、`.` 扩展名，或带反引号包裹），
@@ -2520,6 +2543,11 @@ impl ContextManager {
             if trimmed.is_empty() {
                 continue;
             }
+            // 「检查点记忆已过期」这类元评论不是发现，见 is_stale_memory_claim：
+            // 若让它进清单，压缩摘要会把同样的框架反复喂回模型。
+            if Self::is_stale_memory_claim(trimmed) {
+                continue;
+            }
             let lower = trimmed.to_lowercase();
             if KEYWORDS.iter().any(|k| lower.contains(k)) {
                 out.push(Self::cap_line(trimmed, FINDING_LINE_CAP));
@@ -2530,7 +2558,10 @@ impl ContextManager {
             }
         }
         if pushed == 0 {
-            if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
+            if let Some(first) = text
+                .lines()
+                .find(|l| !l.trim().is_empty() && !Self::is_stale_memory_claim(l.trim()))
+            {
                 out.push(Self::cap_line(first.trim(), FINDING_LINE_CAP));
             }
         }
@@ -2825,7 +2856,11 @@ impl ContextManager {
                     // 消息反复重写，历史中部字节变动击穿其后全部前缀缓存。
                     if !text.trim().is_empty() {
                         let t = text.to_string();
-                        if first_assistant_text.is_none() {
+                        // v1.0.642：断言「检查点/记忆已过期」的元评论不是进展。
+                        // 摘要里的这类句子会长期存活（锚定摘要字节不变），让模型
+                        // 即使检查点消失后仍继续复读「记忆过期」框架（13:26 reset 实证）。
+                        let stale_meta = Self::is_stale_memory_claim(&t);
+                        if first_assistant_text.is_none() && !stale_meta {
                             first_assistant_text = Some(t.clone());
                         }
                         // v1.0.603：`[最近进展]` 必须取**实质结论**，而不是套路铺垫句。
@@ -2838,7 +2873,9 @@ impl ContextManager {
                         // 口径：遇到实质消息就记录；遇到铺垫句**不覆盖**已有记录，
                         // 只在从未记录过时兜底使用（保证标签非空）。这样"最后一条是
                         // 开场白"时，最近进展仍指向最近一条真正的结论。
-                        if Self::is_substantive_progress(&t) || last_assistant_text.is_none() {
+                        if !stale_meta
+                            && (Self::is_substantive_progress(&t) || last_assistant_text.is_none())
+                        {
                             last_assistant_text = Some(t.clone());
                         }
                         // 折叠时只保留 first/last 助手陈述会丢掉中间轮次的结论，
@@ -3084,7 +3121,7 @@ impl ContextManager {
                     .rev()
                     .filter(|m| m.role == "assistant")
                     .map(|m| m.content.as_text().to_string())
-                    .find(|t| Self::is_substantive_progress(t));
+                    .find(|t| !Self::is_stale_memory_claim(t) && Self::is_substantive_progress(t));
                 match fallback {
                     Some(t) => {
                         let mut note = t;

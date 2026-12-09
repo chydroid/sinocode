@@ -123,6 +123,8 @@ impl AgentLoop {
                 warn!("清除遗留 checkpoint 失败（忽略，下次压缩时会覆盖）: {}", e);
             }
         }
+        // 与新任务同时复位 checkpoint 注入指纹（口径同 run_inner）。
+        self.last_injected_checkpoint_fingerprint = None;
 
         // Headless 模式无用户可交互：禁用 ask_user 暂停（回退为普通工具执行）
         self.user_input_rx = None;

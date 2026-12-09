@@ -9,13 +9,14 @@
 #   pwsh scripts/publish.ps1 -WhatIf             # 只读演练：打印计划，不改任何文件/不发布
 #   pwsh scripts/publish.ps1                     # 默认发布并只保留最新 release（删除 Gitee 历史 release）
 #   pwsh scripts/publish.ps1 -KeepHistory        # 本次保留全部历史 release（不删除）
-#   pwsh scripts/publish.ps1 -SkipChecks         # 跳过质量门（fmt/clippy/test），仅紧急发布使用
+#   pwsh scripts/publish.ps1 -SkipChecks         # 跳过质量门（fmt/CI 对等预检/test），仅紧急发布使用
 #   pwsh scripts/publish.ps1 -LimitRateKB 400    # 附件限速上传（KB/s）。注意 2026-10-30 实测
 #                                                #   限速救不了网关掐断；上传已默认「直连优先」
 #
 # 流程（对应用户要求的发布前动作）：
 #   1. 预检：仓库 / 分支 / 工作树 / 产物 / token / 版本
-#   1.5 质量门：改动文件 rustfmt 检查 + clippy + 测试，任一失败即中止（-SkipChecks 可跳过）
+#   1.5 质量门：改动文件 rustfmt 检查 + CI 对等预检（clippy -D warnings/
+#       extension-wasm/Linux cfg，scripts/preflight.ps1）+ 测试，任一失败即中止
 #   2. 版本同步：Cargo.toml → tauri.conf.json / package.json / README（sync-version.ps1）
 #   3. CHANGELOG / README 已在编辑阶段写好，这里只校验版本一致性
 #   4. 清理临时分析文件（.sinocode 下的 dump/analysis 脚本，gitignore，不入库）
@@ -41,7 +42,7 @@ param(
   # 导致"想保留却仍然删历史"。这里只保留一个正向逃生阀 -KeepHistory，语义不会歧义。
   [switch]$KeepHistory,     # 保留全部历史 release（默认不保留：发布后清理其它版本）
   [switch]$NoPrune,         # 兼容旧参数：等价于 -KeepHistory
-  [switch]$SkipChecks,     # 跳过质量门（fmt/clippy/test），仅紧急发布使用
+  [switch]$SkipChecks,     # 跳过质量门（fmt/CI 对等预检/test），仅紧急发布使用
   [int]$LimitRateKB = 0,   # 附件上传限速（KB/s），0 = 不限速（原全速路径）
   [double]$MaxRepoSizeGB = 80,  # 仓库体积上限（GB）；构建后超过即触发清理
   [switch]$WhatIf,
@@ -148,17 +149,18 @@ if ($curBranch -ne $Branch) { Die "当前分支 $curBranch，应为 $Branch" }
 $behind = [int](Inv-Git rev-list --count "HEAD..origin/$Branch")
 if ($behind -gt 0) { Die "落后远端 $behind 个提交，先 git pull" }
 
-# ── 1.5 质量门：fmt（改动文件）/ clippy / 测试 ───────────────────────────────
+# ── 1.5 质量门：fmt（改动文件）/ CI 对等预检 / 测试 ─────────────────────────
 # 目的：把「本机全绿」作为发布前置条件，而不是发完再发现编译/测试红灯。
 # 注意：仓库存在历史格式噪音（cargo fmt --all --check 当前约 65 处），
-# 因此 fmt 只卡「本次改动行」是否合规（rustfmt 报告行号 ∩ git diff 新增行），
-# clippy 只要求无 error，存量 warning 不阻断（避免门槛永远红、被迫长期 -SkipChecks）。
-Step "质量门：fmt / clippy / test"
+# 因此 fmt 只卡「本次改动行」是否合规（rustfmt 报告行号 ∩ git diff 新增行）。
+# clippy 改走 scripts/preflight.ps1：与 CI 同参数（-D warnings）并补 Linux cfg，
+# 旧的「只卡 error、warning 不阻断」已证明拦不住 CI 的 cfg 死代码（2026-12-09）。
+Step "质量门：fmt / CI 对等预检 / test"
 if ($SkipChecks) {
   Warn "已指定 -SkipChecks：跳过质量门（不建议用于正式发布）"
 } elseif ($WhatIf) {
   Warn "WhatIf：将检查本次改动 .rs 文件的 rustfmt 格式"
-  Warn "WhatIf：将执行 cargo clippy --workspace --all-targets（出现 error 即中止）"
+  Warn "WhatIf：将执行 scripts/preflight.ps1 -SkipFormat（clippy -D warnings + extension-wasm + Linux cfg + 契约门禁）"
   Warn "WhatIf：将执行 cargo test --workspace --lib --bins"
   Warn "WhatIf：将执行前端 npm run typecheck / npm run test"
   Warn "WhatIf：将执行源码体积棘轮 check-file-sizes.ps1"
@@ -218,10 +220,14 @@ if ($SkipChecks) {
     Ok "rustfmt 通过（$($changedRs.Count) 个改动文件；存量噪音不阻断）"
   }
 
-  # 2) clippy：error 必须为零（warning 仅记录）
-  & cargo clippy --workspace --all-targets
-  if ($LASTEXITCODE -ne 0) { Die "clippy 失败（存在 error），禁止发布" }
-  Ok "clippy 通过（存量 warning 不阻断）"
+  # 2) CI 对等预检：lint 必须与 CI 同参数（-D warnings），并覆盖
+  #    extension-wasm 组合与 Linux cfg 面（WSL）。旧的 `cargo clippy` 不带
+  #    -D warnings，只卡 error，warning 永远不阻断——2026-12-09 Linux runner
+  #    上的 cfg 死代码就是这样漏过本机质量门的。fmt 已在上一步按改动行检查，
+  #    这里传 -SkipFormat 复用结果。
+  & pwsh -NoLogo -NoProfile -File (Join-Path $repoRoot 'scripts/preflight.ps1') -SkipFormat
+  if ($LASTEXITCODE -ne 0) { Die "CI 对等预检失败（clippy -D warnings / extension-wasm / Linux cfg / 契约门禁），禁止发布" }
+  Ok "CI 对等预检通过（clippy -D warnings + extension-wasm + Linux cfg + 契约门禁）"
 
   # 3) 测试：单元 + 二进制目标
   & cargo test --workspace --lib --bins

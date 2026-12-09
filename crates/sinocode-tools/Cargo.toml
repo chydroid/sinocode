@@ -65,8 +65,9 @@ unicode-normalization = { workspace = true }
 dirs = { workspace = true }
 
 # 内部依赖
+# sinocode-models 已移除：tools 层不直接引用模型抽象（模型能力经 core/provider
+# 注入），保留会让 cargo 的 unused_dependencies 在每次构建时告警。
 sinocode-sandbox = { workspace = true }
-sinocode-models = { workspace = true }
 
 # pdf-extract 已移除：read_pdf 工具与 pdf.rs 模块在 v1.0.405 精简中下线
 

@@ -577,11 +577,31 @@ impl AgentLoop {
         }
 
         // 2.5 上下文记忆 Checkpoint 注入（对标 MiMo-Code 的 renderRebuildContext）
-        // 在上下文压缩后，将 checkpoint.md + MEMORY.md 注入系统提示，恢复关键信息
+        // 在上下文压缩后，将 checkpoint.md + MEMORY.md 注入系统提示，恢复关键信息。
+        //
+        // 只投递一次（按内容指纹去重）：checkpoint 在压缩时写入，内容不会自行
+        // 更新；若每轮都把同一段全文拼进 Tier3，模型会持续把压缩前的旧进度当成
+        // 当前状态。2026-12-09 21:20 会话实证：checkpoint 写着「Bug 2/Bug 3 尚未
+        // 修改」，而改动早已落地，模型随后 ~70 个连续轮次以
+        // “The checkpoint memory is stale — …” 复述同一判断。压缩路径本身已把
+        // 同一份进度摘要作为 trailing user 消息注入历史，故这里只需在内容变化后
+        // （首次压缩、再次压缩写入新内容）投递一次；内容未变时跳过。
         if let Some(ref cp_manager) = self.memory_checkpoint {
             if let Some(rebuild_context) = cp_manager.build_rebuild_context() {
-                dynamic_parts.push(rebuild_context);
-                debug!("已注入上下文记忆 checkpoint");
+                let fingerprint = Self::tool_result_fingerprint(&rebuild_context);
+                if self.last_injected_checkpoint_fingerprint.as_deref()
+                    != Some(fingerprint.as_str())
+                {
+                    self.last_injected_checkpoint_fingerprint = Some(fingerprint);
+                    dynamic_parts.push(format!(
+                        "{}\n\n（以上「会话检查点」是压缩时刻写入的历史摘要，不是当前状态；\
+                         与工具实测冲突时一律以工具输出为准，不要为核对本摘要而重复执行工具。）",
+                        rebuild_context
+                    ));
+                    debug!("已注入上下文记忆 checkpoint（内容有变化，仅投递一次）");
+                } else {
+                    debug!("checkpoint 内容未变，跳过重复注入");
+                }
             }
         }
 

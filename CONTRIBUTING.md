@@ -68,6 +68,9 @@ gui/                 # Tauri GUI 桌面应用
 ## 测试
 
 ```bash
+# 提交 / 推送前（推荐先跑这一条：与 CI 同参数，含 Linux cfg 对等检查）
+pwsh scripts/preflight.ps1
+
 # Rust 测试
 cargo test --workspace
 
@@ -76,7 +79,15 @@ cd gui && npx tsc --noEmit
 
 # Clippy 严格模式
 cargo clippy --workspace --all-targets -- -D warnings
+
+# Feature 组合（extension-wasm 默认关闭，CI 单独跑这一面）
+cargo clippy -p sinocode-plugins --features extension-wasm --all-targets -- -D warnings
+cargo test -p sinocode-plugins --features extension-wasm
 ```
+
+> `preflight.ps1` 会用 WSL 在 Linux cfg 上再跑一遍 clippy：Windows 本机看不到
+> `cfg(not(windows))` 分支，只在 CI 暴露的「平台专属死代码 / 未使用依赖」
+> 必须靠这一步提前拦住（2026-12-09 CI 事故复盘见 AGENTS.md §2）。
 
 ## 版本发布
 

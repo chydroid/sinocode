@@ -290,6 +290,7 @@ impl AgentLoop {
             session_created_at: chrono::Utc::now(),
             git_snapshot: None,
             git_snapshot_loaded: false,
+            last_injected_checkpoint_fingerprint: None,
             override_model: None,
             persistent_memory: None,
             on_demand_hub: None,

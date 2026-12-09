@@ -4800,6 +4800,92 @@ fn test_is_substantive_progress_classification() {
 }
 
 // =========================================================================
+// v1.0.642（2026-12-09 会话复读检查点）回归：过期元评论不得进摘要
+// =========================================================================
+
+/// 「检查点记忆已过期」是**记忆状态元评论**，不是进展结论：它含
+/// confirmed / verified，旧口径会把它当实质进展选进 `[本区间末尾进展]`。
+#[test]
+fn test_stale_memory_claim_detection() {
+    assert!(ContextManager::is_stale_memory_claim(
+        "The checkpoint memory is stale — tool outputs (git diff) confirm all three fixes."
+    ));
+    assert!(ContextManager::is_stale_memory_claim(
+        "The injected checkpoint and git snapshot are stale. Verification passed."
+    ));
+    assert!(ContextManager::is_stale_memory_claim(
+        "检查点记忆已过期，工具输出才是当前状态。"
+    ));
+    assert!(ContextManager::is_stale_memory_claim(
+        "注入的检查点已陈旧，不要再据此复核。"
+    ));
+    // 正常结论句（即便谈论检查点/陈旧闭包）不得误伤。
+    assert!(!ContextManager::is_stale_memory_claim(
+        "根因已确认：闭包陈旧导致删除失效，修复见 ChatPanel.tsx:2784。"
+    ));
+    assert!(!ContextManager::is_stale_memory_claim(
+        "已修复检查点注入重复投递的问题（step_prompt.rs:577）。"
+    ));
+}
+
+/// 回归：折叠摘要的 `[本区间末尾进展]` 与「历史发现清单」都不能把
+/// "The checkpoint memory is stale — …" 这类元评论原样带入下一次压缩。
+///
+/// 会话实证（13:26:17 reset）：这句话被当作区间末尾进展写进摘要，而锚定摘要
+/// 字节不变、长期存活——即使检查点文件早已消失，模型仍会读到「记忆过期」框架。
+#[test]
+fn test_stale_checkpoint_commentary_not_replanted_by_collapse_summary() {
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    msgs.push(ChatMessage::user("继续完成"));
+    for i in 0..14 {
+        msgs.push(ChatMessage::assistant(format!(
+            "第{i}轮结论：已完成第{i}项，证据见 src/file.rs:{i}"
+        )));
+        msgs.push(ChatMessage::tool_result(
+            format!("callp{i}"),
+            "输出".repeat(80),
+        ));
+    }
+    // 末尾实质消息 = 元评论（长度 >200 且含结论词，旧实现必然选中）。
+    msgs.push(ChatMessage::assistant(
+        "The checkpoint memory is stale — earlier tool outputs (git diff) confirmed \
+         all three fixes and the audit doc are done. Verification passed: fmt ✓, \
+         cargo check ✓, core acceptance 4/4 ✓, GUI 71 files/732 tests ✓, MCP protocol 4/4 ✓. \
+         Let me poll clippy.",
+    ));
+    // 之后只放非实质铺垫句，确保折叠点后的原文里没有更“新”的结论可回落。
+    for i in 0..6 {
+        msgs.push(ChatMessage::assistant("我继续复核当前状态。"));
+        msgs.push(ChatMessage::tool_result(
+            format!("callt{i}"),
+            "数据".repeat(40),
+        ));
+    }
+
+    assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+
+    let summary = msgs
+        .iter()
+        .map(|m| m.content.as_text().to_string())
+        .find(|t| t.starts_with(COLLAPSED_SUMMARY_MARKER))
+        .expect("折叠后必须存在摘要");
+    assert!(
+        !summary
+            .to_lowercase()
+            .contains("checkpoint memory is stale"),
+        "过期元评论不得作为区间末尾进展进入摘要: {summary}"
+    );
+    assert!(
+        !summary.to_lowercase().contains("stale"),
+        "任何 stale 框架都不应被摘要续命: {summary}"
+    );
+    assert!(
+        summary.contains("本区间末尾进展") || summary.contains("折叠点之后的进展"),
+        "摘要仍必须显式给出区间进展或说明无新进展: {summary}"
+    );
+}
+
+// =========================================================================
 // v1.0.62x：压缩摘要跨轮存活（信封识别 / 正文提炼 / builder 重注入）
 // =========================================================================
 

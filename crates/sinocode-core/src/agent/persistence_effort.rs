@@ -343,7 +343,10 @@ impl AgentLoop {
         digest[..12].iter().map(|b| format!("{:02x}", b)).collect()
     }
 
-    /// 把 `read_tool_result` 返回里的**易变字段**归一化，仅供跨迭代去重指纹使用（v1.0.464）
+    /// 把轮询类结果里的**易变字段**归一化，仅供跨迭代去重指纹使用（v1.0.464）
+    ///
+    /// 同时服务 `read_tool_result`（「已运行约 N 秒」）与 `job_output`
+    /// （「已运行=Ns」）两种渲染口径。
     ///
     /// # 为什么需要
     /// 运行中的子代理批次每次查询都会带上「已运行约 N 秒」（见
@@ -357,21 +360,29 @@ impl AgentLoop {
     /// 因此**有新子代理完成**（k 变化）仍能正常放行；分页头「页 i/n」也不受影响
     /// （页码是「页 3/15」这样的形态，不在本函数的匹配范围内）。
     pub(super) fn normalize_poll_volatile(content: &str) -> String {
-        const PREFIX: &str = "已运行约 ";
-        let mut out = String::with_capacity(content.len());
-        let mut rest = content;
-        while let Some(pos) = rest.find(PREFIX) {
-            let head = pos + PREFIX.len();
-            out.push_str(&rest[..head]);
-            rest = &rest[head..];
-            // 数字串是 ASCII，逐字节计数即字符数
-            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 {
-                out.push('#');
-                rest = &rest[digits..];
+        // 两种渲染口径都要剥掉秒数：
+        // - `read_tool_result` 的批次快照用「已运行约 N 秒」；
+        // - `job_output` 的作业头用「已运行=Ns」（v1.0.642 接入跨迭代轮询去重）。
+        // 只归一化数字，状态 / 输出字节数 / 退出码原样保留：一旦后台作业有新输出
+        // 或状态翻转，指纹必然变化，去重逻辑自动放行。
+        let mut out = content.to_string();
+        for prefix in ["已运行约 ", "已运行="] {
+            let mut normalized = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(pos) = rest.find(prefix) {
+                let head = pos + prefix.len();
+                normalized.push_str(&rest[..head]);
+                rest = &rest[head..];
+                // 数字串是 ASCII，逐字节计数即字符数
+                let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 0 {
+                    normalized.push('#');
+                    rest = &rest[digits..];
+                }
             }
+            normalized.push_str(rest);
+            out = normalized;
         }
-        out.push_str(rest);
         out
     }
 }

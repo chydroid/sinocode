@@ -19,16 +19,32 @@
 ## 2. 验证顺序（改代码后，按序跑完再汇报）
 
 ```bash
+pwsh ./scripts/preflight.ps1                          # 提交/推送前必跑：CI 同参 lint + Linux cfg（见下条）
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p sinocode-plugins --features extension-wasm --all-targets -- -D warnings
 cargo test --workspace
+cargo test -p sinocode-plugins --features extension-wasm
 cargo test -p sinocode-tools --test mcp_conformance   # MCP 协议基线
 pwsh ./scripts/check-wiring.ps1                       # 接线契约 + 零引用棘轮
 cargo metadata --locked --format-version 1 > /dev/null
 cd gui && npm run typecheck && npm run test
 cd gui && npx playwright install chromium && npm run test:e2e
 ```
+
+- **提交/推送前必须跑 `pwsh ./scripts/preflight.ps1`**：它按 CI 的命令矩阵复刻
+  `cargo clippy --workspace --all-targets --exclude sinocode-gui -- -D warnings`、
+  Feature Combos 的 `-p sinocode-plugins --features extension-wasm` clippy、
+  `cargo metadata --locked`、接线/文档/体积棘轮，再通过 WSL 在 **Linux cfg** 上
+  跑同一批 clippy。WSL 缺失时脚本直接失败（`-SkipLinux` 仅用于确实没有 WSL 的机器）；
+  发布前的完整回归用 `pwsh ./scripts/preflight.ps1 -Full`。
+- **平台 cfg 死代码只有 Linux 能看见**：Windows 本机 `cargo clippy` 根本不编译
+  `cfg(not(windows))` 分支。2026-12-09 事故：`CommandInvocation::CmdRaw` 只在
+  `#[cfg(windows)]` 里构造，本机 clippy 全绿，GitHub 的 `Clippy` 与
+  `Feature Combos（extension-wasm）` 两个 job 因 `-D warnings` 全红。
+  平台专属的枚举变体/函数/导入一律用 `#[cfg(...)]` 收口，不要靠本机 clippy 背书；
+  publish.ps1 的质量门会先跑同一预检，禁止用「本机绿」替代。
 
 - **分层验证**：局部改动先跑靶向，别一上来跑 workspace 全量。`sinocode-core` 是 2500+ 单测的巨型 crate，`[profile.test]` 为 `opt-level=1`、`sinocode-tools` 为 `opt-level=3`，任一 crate 改动触发全量编译就是 1 小时量级，且跑不完会一直占 `target/.cargo-build-lock` 堵死后续验证。递进顺序：`cargo check -p <crate>` → `cargo test -p <crate> --lib <模块过滤>` → `cargo test -p <crate>` → 上面的完整序列（提交前收尾或交 CI）。改 core 公共 API 会强制重编所有下游 rlib，因此**一次改完再验证**。
 - 只改文档跳过 Rust/前端编译，但仍跑 `check-wiring.ps1`（文档可能改了契约说明）。

@@ -989,3 +989,189 @@ fn clear_guard_nudges_resets_pending_and_fingerprints() {
         "清空指纹后同一文案应可重新投递"
     );
 }
+
+/// 回归（2026-12-09 21:20 会话）：checkpoint 重建上下文只允许在内容变化后
+/// 投递**一次**。旧实现每轮都把它拼进 Tier3，模型面对同一份压缩前摘要
+/// 连续 ~70 轮复述 “The checkpoint memory is stale”。
+#[tokio::test]
+async fn checkpoint_rebuild_context_is_injected_once_per_content() {
+    fn tier3_text(agent: &AgentLoop) -> String {
+        agent
+            .messages
+            .iter()
+            .find(|m| m.name.as_deref() == Some(sinocode_models::types::DYNAMIC_SYSTEM_NAME))
+            .map(|m| m.content.as_text().to_string())
+            .unwrap_or_default()
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cp = crate::context::CheckpointManager::new(tmp.path());
+    cp.save_checkpoint("# Checkpoint Rebuild\n\n旧进度：Bug 2 / Bug 3 尚未修改")
+        .unwrap();
+
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    agent.memory_checkpoint = Some(cp);
+    agent.messages.push(ChatMessage::user("继续".to_string()));
+
+    // 第一次构建：投递，并带上「历史摘要、以工具实测为准」的口径说明。
+    agent.step_build_prompt().await.unwrap();
+    let first = tier3_text(&agent);
+    assert!(
+        first.contains("旧进度：Bug 2 / Bug 3 尚未修改"),
+        "内容变化后必须投递一次 checkpoint 供模型恢复上下文"
+    );
+    assert!(
+        first.contains("历史摘要，不是当前状态"),
+        "必须说明这不是当前状态，避免模型为核对旧摘要反复执行工具"
+    );
+    assert!(
+        agent.last_injected_checkpoint_fingerprint.is_some(),
+        "投递后必须记录指纹，接线才算发生"
+    );
+
+    // 第二、三轮：checkpoint 内容未变 → 不得再出现在 Tier3。
+    for round in 0..2 {
+        agent
+            .messages
+            .push(ChatMessage::assistant(format!("继续验证 {round}")));
+        agent.step_build_prompt().await.unwrap();
+        assert!(
+            !tier3_text(&agent).contains("旧进度：Bug 2 / Bug 3 尚未修改"),
+            "同一份 checkpoint 不得逐轮重复注入（第 {} 次复检）",
+            round + 1
+        );
+    }
+
+    // 新一次压缩写入新内容 → 再投递一次；随后再次静默。
+    agent
+        .memory_checkpoint
+        .as_ref()
+        .unwrap()
+        .save_checkpoint("# Checkpoint Rebuild\n\n新进度：全部完成")
+        .unwrap();
+    agent.messages.push(ChatMessage::assistant("x"));
+    agent.step_build_prompt().await.unwrap();
+    assert!(
+        tier3_text(&agent).contains("新进度：全部完成"),
+        "新 checkpoint 内容必须重新投递一次"
+    );
+    agent.messages.push(ChatMessage::assistant("y"));
+    agent.step_build_prompt().await.unwrap();
+    assert!(
+        !tier3_text(&agent).contains("新进度：全部完成"),
+        "新内容同样只投递一次"
+    );
+}
+
+/// 回归（2026-12-09 21:20 会话）：`job_output` 跨迭代轮询去重。
+/// 同一后台作业在无新输出时，每次读取只差「已运行=Ns」；旧实现把整段相同
+/// 文本逐轮灌进历史（实测 73 次），且不触发任何守卫（job_* 被豁免）。
+#[tokio::test]
+async fn job_output_identical_polls_are_suppressed() {
+    use sinocode_models::types::{FunctionCall, ToolCall};
+
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    let call = |id: &str| ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "job_output".to_string(),
+            arguments: "{\"id\":1}".to_string(),
+        },
+    };
+    let args = serde_json::json!({ "id": 1 });
+    let render = |elapsed: u64, stdout: &str| {
+        format!(
+            "作业 #1 pid=24172 状态=running 退出码=None 已运行={elapsed}s\n\
+             命令: cargo test\ncwd: D:/develop/sinocode\n\n\
+             --- stdout（offset 0，共 {} 字节）---\n{}\n\
+             --- stderr（offset 0，共 0 字节）---\n(空)",
+            stdout.len(),
+            if stdout.is_empty() { "(空)" } else { stdout }
+        )
+    };
+
+    let first = agent
+        .shape_tool_result_content(
+            &call("job-poll-1"),
+            "job_output",
+            &args,
+            true,
+            None,
+            render(15, ""),
+        )
+        .await;
+    assert!(first.contains("已运行=15s"), "首次读取必须原样返回作业输出");
+
+    // 仅秒数变化 → 抑制，且不得要求「立即结束回复」（那会放弃非阻塞后台作业）。
+    let second = agent
+        .shape_tool_result_content(
+            &call("job-poll-2"),
+            "job_output",
+            &args,
+            true,
+            None,
+            render(25, ""),
+        )
+        .await;
+    assert!(
+        second.contains("重复轮询已抑制"),
+        "无新输出的重复轮询必须被抑制: {second}"
+    );
+    assert!(
+        !second.contains("已运行=25s"),
+        "被抑制时不得把相同内容重新注入: {second}"
+    );
+    assert!(
+        !second.contains("请立即结束本轮回复"),
+        "后台命令收尾时没有可等待的阻塞任务，不能诱导模型放弃看护"
+    );
+
+    // 有新输出 → 指纹变化，自动放行。
+    let grown = agent
+        .shape_tool_result_content(
+            &call("job-poll-3"),
+            "job_output",
+            &args,
+            true,
+            None,
+            render(30, "running 12 tests"),
+        )
+        .await;
+    assert!(
+        grown.contains("running 12 tests"),
+        "有新输出时必须放行新内容: {grown}"
+    );
+
+    // 状态翻转（完成）→ 首次读取放行。
+    let exited = agent
+        .shape_tool_result_content(
+            &call("job-poll-4"),
+            "job_output",
+            &args,
+            true,
+            None,
+            "作业 #1 pid=24172 状态=exited 退出码=Some(0) 已运行=61s\n命令: cargo test\ncwd: D:/develop/sinocode\n\n--- stdout（offset 0，共 8 字节）---\nok\n--- stderr（offset 0，共 0 字节）---\n(空)".to_string(),
+        )
+        .await;
+    assert!(
+        exited.contains("状态=exited"),
+        "作业完成后首次读取必须返回真实结果"
+    );
+
+    // 完成后的再次读取同样抑制，并说明无需重复读取。
+    let exited_again = agent
+        .shape_tool_result_content(
+            &call("job-poll-5"),
+            "job_output",
+            &args,
+            true,
+            None,
+            "作业 #1 pid=24172 状态=exited 退出码=Some(0) 已运行=61s\n命令: cargo test\ncwd: D:/develop/sinocode\n\n--- stdout（offset 0，共 8 字节）---\nok\n--- stderr（offset 0，共 0 字节）---\n(空)".to_string(),
+        )
+        .await;
+    assert!(
+        exited_again.contains("已结束"),
+        "完成后的重复读取应提示结果已返回: {exited_again}"
+    );
+}
