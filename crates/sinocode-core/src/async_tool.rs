@@ -429,17 +429,27 @@ impl AsyncToolRegistry {
             if self.tasks[i].timed_out() {
                 let t = self.tasks.remove(i);
                 let elapsed = t.elapsed_ms();
+                // 文案必须按任务类型分支：子代理批次才有「聚合结论 / 整批重派」语义，
+                // 后台命令（run_command 转后台）只该说进程仍在后台、结果可取回。
+                // 旧实现无条件写子代理文案，后台命令 600s 到期后模型会收到
+                // 「不要用相同参数整批重复派发 / 子代理结论」这类与事实不符的提示。
+                let retrievable = if t.tool_name == "run_subagents_parallel" {
+                    "批次仍在后台运行：已完成子代理的结论可随时用 read_tool_result(批次id 或 子代理id) 取回\
+                     （放弃后聚合结果不再自动回填本条工具结果）。\
+                     不要用相同参数整批重复派发；确有缺口时只对未覆盖的子任务缩小范围重派。"
+                } else {
+                    "该后台命令可能仍在运行：需要时用 read_tool_result(任务id) 取回已产生的输出。\
+                     放弃等待不代表进程已被终止。"
+                };
                 expired.push(AsyncToolCompletion {
                     call_id: t.call_id,
                     tool_name: t.tool_name,
                     label: t.label.clone(),
                     outcome: AsyncToolOutcome::failure(format!(
-                        "后台任务「{}」已等待 {} 秒仍未全部完成，本轮先放弃等待继续其它工作。\
-                         批次仍在后台运行：已完成子代理的结论可随时用 read_tool_result(批次id 或 子代理id) 取回\
-                         （放弃后聚合结果不再自动回填本条工具结果）。\
-                         不要用相同参数整批重复派发；确有缺口时只对未覆盖的子任务缩小范围重派。",
+                        "后台任务「{}」已等待 {} 秒仍未全部完成，本轮先放弃等待继续其它工作。{}",
                         t.label,
-                        elapsed / 1000
+                        elapsed / 1000,
+                        retrievable
                     ))
                     .with_elapsed_ms(elapsed),
                     timed_out: true,
@@ -648,6 +658,42 @@ mod tests {
         assert!(done[0].timed_out);
         assert!(done[0].outcome.model_text().contains("放弃等待"));
         assert!(reg.is_empty());
+    }
+
+    /// 回归：后台命令超时不得收到子代理专属文案（聚合结论 / 整批重派）。
+    #[tokio::test]
+    async fn expired_background_command_uses_command_text_not_subagent_text() {
+        let mut reg = AsyncToolRegistry::new();
+        reg.spawn(
+            AsyncTaskMeta {
+                call_id: "call_bg".to_string(),
+                tool_name: "run_command".to_string(),
+                label: "后台命令 #1".to_string(),
+                max_wait_secs: 1,
+                total: 0,
+                blocking: false,
+            },
+            std::future::pending::<AsyncToolOutcome>(),
+        );
+        // blocking=false 的后台命令不参与 wait_settle 收尾等待（has_blocking() 为 false
+        // 会立即返回空）；它的超时由 poll() 末尾的 drain_expired 收口。先让它真正超时。
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let done = reg.poll();
+        assert_eq!(done.len(), 1);
+        let text = done[0].outcome.model_text();
+        assert!(text.contains("放弃等待"));
+        assert!(
+            !text.contains("子代理"),
+            "后台命令文案不应出现「子代理」: {text}"
+        );
+        assert!(
+            !text.contains("整批重复派发"),
+            "后台命令文案不应出现子代理批次专属的「整批重复派发」: {text}"
+        );
+        assert!(
+            text.contains("后台命令"),
+            "应明确告知这是仍在运行的后台命令: {text}"
+        );
     }
 
     #[tokio::test]
