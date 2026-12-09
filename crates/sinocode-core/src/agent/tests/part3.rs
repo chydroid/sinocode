@@ -897,6 +897,23 @@ async fn idle_timeout_first_is_soft_notice_second_terminates() {
             .any(|e| matches!(e, AgentStreamEvent::Warning(_))),
         "自愈阶段不得用警告色打扰用户"
     );
+    // 回归：终止那次超时不能再发「正在继续等待」中性提示，否则用户会先看到
+    // 「继续等待 N 秒」紧接着「已终止」，语义自相矛盾。中性提示必须只出现一次。
+    let soft_count = events
+        .iter()
+        .filter(|e| matches!(e, AgentStreamEvent::System(t) if t.contains("1 秒")))
+        .count();
+    assert_eq!(
+        soft_count, 1,
+        "「继续等待」中性提示只应在第一次（自愈）超时发出，终止那次不得重复发送"
+    );
+    assert!(
+        !events
+            .iter()
+            .skip(hard_idx)
+            .any(|e| matches!(e, AgentStreamEvent::System(t) if t.contains("继续等待"))),
+        "终止警告之后不得再出现「继续等待」提示"
+    );
 }
 
 // ===================================================================

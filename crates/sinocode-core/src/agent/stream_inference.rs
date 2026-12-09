@@ -605,30 +605,14 @@ impl AgentLoop {
                             content.len(), tool_calls_map.len()
                         );
 
-                        // 自愈行为：idle 超时后继续等待（第一次超时只是继续，不终止）。
-                        // 这是模型可自愈的内部事件（网络抖动 / LLM 长考），不打断本轮。
-                        //
-                        // 但不能**完全静默**：2026-12-08 会话实证（session_202612081919315410001），
-                        // 上游先卡 72s 才回响应头、随后 360s 零字节，用户在这 6 分 53 秒里
-                        // 只看到「思考中」，既不知道上游已无响应，也不知道还要等多久，
-                        // 最终只等到一条「已终止」的黄字。此处补一条**中性**提示
-                        // （`System` → 前端灰色信息框，不用警告色，与「已保存」等回执同口径）：
-                        // 自愈不打断流程，但等待不再毫无反馈。
-                        warn!(
-                            "流式响应 idle 超时（{}秒无数据），第 {} 次超时，继续等待（自愈）",
-                            idle_timeout_secs, idle_missed_count
-                        );
-                        let _ = self
-                            .event_tx
-                            .try_send(AgentStreamEvent::System(idle_timeout_soft_notice(
-                                idle_timeout_secs,
-                            )));
-
                         // 关键修复：idle 超时后直接 break，不再 continue 重试
                         // 原逻辑 continue 会导致反复触发 idle timeout，累计等待时间过长
                         if idle_missed_count > MAX_IDLE_RETRIES {
                             // 真正放弃：连续 2 次 idle 超时，终止本轮流式收集。
                             // 此刻值得对用户诚实提示一次：已收集内容可能不完整。
+                            // 注意：终止分支**不能**再发下面的「继续等待」中性提示——
+                            // 否则用户会先看到「正在继续等待，最多再等 N 秒」，紧接着
+                            // 又看到「已终止本轮收集」，语义自相矛盾（本轮已经结束）。
                             let _ = self.event_tx.try_send(AgentStreamEvent::Warning(
                                 "流式响应连续空闲超时，已终止本轮收集，已生成内容可能不完整。若回复异常请重试。".to_string(),
                             ));
@@ -638,6 +622,24 @@ impl AgentLoop {
                             }
                             break;
                         }
+
+                        // 自愈行为：仅「本次超时后仍会继续等待」时才发中性提示。
+                        // 这是模型可自愈的内部事件（网络抖动 / LLM 长考），不打断本轮。
+                        //
+                        // 但不能**完全静默**：2026-12-08 会话实证（session_202612081919315410001），
+                        // 上游先卡 72s 才回响应头、随后 360s 零字节，用户在这 6 分 53 秒里
+                        // 只看到「思考中」，既不知道上游已无响应，也不知道还要等多久。
+                        // 此处补一条**中性**提示（`System` → 前端灰色信息框，不用警告色，
+                        // 与「已保存」等回执同口径）：自愈不打断流程，但等待不再毫无反馈。
+                        warn!(
+                            "流式响应 idle 超时（{}秒无数据），第 {} 次超时，继续等待（自愈）",
+                            idle_timeout_secs, idle_missed_count
+                        );
+                        let _ = self
+                            .event_tx
+                            .try_send(AgentStreamEvent::System(idle_timeout_soft_notice(
+                                idle_timeout_secs,
+                            )));
                         // 第一次超时后继续等待，但如果再次超时就终止
                         continue;
                     }
