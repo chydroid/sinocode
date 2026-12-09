@@ -18,7 +18,20 @@ vi.mock("@tauri-apps/plugin-shell", () => ({
   open: vi.fn().mockResolvedValue(undefined),
 }));
 
-import TitleBar from "./TitleBar";
+import TitleBar, { formatVersionLabel } from "./TitleBar";
+
+describe("formatVersionLabel", () => {
+  it("带 v 前缀的 tag 不再拼出双 v", () => {
+    expect(formatVersionLabel("v1.0.585")).toBe("v1.0.585");
+    expect(formatVersionLabel("vvv1.0.585")).toBe("v1.0.585");
+  });
+
+  it("裸版本号补一个 v，空串保持空", () => {
+    expect(formatVersionLabel("1.0.585")).toBe("v1.0.585");
+    expect(formatVersionLabel("  v1.0.586  ")).toBe("v1.0.586");
+    expect(formatVersionLabel("")).toBe("");
+  });
+});
 
 function renderTitleBar(overrides: Record<string, unknown> = {}) {
   const props = {

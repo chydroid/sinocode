@@ -366,14 +366,15 @@ export const MessageItem = memo(
         <FiLink className="w-3 h-3" />
       </button>
     );
+    // 复制消息正文：用户消息与助手消息共用；content 由调用处按已收窄的类型传入。
+    const handleCopyContent = (content: string) => {
+      navigator.clipboard.writeText(content).then(() => {
+        toast("success", t("chat.copy.success"));
+      });
+    };
     switch (item.type) {
       case "user": {
         const userTime = formatMessageTime(item.timestamp);
-        const handleCopy = () => {
-          navigator.clipboard.writeText(item.content).then(() => {
-            toast("success", t("chat.copy.success"));
-          });
-        };
         return (
           <div
             className={`flex flex-col items-end fade-in ${
@@ -414,7 +415,7 @@ export const MessageItem = memo(
             <div className="flex items-center gap-2 mt-0.5">
               <button
                 type="button"
-                onClick={handleCopy}
+                onClick={() => handleCopyContent(item.content)}
                 title={t("chat.copy.tooltip")}
                 aria-label={t("chat.copy.tooltip")}
                 className="shrink-0 flex items-center gap-0.5 text-2xs text-text-tertiary hover:text-accent transition-colors select-none"
@@ -479,6 +480,18 @@ export const MessageItem = memo(
                 <span className="text-2xs text-text-tertiary select-none">{assistantTime}</span>
               )}
               {!isStreaming && LinkButton}
+              {!isStreaming && (
+                <button
+                  type="button"
+                  onClick={() => handleCopyContent(item.content)}
+                  title={t("chat.copy-message")}
+                  aria-label={t("chat.copy-message")}
+                  className="shrink-0 flex items-center gap-0.5 text-2xs text-text-tertiary hover:text-accent transition-colors select-none"
+                >
+                  <FiCopy className="w-3 h-3" />
+                  <span>{t("chat.copy-message")}</span>
+                </button>
+              )}
             </div>
           </div>
         );

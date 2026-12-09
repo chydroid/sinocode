@@ -254,6 +254,7 @@ const zhCN = {
   "chat.code.copy.failed": "复制失败：界面拒绝了剪贴板访问",
   "chat.copy.link": "消息链接已复制",
   "chat.copy-link.tooltip": "复制此消息的跳转链接",
+  "chat.copy-message": "复制此消息",
 
   // #10 索引失效提示
   "repoMap.stale": "检测到项目文件变更，符号索引可能已过期",

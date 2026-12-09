@@ -256,6 +256,7 @@ const en: TranslationDict = {
   "chat.code.copy.failed": "Copy failed: the UI denied clipboard access",
   "chat.copy.link": "Message link copied",
   "chat.copy-link.tooltip": "Copy jump link to this message",
+  "chat.copy-message": "Copy this message",
 
   // #10 Index invalidation
   "repoMap.stale": "Project files changed; the symbol index may be stale",

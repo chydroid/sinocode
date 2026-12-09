@@ -25,6 +25,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
 import WindowControls from "./WindowControls";
 
+/// 后端 check_update 返回的 latest_version 是 tag（形如 "v1.0.585"），
+/// 已自带 v 前缀；旧版本可能返回裸版本号。统一成恰好一个 v，避免徽章出现 "vv1.0.x"。
+export function formatVersionLabel(version: string): string {
+  const trimmed = version.trim();
+  if (!trimmed) return "";
+  return `v${trimmed.replace(/^v+/i, "")}`;
+}
+
 interface TitleBarProps {
   onToggleFileTree: () => void;
   onToggleChatPanel: () => void;
@@ -106,9 +114,10 @@ export default function TitleBar({
 
   // 徽章是否显示 + 对应文案
   const showUpdateBadge = updateReady || updateAvailable;
+  const versionLabel = formatVersionLabel(updateVersion);
   const updateBadgeHint = updateReady
-    ? `更新 ${updateVersion ? "v" + updateVersion + " " : ""}已就绪，重启本项目更新`
-    : `发现新版本${updateVersion ? " v" + updateVersion : ""}，可在设置中下载安装`;
+    ? `更新 ${versionLabel ? versionLabel + " " : ""}已就绪，重启本项目更新`
+    : `发现新版本${versionLabel ? " " + versionLabel : ""}，可在设置中下载安装`;
 
   // 点击外部关闭下拉菜单 + 关于弹窗
   useEffect(() => {
