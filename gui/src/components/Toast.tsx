@@ -524,10 +524,12 @@ export const ToastContainer: React.FC = () => {
       aria-live="polite"
       aria-atomic="false"
     >
-      {/* 任务进度单独一层：`z-[80]` 高于标题栏下拉菜单（`z-[60]`）与右侧
-          面板弹层，保证仪表盘/工具 Tab 打开时它仍在最上层，不会被面板内容
-          或下拉菜单的遮罩压住。容器本身 `pointer-events-none`，不拦截点击；
-          卡片恢复 `pointer-events-auto`（悬停展开需要）。 */}
+      {/* 任务进度单独一层：`z-[80]` 高于右侧面板弹层，保证工具 Tab 打开时
+          它仍在最上层。注意外层容器是 `fixed z-50`，z-[80] 只在该堆叠上下文
+          内生效；仪表盘包装层用 `z-[55]`（Layout.tsx）整体盖过本容器，因此
+          仪表盘打开时 TODO 条位于其下（用户要求：仪表盘不被 TODO 条遮挡）。
+          容器本身 `pointer-events-none`，不拦截点击；卡片恢复
+          `pointer-events-auto`（悬停展开需要）。 */}
       {showProgress && progress && (
         <div className="relative z-[80] flex flex-col">
           <TaskProgressCard

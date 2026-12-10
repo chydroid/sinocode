@@ -1124,7 +1124,12 @@ export default function Layout() {
                 <Editor activeSessionId={loadedSession?.id} />
               </div>
               {dashboardVisible && (
-                <div className="absolute inset-0 bg-surface-middle">
+                // z-[55]：高于 ToastContainer 的 `fixed z-50`（TODO 进度条的
+                // z-[80] 被困在该容器堆叠上下文内，根层级只有 50），低于标题栏
+                // 下拉菜单 z-[60]——仪表盘盖住 TODO 条，但帮助菜单仍可点开
+                // 「返回编辑器」。祖先链（relative/flex 均 z-auto）不产生堆叠
+                // 上下文，此 z 直接参与根层级比较。
+                <div className="absolute inset-0 z-[55] bg-surface-middle">
                   <Dashboard onClose={() => setDashboardVisible(false)} />
                 </div>
               )}

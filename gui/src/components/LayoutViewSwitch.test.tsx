@@ -230,6 +230,24 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
     );
   });
 
+  it("仪表盘包装层 z-[55]：盖过 TODO 条所在的 Toast 容器（z-50），但低于标题栏菜单（z-60）", async () => {
+    renderLayout();
+    await act(async () => {});
+
+    const menu = await openToolsMenu();
+    fireEvent.click(within(menu).getByText("仪表盘"));
+    await act(async () => {});
+
+    const wrapper = screen.getByTestId("dashboard-stub").parentElement!;
+    // ToastContainer 是 `fixed z-50`（TODO 条的 z-[80] 被困在其堆叠上下文内，
+    // 根层级只有 50），仪表盘必须 >50 才能盖住它；标题栏下拉菜单 z-[60]
+    // 必须仍高于仪表盘，否则仪表盘打开时帮助菜单被压住、无法点「返回编辑器」。
+    expect(wrapper.className).toContain("z-[55]");
+    const z = Number(/z-\[(\d+)\]/.exec(wrapper.className)?.[1]);
+    expect(z).toBeGreaterThan(50);
+    expect(z).toBeLessThan(60);
+  });
+
   it("工具 Tab 打开后再开 Diff 查看器、再关 Diff：工具 Tab 状态保留", async () => {
     renderLayout();
     await act(async () => {});
