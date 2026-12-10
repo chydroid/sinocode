@@ -9,6 +9,7 @@
 //! - Phase 3：宿主函数 `execute_script`，串起两阶段 + 白名单 + 输出封顶
 
 pub mod bridge;
+pub mod declarations;
 pub mod engine;
 pub mod host;
 pub mod store;

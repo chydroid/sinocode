@@ -77,6 +77,17 @@ pub fn build_tool_catalog(executor: &ToolExecutor) -> Vec<ToolCatalogEntry> {
         .collect()
 }
 
+/// 工具名归一化：小写 + 只保留 ASCII 字母数字
+///
+/// `read-file` / `Read_File` / `read_file` 都归一化为 `readfile`，
+/// 与 pi codemode 文档的「仅大小写/标点之差」判定一致。
+fn normalize_tool_name(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// 脚本可访问的桥接对象（以 `tools` 常量注入 scope）
 ///
 /// 注册为自定义类型而非闭包，因为 rhai 的 `register_fn` 要求
@@ -171,6 +182,33 @@ impl ScriptTools {
         self
     }
 
+    /// 把脚本里的工具名解析为目录中的规范名（pi codemode 的容错语义）
+    ///
+    /// 精确命中优先；否则归一化（小写 + 仅 ASCII 字母数字）后**恰好一个**
+    /// 目录条目匹配才替换。0 个或多个匹配保留原名，交给宿主拒绝并给建议。
+    ///
+    /// 解析目标只能来自 `tool_catalog` —— 它已按 [`is_tool_allowed`] 过滤，
+    /// 故不可能解析到隐藏工具或调用方白名单之外的工具。
+    fn resolve_tool_name(&self, name: &str) -> String {
+        let Some(catalog) = self.tool_catalog.as_deref() else {
+            return name.to_string();
+        };
+        if catalog.iter().any(|e| e.name == name) {
+            return name.to_string();
+        }
+        let needle = normalize_tool_name(name);
+        if needle.is_empty() {
+            return name.to_string();
+        }
+        let mut hits = catalog
+            .iter()
+            .filter(|e| normalize_tool_name(&e.name) == needle);
+        match (hits.next(), hits.next()) {
+            (Some(entry), None) => entry.name.clone(),
+            _ => name.to_string(),
+        }
+    }
+
     /// 是否已超出总预算
     fn expired(&self) -> bool {
         self.deadline
@@ -190,6 +228,10 @@ impl ScriptTools {
     /// 【同参去重】`(工具名, 规范化参数)` 已登记过则直接返回原序号，
     /// 不再登记第二次 —— 详见字段 `call_index` 的说明。
     fn record(&self, name: &str, args_json: &str) -> ToolBridgeResult<i64> {
+        // v1.0.645：大小写/标点容错 —— 与恰好一个可见工具仅大小写/标点之差的名字
+        // 解析为该工具的规范名（pi codemode 的 `tools.Bash` = `tools.bash`）。
+        // 解析发生在登记前，故同参去重键也用规范名：跨写法幂等。
+        let name = self.resolve_tool_name(name);
         // 参数必须是合法 JSON —— 在**脚本内**即时报错，
         // 好过把解析失败推迟到宿主侧（那时模型已拿不到上下文）
         let args: Value = serde_json::from_str(args_json).map_err(|e| {
@@ -791,7 +833,8 @@ impl ScriptTools {
         let Some(catalog) = self.tool_catalog.as_deref() else {
             return Ok(Dynamic::from_map(rhai::Map::new()));
         };
-        let Some(entry) = catalog.iter().find(|e| e.name == name) else {
+        let resolved = self.resolve_tool_name(name);
+        let Some(entry) = catalog.iter().find(|e| e.name == resolved) else {
             return Ok(Dynamic::from_map(rhai::Map::new()));
         };
         let mut row = rhai::Map::new();
@@ -803,6 +846,13 @@ impl ScriptTools {
         row.insert(
             "parameters".into(),
             super::store::value_to_dynamic(&entry.parameters)?,
+        );
+        row.insert(
+            "declaration".into(),
+            Dynamic::from(super::declarations::render_tool_signature(
+                &entry.name,
+                &entry.parameters,
+            )),
         );
         Ok(Dynamic::from_map(row))
     }

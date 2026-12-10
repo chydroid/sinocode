@@ -821,3 +821,97 @@ fn describe_returns_schema_and_unknown_is_empty() {
 
     assert_eq!(sink.snapshot(), "object|string|0");
 }
+
+// ============================================================================
+// 工具名容错解析 + describe declaration（v1.0.645，对齐 pi codemode）
+// ============================================================================
+
+#[test]
+fn invoke_resolves_case_and_punctuation_to_canonical_name() {
+    let (engine, tools, sink) = engine_with_catalog();
+    let mut scope = scope_with(&tools, &sink);
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"tools.invoke("File-Read", "{\"path\":\"a.txt\"}")"#,
+    )
+    .unwrap();
+
+    let calls = tools.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "file_read", "登记名应为目录中的规范名");
+}
+
+#[test]
+fn same_args_dedupes_across_spellings() {
+    let (engine, tools, sink) = engine_with_catalog();
+    let mut scope = scope_with(&tools, &sink);
+    let v = run_int(
+        &engine,
+        &mut scope,
+        r#"
+            let a = tools.invoke("file_read", "{\"path\":\"a.txt\"}");
+            let b = tools.invoke("File-Read", "{\"path\":\"a.txt\"}");
+            a * 10 + b
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(v, 0, "跨写法同参应返回同一序号");
+    assert_eq!(tools.take_calls().len(), 1, "跨写法同参只能登记一次");
+}
+
+#[test]
+fn ambiguous_normalized_name_is_left_as_written() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let ambiguous = vec![
+        ToolCatalogEntry {
+            name: "a-b".to_string(),
+            description: "dash".to_string(),
+            parameters: serde_json::json!({"type":"object"}),
+        },
+        ToolCatalogEntry {
+            name: "a_b".to_string(),
+            description: "underscore".to_string(),
+            parameters: serde_json::json!({"type":"object"}),
+        },
+    ];
+    let tools = tools.with_tool_catalog(ambiguous);
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(&engine, &mut scope, r#"tools.invoke("AB", "{}")"#).unwrap();
+    let calls = tools.take_calls();
+    assert_eq!(calls[0].name, "AB", "归一化命中多个时不得猜，保留原名");
+}
+
+#[test]
+fn without_catalog_name_is_left_as_written() {
+    let (engine, tools, sink) = engine_with_bridge();
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(&engine, &mut scope, r#"tools.invoke("Read_File", "{}")"#).unwrap();
+    assert_eq!(tools.take_calls()[0].name, "Read_File");
+}
+
+#[test]
+fn describe_resolves_variant_and_exposes_declaration() {
+    let (engine, tools, sink) = engine_with_catalog();
+    let mut scope = scope_with(&tools, &sink);
+
+    let _ = run_raw(
+        &engine,
+        &mut scope,
+        r#"
+            let d = tools.describe("File_Read");
+            sink.text(d.name); sink.text("|");
+            sink.text(d.declaration);
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        sink.snapshot(),
+        "file_read|file_read(args: { path?: string; }): string;",
+        "describe 应解析变体名并返回紧凑声明"
+    );
+}

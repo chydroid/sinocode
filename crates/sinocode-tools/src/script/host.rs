@@ -567,6 +567,8 @@ async fn run_pending_calls(
     let mut segments: Vec<Segment> = Vec::new();
     let mut exhausted = false;
     let mut skipped = 0usize;
+    // v1.0.645：拒绝分支的定向建议候选，懒构造一次（只在真有拒绝时才拍目录）
+    let mut reject_candidates: Option<Vec<String>> = None;
 
     for (idx, call) in pending.into_iter().enumerate() {
         // 预算检查放在白名单之前：白名单拒绝是零成本的，
@@ -579,9 +581,21 @@ async fn run_pending_calls(
 
         // 白名单：拒绝隐藏工具、不存在的工具
         if !is_tool_allowed(executor, &call.name) {
+            // v1.0.645：复用主对话的定向纠错建议（executor/args_truncate），
+            // 脚本里写错工具名时不至于只拿到一句无方向的拒绝、模型盲目重试。
+            let candidates = reject_candidates.get_or_insert_with(|| {
+                super::bridge::build_tool_catalog(executor)
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect()
+            });
+            let suggestion = crate::executor::format_tool_suggestion(&call.name, candidates);
             slots[idx] = Some((
                 false,
-                format!("工具 '{}' 不可用（不存在，或未对模型公开）", call.name),
+                format!(
+                    "工具 '{}' 不可用（不存在，或未对模型公开）{}",
+                    call.name, suggestion
+                ),
             ));
             continue;
         }
@@ -834,7 +848,7 @@ pub fn build_tool() -> crate::types::Tool {
         "tools.page_has_more(text) / tools.page_next(text) 解析 read_file 的分页信号；",
         "tools.invoke(name, args_json) 登记调用并返回序号；tools.result(i) 读结果（等宿主执行完该轮，循环自动推进）；",
         "tools.result_json(i) 把 JSON 结果还原成对象/数组，可直接 r.total、r.items[0].name；非 JSON 结果会报错（改用 tools.result(i)），未就绪时为空对象，先用 tools.result_count() > i 守卫；",
-        "tools.search(\"关键词\", 5) 检索可调用工具，返回 [{name, description, score}]；tools.describe(name) 返回 {name, description, parameters} 看参数 schema；",
+        "tools.search(\"关键词\", 5) 检索可调用工具，返回 [{name, description, score}]；tools.describe(name) 返回 {name, description, parameters, declaration}，declaration 是比原始 schema 更省的调用声明，优先输出它；",
         "tools.ok(i) 判断成功；tools.count() 累计登记数；tools.result_count() 结果数；",
         "sink.text(v) / sink.text_line(v) 追加输出（必须写 sink. 前缀）；",
         "输出超预算时只保留首尾，中间字节直接丢弃且事后取不回来——请在脚本内先聚合再输出。",
@@ -901,7 +915,7 @@ pub fn build_tool() -> crate::types::Tool {
     tool.usage_guidelines = vec![
         "tools.invoke 只登记不执行；结果等该轮工具执行完才可读，脚本会自动进入下一轮".to_string(),
         "工具返回 JSON 时用 tools.result_json(i) 直接按字段取值，别对 tools.result(i) 做字符串切割；\
-         不确定工具名时先 tools.search(\"关键词\", 5)，再用 tools.describe(name) 查参数"
+         不确定工具名时先 tools.search(\"关键词\", 5)，再用 tools.describe(name) 查参数（declaration 字段比原始 schema 省 token）"
             .to_string(),
         "统计/检索大文件用 tools.grep_lines(path, needle)：流式扫描，内存与文件大小无关，\
          适合日志排查、统计命中、定位首末条；确需全文才用 read_all"

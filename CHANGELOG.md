@@ -1,3 +1,53 @@
+## [1.0.645] — 2026-12-10
+
+### `script` 工具借鉴 Pi codemode：紧凑工具声明 + 工具名容错/定向建议
+
+参考 Pi `packages/codemode`（`declarations.ts` / `identifier.ts` 与 codemode 文档）逐项对照。
+审计（§9.54/§9.55）登记的两项实质差距此前未做，本次补齐；核心控制流与安全模型
+（回调同一 `ToolExecutor` 审批链、禁嵌套、白名单、多趟重放、store）对照确认已等价或更强，未改动。
+
+#### 1｜缺口①：JSON Schema → 紧凑工具声明（新增 `script/declarations.rs`）
+
+- 移植 `schemaToType`：const/enum/anyOf/oneOf/allOf、type 数组、`Array<T>`/元组、对象按名排序与
+  `required ?`、`additionalProperties` 索引签名、属性描述与约束标签（`@integer @minimum … @default
+  @deprecated`）、draft-04 布尔 `exclusiveMinimum/Maximum` 折算、anyOf/oneOf 非 null 分支约束合并。
+- 本地 `$ref`（`#`、`#/$defs/...`、`#/definitions/...`）URI 解码 + JSON Pointer 转义
+  （`~1`→`/`、`~0`→`~`），环保护 + 32 次展开上限；远端/缺失 → `unknown`。
+- 超过 16000 字符先去约束标签重渲染，仍超 → `unknown`（Pi 同口径）。
+- `tools.describe(name)` **新增** `declaration` 字段：`name(args: <type>): string;`——本项目工具
+  无 output schema，脚本经 `tools.result(i)` 读到的就是文本，输出类型如实恒为 `string`；
+  `name/description/parameters` 保留，纯增量不破坏既有脚本。
+- 生产接线：`bridge.rs::describe` → `declarations::render_tool_signature`（接线契约通过）。
+
+#### 2｜缺口②：工具名大小写/标点容错 + 拒绝时定向建议
+
+- `ScriptTools::record` / `describe` 统一走 `resolve_tool_name`：精确命中优先；否则归一化
+  （小写 + 仅 ASCII 字母数字）后**恰好一个**目录条目匹配才替换（`Read_File`/`file-read` →
+  `file_read`）；0 个或多个匹配保留原名，交给宿主拒绝。解析目标只来自 `build_tool_catalog`
+  （已按 `is_tool_allowed` 过滤），不会解析到隐藏工具或调用方白名单外工具；
+  `script`→`script` 仍被递归防护拒绝。
+- 同参去重键改用规范名：跨写法幂等（不同拼写 + 同参数只登记/执行一次）。
+- `host.rs::run_pending_calls` 白名单拒绝分支复用 `executor::format_tool_suggestion`
+  （懒构造一次候选），拒绝文案追加「你是否想调用: …？」；原文案前缀不变，既有断言不破。
+
+#### 3｜验证
+
+- 新增 12 个 `declarations` 单测 + 5 个 bridge 容错/声明测试 + 2 个 host 端到端测试。
+- 变异测试：临时禁用 `resolve_tool_name` → 3 个 bridge 用例变红；写死声明输出类型 →
+  1 个签名用例变红；恢复后全绿。
+- `cargo test -p sinocode-tools`（`script` 181 项）全绿；`pwsh ./scripts/preflight.ps1` 首轮
+  仅文档链接因注释引用 Pi 的 codemode 文档路径（本仓库无此文件）失败，改写表述后
+  `check-docs.ps1` 通过；workspace clippy `-D warnings`、extension-wasm、Linux cfg、
+  接线/零引用棘轮均通过。
+
+#### 4｜有意不做（如实登记，勿重复立项）
+
+- `models.*` / `image()` / `console` / `exit`：Pi 的输出协议依赖 QuickJS worker 池与 LLM 之外的
+  模型通道；本项目 rhai + `sink.text` 已覆盖脚本输出需求（S6 已把假承诺改为如实文案）。
+- 会话级 `store` 隔离：`script/store.rs:78-81` 已登记为独立设计项（分支/会话事件流模型不同）。
+- BM25 检索 / `api()` 运行时类型查询：本项目 `search` 加权打分与 `describe` 已覆盖；
+  改动态检索会动 prompt cache（规则 §6）。
+
 ## [1.0.644] — 2026-12-10
 
 ### 近期修复复核 + 定时任务 cron 标准化 / 提供商统一 / 工具意图显示 / 任务栏动画

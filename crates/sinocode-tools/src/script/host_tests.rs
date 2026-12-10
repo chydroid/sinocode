@@ -2198,3 +2198,40 @@ async fn production_path_injects_tool_catalog() {
         "工具目录未接线到 execute_script: {out}"
     );
 }
+
+// ============================================================================
+// 工具名容错与定向建议（v1.0.645，对齐 pi codemode）
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invoke_resolves_case_variant_instead_of_refusing() {
+    // 真实目录里是 read_file；脚本写 Read_File 应解析并执行（可能因缺参失败），
+    // 而不是被当成白名单外工具直接拒绝。
+    let code = r#"
+        let i = tools.invoke("Read_File", "{}");
+        sink.text(tools.result(i));
+    "#;
+    let r = run(code).await.unwrap();
+    assert!(r.success, "脚本本身应成功");
+    let out = r.content.unwrap_or_default();
+    assert!(
+        !out.contains("不可用"),
+        "仅大小写差异不应被白名单拒绝: {out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_tool_refusal_adds_actionable_suggestion() {
+    let code = r#"
+        let i = tools.invoke("read_fil", "{}");
+        sink.text(tools.result(i));
+    "#;
+    let r = run(code).await.unwrap();
+    assert!(r.success, "脚本本身应成功");
+    let out = r.content.unwrap_or_default();
+    assert!(out.contains("不可用"), "未知工具必须被拒: {out}");
+    assert!(
+        out.contains("你是否想调用") && out.contains("read_file"),
+        "近似拼写应给出定向建议: {out}"
+    );
+}
