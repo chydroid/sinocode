@@ -181,8 +181,9 @@ pub fn take_source_soft_interrupt(
     drop(q);
 
     debug!(
-        "SoftInterrupt 取出 {} 条 (source=ManualCompact, session={})",
+        "SoftInterrupt 取出 {} 条 (source={:?}, session={})",
         taken.len(),
+        source,
         session_id
     );
 

@@ -499,6 +499,9 @@ impl AgentLoop {
                                         Ok(result) => result,
                                         Err(_) => {
                                             warn!("路由非流式推理超时（{}秒），终止本次推理", self.config.inference_timeout_secs);
+                                            // 与 step_infer_with_provider 对称：递增连续超时计数，
+                                            // 否则「截断自动续写」预算守卫 consecutive_timeouts < 3 恒为真
+                                            self.state.consecutive_timeouts += 1;
                                             return Err(CoreError::Internal(format!(
                                                 "路由推理超时（{}秒），请检查网络连接或模型配置",
                                                 self.config.inference_timeout_secs
@@ -514,6 +517,8 @@ impl AgentLoop {
 
             match response_result {
                 Ok((content, mut tool_calls, usage, rule_trigger, finish_reason)) => {
+                    // 推理成功，重置连续超时计数（与 step_infer_with_provider 对称）
+                    self.state.consecutive_timeouts = 0;
                     // 推理期间路由可能再次发生回退（提供商冷却切换、候选切换、
                     // 默认提供商兜底等）——这类回退在 route() 预检时看不到，
                     // 需要拿到响应后补发一次可见提示，并同步真实调用的模型名，

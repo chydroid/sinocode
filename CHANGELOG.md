@@ -1,3 +1,36 @@
+## [1.0.643] — 2026-12-10
+
+### 全面审查修复：路由推理连续超时计数不对称 + 软中断日志硬编码
+
+#### 1｜路由推理分支 `consecutive_timeouts` 计数不对称（medium）
+
+**根因**：`step_infer_with_provider` 在推理超时时递增 `consecutive_timeouts`（`step_infer.rs:973`）、
+成功时重置（`:1207`）；但路由分支（`try_route_stream_inference` / `try_route_non_stream_inference`）
+双超时后直接 `return Err`，从不递增，成功路径也从不重置。router 模式是 GUI/TUI 生产主路径，
+导致该计数恒为 0。
+
+**影响**：`auto_continue_output` 的「截断自动续写」预算守卫 `consecutive_timeouts < 3`
+（`:622`、`:1214`）恒为真，3 次预算形同虚设；连续超时熔断（`>= 3` 终止循环）在路由模式下永不触发。
+
+**修复**：路由分支非流式超时路径递增计数；路由分支成功路径重置计数，与 `step_infer_with_provider` 对称。
+
+#### 2｜`take_source_soft_interrupt` 日志硬编码 source（low）
+
+**根因**：debug 日志写死 `source=ManualCompact`，实际 source 是函数参数，传入其它来源时日志误导排障。
+
+**修复**：日志改用 `{:?}` 打印真实 `source`。
+
+#### 复核后判定「非 bug」的候选
+
+- `session.rs` 分支摘要系统消息不持久化：`Session.messages` 契约是「只含原始对话消息」
+  （`test_session_branch` 断言分支 `messages().len() == 2`），摘要按设计是运行时临时锚点，不并入。
+- `step_decide.rs` `u32::try_from(input).unwrap_or(u32::MAX)`：事件字段 `prompt_tokens` 为 `Option<u32>`，
+  协议固有约束，42.9 亿 token 现实不可能出现，属理论边界。
+
+**验证**：`cargo fmt --check`、`cargo clippy -p sinocode-core --all-targets -D warnings`、
+`cargo test -p sinocode-core --lib`（2721 passed）、`cargo test --workspace`（全绿）、
+`check-wiring.ps1`（168 条契约全满足）均通过。
+
 ## [1.0.642] — 2026-12-09
 
 ### 重复文本三处根因修复（检查点记忆 / 后台作业轮询 / 折叠摘要）+ CI 平台 cfg 死代码与上传前预检
