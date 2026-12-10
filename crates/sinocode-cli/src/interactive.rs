@@ -538,9 +538,10 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     .messages
                     .first()
                     .and_then(|m| match &m.content {
-                        sinocode_models::types::MessageContent::Text(t) => {
-                            Some(t.chars().take(50).collect())
-                        }
+                        sinocode_models::types::MessageContent::Text(t) => Some(
+                            // 27 个汉字 / 52 个英文字母封顶（三端同一口径）
+                            sinocode_core::session_title_ai::truncate_title(t),
+                        ),
                         _ => None,
                     })
                     .or_else(|| Some("未命名会话".to_string()));

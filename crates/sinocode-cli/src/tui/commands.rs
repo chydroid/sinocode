@@ -2964,7 +2964,8 @@ pub(crate) fn default_title(messages: &[ChatMessage]) -> Option<String> {
             let text =
                 sinocode_core::session_store::strip_retrieved_context_blocks(&m.content.as_text());
             let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            truncate(&one_line, 48)
+            // 27 个汉字 / 52 个英文字母封顶，超限补 `…`（与存储层同形态）。
+            sinocode_core::session_title_ai::truncate_title_with_ellipsis(&one_line)
         })
         .filter(|title| !title.is_empty())
 }

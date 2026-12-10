@@ -2495,7 +2495,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     const targetSessionId = activeSessionId;
     const imagesToSend = pastedImages.map(({ media_type, data }) => ({ media_type, data }));
 
-    // 新会话首条消息：标签名立即从占位「新对话」换成输入摘要（20 汉字 / 40 英文字母）。
+    // 新会话首条消息：标签名立即从占位「新对话」换成输入摘要（27 汉字 / 52 英文字母）。
     // 只对仍是占位名的标签生效；后续 AI 概括出更准确的名字时，后端 rename-session
     // 事件会覆盖这里（见下方 slash-ui 监听）。斜杠命令不当作任务描述。
     if (trimmed && !trimmed.startsWith("/")) {

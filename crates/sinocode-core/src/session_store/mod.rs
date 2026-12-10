@@ -111,18 +111,16 @@ pub fn is_continuation_prompt(text: &str) -> bool {
 /// 斜杠命令（`/resume`、`/save` 这类命令文本不是任务描述；提示词类命令如
 /// `/review xxx` 仍算请求，保留）。
 pub fn title_from_messages(messages: &[ChatMessage]) -> Option<String> {
-    const MAX_CHARS: usize = 48;
     for message in messages.iter().filter(|m| m.role == "user") {
         let text = strip_retrieved_context_blocks(&message.content.as_text());
         let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if one_line.is_empty() || is_continuation_prompt(&one_line) || is_local_slash(&one_line) {
             continue;
         }
-        let mut title: String = one_line.chars().take(MAX_CHARS).collect();
-        if one_line.chars().count() > MAX_CHARS {
-            title.push('…');
-        }
-        return Some(title);
+        // 27 个汉字 / 52 个英文字母封顶，超限补 `…`（三端同一口径）。
+        return Some(crate::session_title_ai::truncate_title_with_ellipsis(
+            &one_line,
+        ));
     }
     None
 }

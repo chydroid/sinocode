@@ -574,14 +574,11 @@ async fn save_chat_history(
             // 避免崩溃恢复后 status 仍为 Running 导致前端显示"运行中"但实际无任务
             data.status = sinocode_core::session::SessionStatus::WaitingForUser;
 
-            // 如果没有标题，用第一条用户消息设置标题
+            // 如果没有标题，用第一条用户消息设置标题（27 汉字 / 52 英文字母封顶）
             if data.title.is_none() {
-                let title = if user_message.chars().count() > 50 {
-                    format!("{}...", user_message.chars().take(50).collect::<String>())
-                } else {
-                    user_message.to_string()
-                };
-                data.title = Some(title);
+                data.title = Some(
+                    sinocode_core::session_title_ai::truncate_title_with_ellipsis(user_message),
+                );
             }
 
             // 保存：使用 SessionStore 的原子写入（临时文件 + rename），避免崩溃导致数据损坏

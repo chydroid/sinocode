@@ -181,11 +181,11 @@ describe("ChatPanel 任务栏窗口名 = 当前会话名", () => {
     });
     const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
     expect(textarea).toBeTruthy();
-    const longText = "请帮我修复登录接口在并发场景下偶发的空指针崩溃问题";
+    const longText = "请帮我修复登录接口在并发场景下偶发的空指针崩溃问题并补充回归测试";
     fireEvent.change(textarea, { target: { value: longText } });
     fireEvent.click(screen.getByLabelText("发送消息"));
-    // 20 汉字封顶，第 21 个字起截断并补省略号
-    const expected = `${longText.slice(0, 20)}…`;
+    // 27 汉字封顶，第 28 个字起截断并补省略号
+    const expected = `${longText.slice(0, 27)}…`;
     await waitFor(() => {
       expect(screen.getAllByText(expected).length).toBeGreaterThan(0);
     });

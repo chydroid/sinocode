@@ -587,7 +587,8 @@ impl ReplSession {
                     &m.content.as_text(),
                 );
                 let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                one_line.chars().take(50).collect::<String>()
+                // 27 个汉字 / 52 个英文字母封顶（三端同一口径）。
+                sinocode_core::session_title_ai::truncate_title(&one_line)
             })
             .filter(|t: &String| !t.trim().is_empty());
         let mut data = crate::slash::session::build_session_data(

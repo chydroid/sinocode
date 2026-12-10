@@ -4,7 +4,8 @@
 //
 // 需求（2026-11-30）：CLI/TUI 的会话命名与 GUI 保持一致——
 // 首条用户指令超过 30 汉字 / 60 英文字符时，在**首轮回复完成后**用模型
-// 概括成 15~25 汉字 / 30~50 英文字符的短名；短指令保持原文截取命名。
+// 概括成 15~25 汉字 / 30~50 英文字符的短名；短指令保持原文截取命名
+// （截取上限 27 汉字 / 52 英文字母，与 GUI 同一 core 口径）。
 //
 // 判定/提示词/清洗全部复用 core 的 `session_title_ai`（与 GUI 同源），
 // 本模块只做 CLI 侧的编排：
@@ -111,8 +112,8 @@ pub(crate) async fn auto_title_after_first_turn(
 }
 
 // 自动标题识别已统一到 core 的 `session_title_ai::title_is_auto`（三端共用，
-// 覆盖 raw/折叠 take(50)/折叠 take(48)+… /随机名全部形态），本模块不再维护
-// 第二份实现——重复实现在重构时容易分叉（旧本地版本漏认「折叠 take(50)」）。
+// 覆盖 raw 截断/折叠截断/折叠截断+…/旧扁平 take(50)、take(48)/随机名全部形态），
+// 本模块不再维护第二份实现——重复实现在重构时容易分叉。
 
 #[cfg(test)]
 mod tests {
@@ -128,16 +129,31 @@ mod tests {
 
     #[test]
     fn raw_and_folded_truncations_are_auto() {
-        // 超过 48 字符才会有「折叠 + take(48) + …」形态
+        use sinocode_core::session_title_ai::{
+            title_weight, truncate_title, truncate_title_with_ellipsis, TITLE_MAX_CJK_CHARS,
+        };
         let long = format!("{LONG}，覆盖会话恢复与多窗口并发场景");
         let cleaned = long.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(title_weight(&cleaned) > TITLE_MAX_CJK_CHARS);
+        // 现行形态：REPL 写折叠截断（无省略号），存储层写截断 + …
+        assert!(title_is_auto(
+            Some(&truncate_title(&cleaned)),
+            &long,
+            &cleaned
+        ));
+        assert!(title_is_auto(
+            Some(&truncate_title_with_ellipsis(&cleaned)),
+            &long,
+            &cleaned
+        ));
+        assert!(title_is_auto(Some(&truncate_title(&long)), &long, &cleaned));
+        // 旧版本扁平 take(50) / take(48)+… 仍认（历史会话可改名）
         let raw: String = long.chars().take(50).collect();
         assert!(title_is_auto(Some(&raw), &long, &cleaned));
         assert!(cleaned.chars().count() > 48);
         let mut folded: String = cleaned.chars().take(48).collect();
         folded.push('…');
         assert!(title_is_auto(Some(&folded), &long, &cleaned));
-        // REPL 轮次落盘写的是「折叠 take(50)」（无省略号）
         let folded50: String = cleaned.chars().take(50).collect();
         assert!(title_is_auto(Some(&folded50), &long, &cleaned));
     }

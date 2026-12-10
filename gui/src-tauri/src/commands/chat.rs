@@ -3,6 +3,7 @@
 // =============================================================================
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -291,7 +292,10 @@ async fn send_message_impl(
             title: existing_data
                 .as_ref()
                 .and_then(|d| d.title.clone())
-                .or_else(|| Some(message.chars().take(50).collect())),
+                .or_else(|| {
+                    // 27 个汉字 / 52 个英文字母封顶（与三端同一口径）。
+                    Some(sinocode_core::session_title_ai::truncate_title(&message))
+                }),
             created_at,
             updated_at: now,
             status: sinocode_core::session::SessionStatus::Running,
@@ -1221,7 +1225,7 @@ async fn send_message_impl(
     // 句柄会打断同一轮的收尾保存。
     let channel_retrigger_state = Arc::clone(&state);
     let agent_handle_slot = state.agent_handle.clone();
-    // 首轮回复完成后 AI 概括会话名（长首条指令）：spawn 内不能借用 state，
+    // 首轮 AI 概括会话名（长首条指令）：spawn 内不能借用 state,
     // 单独克隆一份 AppState（内部全是 Arc，克隆廉价）。
     let title_state = Arc::clone(&state);
     let title_app_handle = app_handle.clone();
@@ -1329,6 +1333,15 @@ async fn send_message_impl(
         // v1.0.438：`event_consume` 是 async move 闭包，会把捕获的变量 move 走。
         // 闭包内（周期快照保存）用这一份克隆，闭包外的完成/错误保存仍用原变量。
         let ec_project_root = spawn_project_root.clone();
+        // 首轮 AI 命名是否已提前触发（第一次迭代结束）。事件消费闭包内
+        // compare_exchange 置位，闭包外（轮末兜底）据此跳过重复模型调用。
+        let auto_title_started = Arc::new(AtomicBool::new(false));
+        let auto_title_started_ec = Arc::clone(&auto_title_started);
+        // 事件消费闭包要 move 捕获，提前克隆一份供「第一次迭代结束」提前触发；
+        // 原始变量留给闭包外的轮末兜底调用。
+        let title_state_ec = Arc::clone(&title_state);
+        let title_app_ec = title_app_handle.clone();
+        let auto_title_first_msg_ec = auto_title_first_message.clone();
         let event_consume = async move {
             if let Some(mut rx) = event_rx {
                 let mut done_rx = done_rx;
@@ -1691,6 +1704,37 @@ async fn send_message_impl(
                                     } else if let AgentStreamEvent::SessionStats { iteration_count, .. } = &event {
                                         *ec_iteration_count.write().await = *iteration_count;
                                     }
+                                    // 首轮 AI 命名时机：第一次迭代结束（`IterationProgress`
+                                    // current == 1，工具执行完、下一轮推理前）就改名，不等整轮
+                                    // 回复完成——长任务首轮可能跑很久，标签/窗口名应尽早反映任务
+                                    // 意图。后台 spawn 不阻塞事件排空；轮末仅在未提前触发时兜底。
+                                    if !had_prior_history
+                                        && is_first_iteration_boundary(&event)
+                                        && auto_title_started_ec
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_ok()
+                                    {
+                                        let title_state_early = Arc::clone(&title_state_ec);
+                                        let title_app_early = title_app_ec.clone();
+                                        let sid_early = session_id.clone();
+                                        let first_message_early =
+                                            auto_title_first_msg_ec.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            maybe_auto_title_session(
+                                                &title_state_early,
+                                                &title_app_early,
+                                                &sid_early,
+                                                &first_message_early,
+                                                false,
+                                            )
+                                            .await;
+                                        });
+                                    }
                                     // 渠道进度回发：累计工具调用次数（每个 ToolCallFinished 一次）。
                                     if channel_progress_ctx.0
                                         && matches!(event, AgentStreamEvent::ToolCallFinished { .. })
@@ -1874,17 +1918,20 @@ async fn send_message_impl(
                 )
                 .await;
 
-                // 首轮回复完成 → 长首条指令用 AI 概括会话名（15~25 汉字 /
-                // 30~50 英文字符）。best-effort：失败/超时保留既有截取标题，
-                // 不阻塞首轮收尾与排队消息处理。
-                maybe_auto_title_session(
-                    &title_state,
-                    &title_app_handle,
-                    &session_id_clone,
-                    &auto_title_first_message,
-                    had_prior_history,
-                )
-                .await;
+                // 首轮 AI 命名兜底：第一次迭代结束时就已提前触发过则跳过；
+                // 首轮纯文本回复（无工具调用、不发 IterationProgress）在此收尾触发。
+                // 长首条指令概括为 15~25 汉字 / 30~50 英文字符；best-effort：
+                // 失败/超时保留既有截取标题，不阻塞首轮收尾与排队消息处理。
+                if !auto_title_started.load(Ordering::SeqCst) {
+                    maybe_auto_title_session(
+                        &title_state,
+                        &title_app_handle,
+                        &session_id_clone,
+                        &auto_title_first_message,
+                        had_prior_history,
+                    )
+                    .await;
+                }
             }
             Err(e) => {
                 tracing::error!("Agent 运行失败: {}", e);
@@ -1986,7 +2033,17 @@ async fn send_message_impl(
     Ok(session_id)
 }
 
-/// 首轮回复完成后：长首条指令用 AI 概括会话名（借鉴主流 AI Agent 做法）。
+/// 第一次迭代结束的事件边界：`IterationProgress` 在工具执行完、下一轮
+/// 推理前发出，current 从 1 开始。GUI 用它提前触发首轮 AI 命名。
+fn is_first_iteration_boundary(event: &AgentStreamEvent) -> bool {
+    matches!(
+        event,
+        AgentStreamEvent::IterationProgress { current: 1, .. }
+    )
+}
+
+/// 首轮第一次迭代结束（或轮末兜底）时：长首条指令用 AI 概括会话名
+/// （借鉴主流 AI Agent 做法）。
 ///
 /// 触发条件（全部满足才调用模型）：
 /// - 本轮是该会话的**首轮**（发送前无历史正文）；
@@ -2013,7 +2070,7 @@ async fn maybe_auto_title_session(
         return;
     };
     // 用户已命名（/name、/save <标题>）不覆盖：统一走 core 的自动标题识别
-    // （三端落盘写入的 raw/折叠 take(50)/折叠 take(48)+… /随机名 全部认）。
+    // （三端落盘写入的 raw 截断/折叠截断/折叠截断+… /旧扁平形态/随机名 全部认）。
     if !sinocode_core::session_title_ai::title_is_auto(
         data.title.as_deref(),
         first_user_message,
@@ -2866,6 +2923,31 @@ pub(crate) async fn chat(
 mod stop_preserve_tests {
     use super::*;
     use sinocode_core::soft_interrupt::{self, SoftInterruptSource};
+
+    /// 提前改名的触发边界：只有「第一次迭代结束」（current == 1）命中，
+    /// 后续迭代与其它事件都不应重复触发。
+    #[test]
+    fn first_iteration_boundary_matches_only_first() {
+        assert!(is_first_iteration_boundary(
+            &AgentStreamEvent::IterationProgress {
+                current: 1,
+                max: 10
+            }
+        ));
+        assert!(!is_first_iteration_boundary(
+            &AgentStreamEvent::IterationProgress {
+                current: 2,
+                max: 10
+            }
+        ));
+        assert!(!is_first_iteration_boundary(
+            &AgentStreamEvent::InferenceStart {
+                model_name: None,
+                iteration: 1,
+                created_at: None,
+            }
+        ));
+    }
 
     /// 中断时只把未消费的用户插话补进历史；其他来源留在队列中，
     /// 且不会重复写入已消费的消息。
