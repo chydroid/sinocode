@@ -1,6 +1,9 @@
 # =============================================================================
 # SinoCode CI/CD 配置
 # =============================================================================
+# Action 运行时版本（checkout@v5 / setup-node@v5 / upload-artifact@v6）表示
+# Action 自身的 JS runtime（Node 24），与 job 内 node-version: 20（前端构建用
+# Node 版本）无关，二者互不影响；后者升级由 gui-checks / gui-build 自行决定。
 # 自动化构建、测试、代码检查流程
 # 支持多平台构建：Linux、Windows、macOS
 #
@@ -41,7 +44,7 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -53,7 +56,7 @@ jobs:
     name: File Size Ratchet
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: 检查源码文件行数
         shell: pwsh
         run: ./scripts/check-file-sizes.ps1
@@ -66,7 +69,7 @@ jobs:
     name: Wiring Contracts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: 检查接线契约与零引用棘轮
         shell: pwsh
         run: ./scripts/check-wiring.ps1
@@ -78,7 +81,7 @@ jobs:
     name: Documentation Links
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: 校验 Markdown 相对链接
         shell: pwsh
         run: ./scripts/check-docs.ps1
@@ -92,7 +95,7 @@ jobs:
     name: Reproducible Dependencies
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -118,8 +121,8 @@ jobs:
     name: GUI Typecheck + Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
           cache: npm
@@ -142,8 +145,8 @@ jobs:
     name: GUI E2E (Playwright)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
           cache: npm
@@ -159,7 +162,7 @@ jobs:
         working-directory: gui
       - name: 上传失败快照
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: playwright-test-results
           path: gui/test-results/
@@ -170,7 +173,7 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -190,7 +193,9 @@ jobs:
       contents: read
       checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      # rustsec/audit-check@v2.0.0 仍运行 Node 20，上游未发布 Node 24 版本；
+      # GitHub 会强制其运行在 Node 24 上（deprecation warning，不影响 job 结果）。
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -205,7 +210,7 @@ jobs:
     name: MSRV (1.91.0)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.91.0"
@@ -229,9 +234,11 @@ jobs:
           - os: windows-latest
             exclude_gui: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       # Windows 上 workspace 含 gui/src-tauri，其依赖 larksuite 需要 protoc
+      # arduino/setup-protoc@v3 仍运行 Node 20，上游无更新（最新 release = v3.0.0）；
+      # GitHub 强制其运行在 Node 24 上（仅 deprecation warning，不影响 job 结果）。
       - name: 安装 protoc（GUI 依赖链需要）
         if: runner.os == 'Windows'
         uses: arduino/setup-protoc@v3
@@ -268,7 +275,7 @@ jobs:
         run: cargo test -p sinocode-core --lib agent::tests::replay -- --nocapture
       - name: 上传一致性检查结果
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: mcp-conformance-${{ matrix.os }}
           path: target/mcp-conformance-checks.json
@@ -284,7 +291,7 @@ jobs:
     name: Coverage (sandbox + tools)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
@@ -305,7 +312,7 @@ jobs:
     env:
       SINOCODE_PERF_BUDGET_MULTIPLIER: "3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -322,7 +329,7 @@ jobs:
     name: Feature Combos (extension-wasm)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -341,7 +348,7 @@ jobs:
     name: Offline Evals
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -352,7 +359,7 @@ jobs:
       # JSON 报告供跨提交比对基线（Markdown 只给人看，机器读 JSON）
       - name: 上传评估 JSON 报告
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: evals-report
           path: target/evals-report.json
@@ -364,7 +371,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -396,7 +403,7 @@ jobs:
             asset_name: sinocode-macos-amd64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -404,7 +411,7 @@ jobs:
       - name: 构建 CLI
         run: cargo build --release -p sinocode-cli
       - name: 上传构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset_name }}
           path: target/release/${{ matrix.artifact_name }}
@@ -423,7 +430,7 @@ jobs:
     env:
       SINOCODE_SIDECAR_TARGET: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: 安装 protoc（larksuite-oapi-sdk-rs → prost-build）
         uses: arduino/setup-protoc@v3
@@ -432,7 +439,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: gui-build
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
       - name: 安装 GUI 依赖
@@ -440,7 +447,7 @@ jobs:
       - name: 构建 Tauri 应用
         run: cd gui && npm run tauri build
       - name: 上传安装包
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: sinocode-gui-windows
           path: target/release/bundle/nsis/*.exe
