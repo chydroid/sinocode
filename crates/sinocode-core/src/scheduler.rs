@@ -44,7 +44,7 @@ pub fn trigger_host_lock_path() -> Option<PathBuf> {
 
 /// 触发宿主锁文件的判 stale 阈值（秒）。
 ///
-/// 触发宿主每次唤醒（动态循环最多 60s 一段）都会把 mtime 刷到当前，
+/// 触发宿主每次唤醒（动态循环最多 20s 一段）都会把 mtime 刷到当前，
 /// 因此「mtime 落后超过 3 分钟」才判定持有者已死（崩溃/被杀/宿主切换）。
 pub const TRIGGER_HOST_STALE_SECS: u64 = 180;
 
@@ -341,18 +341,31 @@ pub enum SchedulerEvent {
 /// 支持格式：分 时 日 月 周
 /// 例如："0 9 * * 1-5" = 工作日9点
 ///        "*/5 * * * *" = 每5分钟
+///
+/// 星期字段采用标准 cron 语义：0/7 = 周日，1 = 周一 … 6 = 周六；与
+/// `skills/scheduled-tasks/SKILL.md` 的自然语言映射及 ZCode/croner 保持一致。
 pub fn parse_cron(expression: &str) -> Result<CronSchedule, String> {
     let parts: Vec<&str> = expression.split_whitespace().collect();
     if parts.len() != 5 {
         return Err(format!("Cron 表达式需要5个字段，当前有{}个", parts.len()));
     }
 
+    // 周日的标准别名 7 归一为 0；排序去重避免 "0,7" / "7,0" 产生重复值。
+    let mut day_of_week = parse_cron_field(parts[4], 0, 7)?;
+    day_of_week.values = day_of_week
+        .values
+        .into_iter()
+        .map(|v| if v == 7 { 0 } else { v })
+        .collect();
+    day_of_week.values.sort_unstable();
+    day_of_week.values.dedup();
+
     Ok(CronSchedule {
         minute: parse_cron_field(parts[0], 0, 59)?,
         hour: parse_cron_field(parts[1], 0, 23)?,
         day_of_month: parse_cron_field(parts[2], 1, 31)?,
         month: parse_cron_field(parts[3], 1, 12)?,
-        day_of_week: parse_cron_field(parts[4], 0, 6)?,
+        day_of_week,
     })
 }
 
@@ -370,6 +383,9 @@ pub struct CronSchedule {
 #[derive(Debug, Clone)]
 struct CronField {
     values: Vec<u32>,
+    /// 是否为非通配符字段（`*` 为 false，`*/N` 为 true）。
+    /// 标准 cron 中「日」与「星期」同时受限时取 OR，据此判定。
+    restricted: bool,
 }
 
 /// 解析单个 Cron 字段
@@ -438,7 +454,10 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<CronField, String
         values.push(v);
     }
 
-    Ok(CronField { values })
+    Ok(CronField {
+        values,
+        restricted: field != "*",
+    })
 }
 
 impl CronSchedule {
@@ -448,15 +467,26 @@ impl CronSchedule {
     /// 语义上期望本地时间（如 `"0 9 * * 1-5"` 表示工作日 9 点，指本地 9 点）。
     /// 使用 UTC 会导致东八区用户在 UTC 9 点（本地 17 点）触发。
     /// 现改为接受 `DateTime<Local>`，调用方需传入本地时间。
+    ///
+    /// **星期语义修复**：字段值按标准 cron 解释（0/7=周日，1=周一…6=周六），
+    /// 原先误用 `num_days_from_monday()`（0=周一），导致 Skill 教模型生成的
+    /// `30 9 * * 1`（「每周一」）在周二触发。日与星期同时受限时按标准 cron 取 OR。
     pub fn matches(&self, time: &DateTime<chrono::Local>) -> bool {
-        self.minute.values.contains(&time.minute())
-            && self.hour.values.contains(&time.hour())
-            && self.day_of_month.values.contains(&time.day())
-            && self.month.values.contains(&time.month())
-            && self
-                .day_of_week
-                .values
-                .contains(&time.weekday().num_days_from_monday())
+        let minute_ok = self.minute.values.contains(&time.minute());
+        let hour_ok = self.hour.values.contains(&time.hour());
+        let month_ok = self.month.values.contains(&time.month());
+        let dom_ok = self.day_of_month.values.contains(&time.day());
+        let dow_ok = self
+            .day_of_week
+            .values
+            .contains(&time.weekday().num_days_from_sunday());
+        let day_ok = if self.day_of_month.restricted && self.day_of_week.restricted {
+            dom_ok || dow_ok
+        } else {
+            // 只有一边受限时另一边是 `*`（值域全覆盖），AND 与标准 cron 等价。
+            dom_ok && dow_ok
+        };
+        minute_ok && hour_ok && month_ok && day_ok
     }
 
     /// 计算下次执行时间（简化实现）
@@ -474,7 +504,8 @@ impl CronSchedule {
         // 不再判定任务到期，任务从此永久失效（状态泄漏，永不触发）。
         // R13-SCHED-1 修复：把搜索窗口扩到跨一整年（366 天），覆盖任意
         // "某月某日"类低频调度，保证低频 cron 任务仍能周期触发。
-        const MAX_SEARCH_MINS: u32 = 366 * 24 * 60;
+        // 扩到 4 年以覆盖 2 月 29 日这类闰日调度，避免合法表达式被误判为不可达。
+        const MAX_SEARCH_MINS: u32 = 4 * 366 * 24 * 60;
         for _ in 0..MAX_SEARCH_MINS {
             check += chrono::Duration::minutes(1);
             if self.matches(&check) {
@@ -565,6 +596,73 @@ fn quarantine_hyperseconds(tasks: &mut [ScheduledTask]) {
                 );
                 task.enabled = false;
             }
+        }
+    }
+}
+
+// =============================================================================
+// 用户任务表写锁（跨进程 read-modify-write 互斥）
+// =============================================================================
+
+/// 写锁 stale 判定（秒）：持锁进程崩溃后留下的锁文件超过该时长才强制接管。
+const TABLE_LOCK_STALE_SECS: u64 = 30;
+/// 争抢间隔与最大重试次数：最多等待约 3 秒，避免永久卡住用户命令。
+const TABLE_LOCK_RETRY_MS: u64 = 50;
+const TABLE_LOCK_RETRIES: u32 = 60;
+
+/// 任务表写锁。`TriggerHost` 只串行化「谁来 tick」，并不保护 CLI/GUI/TUI/REPL
+/// 对共享任务表的登记写入；没有这把锁，两个进程同时 `add` 会各自基于旧表整表
+/// 覆盖，静默丢任务（或把别的宿主刚推进的 `run_count` 写回旧值）。
+struct TaskTableLock {
+    path: std::path::PathBuf,
+    _file: Option<std::fs::File>,
+}
+
+impl TaskTableLock {
+    fn acquire(storage_path: &Path) -> Option<Self> {
+        let path = storage_path.with_extension("json.lock");
+        let _ = std::fs::create_dir_all(path.parent()?);
+        for _ in 0..TABLE_LOCK_RETRIES {
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                return Some(Self {
+                    path,
+                    _file: Some(file),
+                });
+            }
+            // 持锁者崩溃/被杀：mtime 停滞超过阈值才删掉重建，避免误抢活跃写者。
+            let stale = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|e| e.as_secs() > TABLE_LOCK_STALE_SECS);
+            if stale {
+                let _ = std::fs::remove_file(&path);
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    return Some(Self {
+                        path,
+                        _file: Some(file),
+                    });
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(TABLE_LOCK_RETRY_MS));
+        }
+        None
+    }
+}
+
+impl Drop for TaskTableLock {
+    fn drop(&mut self) {
+        // 只删自己持有的锁；没拿到锁（_file=None）时不动别人的锁文件。
+        if self._file.is_some() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -668,6 +766,48 @@ impl TaskScheduler {
         self.storage_path.as_ref().map(|p| p.display().to_string())
     }
 
+    /// 获取跨进程任务表写锁。纯内存模式（`new()` 装配、无持久化路径）没有
+    /// 跨进程共享表，直接返回 None —— 调用方按「无锁」处理，**不能**当冲突。
+    fn table_lock(&self) -> Option<TaskTableLock> {
+        self.storage_path
+            .as_ref()
+            .and_then(|p| TaskTableLock::acquire(p))
+    }
+
+    /// 在任务表写锁内执行 read-modify-write：锁内先重读磁盘再改，保证不会
+    /// 基于本进程的旧内存快照覆盖别的宿主刚登记的任务。纯内存模式（无锁可抢）
+    /// 直接执行；锁被其它进程持有则返回 `on_contention`，绝不静默写半个表。
+    fn with_table_lock<T>(&mut self, on_contention: T, op: impl FnOnce(&mut Self) -> T) -> T {
+        let guard = self.table_lock();
+        if guard.is_none() && self.storage_path.is_some() {
+            tracing::warn!("任务表正被其它进程占用，本次变更未写入");
+            return on_contention;
+        }
+        let _guard = guard;
+        if self.storage_path.is_some() {
+            self.refresh_from_storage();
+        }
+        op(self)
+    }
+
+    /// 只加写锁、不重读磁盘：宿主循环每段开头已 `refresh_from_storage()`，
+    /// 且 `list_tasks_mut()` 允许会话内直接改内存字段（测试/宿主注入），
+    /// 在 tick 内重读会覆盖这些尚未落盘的改动。跨进程互斥仍由锁保证；
+    /// 纯内存模式按「无锁」直接执行，锁冲突则跳过本次 tick。
+    fn with_table_lock_keep_state<T>(
+        &mut self,
+        on_contention: T,
+        op: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let guard = self.table_lock();
+        if guard.is_none() && self.storage_path.is_some() {
+            tracing::warn!("任务表正被其它进程占用，本次 tick 跳过");
+            return on_contention;
+        }
+        let _guard = guard;
+        op(self)
+    }
+
     /// 从持久化路径重读任务表灌回内存（非触发宿主的只读刷新用）。
     ///
     /// 触发宿主独占负责 `tick`，但「看到」任务表这件事每个宿主都要做（前端
@@ -752,31 +892,38 @@ impl TaskScheduler {
         new_session: bool,
     ) -> Result<String, String> {
         let schedule = parse_cron(expression)?;
-        self.next_task_seq += 1;
-        let id = format!("cron_{}", self.next_task_seq);
         let now = chrono::Local::now();
-        // BUG-040 修复：使用本地时间匹配 cron 表达式
-        let next_run = schedule.next_run_after(&now);
+        // BUG-040 修复：使用本地时间匹配 cron 表达式。无可达下次触发时刻的
+        // 表达式（如 2 月 30 日）直接拒绝，避免挂一个永不触发的任务。
+        let next_run = schedule
+            .next_run_after(&now)
+            .ok_or_else(|| format!("cron 表达式 '{expression}' 在可预见的未来没有匹配的时刻"))?;
 
-        self.tasks.push(ScheduledTask {
-            id: id.clone(),
-            name,
-            schedule: ScheduleMode::Cron {
-                expression: expression.to_string(),
+        self.with_table_lock(
+            Err("任务表正被其它进程占用，请稍后重试".to_string()),
+            |s| {
+                s.next_task_seq += 1;
+                let id = format!("cron_{}", s.next_task_seq);
+                s.tasks.push(ScheduledTask {
+                    id: id.clone(),
+                    name,
+                    schedule: ScheduleMode::Cron {
+                        expression: expression.to_string(),
+                    },
+                    command,
+                    args,
+                    enabled: true,
+                    last_run: None,
+                    next_run: Some(next_run.to_rfc3339()),
+                    run_count: 0,
+                    created_at: now.to_rfc3339(),
+                    new_session,
+                    channel: None,
+                });
+                s.persist();
+                Ok(id)
             },
-            command,
-            args,
-            enabled: true,
-            last_run: None,
-            next_run: next_run.map(|t| t.to_rfc3339()),
-            run_count: 0,
-            created_at: now.to_rfc3339(),
-            new_session,
-            channel: None,
-        });
-        self.persist();
-
-        Ok(id)
+        )
     }
 
     /// 添加间隔任务
@@ -803,32 +950,36 @@ impl TaskScheduler {
         new_session: bool,
     ) -> Result<String, String> {
         let duration = parse_interval(interval)?;
-        self.next_task_seq += 1;
-        let id = format!("interval_{}", self.next_task_seq);
         let now = Utc::now();
         let next_run =
             now + chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::seconds(300));
 
-        self.tasks.push(ScheduledTask {
-            id: id.clone(),
-            name,
-            schedule: ScheduleMode::Interval {
-                seconds: duration.as_secs(),
-                description: interval.to_string(),
+        self.with_table_lock(
+            Err("任务表正被其它进程占用，请稍后重试".to_string()),
+            |s| {
+                s.next_task_seq += 1;
+                let id = format!("interval_{}", s.next_task_seq);
+                s.tasks.push(ScheduledTask {
+                    id: id.clone(),
+                    name,
+                    schedule: ScheduleMode::Interval {
+                        seconds: duration.as_secs(),
+                        description: interval.to_string(),
+                    },
+                    command,
+                    args,
+                    enabled: true,
+                    last_run: None,
+                    next_run: Some(next_run.to_rfc3339()),
+                    run_count: 0,
+                    created_at: now.to_rfc3339(),
+                    new_session,
+                    channel: None,
+                });
+                s.persist();
+                Ok(id)
             },
-            command,
-            args,
-            enabled: true,
-            last_run: None,
-            next_run: Some(next_run.to_rfc3339()),
-            run_count: 0,
-            created_at: now.to_rfc3339(),
-            new_session,
-            channel: None,
-        });
-        self.persist();
-
-        Ok(id)
+        )
     }
 
     /// 添加一次性延迟任务（对标 DSH `schedule_create` 的 delay 形态）。
@@ -857,26 +1008,35 @@ impl TaskScheduler {
         if delay_seconds == 0 {
             return Err("delay_seconds 必须大于 0".to_string());
         }
-        self.next_task_seq += 1;
-        let id = format!("once_{}", self.next_task_seq);
+        // u64 → i64 超界时 as 会回绕成负数，令 next_run 落回过去并立即触发。
+        let delay =
+            i64::try_from(delay_seconds).map_err(|_| "delay_seconds 超出可表示范围".to_string())?;
         let now = Utc::now();
-        let next_run = now + chrono::Duration::seconds(delay_seconds as i64);
-        self.tasks.push(ScheduledTask {
-            id: id.clone(),
-            name,
-            schedule: ScheduleMode::Once { delay_seconds },
-            command,
-            args,
-            enabled: true,
-            last_run: None,
-            next_run: Some(next_run.to_rfc3339()),
-            run_count: 0,
-            created_at: now.to_rfc3339(),
-            new_session,
-            channel: None,
-        });
-        self.persist();
-        Ok(id)
+        let next_run = now + chrono::Duration::seconds(delay);
+
+        self.with_table_lock(
+            Err("任务表正被其它进程占用，请稍后重试".to_string()),
+            |s| {
+                s.next_task_seq += 1;
+                let id = format!("once_{}", s.next_task_seq);
+                s.tasks.push(ScheduledTask {
+                    id: id.clone(),
+                    name,
+                    schedule: ScheduleMode::Once { delay_seconds },
+                    command,
+                    args,
+                    enabled: true,
+                    last_run: None,
+                    next_run: Some(next_run.to_rfc3339()),
+                    run_count: 0,
+                    created_at: now.to_rfc3339(),
+                    new_session,
+                    channel: None,
+                });
+                s.persist();
+                Ok(id)
+            },
+        )
     }
 
     /// 列出所有任务
@@ -890,12 +1050,14 @@ impl TaskScheduler {
     /// GUI 面板 / 模型工具），逐个加参数会放大改动面且容易漏改；来源标记只在
     /// 渠道回合创建任务时需要，用独立 setter 更稳。
     pub fn set_task_channel(&mut self, id: &str, channel: Option<String>) -> bool {
-        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
-            return false;
-        };
-        task.channel = channel;
-        self.persist();
-        true
+        self.with_table_lock(false, |s| {
+            let Some(task) = s.tasks.iter_mut().find(|t| t.id == id) else {
+                return false;
+            };
+            task.channel = channel;
+            s.persist();
+            true
+        })
     }
 
     /// 就地更新任务的可改字段；返回是否命中。
@@ -909,42 +1071,48 @@ impl TaskScheduler {
         command: Option<String>,
         enabled: Option<bool>,
     ) -> bool {
-        let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) else {
-            return false;
-        };
-        if let Some(name) = name {
-            task.name = name;
-        }
-        if let Some(command) = command {
-            task.command = command;
-        }
-        if let Some(enabled) = enabled {
-            task.enabled = enabled;
-        }
-        self.persist();
-        true
+        self.with_table_lock(false, |s| {
+            let Some(task) = s.tasks.iter_mut().find(|t| t.id == id) else {
+                return false;
+            };
+            if let Some(name) = name {
+                task.name = name;
+            }
+            if let Some(command) = command {
+                task.command = command;
+            }
+            if let Some(enabled) = enabled {
+                task.enabled = enabled;
+            }
+            s.persist();
+            true
+        })
     }
 
     /// 删除任务
     pub fn remove_task(&mut self, task_id: &str) -> bool {
-        let len_before = self.tasks.len();
-        self.tasks.retain(|t| t.id != task_id);
-        if self.tasks.len() != len_before {
-            self.persist();
-        }
-        self.tasks.len() != len_before
+        self.with_table_lock(false, |s| {
+            let len_before = s.tasks.len();
+            s.tasks.retain(|t| t.id != task_id);
+            if s.tasks.len() != len_before {
+                s.persist();
+            }
+            s.tasks.len() != len_before
+        })
     }
 
     /// 启用/禁用任务
     pub fn toggle_task(&mut self, task_id: &str) -> bool {
-        let result = self.tasks.iter_mut().find(|t| t.id == task_id).map(|task| {
-            task.enabled = !task.enabled;
-            task.enabled
-        });
-        if result.is_some() {
-            self.persist();
-        }
-        result.unwrap_or(false)
+        self.with_table_lock(false, |s| {
+            let result = s.tasks.iter_mut().find(|t| t.id == task_id).map(|task| {
+                task.enabled = !task.enabled;
+                task.enabled
+            });
+            if result.is_some() {
+                s.persist();
+            }
+            result.unwrap_or(false)
+        })
     }
 
     /// 推进所有到期任务并返回触发事件。
@@ -955,26 +1123,31 @@ impl TaskScheduler {
     /// 触发的同时把 `next_run` 推到下一个周期，因此进程空闲很久后只会补射一次，
     /// 不会把欠下的 N 个周期一次性打满。
     pub fn tick(&mut self, now: DateTime<Utc>) -> Vec<SchedulerEvent> {
-        let mut events = Vec::new();
-        for task in self.tasks.iter_mut() {
-            if !task.enabled || !is_due(task.next_run.as_ref(), &now) {
-                continue;
+        // 加写锁推进但不重读：宿主循环每段开头已 `refresh_from_storage()`，把
+        // CLI/面板刚登记的任务同步进来；tick 内再读会覆盖 `list_tasks_mut()`
+        // 的会话内改动。锁只负责跨进程互斥，杜绝两个宿主同时 tick 落盘互相覆盖。
+        self.with_table_lock_keep_state(Vec::new(), |s| {
+            let mut events = Vec::new();
+            for task in s.tasks.iter_mut() {
+                if !task.enabled || !is_due(task.next_run.as_ref(), &now) {
+                    continue;
+                }
+                events.push(SchedulerEvent::TaskTriggered {
+                    task_id: task.id.clone(),
+                    command: task.command.clone(),
+                    new_session: task.new_session,
+                    channel: task.channel.clone(),
+                });
+                task.last_run = Some(now.to_rfc3339());
+                task.run_count += 1;
+                task.next_run = Self::compute_next_run(&task.schedule, &now);
             }
-            events.push(SchedulerEvent::TaskTriggered {
-                task_id: task.id.clone(),
-                command: task.command.clone(),
-                new_session: task.new_session,
-                channel: task.channel.clone(),
-            });
-            task.last_run = Some(now.to_rfc3339());
-            task.run_count += 1;
-            task.next_run = Self::compute_next_run(&task.schedule, &now);
-        }
-        if !events.is_empty() {
-            // 推进后落盘：重启后按「补射一次」语义继续（错过的周期不会打满）
-            self.persist();
-        }
-        events
+            if !events.is_empty() {
+                // 推进后落盘：重启后按「补射一次」语义继续（错过的周期不会打满）
+                s.persist();
+            }
+            events
+        })
     }
 
     /// 最早的下一个到期时刻（只看到启用的任务）。
@@ -1091,9 +1264,13 @@ const DEFAULT_TICK_INTERVAL_SECS: u64 = 30;
 /// 动态唤醒的单段最长睡眠（秒）：与 REPL 空闲泵同口径。
 ///
 /// 单调钟在机器休眠期间不推进；若按「距到期还有多久」一次性睡过去，唤醒点
-/// 会整体延后一个休眠时长。每段最多睡 60s 即重查 `next_due_at`，换来 cron 的
-/// 墙钟语义（代价只是无任务时每分钟一次的空转检查）。
-const DYNAMIC_WAKE_SEGMENT_SECS: u64 = 60;
+/// 会整体延后一个休眠时长。每段最多睡 20s 即重查 `next_due_at`，换来 cron 的
+/// 墙钟语义（代价只是无任务时每分钟 3 次的空转检查）。
+///
+/// 从 60s 缩短到 20s：CLI 新建的 30s/60s 一次性任务此前若碰上宿主刚进入 60s
+/// 分段睡眠，最坏要迟约 60s 才触发；20s 与 ZCode 调度器轮询周期对齐，最坏
+/// 延迟降到约 20s，空转成本仍可忽略。
+const DYNAMIC_WAKE_SEGMENT_SECS: u64 = 20;
 
 impl SchedulerRunner {
     /// 创建调度器后台运行器
@@ -1177,7 +1354,7 @@ impl SchedulerRunner {
     /// 与 [`Self::start`]（固定间隔轮询）不同：本循环按「最早任务到期时刻」武装
     /// 单个 `sleep`，每次醒来先重查 `next_due_at` 再决定下一次睡多久（最多
     /// [`DYNAMIC_WAKE_SEGMENT_SECS`] 一段），因此：
-    /// - 无任务时只按 60s 分段空转重查（新增任务无需等满一个 tick 才被发现）；
+    /// - 无任务时只按 20s 分段空转重查（新增任务无需等满一个 tick 才被发现）；
     /// - 远期任务不会按 30s 固定轮询白跑，机器休眠后唤醒点也不会整体延后
     ///   （每段醒来都按墙钟重排，见 `wake_instant` 同语义的 `segment_wake`）；
     /// - 到点任务照常走 [`TaskScheduler::tick`]（触发即重排，错过的周期只补射一次）。
@@ -1332,6 +1509,7 @@ impl TaskScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn test_parse_cron_every_minute() {
@@ -1348,6 +1526,78 @@ mod tests {
         // "1-5" 表示周一到周五，值为 [1, 2, 3, 4, 5]
         assert!(schedule.day_of_week.values.contains(&1));
         assert!(schedule.day_of_week.values.contains(&5));
+    }
+
+    #[test]
+    fn test_cron_weekday_uses_standard_sunday_zero_semantics() {
+        // 2026-12-14 是周一，12-15 周二，12-12 周六，12-13 周日。
+        let monday = chrono::Local
+            .with_ymd_and_hms(2026, 12, 14, 9, 30, 0)
+            .unwrap();
+        let tuesday = chrono::Local
+            .with_ymd_and_hms(2026, 12, 15, 9, 30, 0)
+            .unwrap();
+        let saturday = chrono::Local
+            .with_ymd_and_hms(2026, 12, 12, 9, 0, 0)
+            .unwrap();
+        let sunday = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 9, 0, 0)
+            .unwrap();
+
+        // Skill 把「每周一」映射为 `1`：必须命中周一而不是周二。
+        let mon = parse_cron("30 9 * * 1").unwrap();
+        assert!(mon.matches(&monday));
+        assert!(
+            !mon.matches(&tuesday),
+            "1 必须是周一（标准 cron），不是周二"
+        );
+
+        // 周日可用 0 或标准别名 7；旧实现把 0 当周一、7 直接拒绝。
+        let sun0 = parse_cron("0 9 * * 0").unwrap();
+        let sun7 = parse_cron("0 9 * * 7").unwrap();
+        assert!(sun0.matches(&sunday));
+        assert!(sun7.matches(&sunday));
+
+        // 「工作日 1-5」不能命中周六（注意 `0 9` 是 09:00，得用 09:00 的时刻）。
+        let weekdays = parse_cron("0 9 * * 1-5").unwrap();
+        let monday_noon = chrono::Local
+            .with_ymd_and_hms(2026, 12, 14, 9, 0, 0)
+            .unwrap();
+        assert!(weekdays.matches(&monday_noon));
+        assert!(!weekdays.matches(&saturday), "1-5 应覆盖周一至周五");
+
+        // 从周四出发，`30 9 * * 1` 的下次触发应是下周一而非下周二。
+        let thursday = chrono::Local
+            .with_ymd_and_hms(2026, 12, 10, 18, 0, 0)
+            .unwrap();
+        let next = mon.next_run_after(&thursday).unwrap();
+        assert_eq!(
+            next.date_naive(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_cron_dom_and_dow_both_restricted_use_or() {
+        // 标准 cron：日和星期同时受限时任一满足即触发（旧实现是 AND，永不触发）。
+        let schedule = parse_cron("0 9 1 * 1").unwrap();
+        let monday_14th = chrono::Local
+            .with_ymd_and_hms(2026, 12, 14, 9, 0, 0)
+            .unwrap(); // 周一但非 1 号
+        let tuesday_1st = chrono::Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 0, 0)
+            .unwrap(); // 1 号但非周一
+        assert!(schedule.matches(&monday_14th));
+        assert!(schedule.matches(&tuesday_1st));
+    }
+
+    #[test]
+    fn test_add_cron_rejects_unreachable_expression() {
+        let mut scheduler = TaskScheduler::new();
+        // 2 月 30 日不存在：不能挂一个永不触发、用户却以为已安排的任务。
+        assert!(scheduler
+            .add_cron_task("bad".to_string(), "0 0 30 2 *", "x".to_string(), None)
+            .is_err());
     }
 
     #[test]
@@ -1931,5 +2181,48 @@ mod tests {
         assert!(legacy.list_tasks()[0].channel.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 两个进程（线程模拟）基于同一份任务表登记：写锁 + 锁内重读必须保住两条任务。
+    #[test]
+    fn test_concurrent_adds_do_not_lose_tasks() {
+        let dir = std::env::temp_dir().join(format!("sinocode-sched-lock-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("scheduled_tasks.json");
+        let _ = std::fs::remove_file(&path);
+
+        let mut a = TaskScheduler::from_path(&path);
+        let mut b = TaskScheduler::from_path(&path);
+        let t1 = std::thread::spawn(move || {
+            a.add_interval_task("A".to_string(), "5m", "a".to_string(), None)
+        });
+        let t2 = std::thread::spawn(move || {
+            b.add_interval_task("B".to_string(), "5m", "b".to_string(), None)
+        });
+        let id1 = t1.join().unwrap().unwrap();
+        let id2 = t2.join().unwrap().unwrap();
+        assert_ne!(id1, id2, "锁内重读应抬 seq，不能生成重复 id");
+
+        let reloaded = TaskScheduler::from_path(&path);
+        let names: Vec<&str> = reloaded
+            .list_tasks()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert!(names.contains(&"A") && names.contains(&"B"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_next_wake_secs_caps_at_dynamic_segment() {
+        let far = Utc::now() + chrono::Duration::seconds(3600);
+        assert_eq!(
+            SchedulerRunner::next_wake_secs(Some(far)),
+            DYNAMIC_WAKE_SEGMENT_SECS
+        );
+        assert_eq!(
+            SchedulerRunner::next_wake_secs(None),
+            DYNAMIC_WAKE_SEGMENT_SECS
+        );
     }
 }

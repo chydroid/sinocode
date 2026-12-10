@@ -19,6 +19,7 @@ import {
   collapseCompletedProcesses,
   stampStableIds,
   mergePendingQuestions,
+  toolIntentText,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
@@ -2982,5 +2983,53 @@ describe("timed ask_user 跨进程投影合并", () => {
     const items: ChatDisplayItem[] = [{ type: "user", content: "hi" }];
     expect(mergePendingQuestions(items, undefined)).toBe(items);
     expect(mergePendingQuestions(items, [])).toBe(items);
+  });
+});
+
+describe("toolIntentText：工具卡片的一句话目的", () => {
+  const makeTool = (overrides: Partial<ToolCallDisplayItem>): ToolCallDisplayItem => ({
+    type: "tool_call",
+    call_id: "c1",
+    tool_name: "read_file",
+    status: "running",
+    ...overrides,
+  });
+
+  it("从已解析参数对象读取 intent", () => {
+    expect(toolIntentText(makeTool({ tool_args: { intent: "读取配置" } }))).toBe("读取配置");
+  });
+
+  it("参数是 JSON 字符串时也能读取", () => {
+    expect(toolIntentText(makeTool({ tool_args: '{"file_path":"a.txt","intent":"读取配置"}' }))).toBe(
+      "读取配置"
+    );
+  });
+
+  it("合法参数没有 intent 字段时，不会从 content 文本里误抓", () => {
+    const content = '文档里的 "intent": "示例" 不算目的';
+    expect(
+      toolIntentText(makeTool({ tool_args: JSON.stringify({ file_path: "a.md", content }) }))
+    ).toBe("");
+  });
+
+  it("半截 JSON 里已写出的 intent 也能读出来（流式预览）", () => {
+    expect(toolIntentText(makeTool({ tool_args: '{"intent":"查找入口", "path":"src' }))).toBe(
+      "查找入口"
+    );
+  });
+
+  it("intent 还没开始写时返回空串，不显示空行", () => {
+    expect(toolIntentText(makeTool({ tool_args: '{"file_path":"a.txt"' }))).toBe("");
+    expect(toolIntentText(makeTool({ tool_args: {} }))).toBe("");
+  });
+
+  it("非字符串 intent 不当作目的展示", () => {
+    expect(toolIntentText(makeTool({ tool_args: { intent: ["查找", "入口"] } }))).toBe("");
+  });
+
+  it("多行/重复空白压成一行", () => {
+    expect(toolIntentText(makeTool({ tool_args: { intent: " 跑测试，\n 看结果 " } }))).toBe(
+      "跑测试， 看结果"
+    );
   });
 });

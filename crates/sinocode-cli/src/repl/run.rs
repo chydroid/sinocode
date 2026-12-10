@@ -722,7 +722,13 @@ impl ReplSession {
                     }
                     AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
                         events.files.on_call_started(&call_id, &tool_name, &arguments);
-                        println!("\n[工具调用] {}({})", tool_name, truncate_str(&arguments, 100));
+                        // 横幅下紧跟一行调用目的（与 TUI 卡片同口径）：参数再长也不用猜
+                        let args_display = truncate_str(&arguments, 100);
+                        for line in
+                            crate::tool_intent::repl_lines(&tool_name, &args_display, &arguments)
+                        {
+                            println!("{line}");
+                        }
                     }
                     AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms, error_message, .. } => {
                         if success {

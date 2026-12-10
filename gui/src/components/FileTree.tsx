@@ -711,7 +711,24 @@ export default function FileTree() {
     }
   };
 
-  // 打开项目文件夹
+  // 跨窗口打开项目：三分支（后端 v1.0.371 返回字符串枚举）
+  // "SAME_PROCESS" → 本窗口已打开 → toast 提示，不 reload 不开新窗口
+  // "FOCUSED" → 其他窗口已打开 → 已把那个窗口拉到前台
+  // "LAUNCHED" → 没有任何窗口打开 → spawn 新进程加载
+  const openProjectAcrossWindows = async (path: string) => {
+    const result = await invoke<string>("launch_new_window", { projectPath: path });
+    if (result === "SAME_PROCESS") {
+      toast("warning", "本项目已经在当前窗口中打开", 3000);
+    } else if (result === "FOCUSED") {
+      toast("info", "已将打开该项目的窗口切换到前台", 2500);
+    } else if (result === "LAUNCHED") {
+      toast("success", "已在新窗口中打开该项目", 2000);
+    }
+  };
+
+  // 打开项目文件夹：与「从历史项目中打开」口径一致——
+  // 本实例项目根为空 → 在本实例打开；已有项目 → 走 launch_new_window
+  // 三分支（同项目提示 / 已有窗口拉前台 / 新实例加载），不覆盖当前项目。
   const handleOpenFolder = async () => {
     try {
       const selected = await open({
@@ -720,11 +737,15 @@ export default function FileTree() {
         title: "选择项目文件夹",
       });
       if (selected && typeof selected === "string") {
-        // 必须等后端 project_root 落盘后再加载文件树：
-        // list_files 会校验路径在 project_root 内，若先触发列表加载，
-        // 可能读到旧根（路径逃逸校验失败）而显示"空目录"。
-        await invoke("set_config", { key: "project_root", value: selected });
-        setRootPath(selected);
+        if (rootPathRef.current) {
+          await openProjectAcrossWindows(selected);
+        } else {
+          // 必须等后端 project_root 落盘后再加载文件树：
+          // list_files 会校验路径在 project_root 内，若先触发列表加载，
+          // 可能读到旧根（路径逃逸校验失败）而显示"空目录"。
+          await invoke("set_config", { key: "project_root", value: selected });
+          setRootPath(selected);
+        }
       }
     } catch (e) {
       const message = `打开文件夹失败: ${e}`;
@@ -733,21 +754,11 @@ export default function FileTree() {
     }
   };
 
-  // 从历史项目中打开：三分支（后端 v1.0.371 返回字符串枚举）
-  // "SAME_PROCESS" → 本窗口已打开 → toast 提示，不 reload 不开新窗口
-  // "FOCUSED" → 其他窗口已打开 → 已把那个窗口拉到前台
-  // "LAUNCHED" → 没有任何窗口打开 → spawn 新进程加载
+  // 从历史项目中打开
   const handleOpenHistoryProject = async (path: string) => {
     setShowHistory(false);
     try {
-      const result = await invoke<string>("launch_new_window", { projectPath: path });
-      if (result === "SAME_PROCESS") {
-        toast("warning", "本项目已经在当前窗口中打开", 3000);
-      } else if (result === "FOCUSED") {
-        toast("info", "已将打开该项目的窗口切换到前台", 2500);
-      } else if (result === "LAUNCHED") {
-        toast("success", "已在新窗口中打开该项目", 2000);
-      }
+      await openProjectAcrossWindows(path);
     } catch (e: unknown) {
       toast("error", `打开历史项目失败: ${e}`, 5000);
     }

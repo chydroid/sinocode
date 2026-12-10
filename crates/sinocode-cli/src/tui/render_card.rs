@@ -35,6 +35,9 @@ const DIFF_CLIP: usize = 24;
 /// 参数摘要在卡片头行的字符上限
 const ARGS_CLIP: usize = 60;
 
+/// 调用目的（intent）行的字符上限——窄终端也放得下一句完整目的
+const INTENT_CLIP: usize = 80;
+
 /// diff 行号的显示宽度（右对齐；万行级文件也够）
 const DIFF_NO_WIDTH: usize = 5;
 
@@ -81,11 +84,29 @@ pub(super) fn bar_token_style(added: bool, tok: Tok) -> Style {
     Theme::dark().code_token_style(tok).bg(bar_bg(added))
 }
 
+/// 目的行：工具名下一行的「意图：…」（进行中 / 已完成都显示）
+///
+/// 目的已在 `App` 侧从参数里提取（`tool_intent::extract`），这里只画。
+/// 为空时不占行——旧会话或外部调用不带 intent 的卡片不会多出空白行。
+/// 过长按 [`INTENT_CLIP`] 截断，避免窄终端里挤掉状态行。
+fn push_intent_row(rows: &mut Vec<CachedRow>, card: &super::ToolCallStatus, theme: Theme) {
+    if card.intent.trim().is_empty() {
+        return;
+    }
+    rows.push(CachedRow::of(vec![
+        (Style::default().fg(theme.muted), "    意图：".to_string()),
+        (
+            Style::default().fg(theme.text),
+            clip(&card.intent, INTENT_CLIP),
+        ),
+    ]));
+}
+
 /// 渲染一张工具卡片
 ///
-/// - 进行中：单行 `● name(args…) 执行中`
-/// - 折叠：单行 `▸ [工具] name (123ms) · 参数首行`；写文件类工具另附变更 diff
-/// - 展开：头行 + 变更 diff + 参数行 + 结果全文（超长截尾）
+/// - 进行中：`● name(args…) 执行中` + 下一行调用目的
+/// - 折叠：`▸ [工具] name (123ms) · 参数首行` + 下一行调用目的；写文件类工具另附变更 diff
+/// - 展开：头行 + 调用目的 + 变更 diff + 参数行 + 结果全文（超长截尾）
 ///
 /// 聚焦态行首加 `❯` 并加亮，用户翻历史时看得见选中落在哪张卡上。
 pub(super) fn card_rows(
@@ -121,6 +142,8 @@ pub(super) fn card_rows(
                 format!("({})… 执行中", clip(&card.args_summary, ARGS_CLIP)),
             ),
         ])];
+        // 目的行紧跟在命令下一行：执行中也能一眼看出这次调用在做什么
+        push_intent_row(&mut rows, card, theme);
         // 流式输出尾部：stdout 灰、stderr 红，只画末尾若干行（有界）
         for (stream_type, line) in &card.output_tail {
             let style = if stream_type == "stderr" {
@@ -170,6 +193,9 @@ pub(super) fn card_rows(
             format!(" · {}", clip(&card.args_summary, ARGS_CLIP)),
         ),
     ]));
+
+    // 目的行：命令下一行，折叠态也可见（此前只有展开的「参数」里才看得到）
+    push_intent_row(&mut rows, card, theme);
 
     // §9.22：变更 diff 默认可见——不再等展开（截图里的 Claude Code 就是
     // 编辑完直接在对话流里显示改了什么）。没有 diff 段的卡片不受影响。
@@ -443,6 +469,7 @@ mod tests {
             msg_index: 0,
             name: name.to_string(),
             args_summary: args.to_string(),
+            intent: String::new(),
             completed: false,
             success: false,
             result_summary: String::new(),
@@ -484,6 +511,54 @@ mod tests {
         let text = text_of(&rows[0]);
         assert!(text.contains("run_command"), "实际: {text}");
         assert!(text.contains("执行中"), "实际: {text}");
+    }
+
+    #[test]
+    fn intent_row_is_rendered_under_the_command_while_running() {
+        let mut c = card("run_command", r#"{"command":"cargo test"}"#);
+        c.intent = "跑一遍核心单测".to_string();
+        let rows = card_rows(&c, false, false, false, Theme::dark());
+        assert_eq!(rows.len(), 2, "命令行 + 目的行");
+        let header = text_of(&rows[0]);
+        assert!(header.contains("run_command"), "实际: {header}");
+        assert!(
+            !header.contains("跑一遍核心单测"),
+            "目的必须单独占下一行: {header}"
+        );
+        let intent_line = text_of(&rows[1]);
+        assert!(
+            intent_line.contains("意图：") && intent_line.contains("跑一遍核心单测"),
+            "实际: {intent_line}"
+        );
+    }
+
+    #[test]
+    fn intent_row_shows_on_completed_card_and_survives_expanded() {
+        let mut c = card("read_file", "{}");
+        c.intent = "查看入口文件".to_string();
+        c.completed = true;
+        c.success = true;
+        c.result_full = "fn main() {}".to_string();
+
+        let collapsed = card_rows(&c, false, false, false, Theme::dark());
+        assert_eq!(collapsed.len(), 2, "折叠态 = 头行 + 目的行");
+        assert!(text_of(&collapsed[1]).contains("查看入口文件"));
+
+        // 展开态只多一行目的，不得在「参数」行里再重复一遍
+        let expanded = card_rows(&c, true, false, false, Theme::dark());
+        let intent_rows = expanded
+            .iter()
+            .filter(|r| text_of(r).contains("意图："))
+            .count();
+        assert_eq!(intent_rows, 1, "目的行只出现一次");
+        assert!(expanded.iter().any(|r| text_of(r).contains("查看入口文件")));
+    }
+
+    #[test]
+    fn empty_intent_does_not_add_a_blank_row() {
+        let c = card("read_file", "{}"); // intent 默认空（旧会话 / 外部调用）
+        let rows = card_rows(&c, false, false, false, Theme::dark());
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]

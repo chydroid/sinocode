@@ -3125,6 +3125,32 @@ fn tool_output_delta_appends_to_running_card_tail() {
     );
 }
 
+#[test]
+fn tool_call_start_carries_intent_from_args() {
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::ToolCallStart {
+        call_id: "t0:0".into(),
+        name: "run_command".into(),
+        args: r#"{"command":"cargo test","intent":"跑一遍核心单测"}"#.into(),
+    });
+    assert_eq!(
+        app.tool_calls[0].intent, "跑一遍核心单测",
+        "卡片必须带上参数里的调用目的（渲染层据此显示下一行）"
+    );
+}
+
+#[test]
+fn stream_tool_call_delta_exposes_intent_before_args_complete() {
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::StreamToolCallDelta {
+        index: 0,
+        id: None,
+        name: Some("grep".into()),
+        arguments: Some(r#"{"pattern":"main","intent":"查找入口函数""#.into()),
+    });
+    assert_eq!(app.stream_tool_preview[0].intent, "查找入口函数");
+}
+
 #[tokio::test]
 async fn output_callback_streams_command_output_end_to_end() {
     // 证明 run_tui 依赖的缝真通：设 output_callback（同 run_tui 闭包）→

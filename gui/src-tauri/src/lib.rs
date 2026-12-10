@@ -33,6 +33,7 @@ mod qq;
 mod rawlog;
 mod secret_store;
 mod state;
+mod taskbar_activity;
 mod update;
 mod window_registry;
 mod window_title;
@@ -1349,6 +1350,8 @@ Start-Sleep -Milliseconds 300
             // 系统通知与声音提醒（v1.0.376：show_system_notification 统一通知+声音）
             show_system_notification,
             play_system_sound,
+            // 任务栏活动动画（Agent 运行中 → 图标下横条扫动；结束 → 清除）
+            taskbar_activity::set_taskbar_activity,
             // 对话（Agent 集成）
             commands::chat::send_message,
             commands::chat::get_messages,
@@ -1412,7 +1415,6 @@ Start-Sleep -Milliseconds 300
             commands::config::select_model_provider,
             commands::config::model_supports_images,
             commands::config::reorder_providers,
-            commands::config::add_custom_provider,
             commands::config::remove_custom_provider,
             commands::config::save_provider,
             commands::config::test_connection,

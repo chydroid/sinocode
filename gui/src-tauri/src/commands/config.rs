@@ -506,74 +506,6 @@ pub(crate) async fn reorder_providers(
     Ok(())
 }
 
-/// 添加自定义 OpenAI 格式提供商
-///
-/// 用户可添加多个自定义 OpenAI 兼容的提供商，每个提供商有自己的名称、baseUrl 和模型列表。
-/// 模型列表由用户自行输入，不预置任何模型。
-#[tauri::command]
-pub(crate) async fn add_custom_provider(
-    state: tauri::State<'_, Arc<AppState>>,
-    name: String,
-    base_url: String,
-    models: Vec<String>,
-    api_key: Option<String>,
-) -> Result<(), String> {
-    // 验证名称非空且不含特殊字符
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err("提供商名称不能为空".to_string());
-    }
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Err("提供商名称包含非法字符".to_string());
-    }
-
-    state
-        .mutate_config(move |config| {
-            // 检查是否已存在同名提供商
-            if config.general.providers.iter().any(|p| p.name == name) {
-                return Err(format!("提供商 '{}' 已存在", name));
-            }
-
-            // 确定默认模型（第一个模型或空字符串）
-            let default_model = models.first().cloned().unwrap_or_default();
-
-            // 添加到 providers 列表
-            config.general.providers.push(ProviderEntry {
-                name: name.clone(),
-                provider_type: "openai".to_string(),
-                // GUI 向导建的都是 OpenAI 兼容端点；显式协议声明目前只在 config.toml 手写
-                api: None,
-                model: default_model,
-                available_models: models,
-                api_key_env: None,
-                api_key_envs: Vec::new(),
-                base_url: Some(base_url),
-                secret_key_env: None,
-                send_stream_options: false,
-                cache_ttl: None,
-                cache_routing_key: None,
-                compat: Default::default(),
-                extra_body: None,
-                adapter_profile: None,
-            });
-
-            // 保存 API Key（如果提供）
-            if let Some(key) = api_key {
-                if !key.is_empty() {
-                    config
-                        .api_keys
-                        .insert(name.clone(), ApiKeyValues::Single(key));
-                }
-            }
-            Ok(())
-        })
-        .await?;
-
-    // 重建路由器使新提供商生效
-    state.rebuild_router().await;
-    Ok(())
-}
-
 /// 保存提供商配置（新增或更新），支持一次保存多个模型。
 ///
 /// `model` 为默认模型，`available_models` 为该提供商的全部可用模型列表。
@@ -1030,7 +962,15 @@ pub(crate) async fn fetch_provider_models(
 
     let mut req = client.get(&models_url);
     if let Some(ref key) = resolved_api_key {
-        req = req.header("Authorization", format!("Bearer {}", key));
+        // Anthropic 协议（含 custom_anthropic 自定义端点）的 /models 用
+        // x-api-key + anthropic-version 鉴权，Bearer 头会被 401 拒绝。
+        if AppState::provider_type_for_name(&provider_type_lower) == "anthropic" {
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2024-10-22");
+        } else {
+            req = req.header("Authorization", format!("Bearer {}", key));
+        }
     }
 
     // 发送请求（10 秒超时）

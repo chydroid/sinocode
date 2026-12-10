@@ -88,6 +88,7 @@ mod slash;
 mod syntax_highlight;
 mod terminal;
 mod terminal_title;
+mod tool_intent;
 mod turn_metrics;
 
 use cli_args::*;

@@ -260,12 +260,15 @@ const PROVIDER_GROUPS: ProviderGroup[] = [
       },
     ],
   },
-  // 注：自定义 OpenAI 提供商通过下方「自定义 OpenAI 提供商管理」面板添加，
-  // 添加后会出现在提供商下拉框的「已添加的自定义提供商」分组中。
+  // 注：自定义提供商（OpenAI / Anthropic 兼容）统一经「添加提供商」对话框添加，
+  // 保存后出现在「已配置提供商」列表中，不再有独立的自定义面板。
 ];
 
 // 扁平化提供商列表（用于查找）
 const PROVIDERS: ProviderInfo[] = PROVIDER_GROUPS.flatMap(g => g.providers);
+
+// 内置提供商名称集合：区分内置条目与用户自定义条目（列表徽章/编辑对话框用）
+const BUILTIN_PROVIDER_NAMES = new Set(PROVIDERS.map(p => p.value));
 
 // 根据提供商 value 查找信息
 function findProvider(value: string): ProviderInfo | undefined {
@@ -517,7 +520,7 @@ export default function Settings({ onClose }: SettingsProps) {
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
   // 向导步骤 3 的内联连接测试结果（null=未测试, {type, message}=测试结果）
   const [wizardTestResult, setWizardTestResult] = useState<{ type: "success" | "error"; message: string } | null>(null);
-  // 自定义 OpenAI 提供商列表（用户可添加多个）
+  // 自定义提供商列表（configuredProviders 中非内置名称的子集，供模型配置识别自定义端点）
   const [customProviders, setCustomProviders] = useState<Array<{ name: string; baseUrl: string; models: string[] }>>([]);
   // 已配置的提供商列表（含是否验证可用状态）
   const [configuredProviders, setConfiguredProviders] = useState<Array<{
@@ -544,13 +547,6 @@ export default function Settings({ onClose }: SettingsProps) {
   );
 
   const [reordering, setReordering] = useState(false);
-  // 新建自定义提供商表单
-  const [showCustomForm, setShowCustomForm] = useState(false);
-  const [newCustomName, setNewCustomName] = useState("");
-  const [newCustomBaseUrl, setNewCustomBaseUrl] = useState("");
-  const [newCustomModels, setNewCustomModels] = useState("");
-  const [newCustomApiKey, setNewCustomApiKey] = useState("");
-  const [addingCustom, setAddingCustom] = useState(false);
 
   // 提供商管理对话框状态
   const [showProviderDialog, setShowProviderDialog] = useState(false);
@@ -1399,53 +1395,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     handleReorderProviders(names);
   }, [configuredProviders, handleReorderProviders]);
 
-  // 添加自定义 OpenAI 提供商
-  const handleAddCustomProvider = useCallback(async () => {
-    const name = newCustomName.trim();
-    const baseUrl = newCustomBaseUrl.trim();
-    const models = newCustomModels
-      .split(/[\n,，]/)
-      .map(m => m.trim())
-      .filter(m => m.length > 0);
-    if (!name) {
-      toast("error", "提供商名称不能为空");
-      return;
-    }
-    if (!baseUrl) {
-      toast("error", "API 端点不能为空");
-      return;
-    }
-    if (models.length === 0) {
-      toast("error", "请至少输入一个模型名称");
-      return;
-    }
-    setAddingCustom(true);
-    try {
-      await invoke("add_custom_provider", {
-        name,
-        baseUrl,
-        models,
-        apiKey: newCustomApiKey.trim() || null,
-      });
-      if (!mountedRef.current) return;
-      toast("success", `自定义提供商「${name}」已添加`);
-      // 清空表单
-      setNewCustomName("");
-      setNewCustomBaseUrl("");
-      setNewCustomModels("");
-      setNewCustomApiKey("");
-      setShowCustomForm(false);
-      // 刷新列表
-      await loadConfiguredProviders();
-      // 通知其他组件配置已变更
-      window.dispatchEvent(new CustomEvent("config-changed"));
-    } catch (e) {
-      toast("error", `添加失败：${String(e)}`, 4000);
-    } finally {
-      if (mountedRef.current) setAddingCustom(false);
-    }
-  }, [newCustomName, newCustomBaseUrl, newCustomModels, newCustomApiKey, loadConfiguredProviders]);
-
   // 删除自定义提供商
   const handleRemoveCustomProvider = useCallback(async (name: string) => {
     try {
@@ -1500,13 +1449,19 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     if (cleanModel === "__sinocode_auto__" || !cleanModel) {
       cleanModel = cleanModels[0] || "";
     }
-    // v1.0.284 修复：编辑自定义 OpenAI 提供商时，提供商类型下拉框应显示「自定义 OpenAI 兼容」，
+    // v1.0.284 修复：编辑自定义提供商时，提供商类型下拉框应显示「自定义 … 兼容」，
     // 而不是错误地显示为内置提供商（历史数据中自定义提供商的 provider_type 可能是
     // custom / custom_openai / lmstudio / openai，均视为「自定义 OpenAI 兼容」）。
+    // 非内置名称 + anthropic/custom_anthropic 类型 → 「自定义 Anthropic 兼容」
+    // （配置文件手写的 provider_type = "anthropic" 自定义端点也归入此类）。
     const builtinNames = new Set(PROVIDERS.map(p => p.value));
     const isBuiltinName = builtinNames.has(provider.name);
-    const dropdownValues = new Set([...builtinNames, "custom"]);
-    const rawType = isBuiltinName ? (provider.provider_type || "custom") : "custom";
+    const dropdownValues = new Set([...builtinNames, "custom", "custom_anthropic"]);
+    const customType =
+      provider.provider_type === "anthropic" || provider.provider_type === "custom_anthropic"
+        ? "custom_anthropic"
+        : "custom";
+    const rawType = isBuiltinName ? (provider.provider_type || "custom") : customType;
     const providerType = dropdownValues.has(rawType) ? rawType : "custom";
     const envFromProvider = provider.api_key_env || "";
     // v1.0.375: api_keys 键后端统一用小写，前端也需 toLowerCase 匹配
@@ -1753,7 +1708,9 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
     // 先测试连接（编辑模式 + API Key 留空时跳过——使用原有密钥无法在前端获取）
     const keyIsEmpty = !api_key.trim();
-    const needsKey = ["openai", "anthropic", "openrouter", "groq", "mistral", "together", "fireworks", "cohere", "deepseek", "qwen", "zhipu", "wenxin", "moonshot", "minimax", "baichuan", "stepfun", "mimo"].includes(provider_type);
+    // custom_anthropic 走 Anthropic 协议、必须带 x-api-key：编辑留空密钥时与内置
+    // anthropic 同口径跳过连接测试（原密钥前端拿不到，空钥探活必 401 而挡住保存）。
+    const needsKey = ["openai", "anthropic", "custom_anthropic", "openrouter", "groq", "mistral", "together", "fireworks", "cohere", "deepseek", "qwen", "zhipu", "wenxin", "moonshot", "minimax", "baichuan", "stepfun", "mimo"].includes(provider_type);
     const shouldTest = !(editingProvider && keyIsEmpty && needsKey);
 
     if (shouldTest) {
@@ -2278,6 +2235,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium truncate">{p.name}</span>
+                          {!BUILTIN_PROVIDER_NAMES.has(p.name) && (
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-surface-hover text-text-tertiary whitespace-nowrap">
+                              {p.provider_type === "anthropic" || p.provider_type === "custom_anthropic"
+                                ? "Anthropic 兼容"
+                                : "OpenAI 兼容"}
+                            </span>
+                          )}
                           {idx === 0 && (
                             <span className="text-xs px-1.5 py-0.5 rounded bg-accent/20 text-accent">默认</span>
                           )}
@@ -2379,144 +2343,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 label="显示国际模型提供商"
               />
             </SettingField>
-
-            {/* 自定义 OpenAI 提供商管理 */}
-            <div className="border border-border rounded-lg overflow-hidden">
-              <div className="flex items-center justify-between px-4 py-2.5 bg-surface-hover border-b border-border">
-                <div className="flex items-center gap-2">
-                  <FiServer className="w-4 h-4 text-accent" />
-                  <span className="text-sm font-medium">自定义 OpenAI 提供商</span>
-                  <span className="text-xs text-text-tertiary">
-                    （可添加多个 OpenAI 兼容的提供商，模型完全由用户输入）
-                  </span>
-                </div>
-                {!showCustomForm && (
-                  <button
-                    type="button"
-                    onClick={() => setShowCustomForm(true)}
-                    className="flex items-center gap-1 px-2 py-1 text-xs rounded bg-accent/20 text-accent hover:bg-accent/30 transition-colors"
-                  >
-                    <FiPlus className="w-3 h-3" />
-                    添加
-                  </button>
-                )}
-              </div>
-
-              {/* 已添加的自定义提供商列表 */}
-              {customProviders.length > 0 && (
-                <div className="divide-y divide-border">
-                  {customProviders.map((p) => (
-                    <div key={p.name} className="flex items-center gap-3 px-4 py-2.5">
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-medium truncate">{p.name}</span>
-                          <span className="text-xs px-1.5 py-0.5 rounded bg-surface-hover text-text-tertiary">
-                            OpenAI 格式
-                          </span>
-                        </div>
-                        <div className="text-xs text-text-tertiary truncate">
-                          {p.baseUrl || "未设置端点"}
-                        </div>
-                        <div className="text-xs text-text-tertiary truncate">
-                          {p.models.length > 0 ? `${p.models.length} 个模型: ${p.models.join(", ")}` : "无模型"}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveCustomProvider(p.name)}
-                        className="p-1 rounded text-error hover:bg-error/10 transition-colors"
-                        title="删除"
-                        aria-label={`删除 ${p.name}`}
-                      >
-                        <FiTrash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* 新建自定义提供商表单 */}
-              {showCustomForm && (
-                <div className="p-4 space-y-3 bg-surface-active/30">
-                  <div>
-                    <label className="block text-xs text-text-secondary mb-1">提供商名称 *</label>
-                    <input
-                      type="text"
-                      value={newCustomName}
-                      onChange={(e) => setNewCustomName(e.target.value)}
-                      placeholder="例如: ecloud"
-                      className="input w-full"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-text-secondary mb-1">API 端点 (Base URL) *</label>
-                    <input
-                      type="text"
-                      value={newCustomBaseUrl}
-                      onChange={(e) => setNewCustomBaseUrl(e.target.value)}
-                      placeholder="https://your-endpoint.com/v1"
-                      className="input w-full"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-text-secondary mb-1">
-                      模型列表 *（每行一个或用逗号分隔，不预置任何模型）
-                    </label>
-                    <textarea
-                      value={newCustomModels}
-                      onChange={(e) => setNewCustomModels(e.target.value)}
-                      placeholder={"例如:\ncm-code-latest\ndeepseek-chat\nqwen-plus"}
-                      rows={4}
-                      className="input w-full font-mono text-xs"
-                    />
-                    <p className="mt-1 text-xs text-text-tertiary">
-                      模型名称需与提供商实际支持的模型完全一致
-                    </p>
-                  </div>
-                  <div>
-                    <label className="block text-xs text-text-secondary mb-1">API Key（可选）</label>
-                    <input
-                      type="password"
-                      value={newCustomApiKey}
-                      onChange={(e) => setNewCustomApiKey(e.target.value)}
-                      placeholder="留空表示无需 API Key"
-                      className="input w-full"
-                    />
-                  </div>
-                  <div className="flex items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={handleAddCustomProvider}
-                      disabled={addingCustom}
-                      className="flex items-center gap-1 px-3 py-1.5 text-xs rounded bg-success/20 text-success hover:bg-success/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {addingCustom ? <FiLoader className="w-3 h-3 animate-spin" /> : <FiPlus className="w-3 h-3" />}
-                      保存提供商
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowCustomForm(false);
-                        setNewCustomName("");
-                        setNewCustomBaseUrl("");
-                        setNewCustomModels("");
-                        setNewCustomApiKey("");
-                      }}
-                      disabled={addingCustom}
-                      className="px-3 py-1.5 text-xs rounded bg-surface-hover text-text-secondary hover:bg-surface-active transition-colors"
-                    >
-                      取消
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {customProviders.length === 0 && !showCustomForm && (
-                <div className="px-4 py-3 text-xs text-text-tertiary text-center">
-                  暂无自定义提供商，点击上方「添加」按钮创建
-                </div>
-              )}
-            </div>
 
             {/* 首次配置向导：无已配置提供商时引导用户 3 步完成配置 */}
             {configuredProviders.length === 0 && (
@@ -4681,13 +4507,14 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                       setProviderDialogForm(prev => ({ ...prev, provider_type: providerType }));
                       return;
                     }
+                    const isCustomType = providerType === "custom" || providerType === "custom_anthropic";
                     setProviderDialogForm(prev => ({
                       ...prev,
                       provider_type: providerType,
                       // 自动填充提供商名称（选择类型后，名称默认为提供商名称）
-                      name: providerInfo?.label ?? (providerType === "custom" ? "" : prev.name),
+                      name: providerInfo?.label ?? (isCustomType ? "" : prev.name),
                       available_models: providerInfo?.models ?? [],
-                      base_url: providerInfo?.baseUrl ?? (providerType === "custom" ? "" : prev.base_url),
+                      base_url: providerInfo?.baseUrl ?? (isCustomType ? "" : prev.base_url),
                     }));
                   }}
                   className="input w-full"
@@ -4701,6 +4528,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   ))}
                   <optgroup label="自定义">
                     <option value="custom">自定义 OpenAI 兼容</option>
+                    <option value="custom_anthropic">自定义 Anthropic 兼容</option>
                   </optgroup>
                 </select>
               </div>

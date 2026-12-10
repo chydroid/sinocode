@@ -1,3 +1,74 @@
+## [1.0.644] — 2026-12-10
+
+### 近期修复复核 + 定时任务 cron 标准化 / 提供商统一 / 工具意图显示 / 任务栏动画
+
+#### 1｜复核结论（近 2 次提交 + 未提交改动）
+
+- `327db8ca`（会话名 27 汉字 / 52 字母、首轮改名提前到第一次迭代结束）：三端口径一致
+  （core `truncate_title` 权重预算 27×52=1404、CLI interactive/repl/tui、server `chat.rs`、
+  Tauri `chat.rs` `current==1` 边界 + AtomicBool 去重、GUI `sessionTitle.ts`），
+  `title_is_auto` 兼容旧 take(50)/take(48)+… 形态。无问题。
+- `e51b8759`（仪表盘 `z-[55]` 整体盖过 Toast `fixed z-50` 容器）：堆叠上下文处理正确，带测试。无问题。
+- 未提交改动接线核实：scheduler 写锁/cron、custom_anthropic 路由、tool_intent、
+  taskbar_activity、FileTree 跨窗口、Settings 统一均有真实生产调用点（见下）。
+
+#### 2｜修复：Settings `needsKey` 遗漏 `custom_anthropic`（本次唯一确认缺陷）
+
+**根因**：新增 `custom_anthropic` 类型未列入 `needsKey`（`Settings.tsx:1711`）。编辑该类提供商
+且 API Key 留空时（原密钥不回传前端，v1.0.489 安全口径），`shouldTest=true` → 空钥
+`test_connection` → Anthropic 端点 401 → 保存被挡，用户无法在不重输密钥的情况下编辑。
+
+**修复**：`needsKey` 增列 `"custom_anthropic"`（与内置 `anthropic` 同口径，编辑留空密钥跳过探活）；
+`Settings.providerUnified.test.ts` 补静态断言防回归。
+
+#### 3｜定时任务：cron 标准语义 + 跨进程任务表写锁
+
+- 星期字段 0/7=周日（`num_days_from_sunday`），7→0 归一排序去重；日与星期同时受限时按标准
+  cron 取 OR（旧 AND 语义永不触发）。
+- `next_run` 搜索窗口 366 天 → 4 年（覆盖 2 月 29 闰日调度）；`add_cron_task` 拒绝不可达表达式
+  （如 2 月 30 日），不再挂「永不触发却以为已安排」的任务。
+- `TaskTableLock`（`create_new` + 30s stale 接管 + 50ms×60 重试）：add/remove/toggle/update/
+  set_channel 锁内重读再写（`with_table_lock`），tick 只加锁不重读（`with_table_lock_keep_state`，
+  宿主循环每段开头已 `refresh_from_storage`）；`next_task_seq` 持久化 + 恢复取 max，杜绝跨进程 id 碰撞。
+- 动态唤醒分段 60s → 20s（core `DYNAMIC_WAKE_SEGMENT_SECS` 与 CLI `MAX_WAKE_SEGMENT_SECS` 同步），
+  短延迟任务最坏迟到从约 60s 降到约 20s。
+
+#### 4｜提供商统一：custom_anthropic 全链路 + 移除 add_custom_provider
+
+- core `create_provider_from_entry`：`"anthropic" | "custom_anthropic"` → 原生 Messages 协议（带测试）。
+- GUI Settings：单一「已配置提供商」列表 + 单一「添加提供商」对话框（类型下拉含自定义 OpenAI 兼容 /
+  自定义 Anthropic 兼容）；移除独立面板/内联表单与 `add_custom_provider` 命令（前端无残留调用，静态断言锁定）。
+- Tauri `provider_type_for_name` / `fetch_provider_models`：`custom_anthropic` → `anthropic`（x-api-key 头）。
+
+#### 5｜工具调用意图显示（CLI TUI / REPL + GUI）
+
+- core `ensure_intent_in_schema` 已给所有工具注入 `intent` 必填字段；CLI `tool_intent::extract`
+  （完整 JSON 只认对象 intent，流式半截按字面量扫描），TUI 卡片「意图：…」行（INTENT_CLIP=80，
+  纳入卡片签名），REPL 行式输出；GUI `chatTransformers.toolIntentText` + `message-item` 渲染。带测试。
+
+#### 6｜任务栏活动动画（Windows 原生 / macOS Dock / Linux Unity）
+
+- `taskbar_activity.rs`：Windows `TBPF_INDETERMINATE` 系统滚动条；macOS/Linux 后台线程 0→100→0
+  扫动（Send 断言测试钉住跨平台约束）；`set_taskbar_activity` 命令注册于 `lib.rs`；前端
+  `useTaskbarActivity(agent.isRunning)` 接线 Layout；`check-wiring` taskbar-activity-animation 契约（minHits=2）。
+
+#### 7｜FileTree 跨窗口打开项目
+
+- `handleOpenFolder` 与历史项目共用 `openProjectAcrossWindows`（`launch_new_window` 三分支
+  SAME_PROCESS/FOCUSED/LAUNCHED）；本实例项目根为空 → 本实例打开，否则走跨窗口，不覆盖当前项目；
+  `rootPathRef` 与 `rootPath` 同步（useEffect）；mock-tauri 补 `launch_new_window` 真实形状。
+
+#### 8｜scheduled-tasks SKILL：探测一次
+
+- 创建后只复核一次 `list`，不再重复 `list`/`help`（避免被只读重读打转检测拦截）。
+
+**验证**：`cargo check --workspace --all-targets` 通过；靶向回归全绿（core scheduler 40 /
+session_title_ai 14 / custom_anthropic 1；cli tool_intent 8 / tui 441；gui taskbar_activity 3 /
+first_iteration_boundary 1）；前端 `npm run typecheck` + `npm run test`（75 文件 757 用例通过）；
+`preflight.ps1`：fmt / 宿主 clippy -D warnings / extension-wasm clippy / `metadata --locked` /
+check / 接线契约 169 条 0 失败 / 零引用棘轮 28=28 / 文档链接 / 体积棘轮 / Linux cfg clippy+check
+（含 extension-wasm）——11 项全绿（297s）。发布质量门另跑 `cargo test --workspace --lib --bins` + 前端全量。
+
 ## [1.0.643] — 2026-12-10
 
 ### 全面审查修复：路由推理连续超时计数不对称 + 软中断日志硬编码

@@ -2662,7 +2662,9 @@ pub fn create_provider_from_entry(
                     .map_err(|e| format!("创建 OpenAI 提供商 {} 失败: {}", entry.name, e))?,
             )
         }
-        "anthropic" => {
+        // custom_anthropic：GUI「自定义 Anthropic 兼容」入口保存的类型，
+        // 与内置 anthropic 同走原生 Messages 协议（base_url 指向自建端点）。
+        "anthropic" | "custom_anthropic" => {
             let key = keys
                 .first()
                 .cloned()
@@ -3748,6 +3750,18 @@ base_url = "https://api.custom.com/v1"
         };
         assert!(err.contains("anthropic-api"), "错误信息应含实际值: {err}");
         assert!(err.contains("openai"), "错误信息应列出合法取值: {err}");
+    }
+
+    /// provider_type = "custom_anthropic"（GUI 自定义 Anthropic 兼容入口）→ Anthropic 协议
+    #[test]
+    fn custom_anthropic_type_routes_to_anthropic_protocol() {
+        let (config, entry) = api_entry(None, "custom_anthropic");
+        let provider = create_provider_from_entry(&config, &entry)
+            .expect("custom_anthropic 应路由到 Anthropic 实现而非 OpenAI 兼容回落");
+        assert!(matches!(
+            provider.provider_type(),
+            sinocode_models::ProviderType::Anthropic
+        ));
     }
 
     /// TOML round-trip：api 字段解析与序列化保真

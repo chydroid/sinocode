@@ -71,6 +71,8 @@ const en: TranslationDict = {
   "chat.tool.retried": "Retried (succeeded)",
   "chat.tool.interrupted": "Interrupted",
   "chat.tool.input": "Input:",
+  // Tool card second line: one-line purpose the model wrote for this call (intent arg)
+  "chat.tool.intent": "Intent: ",
   "chat.tool.streaming_args": "Generating arguments",
 
   // ask_user interactive card

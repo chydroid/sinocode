@@ -387,13 +387,25 @@ struct ChatCacheKey {
     /// 历史段重跑 markdown。
     compaction_notices: usize,
     /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, diff 总长, 耗时之和,
-    /// 行号之和, 增删统计之和)
+    /// 行号之和, 增删统计之和, 目的总长)
     ///
     /// 行号与增删统计单独入摘要：diff 内容长度不随它们变化（同一段文本换了
-    /// 行号或统计值时内容总长可以完全相同），漏掉就会渲染旧行。
-    cards: (usize, usize, usize, usize, usize, usize, u64, usize, usize),
-    /// 流式预览摘要：(条数, 名字总长, 参数总长)
-    preview: (usize, usize, usize),
+    /// 行号或统计值时内容总长可以完全相同），漏掉就会渲染旧行。目的同理：
+    /// 流式阶段 intent 先到、参数长度可能还没变，漏掉会让目的行画不出来。
+    cards: (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        u64,
+        usize,
+        usize,
+        usize,
+    ),
+    /// 流式预览摘要：(条数, 名字总长, 参数总长, 目的总长)
+    preview: (usize, usize, usize, usize),
     expanded: (usize, usize),
     focused: Option<String>,
     thinking_len: usize,
@@ -530,7 +542,18 @@ fn extract_change_stats(name: &str, content: &str, diff: &[DiffLine]) -> Option<
     }
 }
 
-type CardSignature = (usize, usize, usize, usize, usize, usize, u64, usize, usize);
+type CardSignature = (
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    u64,
+    usize,
+    usize,
+    usize,
+);
 
 /// 消息的思考内容长度：`message_sig` 的字节摘要必须包含它。
 ///
@@ -541,7 +564,7 @@ fn reasoning_len(msg: &ChatMessage) -> usize {
 }
 
 fn card_signature(cards: &[ToolCallStatus]) -> CardSignature {
-    let mut sig: CardSignature = (cards.len(), 0, 0, 0, 0, 0, 0, 0, 0);
+    let mut sig: CardSignature = (cards.len(), 0, 0, 0, 0, 0, 0, 0, 0, 0);
     for c in cards {
         sig.1 += c.completed as usize;
         sig.2 += c.success as usize;
@@ -560,15 +583,19 @@ fn card_signature(cards: &[ToolCallStatus]) -> CardSignature {
                 .wrapping_mul(31)
                 .wrapping_add(removed);
         }
+        // 目的行也要进签名：流式阶段 intent 先于参数收全到达，漏掉会让
+        // 「参数长度没变」的帧复用旧渲染、目的行迟迟画不出来
+        sig.9 += c.intent.len();
     }
     sig
 }
 
-fn preview_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize) {
-    let mut sig = (cards.len(), 0usize, 0usize);
+fn preview_signature(cards: &[ToolCallStatus]) -> (usize, usize, usize, usize) {
+    let mut sig = (cards.len(), 0usize, 0usize, 0usize);
     for c in cards {
         sig.1 += c.name.len();
         sig.2 += c.args_summary.len();
+        sig.3 += c.intent.len();
     }
     sig
 }
@@ -1038,6 +1065,12 @@ pub struct ToolCallStatus {
     pub name: String,
     /// 工具参数（截断显示）
     pub args_summary: String,
+    /// 模型生成的一句话调用目的（参数里的 `intent`）。
+    ///
+    /// 后端给所有工具（含 MCP）的参数 schema 注入了 `intent` 必填字段，
+    /// 这里直接取自参数；流式预览阶段从半截 JSON 里先捞已写出的部分。
+    /// 为空表示该调用没带 intent（旧会话 / 外部调用），卡片不额外占行。
+    pub intent: String,
     /// 是否完成
     pub completed: bool,
     /// 是否成功
@@ -1374,8 +1407,8 @@ impl App {
                 key: ChatCacheKey {
                     messages: (0, 0, None),
                     compaction_notices: 0,
-                    cards: (0, 0, 0, 0, 0, 0, 0, 0, 0),
-                    preview: (0, 0, 0),
+                    cards: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                    preview: (0, 0, 0, 0),
                     expanded: (0, 0),
                     focused: None,
                     thinking_len: 0,
@@ -4982,6 +5015,7 @@ impl App {
                         msg_index: 0,
                         name: String::new(),
                         args_summary: String::new(),
+                        intent: String::new(),
                         completed: false,
                         success: false,
                         result_summary: String::new(),
@@ -5002,6 +5036,8 @@ impl App {
                 }
                 if let Some(arguments) = arguments {
                     tc.args_summary.push_str(&arguments);
+                    // 流式预览也先显示目的：此时 JSON 还没收全，靠半截扫描
+                    tc.intent = crate::tool_intent::extract(&tc.args_summary);
                     // 截断显示
                     if tc.args_summary.chars().count() > 100 {
                         tc.args_summary = format!(
@@ -5102,6 +5138,7 @@ impl App {
                     } else {
                         args.clone()
                     },
+                    intent: crate::tool_intent::extract(&args),
                     completed: false,
                     success: false,
                     result_summary: String::new(),
@@ -5695,6 +5732,7 @@ impl App {
                     } else {
                         args.clone()
                     },
+                    intent: crate::tool_intent::extract(&args),
                     completed: true,
                     success,
                     result_summary: String::new(),

@@ -20,6 +20,7 @@ import SymbolSearch from "./SymbolSearch";
 import AgentViewPanel from "./AgentViewPanel";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { useAgent } from "../hooks/useAgent";
+import { useTaskbarActivity } from "../hooks/useTaskbarActivity";
 import { useStartupProjectRoot } from "../hooks/useStartupProjectRoot";
 import { useI18n } from "../i18n";
 import type { SessionDetail, AppConfig } from "../types";
@@ -129,6 +130,8 @@ export default function Layout() {
 
   // Agent 状态（单一实例，与 ChatPanel 共享，避免双实例状态不同步）
   const agent = useAgent();
+  // 大模型运行期间任务栏图标显示扫动动画，结束后清除（与 ChatPanel 共用同一 isRunning）
+  useTaskbarActivity(agent.isRunning);
   // 启动期项目根恢复必须挂在常驻的 Layout 上：FileTree 在隐藏/仪表盘/专注模式下
   // 会被卸载，若把恢复逻辑留在它内部，重开 App 就会「聊天记录在、项目根丢了」。
   useStartupProjectRoot();

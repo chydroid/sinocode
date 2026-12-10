@@ -67,6 +67,7 @@ fn card(call_id: &str, msg_index: usize) -> ToolCallStatus {
         msg_index,
         name: "read_file".to_string(),
         args_summary: r#"{"path":"a.txt"}"#.to_string(),
+        intent: String::new(),
         completed: false,
         success: false,
         result_summary: String::new(),

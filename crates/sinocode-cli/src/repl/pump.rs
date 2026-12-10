@@ -22,9 +22,12 @@ use sinocode_core::scheduler::SchedulerEvent;
 /// 单段最长等待（秒）：单调时钟换算 + 分段重查
 ///
 /// `tokio::time::Instant` 走单调钟，机器休眠期间不推进；若按「距到期还有多久」
-/// 一次性睡过去，唤醒点会整体延后一个休眠时长。分段重查的代价只是每分钟一次的
+/// 一次性睡过去，唤醒点会整体延后一个休眠时长。分段重查的代价只是每分钟 3 次的
 /// 空转检查（`tick` 只遍历任务表），换来 cron 的墙钟语义。
-const MAX_WAKE_SEGMENT_SECS: u64 = 60;
+///
+/// 与 core 的 `DYNAMIC_WAKE_SEGMENT_SECS` 同步为 20s：CLI 新建的短延迟任务若
+/// 碰上宿主刚睡下，最坏迟到从约 60s 降到约 20s。
+const MAX_WAKE_SEGMENT_SECS: u64 = 20;
 
 /// 由「最早到期墙钟时刻」换算出本次应当睡到的单调时刻。
 ///

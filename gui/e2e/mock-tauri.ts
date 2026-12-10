@@ -110,6 +110,8 @@ export async function mockTauriAPI(
         sample_path: null,
       },
       get_version: "1.0.573-e2e",
+      // 跨窗口打开项目（历史项目下拉 / 打开项目文件夹共用）：字符串枚举
+      launch_new_window: "LAUNCHED",
       get_workspace_trust: true,
       mode_get: "normal",
       "plugin:notification|is_permission_granted": false,

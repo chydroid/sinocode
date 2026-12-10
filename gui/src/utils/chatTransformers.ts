@@ -684,6 +684,56 @@ export function toolArgsObject(item: ToolCallDisplayItem): Record<string, unknow
 }
 
 /**
+ * 工具卡片的 intent：模型生成的一句话调用目的（如「查找 main 函数」）。
+ *
+ * 字段来源：`sinocode-core::convert::ensure_intent_in_schema` 已给**所有**工具
+ * （含 MCP 工具）的参数 schema 注入 `intent` 必填字段，所以这里只读工具参数，
+ * 不需要新增事件字段或后端改动。
+ *
+ * 为什么要容错半截 JSON：`tool_call_delta` 阶段卡片里只有逐片累计的参数片段，
+ * `JSON.parse` 必然失败；用正则先把 `intent` 字段捞出来，用户在第一眼就能看出
+ * 这次调用的目的，而不是只看到「工具名 + 运行中」。
+ */
+export function toolIntentText(item: ToolCallDisplayItem): string {
+  const args = toolArgsObject(item);
+  if (args) {
+    // 参数已是合法 JSON 对象：以对象的 intent 为准，不去字符串里猜
+    const direct = args.intent;
+    return typeof direct === "string" ? normalizeIntentText(direct) : "";
+  }
+  if (typeof item.tool_args === "string") {
+    // 走到这里说明 JSON 还没收全（流式片段）：从半截文本里把 intent 捞出来
+    const partial = intentFromRawJson(item.tool_args);
+    if (partial) return normalizeIntentText(partial);
+  }
+  return "";
+}
+
+/** intent 是一句话：模型偶尔写多行/重复空白，压平避免把卡片撑高。 */
+function normalizeIntentText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** 从（可能是半截的）参数 JSON 文本里抓 `intent` 字符串。 */
+function intentFromRawJson(raw: string): string {
+  // 结束引号优先；抓不到时 `$` 兜底匹配「还没吐完」的片段
+  const match = /"intent"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/.exec(raw);
+  if (!match) return "";
+  const captured = match[1];
+  try {
+    const parsed: unknown = JSON.parse(`"${captured}"`);
+    return typeof parsed === "string" ? parsed : captured;
+  } catch {
+    // 片段可能停在转义符中间（如 `\"` 尚未成对），按原文近似展示
+    return captured
+      .replace(/\\[nrt]/g, " ")
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\")
+      .replace(/\\$/, "");
+  }
+}
+
+/**
  * 单次工具调用允许的最长 running 时长。
  *
  * 各工具的差异（子代理批级墙钟 1200s、`run_command` 自带 `timeout_ms` 的放宽）

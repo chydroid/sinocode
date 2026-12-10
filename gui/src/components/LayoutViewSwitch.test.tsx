@@ -13,6 +13,7 @@ import { render, screen, fireEvent, act, within, waitFor } from "@testing-librar
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../contexts/ThemeContext";
 import { mockInvoke } from "../test/setup";
+import { invoke } from "@tauri-apps/api/core";
 
 // jsdom 没有 matchMedia（ThemeProvider 初始化需要）
 if (!window.matchMedia) {
@@ -141,6 +142,22 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
           return undefined;
       }
     });
+  });
+
+  it("挂载即把 Agent 运行状态接到任务栏动画命令", async () => {
+    renderLayout();
+    await act(async () => {});
+
+    // 接线点：Layout 使用 useTaskbarActivity(agent.isRunning)；挂载时先下发 false，
+    // 运行中翻转为 true（翻转路径由 useTaskbarActivity.test.tsx 覆盖）。
+    const invokeMock = invoke as unknown as ReturnType<typeof vi.fn>;
+    expect(
+      invokeMock.mock.calls.some(
+        ([cmd, args]) =>
+          cmd === "set_taskbar_activity" &&
+          (args as { active?: boolean } | undefined)?.active === false
+      )
+    ).toBe(true);
   });
 
   it("打开 Diff 查看器后，Editor 仍挂载（事件监听不丢失）", async () => {

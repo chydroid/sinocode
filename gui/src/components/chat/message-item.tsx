@@ -22,6 +22,7 @@ import {
   getItemId,
   cleanToolErrorReason,
   fallbackToolErrorText,
+  toolIntentText,
 } from "../../utils/chatTransformers";
 import {
   isTaskSummaryContent,
@@ -499,6 +500,9 @@ export const MessageItem = memo(
       case "tool_call": {
         const toggleId = item.call_id || String(index);
         const isFileEditing = isFileEditingTool(item.tool_name);
+        // 模型生成的一句话调用目的（后端给所有工具注入了 intent 必填参数）。
+        // 展示在工具名下一行，折叠态也可见——此前目的只能点开「输入」才看得到。
+        const intentText = toolIntentText(item);
         const showAcceptReject =
           isFileEditing &&
           item.status === "success" &&
@@ -532,55 +536,68 @@ export const MessageItem = memo(
               title={conflictFiles.length > 0 ? conflictTooltip : undefined}
             >
               <div
-                className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
+                className="px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
                 aria-expanded={isExpanded}
                 {...accessibleClick(() => onToggleExpand(toggleId))}
               >
-                {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
-                <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : softRecoverable ? "text-text-tertiary" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
-                <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
-                {/* v1.0.467：后台任务「完成/失败」横幅——此前对 LLM 侧注入的 user nudge
-                    消息统一着 warning 黄（含成功完成），观感上像出问题需介入；
-                    现按结果分色：成功→success 绿、失败/放弃→error 红，去掉「黄色=成功」的误导。 */}
-                {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
-                {/* v1.0.436：长耗时工具在「运行中...」后跟每秒递增的秒数；
-                    工具成功/失败后按真实 duration_ms 冻结，不再变化。 */}
-                {elapsedSecs !== undefined && (
-                  <span
-                    className={toolIsRunning ? "text-text-tertiary font-mono tabular-nums" : "text-text-tertiary font-mono tabular-nums"}
-                    title={t("chat.tool.elapsed")}
-                  >
-                    {elapsedSecs}s
-                  </span>
-                )}
-                {/* v1.0.433：并行子代理跑完一个就报一个数，别再只剩一句「运行中...」 */}
-                {item.status === "running" && item.subagentProgress && item.subagentProgress.total > 0 && (
-                  <span className="text-accent subtle-pulse">
-                    {t("chat.tool.subagent_progress")} {item.subagentProgress.completed}/{item.subagentProgress.total}
-                  </span>
-                )}
-                {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
-                {item.status === "error" &&
-                  !selfCorrected &&
-                  !displayReason && (
-                    <span className="text-text-secondary">{getFallbackErrorText()}</span>
+                <div className="flex items-center gap-2">
+                  {isExpanded ? <FiChevronDown className="w-3 h-3 text-text-tertiary" /> : <FiChevronRight className="w-3 h-3 text-text-tertiary" />}
+                  <FiCpu className={`w-3 h-3 ${item.status === "error" ? (selfCorrected ? "text-success" : softRecoverable ? "text-text-tertiary" : "text-error") : item.status === "success" ? "text-success" : item.status === "interrupted" ? "text-text-tertiary" : "text-warning"}`} />
+                  <span className={`font-mono ${item.status === "error" ? (selfCorrected || softRecoverable ? "text-text-secondary" : "text-error") : item.status === "success" ? "text-text-secondary" : item.status === "interrupted" ? "text-text-tertiary line-through" : "text-warning"}`}>{item.tool_name}</span>
+                  {/* v1.0.467：后台任务「完成/失败」横幅——此前对 LLM 侧注入的 user nudge
+                      消息统一着 warning 黄（含成功完成），观感上像出问题需介入；
+                      现按结果分色：成功→success 绿、失败/放弃→error 红，去掉「黄色=成功」的误导。 */}
+                  {item.status === "running" && <span className="text-warning subtle-pulse">{t("chat.tool.running")}</span>}
+                  {/* v1.0.436：长耗时工具在「运行中...」后跟每秒递增的秒数；
+                      工具成功/失败后按真实 duration_ms 冻结，不再变化。 */}
+                  {elapsedSecs !== undefined && (
+                    <span
+                      className={toolIsRunning ? "text-text-tertiary font-mono tabular-nums" : "text-text-tertiary font-mono tabular-nums"}
+                      title={t("chat.tool.elapsed")}
+                    >
+                      {elapsedSecs}s
+                    </span>
                   )}
-                {item.status === "error" && selfCorrected && <span className="text-success">{t("chat.tool.retried")}</span>}
-                {item.status === "interrupted" && <span className="text-text-tertiary">{t("chat.tool.interrupted")}</span>}
-                {acceptRejectState === "accepted" && (
-                  <span className="text-success flex items-center gap-0.5">
-                    <FiCheck className="w-3 h-3" /> {t("chat.accepted")}
-                  </span>
-                )}
-                {acceptRejectState === "rejected" && (
-                  <span className="text-text-tertiary flex items-center gap-0.5">
-                    <FiRotateCcw className="w-3 h-3" /> {t("chat.rejected")}
-                  </span>
-                )}
-                {showsDiffHint(item.tool_name) && item.status === "success" && (
-                  <span className="text-accent/70 text-2xs" title="Diff 预览已在编辑器中打开">
-                    · Diff 预览
-                  </span>
+                  {/* v1.0.433：并行子代理跑完一个就报一个数，别再只剩一句「运行中...」 */}
+                  {item.status === "running" && item.subagentProgress && item.subagentProgress.total > 0 && (
+                    <span className="text-accent subtle-pulse">
+                      {t("chat.tool.subagent_progress")} {item.subagentProgress.completed}/{item.subagentProgress.total}
+                    </span>
+                  )}
+                  {item.status === "success" && <span className="text-success">{t("chat.tool.success")}</span>}
+                  {item.status === "error" &&
+                    !selfCorrected &&
+                    !displayReason && (
+                      <span className="text-text-secondary">{getFallbackErrorText()}</span>
+                    )}
+                  {item.status === "error" && selfCorrected && <span className="text-success">{t("chat.tool.retried")}</span>}
+                  {item.status === "interrupted" && <span className="text-text-tertiary">{t("chat.tool.interrupted")}</span>}
+                  {acceptRejectState === "accepted" && (
+                    <span className="text-success flex items-center gap-0.5">
+                      <FiCheck className="w-3 h-3" /> {t("chat.accepted")}
+                    </span>
+                  )}
+                  {acceptRejectState === "rejected" && (
+                    <span className="text-text-tertiary flex items-center gap-0.5">
+                      <FiRotateCcw className="w-3 h-3" /> {t("chat.rejected")}
+                    </span>
+                  )}
+                  {showsDiffHint(item.tool_name) && item.status === "success" && (
+                    <span className="text-accent/70 text-2xs" title="Diff 预览已在编辑器中打开">
+                      · Diff 预览
+                    </span>
+                  )}
+                </div>
+                {/* 调用目的（intent）：放在工具名下一行，折叠态也直接可见。
+                    行内没有独立点击处理，仍由外层容器的 click 展开详情。 */}
+                {intentText && (
+                  <div
+                    className="mt-0.5 pl-5 text-xs leading-snug text-text-secondary break-words line-clamp-2"
+                    title={intentText}
+                  >
+                    <span className="text-text-tertiary">{t("chat.tool.intent")}</span>
+                    {intentText}
+                  </div>
                 )}
               </div>
               {/* 流式工具参数预览：参数还在生成时先展示尾部片段（ToolCallDelta）。

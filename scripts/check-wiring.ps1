@@ -765,6 +765,10 @@ $contracts = @(
         note = '任务栏窗口名 = 当前会话名：state 定义 + send_message 首名产生 + resume/switch 切换 + /name 改名；缺一路则该场景窗口名不跟随会话'
     },
     @{
+        id = 'taskbar-activity-animation'; needle = 'set_taskbar_activity'; minHits = 2
+        note = '任务栏活动动画：taskbar_activity 定义 + lib.rs generate_handler 注册；缺注册则前端 invoke 报命令不存在，Agent 跑起来任务栏毫无反应'
+    },
+    @{
         id = 'channel-session-isolation'; needle = 'state.channel_session_view()'; minFiles = 1
         note = '渠道回合必须用独立会话视图（state.rs 定义 channel_session_view + session.rs 装配）：直接复用窗口级 current_messages/current_session_id 会把 GUI 会话历史写进渠道会话文件，并把指针永久留在渠道会话上'
     },

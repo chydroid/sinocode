@@ -69,6 +69,8 @@ const zhCN = {
   "chat.tool.retried": "已重试成功",
   "chat.tool.interrupted": "已中断",
   "chat.tool.input": "输入:",
+  // 工具卡片第二行：模型生成的一句话调用目的（intent 参数）
+  "chat.tool.intent": "意图：",
   "chat.tool.streaming_args": "参数生成中",
 
   // ask_user 交互卡片
