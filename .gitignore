@@ -97,6 +97,8 @@ tests/session_*.json
 
 # Agent 调试暂存（patch 备份 / 源码副本 / 临时脚本），不入库
 .box-agent-scratch/
+# 会话取证/上游 action 核验的临时分析产物（timeline 摘录、codeload tarball 等），不入库
+.tmp-analysis/
 # Local Codex CLI tool state; not part of the source tree.
 __tool__settings
 

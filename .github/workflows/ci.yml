@@ -86,6 +86,19 @@ jobs:
         shell: pwsh
         run: ./scripts/check-docs.ps1
 
+  # ── Workflow 静态门禁：action 运行时版本 / macOS runner / release 资产链 ──
+  # 2026-12-11 Release 事故：release.yml 漏升 Node 20 action、macOS job 用容量
+  # 受限的 macos-latest，直到 push tag 才暴露 3 error + 3 warning。此 job 与
+  # 本地 scripts/check-workflows.ps1 同源，把同类配置问题前置到 PR。
+  workflows:
+    name: Workflow Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: 检查 workflow 配置
+        shell: pwsh
+        run: ./scripts/check-workflows.ps1
+
   # ── 依赖可复现性：锁文件入库 + 禁止构建期隐式更新 ──
   # 根 Cargo.toml 用 caret 版本（便于接收安全补丁），可复现性由入库的
   # Cargo.lock / gui/package-lock.json 保证。cargo metadata --locked 必须

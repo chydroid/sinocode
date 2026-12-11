@@ -17,6 +17,10 @@
       - `cargo metadata --locked` / 接线契约 / 文档链接 / 文件体积棘轮
         同样只在 CI 跑。
 
+    2026-12-11 Release 事故补充：`release.yml` 漏升 Node 20 action 且 macOS job
+    用了容量受限的 `macos-latest`，push tag 才暴露 3 error + 3 warning；
+    `check-workflows.ps1` 把这类 workflow 配置问题也前置到本地与 CI。
+
     本脚本把上述门禁前置到本机：Windows 侧跑与 CI 完全相同的 clippy 命令
     （含 `-D warnings`），Linux 侧通过 WSL 跑同一批命令，专门捕获
     「Windows 能编、Linux 编不过」的 cfg 死代码/未使用依赖一类问题。
@@ -165,6 +169,9 @@ Step "Documentation Links（Markdown 相对链接）" "pwsh ./scripts/check-docs
 }
 Step "File Size Ratchet（源码体积）" "pwsh ./scripts/check-file-sizes.ps1" {
     & pwsh -NoLogo -NoProfile -File (Join-Path $repoRoot "scripts/check-file-sizes.ps1")
+}
+Step "Workflow Hygiene（action 版本 / macOS runner / release 资产链）" "pwsh ./scripts/check-workflows.ps1" {
+    & pwsh -NoLogo -NoProfile -File (Join-Path $repoRoot "scripts/check-workflows.ps1")
 }
 
 # ── 6. Linux cfg 对等（WSL）──────────────────────────────────────────────────

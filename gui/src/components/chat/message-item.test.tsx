@@ -1,5 +1,6 @@
+import React from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import { I18nProvider } from "../../i18n";
 import type { ToolCallDisplayItem } from "../../utils/chatTransformers";
 import { MessageItem } from "./message-item";
@@ -71,5 +72,47 @@ describe("工具卡片 intent 行", () => {
   it("没有 intent 参数时不渲染多余的空行", () => {
     renderCollapsed(makeItem({ tool_args: { command: "git status" } }));
     expect(screen.queryByText("意图：")).toBeNull();
+  });
+
+  it("点击 intent 行仍可触发展开", () => {
+    const onToggleExpand = vi.fn();
+    render(
+      <I18nProvider>
+        <MessageItem
+          item={makeItem({ tool_args: { intent: "跑测试" } })}
+          index={0}
+          isStreaming={false}
+          isExpanded={false}
+          onToggleExpand={onToggleExpand}
+          onApproval={vi.fn()}
+          isRunning
+        />
+      </I18nProvider>
+    );
+    fireEvent.click(screen.getByText("跑测试"));
+    expect(onToggleExpand).toHaveBeenCalledWith("call-1");
+  });
+
+  it("点击 intent 行后展开态能显示参数详情", () => {
+    const Wrapper = () => {
+      const [expanded, setExpanded] = React.useState(false);
+      return (
+        <I18nProvider>
+          <MessageItem
+            item={makeItem({ tool_args: { command: "cargo test", intent: "跑测试" } })}
+            index={0}
+            isStreaming={false}
+            isExpanded={expanded}
+            onToggleExpand={() => setExpanded((v) => !v)}
+            onApproval={vi.fn()}
+            isRunning
+          />
+        </I18nProvider>
+      );
+    };
+    render(<Wrapper />);
+    expect(screen.queryByText("输入:")).toBeNull();
+    fireEvent.click(screen.getByText("跑测试"));
+    expect(screen.getByText("输入:")).toBeInTheDocument();
   });
 });

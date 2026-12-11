@@ -1,3 +1,87 @@
+## [1.0.646] — 2026-12-11
+
+### 三类根因修复（占位循环 / 危险命令误拦 / 错误重试误导）+ intent 行点击 + 工作流卫生门禁
+
+#### 1｜占位循环守卫失效（2026-12-10 22:21 会话取证：54 轮 echo-only 不触发低产出守卫）
+
+**根因**：`is_readonly_probe_command` 只认「只读探测」命令，纯 `echo`/`cd`/`Write-Output`
+占位轮次被当作「非只读」而**重置**低产出计数，守卫（8/12 提醒、16 硬停）永不触发。
+
+**修复**（`agent/heuristics.rs` + `run_loop.rs`）：
+
+- 纯 echo/cd/Write-Output 段计为 readonly-noop（`any_segment || any_noop`），占位轮次
+  计入 `low_output_iterations`；带重定向（`>`/`>>`）的 echo 仍算真实写入，不误伤。
+- 系统提示词「想好即当轮行动」：新增「推理中的计划不算进展」铁律、禁 echo 占位、
+  探索有界同轮首改、deferred tools 按名直调（首调自动装载 schema）；
+  `SUBAGENT_PARALLEL_SECTION` 对齐自动分批语义（一次调用、溢出自动分批，禁自行拆串行）。
+  契约测试与 `docs/system-prompt-contract.md` 同步登记。
+
+#### 2｜危险命令认定收窄到灾难性极小范围（tools 与 sandbox 两层同口径）
+
+**根因**：`is_dangerous_impl` 与 sandbox `DANGEROUS_PATTERNS` 把 sudo/chmod/普通 rm/
+heredoc 里的 markdown 代码块等日常操作误判为危险，长正文拒绝原因还会污染上下文。
+
+**修复**（`executor/search_shell.rs`、`sandbox/permission.rs`、`agent/hooks_sandbox.rs`）：
+
+- 仅拦灾难性硬底线：根目录/系统目录删除、整盘格式化、mkfs、fork 炸弹、整盘 dd
+  （`of=/dev/sdX` 等）、`curl|sh` 类远程脚本管道执行、写裸盘设备；
+  sudo/chmod 777/`rm -rf /tmp`/良性命令替换/内联脚本放行。
+- 权限模式 full 时 `check_sandbox_for_tool` 不再区分沙箱内外：非灾难性且不在用户
+  黑名单即 Allow；灾难性/黑名单仍走审计 Hard。cmdkey 凭据写入硬拒保留。
+- heredoc 正文不参与危险判定（闭合 heredoc 剥离正文；未闭合 fail-closed），
+  引号/命令替换递归深度上限 3；拒绝原因只取首行截断 160 字符。
+- sandbox 默认黑名单移除裸 `dd if=`（误伤日常备份），整盘 dd 由
+  `is_catastrophic_command` 精确判定。
+
+#### 3｜错误分类前缀优先（危险拦截不再给「增加超时」类误导重试建议）
+
+**根因**：「危险命令被阻止」的拒绝正文若含「超时/参数」字样，`from_error_message` /
+`infer_error_code` 按正文关键词误判为 Timeout/InvalidArgs，重试建议方向性错误。
+
+**修复**：core `ToolErrorClass::from_error_message` 与 tools `infer_error_code` 均把
+「危险命令被阻止」前缀**优先**判为 PermissionDenied / `PERMISSION_DENIED`；
+`run_command` 危险拦截显式 `failure_with_code(..., "PERMISSION_DENIED")`。带回归测试。
+
+#### 4｜GUI：工具卡片 intent 行点击可展开 + 自定义 tooltip 替代原生 title
+
+**根因**：intent 行用原生 `title` 提示，WebView2 下悬停提示可能吞掉点击；且该行
+无 onClick，点击不冒泡到卡片展开逻辑。
+
+**修复**（`chat/message-item.tsx`）：intent 行改 `data-tooltip` + `data-tooltip-long`
+（CSS `::after` 带 `pointer-events: none`，不挡点击），加 `onClick` +
+`stopPropagation`（防父容器 `accessibleClick` 双触发）调用 `onToggleExpand`。
+新增 2 个测试：点击 intent 触发展开回调、点击后展开态显示参数详情（7/7 通过）。
+
+#### 5｜工作流卫生门禁 + Release 工作流修复（2026-12-11 Release 事故）
+
+**根因**：① GitHub Actions Node20 运行时弃用，多个 action 版本过旧；
+② `macos-latest` 已切 arm64/M1 且容量受限，Release 的 macOS job
+「job was not acquired by Runner」被取消。
+
+**修复**：
+
+- `release.yml`：macOS 两个 target 改 `macos-15-intel`（x86_64 原生构建，
+  aarch64 从 Intel 交叉编译，Apple 双架构共用同一 SDK）；checkout v4→v5、
+  setup-node v4→v5、upload-artifact v4→v6、download-artifact v4→v8、
+  action-gh-release v2→v3。五个升级均经 codeload tarball 核验 action.yml：
+  node24 运行时、现用 inputs 全部兼容。
+- 新增 `scripts/check-workflows.ps1` 静态门禁：action 最低主版本表、
+  node20 例外白名单（arduino/setup-protoc 上游无新版，豁免带理由）、
+  release.yml 禁 `macos-latest`（硬失败）+ release job 结构断言
+  （needs/download-artifact/path）。接入 CI `workflows` job 与
+  `preflight.ps1`（本机跑绿：PASS + 4 条 INFO）。
+- `.gitignore` 增 `.tmp-analysis/`（会话取证/上游核验临时产物不入库，
+  防 publish 快照误暂存）。
+
+#### 6｜验证
+
+- `37d059af` 提交时：preflight 12 项门禁全绿（宿主+Linux 双 cfg clippy、接线契约
+  169 条、零引用棘轮 28/28）；tools lib 838/838、sandbox 119/119、core 靶向 224/224、
+  mcp_conformance 1/1、plugins extension-wasm 322 通过。
+- 本次复核：三处修复逻辑逐行核对无缺陷；`check-workflows.ps1` 绿；
+  gui typecheck 干净；`npm run test` 全量通过；发布走 `publish.ps1` 质量门
+  （preflight + workspace lib/bins 测试 + gui 门禁）。
+
 ## [1.0.645] — 2026-12-10
 
 ### `script` 工具借鉴 Pi codemode：紧凑工具声明 + 工具名容错/定向建议

@@ -589,11 +589,20 @@ export const MessageItem = memo(
                   )}
                 </div>
                 {/* 调用目的（intent）：放在工具名下一行，折叠态也直接可见。
-                    行内没有独立点击处理，仍由外层容器的 click 展开详情。 */}
+                    整行即展开/折叠热区：显式接 onClick 并 stopPropagation，避免
+                    原生 title 提示在 WebView2 里弹出 tooltip 窗口吞掉点击，
+                    或嵌套布局让第二行的点击落不到热区，表现为「第二行点不动、
+                    详情展不开」。悬停仍用项目自定义 tooltip（pointer-events:none）
+                    显示完整意图，不会挡点击。 */}
                 {intentText && (
                   <div
-                    className="mt-0.5 pl-5 text-xs leading-snug text-text-secondary break-words line-clamp-2"
-                    title={intentText}
+                    className="mt-0.5 pl-5 text-xs leading-snug text-text-secondary break-words line-clamp-2 cursor-pointer"
+                    data-tooltip={intentText}
+                    data-tooltip-long="true"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleExpand(toggleId);
+                    }}
                   >
                     <span className="text-text-tertiary">{t("chat.tool.intent")}</span>
                     {intentText}
