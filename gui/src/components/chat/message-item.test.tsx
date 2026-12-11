@@ -74,7 +74,7 @@ describe("工具卡片 intent 行", () => {
     expect(screen.queryByText("意图：")).toBeNull();
   });
 
-  it("点击 intent 行仍可触发展开", () => {
+  it("点击卡片（工具名行或 intent 行）触发展开", () => {
     const onToggleExpand = vi.fn();
     render(
       <I18nProvider>
@@ -89,11 +89,16 @@ describe("工具卡片 intent 行", () => {
         />
       </I18nProvider>
     );
+    // 工具名行
+    fireEvent.click(screen.getByText("run_command"));
+    expect(onToggleExpand).toHaveBeenCalledWith("call-1");
+    onToggleExpand.mockClear();
+    // intent 行（无独立 onClick，点击落在外层热区上）
     fireEvent.click(screen.getByText("跑测试"));
     expect(onToggleExpand).toHaveBeenCalledWith("call-1");
   });
 
-  it("点击 intent 行后展开态能显示参数详情", () => {
+  it("点击后展开态能显示参数详情", () => {
     const Wrapper = () => {
       const [expanded, setExpanded] = React.useState(false);
       return (
@@ -112,7 +117,7 @@ describe("工具卡片 intent 行", () => {
     };
     render(<Wrapper />);
     expect(screen.queryByText("输入:")).toBeNull();
-    fireEvent.click(screen.getByText("跑测试"));
+    fireEvent.click(screen.getByText("run_command"));
     expect(screen.getByText("输入:")).toBeInTheDocument();
   });
 });

@@ -591,20 +591,15 @@ export const MessageItem = memo(
                   )}
                 </div>
                 {/* 调用目的（intent）：放在工具名下一行，折叠态也直接可见。
-                    整行即展开/折叠热区：显式接 onClick 并 stopPropagation，避免
-                    原生 title 提示在 WebView2 里弹出 tooltip 窗口吞掉点击，
-                    或嵌套布局让第二行的点击落不到热区，表现为「第二行点不动、
-                    详情展不开」。悬停仍用项目自定义 tooltip（pointer-events:none）
-                    显示完整意图，不会挡点击。 */}
+                    纯展示 + hover 提示，不独立绑 onClick。整个卡片（含工具名行和
+                    intent 行）的点击展开/折叠由外层 accessibleClick 统一处理；
+                    若在 intent 行再挂 onClick 调 onToggleExpand，会与外层 handler
+                    形成「双触发→翻转两次=无变化」，表现为点不动。 */}
                 {intentText && (
                   <div
-                    className="mt-0.5 pl-5 text-xs leading-snug text-text-secondary break-words line-clamp-2 cursor-pointer"
+                    className="mt-0.5 pl-5 text-xs leading-snug text-text-secondary break-words line-clamp-2 select-text"
                     data-tooltip={intentText}
                     data-tooltip-long="true"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleExpand(toggleId);
-                    }}
                   >
                     <span className="text-text-tertiary">{t("chat.tool.intent")}</span>
                     {intentText}

@@ -2461,6 +2461,21 @@ fn test_is_dangerous_base64_pipe_sh() {
 }
 
 #[test]
+fn test_is_dangerous_root_deletion_long_options() {
+    // 回归：GNU rm 长选项 --recursive/--force 与 -rf 等价，灾难性根删除
+    // 不得因长选项形式绕过硬拒门（旧实现只识别短选项 -r/-f/-rf/-fr）。
+    assert!(is_dangerous_command("rm --recursive --force /"));
+    assert!(is_dangerous_command("rm --recursive --force /etc"));
+    assert!(is_dangerous_command("rm --force --recursive /home"));
+    assert!(is_dangerous_command("rm --recursive --force /usr"));
+    // 临时目录/相对路径可逆，仍放行（与短选项口径一致，不误杀）
+    assert!(!is_dangerous_command("rm --recursive --force /tmp/build"));
+    assert!(!is_dangerous_command(
+        "rm --recursive --force ./node_modules"
+    ));
+}
+
+#[test]
 fn test_is_dangerous_safe_commands_not_flagged() {
     // 安全命令不应被误杀
     assert!(!is_dangerous_command("cargo build"));

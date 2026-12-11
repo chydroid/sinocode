@@ -326,15 +326,24 @@ pub(super) fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
     if !cmd_normalized.starts_with("rm ") && !cmd_normalized.starts_with("rm -") {
         return false;
     }
-    // 必须含 -r 和 -f 标志（递归强制删除）
+    // 必须含 -r 和 -f 标志（递归强制删除）。
+    // GNU rm 长选项 --recursive/--force 与短选项 -r/-f 等价，同样须识别，
+    // 否则 `rm --recursive --force /etc` 会绕过灾难性硬拒门（与 rm -rf /etc 等价）。
     let has_r = cmd_normalized.contains(" -r")
         || cmd_normalized.contains("-rf")
-        || cmd_normalized.contains("-fr");
+        || cmd_normalized.contains("-fr")
+        || cmd_normalized.contains("--recursive");
     let has_f = cmd_normalized.contains(" -f")
         || cmd_normalized.contains("-rf")
-        || cmd_normalized.contains("-fr");
+        || cmd_normalized.contains("-fr")
+        || cmd_normalized.contains("--force");
     if !(has_r && has_f) {
         return false;
+    }
+    // 裸根 `/` 本身：长选项形式（`rm --recursive --force /`）不在 EXACT_DANGEROUS
+    // 精确匹配里，须在此用 token 精确匹配兜底（子串 " /" 会误伤 /tmp/foo）。
+    if cmd_normalized.split_whitespace().any(|t| t == "/") {
+        return true;
     }
     // 检查是否针对危险系统目录
     for path in DANGEROUS_ROOT_PATHS {
