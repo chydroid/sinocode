@@ -7373,6 +7373,96 @@ async fn host_provenance_respects_sandbox_allowed_domains() {
     assert!(matches!(verdict, SandboxVerdict::Allow));
 }
 
+/// v1.0.646 回归：全权（full）模式下沙箱预检放行一切非灾难性操作。
+///
+/// 用户诉求原文：「当权限模式设置为全权后，不要再考虑沙箱内外，要自动允许
+/// 除格式化全盘这样的危险且不合理的命令以外的命令」。2026-12-10 22:36 会话
+/// 里 full 模式仍被沙箱层拦下 heredoc 写文档命令；本测试钉住三端共享入口
+/// `check_sandbox_for_tool` 的 full 旁路：
+/// - 沙箱外文件写 / 白名单外命令 / 白名单外域名 → Allow（不再 Ask/Hard）；
+/// - 灾难性命令（rm -rf /、format C:）与用户显式黑名单 → 仍 Hard（保留审计）；
+/// - recommended 模式行为不变（严格模式越界仍 Hard）。
+#[tokio::test]
+async fn full_permission_mode_bypasses_sandbox_except_catastrophic() {
+    let mut cfg = sinocode_sandbox::config::SandboxConfig {
+        strict_mode: true,
+        ..Default::default()
+    };
+    cfg.forbidden_commands.push("shutdown".to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let guard = std::sync::Arc::new(tokio::sync::RwLock::new(SandboxGuard::with_log_dir(
+        cfg,
+        dir.path().to_path_buf(),
+    )));
+    let agent = create_test_agent(MockProvider::new());
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    let verdict = |tool: &'static str, args: serde_json::Value| {
+        let guard = guard.clone();
+        let executor = agent.executor.clone();
+        async move { AgentLoop::check_sandbox_for_tool(&executor, &guard, tool, &args).await }
+    };
+
+    // 沙箱外绝对路径写入：full 不再考虑沙箱内外
+    let outside = dir.path().join("outside").join("note.md");
+    assert!(matches!(
+        verdict(
+            "write_file",
+            serde_json::json!({"path": outside.to_string_lossy(), "content": "x"})
+        )
+        .await,
+        SandboxVerdict::Allow
+    ));
+    // 白名单外命令（docker 不在默认 allowed_commands，strict 下本应 Hard）
+    assert!(matches!(
+        verdict(
+            "run_command",
+            serde_json::json!({"command": "docker run --rm alpine echo hi"})
+        )
+        .await,
+        SandboxVerdict::Allow
+    ));
+    // 白名单外域名（strict 下本应 Hard）
+    assert!(matches!(
+        verdict(
+            "web_fetch",
+            serde_json::json!({"url": "https://example.org/doc"})
+        )
+        .await,
+        SandboxVerdict::Allow
+    ));
+    // 灾难性硬底线：任何权限模式都不可覆盖
+    for cmd in ["rm -rf /", "format C: /FS:NTFS", "mkfs.ext4 /dev/sda1"] {
+        assert!(
+            matches!(
+                verdict("run_command", serde_json::json!({"command": cmd})).await,
+                SandboxVerdict::Hard(_)
+            ),
+            "full 模式仍须硬拒灾难性命令: {cmd}"
+        );
+    }
+    // 用户显式黑名单同样不可覆盖
+    assert!(matches!(
+        verdict(
+            "run_command",
+            serde_json::json!({"command": "shutdown /s /t 0"})
+        )
+        .await,
+        SandboxVerdict::Hard(_)
+    ));
+
+    // recommended 模式不受旁路影响：strict 越界写仍 Hard
+    *agent.executor.context().permission_mode.write().unwrap() = "recommended".to_string();
+    assert!(matches!(
+        verdict(
+            "write_file",
+            serde_json::json!({"path": outside.to_string_lossy(), "content": "x"})
+        )
+        .await,
+        SandboxVerdict::Hard(_)
+    ));
+}
+
 /// 子代理控制工具必须在没有 SubagentManager 时优雅失败，而不是 panic/误派发。
 #[tokio::test]
 async fn agent_control_tools_require_subagent_manager() {

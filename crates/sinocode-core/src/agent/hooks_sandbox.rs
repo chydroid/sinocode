@@ -446,8 +446,10 @@ impl AgentLoop {
     ///
     /// 注入后，agent loop 的工具执行路径会在 `check_pre_tool_use` +
     /// `check_config_protection` 通过后，调用 `guard_operation` 进行：
-    /// - 危险命令检测（sudo / rm -rf / format / mkfs 等）
-    /// - 命令黑名单和高危 shell 模式检测（管道到 shell、eval、$()、powershell -enc 等）
+    /// - 灾难性命令检测（rm -rf / / format / mkfs / 整盘 dd / fork bomb / curl|sh，
+    ///   v1.0.646 收窄；sudo / chmod / eval 等常规命令不再硬拒）
+    /// - 命令黑名单检测（用户显式 forbidden_commands）
+    /// - 全权（full）模式旁路：非灾难性操作直接 Allow，不再考虑沙箱内外
     /// - 文件路径越界检测（`..` 组件、符号链接保护）
     /// - 网络域名白名单
     /// - 持久化审批规则匹配（"总是允许"的规则）
@@ -687,6 +689,36 @@ impl AgentLoop {
         let Some(request) = Self::sandbox_request_for_tool(executor, tool_name, args) else {
             return SandboxVerdict::Allow;
         };
+
+        // v1.0.646：全权（full）模式放行一切非灾难性操作，不再考虑沙箱内外。
+        // 用户诉求原文：「当权限模式设置为全权后，不要再考虑沙箱内外，要自动
+        // 允许除格式化全盘这样的危险且不合理的命令以外的命令」。
+        // 灾难性硬底线（is_catastrophic_command）与用户显式黑名单仍不可覆盖。
+        let full_mode = executor
+            .context()
+            .permission_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_str()
+            == "full";
+        if full_mode {
+            let is_command = matches!(request.operation, OperationType::CommandExecute);
+            let catastrophic =
+                is_command && sinocode_sandbox::is_catastrophic_command(&request.target);
+            let forbidden = is_command && {
+                let g = guard.read().await;
+                let lower = request.target.trim().to_lowercase();
+                g.config()
+                    .forbidden_commands
+                    .iter()
+                    .any(|f| lower.contains(&f.to_lowercase()))
+            };
+            if !catastrophic && !forbidden {
+                return SandboxVerdict::Allow;
+            }
+            // 灾难性/黑名单命令仍走 guard_operation 硬拒（保留审计）
+        }
+
         // 豁免判定材料先取（guard_operation 会消费 request）
         let is_file_op = matches!(
             request.operation,

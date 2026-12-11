@@ -122,6 +122,8 @@ rustfmt --edition 2021 --check crates/sinocode-core/src/context/prompt.rs \
 | 契约点 | 用例 |
 |--------|------|
 | 默认提示词关键约束 | `context::tests::test_system_prompt_*` |
+| 想好即做：禁 echo 占位、延迟工具按名直调、探索有界（v1.0.646） | `context::tests::test_system_prompt_forbids_placeholder_and_requires_same_turn_action` |
+| 并行子代理段与自动分批同口径（一次调用，禁手工拆批，v1.0.646） | `context::tests::test_subagent_section_matches_auto_batching_semantics` |
 | 总结内容三要素（逐项作答/具体建议/终端精简） | `context::tests::test_system_prompt_summary_answers_questions_and_suggests_next_steps` |
 | 子代理段按工具表裁剪 | `context::tests::test_subagent_section_gated_by_tool_table` |
 | 记忆契约仅在有存储时注入 | `agent::tests::part1::test_build_prompt_injects_memory_write_contract` |

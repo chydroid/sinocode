@@ -775,6 +775,7 @@ pub(super) fn command_family(cmd: &str) -> String {
 /// 让守卫被绕过）。
 pub(super) fn is_readonly_probe_command(cmd: &str) -> bool {
     let mut any_segment = false;
+    let mut any_noop = false;
     for segment in split_command_segments(cmd) {
         let tokens: Vec<&str> = segment.split_whitespace().collect();
         let Some(first) = tokens.first() else {
@@ -799,6 +800,7 @@ pub(super) fn is_readonly_probe_command(cmd: &str) -> bool {
             || first.to_lowercase() == "echo"
             || first.to_lowercase() == "write-output"
         {
+            any_noop = true;
             continue;
         }
         any_segment = true;
@@ -806,7 +808,12 @@ pub(super) fn is_readonly_probe_command(cmd: &str) -> bool {
             return false;
         }
     }
-    any_segment
+    // v1.0.646：纯 echo/cd 占位轮（无任何真实读取段）也算只读探测。
+    // 2026-12-10 22:22 会话实证：模型反复发 `echo "placeholder"` 占位而不真正
+    // 调用 deferred 工具，旧实现返回 false → run_loop 的 else 分支每轮重置
+    // low_output_iterations，守卫永远不触发。现在纯占位轮进入计数分支，
+    // 短输出（<24 字符）非信息性 → 计数递增 → 达到阈值后 nudge 介入。
+    any_segment || any_noop
 }
 
 /// 把命令行拆成「原子段」：按 `;`、`&&`、`||` 切分，逐段判定。
@@ -983,7 +990,8 @@ pub(super) const PARALLEL_SUBAGENT_HINT: &str = "【并行派发提醒】这是�
 一次调用 run_subagents_parallel 并行派发（建议 3；单批上限等于当前并发度，默认 4、随推理档位可至 8/12，\
 超出会自动分批，不必自己拆多次；\
 只读用 explore，边查边改用 general），\
-再由你汇总、补漏、统一验证。禁止自己逐个文件顺序读全项目。\
+再由你汇总、补漏、统一验证。想好切分后当轮就发出这次调用，不要只输出「即将派发」的占位文本；\
+也不要自己逐个文件顺序读全项目来替代派发。\
 【补位规则】一批跑完若仍有空闲槽位，可立即再派下一批；\
 每个任务完成即独立可用，需要某任务的完整结论时用 read_tool_result 按任务 id 取回。";
 

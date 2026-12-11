@@ -676,6 +676,11 @@ pub struct AsyncPending {
 /// 失败路径，避免一次改完所有失败点。
 pub fn infer_error_code(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
+    // 危险命令硬拒的固定前缀最先判定：命令文本里的「参数/超时」字样
+    // 不得把权限拒绝误推成 INVALID_ARGS/TIMEOUT（2026-12-10 会话）。
+    if lower.contains("危险命令被阻止") {
+        return "PERMISSION_DENIED";
+    }
     if lower.contains("invalid arg")
         || lower.contains("missing required")
         || lower.contains("需要非空")
@@ -1776,6 +1781,34 @@ mod tests {
             Some("EXECUTION_FAILED".to_string())
         );
         assert_eq!(ToolExecutionResult::success("x", "ok").error_code, None);
+    }
+
+    /// 回归 2026-12-10 22:36 会话：危险命令硬拒的理由会回显命令首行，
+    /// 命令文本里的「参数/超时」字样不得把权限拒绝误推成 INVALID_ARGS/TIMEOUT。
+    #[test]
+    fn dangerous_block_reason_infers_permission_denied() {
+        assert_eq!(
+            infer_error_code("危险命令被阻止: cat > plan.md << 'EOF' …"),
+            "PERMISSION_DENIED"
+        );
+        // 即使首行里带「参数」「超时」字样，也必须最先命中危险命令前缀
+        assert_eq!(
+            infer_error_code("危险命令被阻止: echo 参数 超时 …"),
+            "PERMISSION_DENIED"
+        );
+        assert_eq!(
+            ToolExecutionResult::failure("run_command", "危险命令被阻止: echo 超时 参数 …")
+                .error_code,
+            Some("PERMISSION_DENIED".to_string())
+        );
+        // 显式指定错误码的硬拒路径（run_command 危险命令分支）
+        let explicit = ToolExecutionResult::failure_with_code(
+            "run_command",
+            "危险命令被阻止: rm -rf /",
+            "PERMISSION_DENIED",
+        );
+        assert!(!explicit.success);
+        assert_eq!(explicit.error_code, Some("PERMISSION_DENIED".to_string()));
     }
 
     #[test]

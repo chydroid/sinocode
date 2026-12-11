@@ -230,6 +230,49 @@ fn test_system_prompt_requires_all_required_args_before_tool_call() {
     );
 }
 
+/// v1.0.646 回归：想好即做——reasoning 里成形的计划必须当轮发出真实调用，
+/// 不得用 echo 占位文本替代（2026-12-10 22:22 会话 ~40 轮占位事故）。
+#[test]
+fn test_system_prompt_forbids_placeholder_and_requires_same_turn_action() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("A plan formed in your reasoning is not progress"),
+        "系统提示词应要求计划成形后当轮发出真实工具调用"
+    );
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("placeholder"),
+        "系统提示词应明确禁止 echo/print 占位命令替代真实调用"
+    );
+    // 延迟工具可直接按名调用：首次调用自动装载 schema 并执行
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("auto-loads the schema"),
+        "系统提示词应说明延迟工具首次调用自动装载并立即执行，不必等待"
+    );
+    // 探索有界：知道改哪些文件后当轮就动手，不再反复重读/重规划
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("Exploration is bounded"),
+        "系统提示词应给探索设边界，防止想好之后反复拖延"
+    );
+}
+
+/// v1.0.646 回归：并行子代理段与 fan-out 拦截文案同口径——一次调用、
+/// 超额自动分批，不得再教模型「每批最多 4 个、多了自己拆」。
+#[test]
+fn test_subagent_section_matches_auto_batching_semantics() {
+    use super::prompt_sections::SUBAGENT_PARALLEL_SECTION;
+    assert!(
+        SUBAGENT_PARALLEL_SECTION.contains("ONE call"),
+        "并行子代理段应要求合并进一次调用"
+    );
+    assert!(
+        SUBAGENT_PARALLEL_SECTION.contains("auto-batched"),
+        "并行子代理段应说明超额自动分批"
+    );
+    assert!(
+        !SUBAGENT_PARALLEL_SECTION.contains("at most 4 per batch"),
+        "不得保留与自动分批冲突的旧手工分批口径"
+    );
+}
+
 /// 系统提示词必须要求最终消息自成完整答复（对标 ZCode：用户看不到中间过程）。
 #[test]
 fn test_system_prompt_requires_complete_final_message() {

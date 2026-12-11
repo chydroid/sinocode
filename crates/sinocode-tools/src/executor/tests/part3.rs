@@ -1309,21 +1309,20 @@ fn test_php_r_not_dangerous() {
             r#"php -r "require 'config/app.php'; $pdo->exec('USE csip_exam'); echo json_encode(['a'=>1]);""#,
             false,
         ),
-        // 含 eval 应被拦截
-        (r#"php -r "eval($_GET['x']);""#, true),
-        // 含 exec PHP 函数（执行外部命令）应被拦截
-        (r#"php -r "exec('rm -rf /tmp/test');""#, true),
-        // 真实裸 exec() 命令执行必须仍被拦截
-        (r#"php -r "$cmd='whoami'; exec($cmd);""#, true),
+        // v1.0.646 收窄：内联脚本里的 eval/exec/shell_exec/system 不再硬拒
+        // （可逆、常规用法，交由权限模式/审批管理）；灾难性命令仍拦。
+        (r#"php -r "eval($_GET['x']);""#, false),
+        (r#"php -r "exec('rm -rf /tmp/test');""#, false),
+        (r#"php -r "$cmd='whoami'; exec($cmd);""#, false),
         // 举一反三：危险词作为变量名下划线/文档分隔不应误杀
         (r#"php -r "$exec = 'hello'; echo $exec;""#, false),
         (r#"php -r "$eval = [1,2,3]; print_r($eval);""#, false),
         (r#"php -r "$source = file_get_contents('a.php');""#, false),
-        (r#"php -r "@exec('ls'); echo 'ok';""#, true), // @ 抑制符不改变真 exec 命令执行
-        // 含 shell_exec 应被拦截
-        (r#"php -r "shell_exec('whoami');""#, true),
-        // system PHP 函数应被拦截
-        (r#"php -r "system('ls -la');""#, true),
+        (r#"php -r "@exec('ls'); echo 'ok';""#, false),
+        (r#"php -r "shell_exec('whoami');""#, false),
+        (r#"php -r "system('ls -la');""#, false),
+        // 灾难性底线：内联脚本里删根仍硬拒
+        (r#"php -r "exec('rm -rf /');""#, true),
     ];
     for (cmd, expect_danger) in test_cases {
         let actual = is_dangerous_command(cmd);

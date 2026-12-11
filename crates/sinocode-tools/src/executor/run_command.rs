@@ -218,10 +218,16 @@ pub(super) async fn execute_run_command(
         ));
     }
 
-    // 危险命令黑名单：破坏性命令（rm -rf /、format、黑名单等）硬拦截、绝不弹窗。
+    // 危险命令黑名单：灾难性命令（rm -rf /、format、裸设备写入等）硬拦截、绝不弹窗。
     // 必须先于白名单门校验，防止破坏性命令退化为用户审批弹窗。
+    // 显式错误码 PERMISSION_DENIED：理由只回显首行，但兜底分类器仍可能从
+    // 命令文本里的「参数/超时」字样误推 INVALID_ARGS/TIMEOUT（2026-12-10 会话）。
     if let Some(reason) = dangerous_command_reason_for_context(command, context) {
-        return Ok(ToolExecutionResult::failure("run_command", reason));
+        return Ok(ToolExecutionResult::failure_with_code(
+            "run_command",
+            reason,
+            "PERMISSION_DENIED",
+        ));
     }
 
     // 检查命令白名单：对复合命令（含 &&、||、;、|）拆分后逐个校验，

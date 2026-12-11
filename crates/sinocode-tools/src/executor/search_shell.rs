@@ -253,9 +253,14 @@ pub(super) fn filename_glob_fallback(
     Ok(matched_files)
 }
 
-/// 危险命令黑名单（子串匹配）
+/// 灾难性命令黑名单（子串匹配）——**不可覆盖的硬底线**，任何权限模式都拦截。
 ///
-/// 包含可能对系统造成严重破坏的命令模式。
+/// v1.0.646 收窄（2026-12-10 22:36 会话复盘）：旧列表把 shutdown/reboot/
+/// restart-computer/stop-computer/cmdkey/dd if=/chmod -R 777/chown -R 等
+/// **可逆或常规**操作也当危险命令硬拒，导致全权模式下正常运维被拦。现仅保留
+/// 「不可逆的系统级破坏」：删根/删 home、格式化磁盘、裸设备写入、fork 炸弹、
+/// 删整个文件系统。其余命令交由权限模式/审批/白名单管理，不再硬拒。
+///
 /// 注意：路径类危险命令（rm -rf / 等）在 EXACT_DANGEROUS 中精确匹配，
 /// 避免子串匹配误报（如 `rm -rf /tmp` 不应匹配 `rm -rf /`）。
 // 注意：Windows 磁盘格式化命令 `format X:` 不在此子串列表中——裸子串
@@ -266,24 +271,11 @@ pub(super) const DANGEROUS_COMMANDS: &[&str] = &[
     "rm -rf /*",
     "rm -rf ~/*",
     "rm -rf $home/",
-    "del /s /q C:\\",
-    "shutdown",
-    "reboot",
-    // 会终止当前会话/主机，模型不能自己重启。与 shutdown/reboot 同档硬拒。
-    "restart-computer",
-    "stop-computer",
-    // 凭据写入：密码必须由用户在本机输入（sandbox 层还有占位符/审批兜底）。
-    "cmdkey /generic",
-    "cmdkey /add",
+    "del /s /q c:\\",
     "mkfs",
-    "dd if=",
     ":(){ :|:& };:",
-    "chmod -R 777 /",
-    "chown -R",
     "find / -delete",
     "mv / /dev/null",
-    "> /dev/sda",
-    "dd of=/dev/sda",
 ];
 
 /// 路径根目录类危险命令（精确匹配）
@@ -362,92 +354,6 @@ pub(super) fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
     false
 }
 
-/// 粗略判断命令是否为 PowerShell 风格，用于对"命令替换"类启发式做降火：
-/// PowerShell 中 `$()` 是子表达式、反引号是转义符，均良性，不应按 POSIX
-/// 命令替换拦截。此处仅需"比较可靠地识别 PowerShell 惯用法"即可，
-/// 无需穷尽——被误判为 PowerShell 的 POSIX 命令只是失去 `$()`/反引号两条
-/// 启发式，仍受管道到 sh、eval/exec/source、iex、-Encoding 等规则保护。
-pub(super) fn looks_like_powershell(cmd: &str) -> bool {
-    let c = cmd.to_lowercase();
-    // 注意：不能把 $() 或反引号当作 PowerShell 特征——这两者同时是 POSIX
-    // 命令替换标记，若列入特征会使 POSIX 命令替换失去拦截。
-    //
-    // 以下特征均为 PowerShell 特有/强惯用，绝不会出现在 POSIX 命令替换标记
-    // （$() 与反引号）中，因此作为"PS 降火"指示器是安全的：
-    // - 内建自动变量 / 成员访问：$_、$psitem、$env:、$args、$pwd、$host
-    // - .NET 静态类型调用（[Namespace.Type]::Method(...)）
-    // - PowerShell cmdlet：Write-Host / Get-Content / Set-Content /
-    //   (Get|Set|Join|Split)-Path / Out-File / ForEach-Object 等
-    // - 变量赋值（含引号字面量），如 `$p = 'public/assets/...'`
-    c.contains("$_")
-        || c.contains("$psitem")
-        || c.contains("$env:")
-        || c.contains("$args")
-        || c.contains("$pwd")
-        || c.contains("-join")
-        || c.contains("select-string")
-        || c.contains("| foreach")
-        || c.contains("| where")
-        || c.contains("| select ")
-        || c.contains("-foreach")
-        || c.contains(".count)")
-        || c.contains("]::") // [System.IO.File]::ReadAllBytes 等 .NET 静态调用
-        // v1.0.412：会话实测误杀——PowerShell 探查命令
-        // `... "(count=$((git remote 2>$null | Measure-Object -Line).Lines))" ...`
-        // 含 POSIX 样子的 $(( )) 与 $()，但 `2>$null` 与 Measure-Object 是
-        // PowerShell 独有惯用法（POSIX 重定向目标不会是 $null 变量），
-        // 不识别就会被"POSIX 命令替换"启发式硬拦。
-        || c.contains("measure-object")
-        || c.contains("group-object")
-        || c.contains("compare-object")
-        || c.contains(">$null") // 2>$null / 6>$null 等（无空格形态）
-        || c.contains("> $null") // `> $null`（含空格形态，归一化保留单空格）
-        || c.contains("write-host")
-        || c.contains("write-output")
-        || c.contains("get-content")
-        || c.contains("set-content")
-        || c.contains("get-childitem")
-        || c.contains("split-path")
-        || c.contains("join-path")
-        || c.contains("out-file")
-        || // 变量赋值形态：`$ident` 后跟 '='（PS 常见 `$p = 'literal'` / `$raw=[...]`）
-        regex_var_assign(&c)
-        || c.starts_with("pwsh")
-        || c.starts_with("powershell")
-}
-
-/// 粗略判断命令中是否含 PowerShell 式变量赋值 `$ident = ...` 或 `$ident=...`。
-///
-/// 仅当存在赋值运算符 `=` 时才视为 PS —— 避免把纯 POSIX 的 `$VAR` 引用（无 `=`）
-/// 误判为 PowerShell，从而保住 POSIX 命令替换（$() / 反引号）的拦截。
-pub(super) fn regex_var_assign(cmd: &str) -> bool {
-    // 手写扫描（避免引入额外正则依赖），仅接受 `$ident = ...` / `$ident=...` 形态。
-    let bytes = cmd.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            // 定位 `$ident` 结束（标识符字符）
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            let has_ident = j > i + 1;
-            // 允许跳过空白后跟 =
-            let mut k = j;
-            while k < bytes.len() && bytes[k] == b' ' {
-                k += 1;
-            }
-            if has_ident && k < bytes.len() && bytes[k] == b'=' {
-                return true;
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
 /// 检测 Windows 磁盘格式化命令（`format C:` / `format.com /q D:` 等）。
 ///
 /// R-v1.0.386：旧实现用子串 `"format "` 匹配，会误伤 PowerShell：
@@ -500,7 +406,7 @@ pub(super) fn is_format_disk_command(cmd_normalized: &str) -> bool {
 /// 通过黑名单匹配、模式匹配和正则检测危险命令。
 /// 故意避免误杀安全命令（如 `rustfmt` 不匹配 `format`）。
 pub fn is_dangerous_command(command: &str) -> bool {
-    is_dangerous_impl(command, 0, false)
+    is_dangerous_impl(command, 0)
 }
 
 /// 危险命令的**唯一**判定口径（平台默认语义）：命中即硬拒（不弹审批、不因用户授权放行）。
@@ -530,38 +436,68 @@ pub fn dangerous_command_reason_for_context(
 
 /// 显式指定「目标 shell 是否为 PowerShell」的判定入口（便于测试与跨平台复用）。
 ///
-/// 语义与 [`dangerous_command_reason`] 完全一致，仅把平台推断变成参数：
-/// - `powershell = true`：按 PowerShell 语义判定——反引号/`$()` 视为良性语法，
-///   但 `$()` 子表达式内部仍会被递归检查（v1.0.413 安全加固）；
-/// - `powershell = false`：按 POSIX sh 语义判定——`$()`/反引号命令替换即危险。
-pub fn dangerous_command_reason_for_shell(command: &str, powershell: bool) -> Option<String> {
-    if is_dangerous_impl(command, 0, powershell) {
-        Some(format!("危险命令被阻止: {}", command))
+/// 语义与 [`dangerous_command_reason`] 完全一致，仅把平台推断变成参数。
+///
+/// v1.0.646 起判定收窄为「灾难性命令」，`$()`/反引号不再一刀切拦截，而是
+/// 递归检查替换内容是否含灾难性命令（POSIX 与 PowerShell 同口径）。`powershell`
+/// 参数保留以兼容既有调用方与测试，但不再改变灾难性判定结果。
+pub fn dangerous_command_reason_for_shell(command: &str, _powershell: bool) -> Option<String> {
+    if is_dangerous_impl(command, 0) {
+        // 只回显命令首行并截断：heredoc/多行脚本可达数 KB，整段回显会污染上下文，
+        // 且正文里的「超时/参数」等词会误导错误分类器（2026-12-10 22:36 会话）。
+        // 预检与执行层共用本函数，截断后两侧文案仍逐字一致（契约测试钉死）。
+        let first_line = command.lines().next().unwrap_or(command);
+        let shown: String = first_line.chars().take(160).collect();
+        let ellipsis = if first_line.chars().count() > 160 || command.lines().count() > 1 {
+            "…"
+        } else {
+            ""
+        };
+        Some(format!("危险命令被阻止: {shown}{ellipsis}"))
     } else {
         None
     }
 }
 
-/// 实际判定实现。
+/// 实际判定实现（v1.0.646 收窄为「灾难性命令」硬底线）。
 ///
-/// - `depth`：命令替换段递归深度（防御 `$($(...))` 深嵌套）；
-/// - `ps_context`：外层上下文已确认是 PowerShell（段从 PS 命令的 `$(...)` 中提取）。
-///   PS 段内反引号/子表达式是良性语法，但段内若含 `rm -rf /`、`curl|sh` 等
-///   实质破坏命令，在任何语言里都不可能是良性操作，必须拦截——防止"PS 特征"
-///   被用来绕过 POSIX 危险命令拦截（v1.0.413 安全加固，复盘 412 的 PS 特征降火）。
-pub(super) fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> bool {
+/// 只拦截**不可逆的系统级破坏**：删根/删 home/删系统目录、格式化磁盘、裸设备
+/// 写入、fork 炸弹、删整个文件系统、下载并执行（curl|sh 类 RCE）。其余命令
+/// （shutdown/reboot、sudo、chmod、dd if=、eval/exec/source、内联脚本、普通
+/// `$()`/反引号替换等）不再硬拒，交由权限模式/审批/白名单管理。
+///
+/// - `depth`：命令替换段递归深度（防御 `$($(...))` 深嵌套）。
+///
+/// 灾难性判定与 shell 方言无关（rm -rf / 在任何 shell 里都是破坏），
+/// 故不再携带 ps_context 参数（v1.0.646 收窄后它只被递归透传、无实际作用）。
+pub(super) fn is_dangerous_impl(command: &str, depth: u32) -> bool {
     // 换行在 POSIX sh / PowerShell 中都是命令分隔符，但 split_whitespace
     // 会把 `echo ok\nrm -rf /` 折叠成 `echo ok rm -rf /`，导致精确匹配与
-    // 前缀判定全部失效（白名单只看首命令时更是直接放行）。
-    // 顶层先按链拆分逐段判定；整串判定仍保留，避免丢失 `curl ... | sh` 类模式。
+    // 前缀判定全部失效。顶层先按链拆分逐段判定（heredoc 正文已被
+    // split_command_chain 识别为数据、不参与拆分）。
     if depth == 0 {
-        let segments = split_command_chain(command);
-        if segments.len() > 1
-            && segments
+        // 先剥掉已闭合 heredoc 的正文再拆分判定：正文是数据不是命令——
+        // markdown 里的 `curl … | sh` 示例、反引号代码片段不应触发判定
+        // （2026-12-10 会话）。未闭合 heredoc 不剥（fail-closed）。
+        let effective = strip_heredoc_bodies(command).unwrap_or_else(|| command.to_string());
+        let segments = split_command_chain(&effective);
+        if segments.len() > 1 {
+            // 逐段判定 + 整串判定：`curl … | sh` 类 RCE 模式跨管道段，
+            // 只看单段会漏（拆分把管道两侧分开了）。
+            if segments
                 .iter()
-                .any(|segment| is_dangerous_impl(segment, depth, ps_context))
-        {
-            return true;
+                .any(|segment| is_dangerous_impl(segment, depth))
+            {
+                return true;
+            }
+            return is_dangerous_impl(&effective, 1);
+        }
+        if segments.len() == 1 && segments[0] != effective.trim() {
+            // 拆分丢弃了内容（未闭合 heredoc 的命令头）：对拆出的段判定
+            return is_dangerous_impl(&segments[0], depth);
+        }
+        if effective != command {
+            return is_dangerous_impl(&effective, depth);
         }
     }
 
@@ -569,33 +505,55 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> 
     // 归一化空白：将连续空白压缩为单空格，堵住 `|  sh`/`|sh` 等绕过
     let cmd_normalized: String = cmd_lower.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    // 精确匹配路径类危险命令（避免 rm -rf /tmp 误报）
+    // 精确匹配路径类危险命令（避免 rm -rf /tmp 误报）。
+    // 也匹配引号包裹的变体：`php -r "exec('rm -rf /');"` 拆段后是
+    // `'rm -rf /'`，剥掉成对引号后仍须命中。
+    let unquoted = cmd_normalized
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| {
+            cmd_normalized
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+        })
+        .unwrap_or(&cmd_normalized);
     for dangerous in EXACT_DANGEROUS {
-        if &cmd_normalized == dangerous {
+        if &cmd_normalized == dangerous || unquoted == *dangerous {
             return true;
         }
     }
 
-    // SEC-BUG-001 修复：检查 rm -rf 针对系统关键目录
+    // 检查 rm -rf 针对系统关键目录
     if is_dangerous_root_deletion(&cmd_normalized) {
         return true;
     }
 
-    // R-v1.0.386：format 磁盘命令精确判定（避免误伤 Format-Table / -Format）
+    // 内联脚本字符串里的灾难性命令：`php -r "exec('rm -rf /');"` 的
+    // `rm -rf /` 藏在引号内，链拆分不会拆引号内容。提取成对单引号段
+    // 递归判定（双引号段已由链拆分/整串覆盖）。良性内容（'ls'、'USE db'）
+    // 递归后不命中，不误杀。
+    if depth < 3 {
+        for segment in extract_single_quoted_segments(&cmd_normalized) {
+            if is_dangerous_impl(&segment, depth + 1) {
+                return true;
+            }
+        }
+    }
+
+    // format 磁盘命令精确判定（避免误伤 Format-Table / -Format）
     if is_format_disk_command(&cmd_normalized) {
         return true;
     }
 
-    // 子串匹配其他危险命令
+    // 子串匹配灾难性命令
     for dangerous in DANGEROUS_COMMANDS {
         if cmd_normalized.contains(&dangerous.to_lowercase()) {
             return true;
         }
     }
 
-    // 正则检测：shell 元字符和危险内建命令
-    // R14-DEEP-003: 不再使用 expect 导致 panic，改为 OnceLock<Option<Regex>>，
-    // 编译失败时降级为 None（跳过正则检测，仍保留上面的子串匹配兜底）。
+    // 裸设备写入 / 下载并执行（RCE）/ fork 炸弹。
+    // R14-DEEP-003: OnceLock<Option<Regex>>，编译失败降级为 None。
     static DANGER_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
     let re = DANGER_RE.get_or_init(|| {
         match regex::Regex::new(
@@ -603,14 +561,13 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> 
             \|\s*(sh|bash|zsh)\b          # 管道到 shell（任意空格）
             | \|/bin/(sh|bash)             # 管道到 /bin/sh
             | \|/usr/bin/(sh|bash)         # 管道到 /usr/bin/sh
-            | \$IFS                        # $IFS 变量滥用
             | base64\s+.*\|\s*(sh|bash)    # base64 解码后管道到 shell
             | (curl|wget)\b.*\|\s*(sh|bash) # curl/wget 管道到 shell（RCE）
             | \|\s*env\s+(sh|bash)         # env sh/bash
-            | powershell(?:\.exe)?\s+.*-(e|enc|encodedcommand)\b # PowerShell 编码执行（混淆绕过）
-            | \binvoke-expression\b        # PowerShell eval 等价物
             | \binvoke-webrequest\b.*\|\s*iex # PowerShell 下载并执行
             | \biwr\b.*\|\s*iex            # iwr 别名下载并执行
+            | >\s*/dev/(sd[a-z]|hd[a-z]|nvme|disk|rdisk) # 重定向写入裸磁盘设备
+            | \bdd\b[^|;]*\bof=/dev/(sd[a-z]|hd[a-z]|nvme|disk|rdisk) # dd 写入裸磁盘
             ",
         ) {
             Ok(r) => Some(r),
@@ -626,65 +583,105 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32, ps_context: bool) -> 
         }
     }
 
-    // 命令替换规则（$() 与 反引号）是 POSIX shell（sh/bash）概念，
-    // 仅对非 PowerShell 命令生效，避免误杀 PowerShell：
-    // - $() 在 PowerShell 中是子表达式，反引号是转义符（`n/`t），均良性；
-    //   PowerShell 真正的危险（下载并执行/编码执行/进程外执行）已由上面
-    //   invoke-*、iex、-EncodedCommand、管道到 sh/bash 等规则覆盖。
-    let is_ps = ps_context || looks_like_powershell(&cmd_normalized);
-
-    // v1.0.413 安全加固：PS 降火不能被用来"洗白"命令替换内的真实破坏命令。
-    // 412 新增 measure-object/>$null 等 PS 特征后，`echo $(rm -rf /) 2>$null`
-    // 这类"PS 伪装"会跳过 POSIX 命令替换拦截。现逐个提取 $(...) 子表达式段递归
-    // 检查——段内出现 rm -rf /、curl|sh、mkfs、dd if= 等在任何语言中都非良性。
-    if is_ps && depth < 3 && cmd_normalized.contains("$(") {
-        for segment in extract_substitution_segments(&cmd_normalized) {
-            if is_dangerous_impl(&segment, depth + 1, true) {
-                return true;
+    // 命令替换（$() 与反引号）：不再一刀切拦截，而是递归检查替换**内容**是否
+    // 含灾难性命令。`echo $(whoami)`、`echo \`ls\`` 等良性替换放行；
+    // `echo $(rm -rf /)`、`echo \`curl x|sh\`` 仍拦截。POSIX 与 PS 同口径。
+    if depth < 3 {
+        if cmd_normalized.contains("$(") {
+            for segment in extract_substitution_segments(&cmd_normalized) {
+                if is_dangerous_impl(&segment, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        if cmd_normalized.contains('`') {
+            for segment in extract_backtick_segments(&cmd_normalized) {
+                if is_dangerous_impl(&segment, depth + 1) {
+                    return true;
+                }
             }
         }
     }
 
-    if !is_ps && (cmd_normalized.contains("$(") || cmd_normalized.contains('`')) {
-        return true;
-    }
+    // fork 炸弹变体（归一化后 :(){ 变为 : () { )
+    cmd_normalized.contains(": () {") || cmd_normalized.contains(":(){")
+}
 
-    // 模式匹配：重定向到关键系统文件
-    if cmd_normalized.contains("> /etc/")
-        || cmd_normalized.contains(">> /etc/")
-        || cmd_normalized.contains("> /boot/")
-        || cmd_normalized.contains(">> /boot/")
-        || cmd_normalized.contains("> /proc/")
-        || cmd_normalized.contains(">> /proc/")
-        || cmd_normalized.contains("> /sys/")
-        || cmd_normalized.contains(">> /sys/")
-    {
-        return true;
+/// 提取命令中所有成对单引号段的内部文本（不含引号本身）。
+///
+/// 用于内联脚本（`php -r "exec('rm -rf /');"`）：链拆分不拆引号内容，
+/// 灾难性命令藏在单引号字符串里时须递归判定。未闭合单引号停止扫描。
+pub(super) fn extract_single_quoted_segments(cmd: &str) -> Vec<String> {
+    let bytes = cmd.as_bytes();
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'\'' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() {
+                segments.push(cmd[start..j].to_string());
+                i = j + 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
     }
+    segments
+}
 
-    // 模式匹配：fork 炸弹变体（归一化后 :(){ 变为 : () { )
-    if cmd_normalized.contains(": () {") || cmd_normalized.contains(":(){") {
-        return true;
+/// 提取命令中所有反引号命令替换段的内部文本（不含反引号本身）。
+///
+/// 与 [`extract_substitution_segments`] 对应：POSIX 反引号 `` `...` `` 是命令
+/// 替换，需递归检查内容是否含灾难性命令。反斜杠转义的反引号跳过；未闭合的
+/// 反引号无法可靠配对，停止扫描。
+pub(super) fn extract_backtick_segments(cmd: &str) -> Vec<String> {
+    let bytes = cmd.as_bytes();
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'`' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() {
+                segments.push(cmd[start..j].to_string());
+                i = j + 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
     }
-
-    // PHP/Node/Python 内联脚本危险函数检测
-    // 这些语言的 -r/-e/-c/--eval/ -c "exec(...) 形式会执行任意代码，
-    // 检查是否包含语言级代码执行/命令执行危险函数。
-    if contains_inline_code_execution(&cmd_normalized) {
-        return true;
-    }
-
-    // shell 内建 eval/exec/source（仅命令名位置）
-    // 原先在 DANGER_RE 中用 \beval\b|\bexec\b|\bsource\b 匹配，会误杀内联代码中的
-    // 对象方法调用（$pdo->exec 等），且 regex crate 不支持 lookbehind 排除。故改为
-    // 手动扫描：前置字符非方法访问符（. :> -）与非标识符字符，后置为空白/（/结尾。
-    //
-    // v1.0.464 线上误杀修复：旧扫描只看**紧邻**前置字符，`winget source list` 里
-    // 作为参数的 `source`（紧邻前置是空格）被误判为 shell 内建调用，导致整条命令
-    // 被"危险命令"拦截（事故会话 [41]/[133] 两次，winget 常规查询被阻止）。
-    // 改用 has_shell_builtin_call：沿空白回退找真实前置字符——命令词后的参数位置
-    // 放行；语句开头/分隔符（; | & ( 换行）后/引号内（bash -c "eval …"）仍拦截。
-    has_shell_builtin_call(&cmd_normalized, &["eval", "exec", "source"])
+    segments
 }
 
 /// 提取命令中所有**顶层** `$(...)` 命令替换/子表达式段的内部文本（不含 `$(`与配对 `)`）。
@@ -760,200 +757,139 @@ pub(super) fn extract_substitution_segments(cmd: &str) -> Vec<String> {
     segments
 }
 
-/// 手动扫描是否存在"裸危险调用/令牌"（区分对象方法，替代不支持 lookbehind 的 regex）。
-///
-/// - `require_call` 为 true：匹配 `fn(` 形式的语言级函数调用（如 `exec(`、`system(`、
-///   `shell_exec(`），前置字符必须不是方法/作用域访问符（`.`/`>`/`:`/`-`）也不是
-///   更长标识符的一部分（字母/数字/下划线），从而区分 `$pdo->exec(` 与裸 `exec(`。
-/// - `require_call` 为 false：shell 内建令牌（eval/exec/source），后置要求为空白/`(`/结尾，
-///   既排除对象方法（`->exec`、`obj.eval`），也避免误伤字符串字面量（如 `'exec'`）。
-pub(super) fn has_bare_call(cmd: &str, idents: &[&str], require_call: bool) -> bool {
-    let bytes = cmd.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        for f in idents {
-            let fb = f.as_bytes();
-            if bytes.len().saturating_sub(i) >= fb.len()
-                && bytes[i..i + fb.len()].eq_ignore_ascii_case(fb)
-            {
-                let prev = if i == 0 { b' ' } else { bytes[i - 1] };
-                // 前置字符决定当前 token 是否为"裸命令字 / 裸函数名"。以下前置字符
-                // 都说明它是某个标识符/成员的一部分而非独立命令，应排除，避免误杀：
-                // - 方法/作用域访问：`->exec`、`obj.eval`（. : > -）
-                // - 变量前缀 `$exec`（PHP/Perl/Shell 变量以危险词命名，如 $exec/$eval/$source）
-                // - 更长标识符前缀：`curl_exec`（_ 或字母数字）
-                // `@exec()` 仍应捕获（PHP 错误抑制符并不改变它是真命令执行）。
-                if prev == b'.'
-                    || prev == b'>'
-                    || prev == b':'
-                    || prev == b'-'
-                    || prev == b'$'
-                    || prev == b'_'
-                    || prev.is_ascii_alphanumeric()
-                {
-                    break;
-                }
-                let mut j = i + fb.len();
-                if require_call {
-                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                        j += 1;
-                    }
-                    if j < bytes.len() && bytes[j] == b'(' {
-                        return true;
-                    }
-                } else if j >= bytes.len()
-                    || bytes[j] == b' '
-                    || bytes[j] == b'\t'
-                    || bytes[j] == b'('
-                {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// 检测**命令名位置**的 shell 内建令牌（eval/exec/source）。
-///
-/// v1.0.464 线上误杀修复。与 `has_bare_call(..., require_call=false)` 的差异：
-/// 那个只看紧邻前置字符，`winget source list` 里作为参数的 `source`（紧邻前置
-/// 是空格）会被误判成 shell 内建调用，整条命令被"危险命令"硬拦截。
-///
-/// 本函数先沿空白回退，找到真正的前置字符再判定：
-/// - 语句开头（回退到串首）→ 命令名位置，拦截；
-/// - 分隔符 `;` `|` `&` `(` `{`、反引号 之后 → 命令名位置，拦截；
-/// - 引号 `"` `'` 内（`bash -c "eval …"` 这类嵌入执行代码）→ 拦截；
-/// - 命令词/变量等标识符后（`winget source list`、`$eval`、`->exec`、
-///   `curl_exec(`）→ 参数或成员位置，放行；
-/// - 参数列表逗号、路径分隔符、赋值号后（`Format-List Name,Source`、
-///   `/tmp/source`、`C:\source`、`NAME=source`）→ 参数/路径/赋值上下文，放行；
-/// - 非 ASCII 字符后（中文相邻，如 `修复 source 识别`）→ 属于单词的一部分而非
-///   命令名位置，放行；
-/// - 其余前置字符（`)` `]` `}` 等）→ 与旧行为一致，保守拦截。
-///
-/// # 2026-10-29 线上误杀
-///
-/// `Get-Command ... | Format-List Name,Source; Select-String ...` 被硬拦：
-/// `Name,Source` 的 `Source` 后置为分段边界，前置字符是 `,`，旧实现把它当
-/// 「命令名位置」保守拦截。同类误杀还有 `Select-Object Name,Exec`、
-/// `curl -o /tmp/source`、`cd C:\source`——这些一律不是 shell 内建调用。
-///
-/// 后置边界与 `has_bare_call(require_call=false)` 一致：空白/`(`/结尾。
-pub(super) fn has_shell_builtin_call(cmd: &str, idents: &[&str]) -> bool {
-    let bytes = cmd.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        for f in idents {
-            let fb = f.as_bytes();
-            if bytes.len().saturating_sub(i) < fb.len()
-                || !bytes[i..i + fb.len()].eq_ignore_ascii_case(fb)
-            {
-                continue;
-            }
-            // 后置边界：空白 / ( / 结尾
-            let after = i + fb.len();
-            if after < bytes.len()
-                && bytes[after] != b' '
-                && bytes[after] != b'\t'
-                && bytes[after] != b'\n'
-                && bytes[after] != b'('
-            {
-                continue;
-            }
-            // 沿空白回退，找真实前置字符
-            let mut p = i;
-            while p > 0 && bytes[p - 1].is_ascii_whitespace() {
-                p -= 1;
-            }
-            if p == 0 {
-                // 语句开头：命令名位置
-                return true;
-            }
-            match bytes[p - 1] {
-                // 分隔符之后：新的命令名位置
-                b';' | b'|' | b'&' | b'(' | b'{' => return true,
-                // 引号内/紧邻反引号：嵌入的执行代码（bash -c "eval …"）
-                b'"' | b'\'' | b'`' => return true,
-                // 命令词、路径段、变量、方法访问：参数/成员位置，放行
-                // （与 has_bare_call 的排除集保持一致：. > : - $ _ 与字母数字）
-                // 逗号/路径分隔符/赋值号同样是参数上下文：`Name,Source`、
-                // `/tmp/source`、`C:\source`、`NAME=source` 都不是命令名位置。
-                b'.' | b'>' | b':' | b'-' | b'_' | b'$' | b',' | b'/' | b'\\' | b'=' => continue,
-                c if c.is_ascii_alphanumeric() => continue,
-                // 非 ASCII 前置字符（中文等）说明内置名是某个多字节单词的一部分
-                // （`修复 source 识别`、`说明 exec 的约定`），shell 不把这类字符
-                // 当分隔符，故不是命令名位置。2026-10-29 21:00 `git commit -m "…"` 误杀。
-                c if !c.is_ascii() => continue,
-                // 其余字符（) ] } 等）：与旧行为一致，保守拦截
-                _ => return true,
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// 检测内联脚本（php -r / node -e / python -c 等）中的危险代码执行函数
-///
-/// 仅当命令以已知"执行内联代码"的解释器开关开头时才触发，
-/// 避免普通 shell 命令误杀。
-pub(super) fn contains_inline_code_execution(cmd: &str) -> bool {
-    // 快速过滤：必须先匹配内联代码执行的解释器模式
-    let has_inline_mode = cmd.starts_with("php -r")
-        || cmd.starts_with("php -e")
-        || cmd.starts_with("python -c")
-        || cmd.starts_with("python3 -c")
-        || cmd.starts_with("node -e")
-        || cmd.starts_with("node --eval")
-        || cmd.starts_with("ruby -e")
-        || cmd.starts_with("perl -e");
-    if !has_inline_mode {
-        return false;
-    }
-
-    let lower = cmd.to_lowercase();
-
-    // 限定路径（模块级）的致命代码执行，始终危险：
-    // os.system / os.popen（Python）、subprocess.call / subprocess.Popen（Python）、
-    // child_process.exec / spawn / fork（Node）
-    const QUALIFIED: &[&str] = &[
-        "os.system(",
-        "os.popen(",
-        "subprocess.call(",
-        "subprocess.popen(",
-        "child_process.exec(",
-        "child_process.spawn(",
-        "child_process.fork(",
-    ];
-    if QUALIFIED.iter().any(|q| lower.contains(q)) {
-        return true;
-    }
-
-    // 裸危险函数调用（eval/exec/shell_exec/passthru/system/proc_open/popen/pcntl_exec）：
-    // 排除对象方法（$pdo->exec）与更长标识符（curl_exec），仅匹配真正的裸 `fn(` 调用。
-    const BARE: &[&str] = &[
-        "eval",
-        "exec",
-        "shell_exec",
-        "passthru",
-        "system",
-        "proc_open",
-        "popen",
-        "pcntl_exec",
-    ];
-    has_bare_call(cmd, BARE, true)
-}
-
 /// 将复合命令按链式操作符（&&、||、;、|）拆分为子命令列表。
 /// 用于白名单校验时对每个子命令分别检查，防止 `ls && rm -rf /` 类绕过。
 /// 引号感知：跳过单引号和双引号内的操作符，避免误拆 `echo "a && b"` 类命令。
+/// heredoc 感知（v1.0.646）：`<< 'EOF'` / `<<EOF` / `<<-EOF` 的正文是**数据**，
+/// 不是命令——正文里的反引号/管道/分号/换行一律不拆分、不参与危险判定。
+/// 2026-12-10 22:36 会话：`cat > plan.md << 'EOF'` 写含反引号与表格的 markdown
+/// 被逐行拆成"命令"后误判危险硬拒。未闭合的 heredoc 保守处理：其后内容仍按
+/// 命令拆分（fail-closed，不给"声明 heredoc 就能藏命令"的绕过留口子）。
 pub(super) fn split_command_chain(command: &str) -> Vec<String> {
+    split_chain_inner(command)
+}
+
+/// 剥掉命令中所有**已闭合** heredoc 的正文行（保留命令行与定界符行）。
+///
+/// 供危险判定使用：正文是数据，markdown 里的 `curl … | sh` 示例、反引号代码
+/// 片段不应触发判定。无 heredoc 或存在未闭合 heredoc 时返回 None（调用方按
+/// 原串判定，fail-closed）。
+pub(super) fn strip_heredoc_bodies(command: &str) -> Option<String> {
+    if !command.contains("<<") {
+        return None;
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut pending: Vec<String> = Vec::new();
+    let mut saw_heredoc = false;
+    for line in command.split_inclusive('\n') {
+        if !pending.is_empty() {
+            let content = line.trim_end_matches(['\n', '\r']);
+            if content.trim() == pending[0] {
+                pending.remove(0);
+                out.push_str(line); // 定界符行保留
+            }
+            // 正文行丢弃（数据不参与判定）
+            continue;
+        }
+        out.push_str(line);
+        let delims = heredoc_delimiters_in_line(line);
+        if !delims.is_empty() {
+            saw_heredoc = true;
+            pending.extend(delims);
+        }
+    }
+    if saw_heredoc && pending.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 提取一行命令里所有 heredoc 定界符（`<<EOF` / `<< 'EOF'` / `<<-EOF` / `<<\EOF`）。
+/// 引号感知：引号内的 `<<` 是数据；`<<<`（herestring）不是 heredoc。
+fn heredoc_delimiters_in_line(line: &str) -> Vec<String> {
+    let mut delims = Vec::new();
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch == '\\' {
+            chars.next(); // 转义字符跳过
+            continue;
+        }
+        if ch != '<' || chars.peek() != Some(&'<') {
+            continue;
+        }
+        chars.next(); // 第二个 <
+        if chars.peek() == Some(&'<') {
+            chars.next(); // herestring，不是 heredoc
+            continue;
+        }
+        if chars.peek() == Some(&'-') {
+            chars.next();
+        }
+        while matches!(chars.peek(), Some(' ') | Some('\t')) {
+            chars.next();
+        }
+        let mut delim = String::new();
+        let mut dq: Option<char> = None;
+        while let Some(&c) = chars.peek() {
+            if c == '\n' || c == '\r' {
+                break;
+            }
+            if let Some(q) = dq {
+                chars.next();
+                if c == q {
+                    dq = None;
+                } else {
+                    delim.push(c);
+                }
+                continue;
+            }
+            if c == '\'' || c == '"' {
+                dq = Some(c);
+                chars.next();
+                continue;
+            }
+            if c == '\\' {
+                chars.next();
+                if let Some(&e) = chars.peek() {
+                    if e != '\n' && e != '\r' {
+                        chars.next();
+                        delim.push(e);
+                    }
+                }
+                continue;
+            }
+            if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+                break;
+            }
+            chars.next();
+            delim.push(c);
+        }
+        if !delim.is_empty() {
+            delims.push(delim);
+        }
+    }
+    delims
+}
+
+fn split_chain_inner(command: &str) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut chars = command.chars().peekable();
     let mut quote_char: Option<char> = None;
+    // 待消费的 heredoc 定界符队列（同一行可有多个 `<<A <<B`，按序逐行消费）
+    let mut pending_heredocs: Vec<String> = Vec::new();
 
     while let Some(ch) = chars.next() {
         if let Some(qc) = quote_char {
@@ -972,9 +908,143 @@ pub(super) fn split_command_chain(command: &str) -> Vec<String> {
             continue;
         }
 
+        // heredoc 起始：`<<` 后跟可选 `-`（<<- 允许缩进定界符）与定界符词。
+        // `<<<`（herestring）不是 heredoc，原样收集。
+        if ch == '<' && chars.peek() == Some(&'<') {
+            chars.next(); // 消费第二个 <
+            current.push('<');
+            current.push('<');
+            if chars.peek() == Some(&'<') {
+                continue; // herestring：第三个 < 走普通字符路径
+            }
+            if chars.peek() == Some(&'-') {
+                chars.next();
+                current.push('-');
+            }
+            while matches!(chars.peek(), Some(' ') | Some('\t')) {
+                current.push(chars.next().unwrap());
+            }
+            // 定界符词：可带引号（'EOF' / "EOF" / \EOF），引号只影响正文是否
+            // 展开变量，不影响"正文是数据"这一拆分语义。
+            let mut delim = String::new();
+            let mut delim_quote: Option<char> = None;
+            while let Some(&c) = chars.peek() {
+                if c == '\n' || c == '\r' {
+                    break;
+                }
+                if let Some(q) = delim_quote {
+                    chars.next();
+                    current.push(c);
+                    if c == q {
+                        delim_quote = None;
+                    } else {
+                        delim.push(c);
+                    }
+                    continue;
+                }
+                if c == '\'' || c == '"' {
+                    delim_quote = Some(c);
+                    chars.next();
+                    current.push(c);
+                    continue;
+                }
+                if c == '\\' {
+                    chars.next();
+                    current.push(c);
+                    if let Some(&e) = chars.peek() {
+                        if e != '\n' && e != '\r' {
+                            chars.next();
+                            current.push(e);
+                            delim.push(e);
+                        }
+                    }
+                    continue;
+                }
+                if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+                    break;
+                }
+                chars.next();
+                current.push(c);
+                delim.push(c);
+            }
+            if !delim.is_empty() {
+                pending_heredocs.push(delim);
+            }
+            continue;
+        }
+
         // 换行也是命令分隔符（POSIX sh 与 PowerShell 均支持多行语句）。
         // 不拆分会让白名单只看到首命令，危险命令随之静默执行。
         if ch == '\n' || ch == '\r' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next(); // CRLF 视为一个换行
+            }
+            if !pending_heredocs.is_empty() {
+                // 本行命令收尾，接下来逐行消费 heredoc 正文直到定界符行。
+                // 正文原样并入当前段（保持"段=完整命令"语义），但不拆分。
+                current.push('\n');
+                let mut hit_eof = false;
+                while let Some(delim) = pending_heredocs.first().cloned() {
+                    let mut body_line = String::new();
+                    let mut saw_any = false;
+                    for c in chars.by_ref() {
+                        saw_any = true;
+                        if c == '\n' {
+                            break;
+                        }
+                        if c == '\r' {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                        body_line.push(c);
+                    }
+                    current.push_str(&body_line);
+                    current.push('\n');
+                    if body_line.trim() == delim {
+                        pending_heredocs.remove(0);
+                    }
+                    if !saw_any {
+                        hit_eof = true;
+                        break;
+                    }
+                }
+                if pending_heredocs.is_empty() {
+                    // heredoc 全部闭合：当前段（含正文数据）收尾，后续行恢复拆分
+                    if !current.trim().is_empty() {
+                        result.push(current.trim().to_string());
+                    }
+                    current.clear();
+                } else if hit_eof {
+                    // 未闭合 heredoc（fail-closed）：正文行按普通命令拆分，
+                    // 不给"声明 heredoc 就能藏命令"的绕过留口子。
+                    // 只取首个换行之后的正文重拆（首行是命令头，已判定过；
+                    // 整段重拆会再次进入本分支造成无限递归）。
+                    let body = std::mem::take(&mut current);
+                    pending_heredocs.clear();
+                    if let Some(pos) = body.find('\n') {
+                        let tail = &body[pos + 1..];
+                        // 递归保护：正文里若还有 heredoc 头（`<<X`），不再
+                        // 递归，按行兜底拆分（每行独立判定，同样 fail-closed）。
+                        let has_nested_heredoc = tail
+                            .lines()
+                            .any(|l| !heredoc_delimiters_in_line(l).is_empty());
+                        if has_nested_heredoc {
+                            for line in tail.lines() {
+                                if !line.trim().is_empty() {
+                                    result.push(line.trim().to_string());
+                                }
+                            }
+                        } else {
+                            for seg in split_chain_inner(tail) {
+                                result.push(seg);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if !current.trim().is_empty() {
                 result.push(current.trim().to_string());
             }
@@ -1545,8 +1615,10 @@ mod shell_selection_tests {
     #[test]
     fn dangerous_reason_follows_shell_semantics() {
         let ctx = crate::types::ToolContext::default();
-        // Git Bash（POSIX）下反引号是命令替换，必须拦截。
-        assert!(dangerous_command_reason_for_context("echo `whoami`", &ctx).is_some());
+        // v1.0.646：良性反引号替换（whoami 只读）两种 shell 都放行。
+        assert!(dangerous_command_reason_for_context("echo `whoami`", &ctx).is_none());
+        // 灾难性替换内容仍拦（POSIX 语义）。
+        assert!(dangerous_command_reason_for_context("echo `rm -rf /`", &ctx).is_some());
         ctx.set_shell_kind(ShellKind::PowerShell);
         // PowerShell 下反引号是转义符，不应误拦。
         assert!(dangerous_command_reason_for_context("echo `n", &ctx).is_none());

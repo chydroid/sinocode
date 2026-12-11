@@ -27,8 +27,9 @@ pub use os_sandbox::{
     execute_in_sandbox, NetworkPolicy, OsSandboxConfig, OsSandboxError, SandboxOutput,
 };
 pub use permission::{
-    ActionTier, ApprovalResult, OperationRequest, OperationType, Permission, PermissionManager,
-    PermissionNotifier, PermissionRequest, PermissionResult, RiskLevel,
+    is_catastrophic_command, ActionTier, ApprovalResult, OperationRequest, OperationType,
+    Permission, PermissionManager, PermissionNotifier, PermissionRequest, PermissionResult,
+    RiskLevel,
 };
 pub use security::{
     evaluate_call, redact, GuardPolicy, Rule, RuleSet, SecurityJournal, SecurityMode,

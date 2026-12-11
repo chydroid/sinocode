@@ -141,7 +141,7 @@ impl Default for SandboxConfig {
             //   - cmd: 原始 shell，绕过白名单
             // 脚本解释器（pwsh/powershell/bash/sh）与 python/node 同理：用于执行
             // Agent 自己 write_file 生成的 .ps1/.sh 脚本（批量/复杂操作），
-            // 危险模式仍由 DANGEROUS_PATTERNS 与执行层 is_dangerous_command 精确拦截。
+            // 灾难性命令仍由 is_catastrophic_command 与执行层 is_dangerous_command 精确拦截。
             // 用户如有需要可在配置文件中显式添加
             allowed_commands: vec![
                 "ls".to_string(),
@@ -200,10 +200,12 @@ impl Default for SandboxConfig {
                 "bash".to_string(),
                 "sh".to_string(),
             ],
+            // v1.0.646：默认黑名单与灾难性硬底线同口径。裸 `dd if=` 会误伤
+            // `dd if=file of=backup` 这类日常备份，整盘 dd 由 is_catastrophic_command
+            // 的 of=/dev/sdX 判定拦截，不再进默认黑名单。
             forbidden_commands: vec![
                 "rm -rf /".to_string(),
                 "mkfs".to_string(),
-                "dd if=".to_string(),
                 ":(){ :|:& };:".to_string(), // fork bomb
             ],
             network_enabled: true,

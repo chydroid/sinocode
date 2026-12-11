@@ -861,8 +861,19 @@ fn test_is_readonly_probe_command() {
         );
     }
 
-    // 只有 cd：没有任何真实动作 → 非只读（避免空命令刷计数器）
-    assert!(!is_readonly_probe_command("cd D:\\develop"));
+    // v1.0.646：纯 cd / 纯 echo 占位轮**计入**低产出守卫（any_noop）。
+    // 2026-12-10 22:22 会话事故：模型在 reasoning 里想好 dispatch
+    // run_subagents_parallel，却连续 ~40 轮只发 `echo "占位"`；旧口径把
+    // 纯 echo/cd 判为「非只读」→ run_loop 的 else 分支每轮清零计数器，
+    // 低产出守卫全程沉默。占位不是产出，必须让守卫数到它。
+    // 路径与判定无关（cd 段一律按 noop 计），用通用路径避免绑定本机目录
+    assert!(is_readonly_probe_command("cd /tmp"));
+    assert!(is_readonly_probe_command("cd .."));
+    assert!(is_readonly_probe_command("echo '即将并行派发子代理'"));
+    assert!(is_readonly_probe_command("Write-Output placeholder"));
+    // 但带重定向的 echo 是真实写入 → 仍不算只读
+    assert!(!is_readonly_probe_command("echo done > status.txt"));
+    assert!(!is_readonly_probe_command("echo x >> log.txt"));
 }
 
 /// v1.0.603 回归：带只读探测标记时，`run_command(git status)` 也算只读轮。
@@ -3972,6 +3983,27 @@ fn test_error_classification_permission() {
         ToolErrorClass::from_error_message("Access denied"),
         ToolErrorClass::PermissionDenied
     );
+}
+
+/// 回归 2026-12-10 22:36 会话：危险命令硬拒的理由回显命令首行，正文里的
+/// 「超时/参数」字样曾让分类器误推 Timeout，给模型「操作超时，请增加超时时间」
+/// 的错误建议，诱发反复重试。硬拒前缀必须最先判定为 PermissionDenied。
+#[test]
+fn test_error_classification_dangerous_block_prefix_wins() {
+    assert_eq!(
+        ToolErrorClass::from_error_message("危险命令被阻止: cat > plan.md << 'EOF' …"),
+        ToolErrorClass::PermissionDenied
+    );
+    assert_eq!(
+        ToolErrorClass::from_error_message("危险命令被阻止: echo 超时 参数 更多正文…"),
+        ToolErrorClass::PermissionDenied
+    );
+    // PermissionDenied 不重试、需要换策略——与「超时建议重试」相反
+    assert!(!ToolErrorClass::PermissionDenied.should_retry());
+    assert!(ToolErrorClass::PermissionDenied.needs_strategy_change());
+    assert!(!ToolErrorClass::PermissionDenied
+        .recovery_hint()
+        .contains("增加超时时间"));
 }
 
 #[test]

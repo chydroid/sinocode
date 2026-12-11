@@ -518,6 +518,15 @@ impl ToolErrorClass {
     pub fn from_error_message(msg: &str) -> Self {
         let lower = msg.to_lowercase();
 
+        // 危险命令硬拒（tools 层 dangerous_command_reason 的固定前缀）：
+        // 必须最先判定。理由虽只回显首行，但命令文本里仍可能含「超时/参数」
+        // 等字样，落到后面的子串扫描会误推 Timeout/InvalidArguments，给出
+        // 「操作超时，请增加超时时间」这类完全错误的建议（2026-12-10 22:36
+        // 会话实证：heredoc 写文档被硬拒后模型收到超时建议，反复重试）。
+        if lower.contains("危险命令被阻止") {
+            return Self::PermissionDenied;
+        }
+
         // 内联 verify 失败：主命令成功但期望值没对上，属于确定性的验证失败。
         // 旧版归为 Unknown → "建议: 未知错误，请检查错误信息"，而错误文本里
         // 其实已经带了 verify 输出，等于把证据浪费掉（2026-11-30 会话实证）。
