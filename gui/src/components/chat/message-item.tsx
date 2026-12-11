@@ -487,12 +487,12 @@ export const MessageItem = memo(
                 <button
                   type="button"
                   onClick={() => handleCopyContent(item.content)}
-                  title={t("chat.copy-message")}
+                  data-tooltip={t("chat.copy-message")}
+                  data-tooltip-pos="top"
                   aria-label={t("chat.copy-message")}
-                  className="shrink-0 flex items-center gap-0.5 text-2xs text-text-tertiary hover:text-accent transition-colors select-none"
+                  className="shrink-0 flex items-center text-text-tertiary hover:text-accent transition-colors select-none"
                 >
                   <FiCopy className="w-3 h-3" />
-                  <span>{t("chat.copy-message")}</span>
                 </button>
               )}
             </div>

@@ -342,6 +342,12 @@ button {
   transition-delay: 120ms; /* 快速反馈，同时避免工具栏扫过时闪烁 */
 }
 
+/* 朝上显示（用于滚动容器底缘的控件，避免 tooltip 被裁切） */
+[data-tooltip-pos="top"]::after {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
 /* 长文本 tooltip 支持换行 */
 [data-tooltip-long]::after {
   white-space: normal;
