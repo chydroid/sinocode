@@ -1283,6 +1283,8 @@ impl PluginCompatLayer {
         // 全局资源与插件包在 MCP 兜底之后加入，保持「兜底拿到的 MCP 配置不被后续
         // 插件包覆盖」这条旧行为。
         let mut units: Vec<ClaudeCodePlugin> = vec![sinocode_plugin, claude_plugin];
+        // 项目级 Codex/DSH/Agents 生态技能（.sinocode/.claude 已由上面两个单元覆盖）
+        units.extend(self.load_project_ecosystem_skills().await);
         units.extend(self.load_global_hooks().await?);
         units.extend(self.load_global_skills().await?);
         let installed_plugins = self.load_installed_plugins().await?;
@@ -1661,31 +1663,14 @@ impl PluginCompatLayer {
 
         let mut units = Vec::new();
 
-        // 先加载 ~/.sinocode/skills/，再加载 ~/.claude/skills/（前者优先）
-        for dot in [DotDir::Sinocode, DotDir::Claude] {
+        // 按生态优先级迭代全部技能根目录（.sinocode → .claude → .codex → .dsh → .agents）。
+        // 同名去重交给解析层（rank），这里只把每个生态的技能收进带来源的单元。
+        for dot in DotDir::ALL {
             let global_skills_dir = home_dir.join(dot.as_str()).join("skills");
             if !global_skills_dir.exists() {
                 continue;
             }
-
-            let mut entries = match tokio::fs::read_dir(&global_skills_dir).await {
-                Ok(entries) => entries,
-                Err(e) => {
-                    warn!("读取全局 Skills 目录失败 {:?}: {}", global_skills_dir, e);
-                    continue;
-                }
-            };
-
-            let mut skills = Vec::new();
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(skill) = self.load_single_skill(&path).await {
-                        skills.push(skill);
-                    }
-                }
-            }
-
+            let skills = self.load_skills_from_root(&global_skills_dir, dot).await;
             if !skills.is_empty() {
                 debug!("已加载 {} 个全局 Skills（{}）", skills.len(), dot.as_str());
                 units.push(ClaudeCodePlugin {
@@ -1697,6 +1682,102 @@ impl PluginCompatLayer {
         }
 
         Ok(units)
+    }
+
+    /// 扫描一个技能根目录，收集目录式 `<name>/SKILL.md` 与（DSH/Agents 生态的）
+    /// 扁平 `<name>.md` 两种布局。只做一层发现——DSH 明确拒绝递归嵌套发现。
+    ///
+    /// `dot` 决定是否接受扁平 .md（仅 Dsh/Agents）以及是否跳过系统目录 `.system`
+    /// （DSH 用户级 `.dsh/skills` 约定）。
+    async fn load_skills_from_root(&self, skills_dir: &Path, dot: DotDir) -> Vec<Skill> {
+        let mut skills = Vec::new();
+        let mut entries = match tokio::fs::read_dir(skills_dir).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("读取 Skills 目录失败 {:?}: {}", skills_dir, e);
+                return skills;
+            }
+        };
+        let flat_ok = matches!(dot, DotDir::Dsh | DotDir::Agents | DotDir::Pi);
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if path.is_dir() {
+                // DSH：用户级 .dsh/skills 跳过系统自带的 .system
+                if dot == DotDir::Dsh && fname == ".system" {
+                    continue;
+                }
+                if let Some(skill) = self.load_single_skill(&path).await {
+                    skills.push(skill);
+                }
+            } else if flat_ok && path.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let Some(skill) = self.load_flat_skill(&path).await {
+                    skills.push(skill);
+                }
+            }
+        }
+        skills
+    }
+
+    /// 加载 DSH 扁平技能 `<name>.md`（frontmatter 同 SKILL.md 解析）。
+    ///
+    /// 名称优先取 frontmatter 的 `name`，缺失时回退文件 stem；`file_path` 指向
+    /// 该 .md 本身，按需加载（`SkillContent::load`）直接读它。
+    async fn load_flat_skill(&self, md_path: &Path) -> Option<Skill> {
+        let content = read_text_file(md_path).await.ok()?;
+        let stem = md_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let metadata = self.parse_skill_metadata(&stem, &content, md_path.to_path_buf());
+        match crate::skills::validate_metadata(&metadata) {
+            Err(reason) => {
+                warn!("扁平 Skill {:?} 校验失败，已跳过: {}", md_path, reason);
+                return None;
+            }
+            Ok(warnings) => {
+                for w in warnings {
+                    warn!("扁平 Skill {:?}: {}", md_path, w);
+                }
+            }
+        }
+        Some(Skill {
+            metadata,
+            content: String::new(),
+            supporting_files: Vec::new(),
+            scripts: Vec::new(),
+        })
+    }
+
+    /// 加载项目级 Codex / DSH / Agents 生态技能（`.codex/skills`、`.dsh/skills`、
+    /// `.agents/skills`）。`.sinocode`/`.claude` 的项目技能已由 `load_plugins_from_dir`
+    /// 覆盖，这里只补三生态新目录；未信任工作区时整体跳过。
+    async fn load_project_ecosystem_skills(&self) -> Vec<ClaudeCodePlugin> {
+        if !self.trusted {
+            return Vec::new();
+        }
+        let mut units = Vec::new();
+        for dot in [DotDir::Codex, DotDir::Dsh, DotDir::Agents, DotDir::Pi] {
+            let skills_dir = self.project_root.join(dot.as_str()).join("skills");
+            if !skills_dir.exists() {
+                continue;
+            }
+            let skills = self.load_skills_from_root(&skills_dir, dot).await;
+            if !skills.is_empty() {
+                debug!("已加载 {} 个项目 Skills（{}）", skills.len(), dot.as_str());
+                units.push(ClaudeCodePlugin {
+                    skills,
+                    source: ResourceSource::Project(dot),
+                    ..ClaudeCodePlugin::empty()
+                });
+            }
+        }
+        units
     }
 
     /// 加载全局 Hooks（~/.sinocode/hooks/hooks.json）
@@ -2078,6 +2159,118 @@ mod tests {
 
         // Hooks 应合并
         assert_eq!(plugin.hooks.len(), 2);
+    }
+
+    /// 三生态（Codex/DSH/Agents）项目级技能目录都应被发现。
+    #[tokio::test]
+    async fn test_multi_ecosystem_project_skills_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (dot, name) in [
+            (".codex", "codex-skill"),
+            (".dsh", "dsh-skill"),
+            (".agents", "agents-skill"),
+        ] {
+            let skill_dir = root.join(dot).join("skills").join(name);
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: {dot} ecosystem skill\n---\n# {name}\nBody.\n"
+                ),
+            )
+            .unwrap();
+        }
+        let layer = PluginCompatLayer::with_home(root.to_path_buf(), home.path().to_path_buf());
+        let plugin = layer.load_all().await.unwrap();
+        let names: Vec<&str> = plugin
+            .skills
+            .iter()
+            .map(|s| s.metadata.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"codex-skill"),
+            "应发现 .codex 技能: {names:?}"
+        );
+        assert!(names.contains(&"dsh-skill"), "应发现 .dsh 技能: {names:?}");
+        assert!(
+            names.contains(&"agents-skill"),
+            "应发现 .agents 技能: {names:?}"
+        );
+    }
+
+    /// DSH 扁平 `<name>.md` 技能（非目录式）应被加载，名称取 frontmatter。
+    #[tokio::test]
+    async fn test_dsh_flat_md_skill_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let skills = dir.path().join(".dsh").join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(
+            skills.join("flat-skill.md"),
+            "---\nname: flat-skill\ndescription: A flat DSH skill\nwhenToUse: testing\n---\n# Flat\nBody.\n",
+        )
+        .unwrap();
+        let layer =
+            PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
+        let plugin = layer.load_all().await.unwrap();
+        let skill = plugin
+            .skills
+            .iter()
+            .find(|s| s.metadata.name == "flat-skill")
+            .expect("扁平 .md 技能应被加载");
+        assert_eq!(skill.metadata.description, "A flat DSH skill");
+        // file_path 指向 .md 本身，按需加载可直接读
+        assert!(skill.metadata.file_path.ends_with("flat-skill.md"));
+    }
+
+    /// DSH 用户级 `.dsh/skills/.system` 系统目录应被跳过。
+    #[tokio::test]
+    async fn test_dsh_user_system_dir_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let system = home.path().join(".dsh").join("skills").join(".system");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(
+            system.join("SKILL.md"),
+            "---\nname: system-skill\ndescription: system owned\n---\n# System\n",
+        )
+        .unwrap();
+        let layer =
+            PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
+        let plugin = layer.load_all().await.unwrap();
+        assert!(
+            !plugin
+                .skills
+                .iter()
+                .any(|s| s.metadata.name == "system-skill"),
+            ".system 目录不应被加载"
+        );
+    }
+
+    /// Pi（earendil-works/pi）`.pi/skills/<name>.md` 扁平技能应被加载。
+    #[tokio::test]
+    async fn test_pi_flat_md_skill_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let skills = dir.path().join(".pi").join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(
+            skills.join("github-work.md"),
+            "---\nname: github-work\ndescription: Work on GitHub issues and PRs.\n---\n# GitHub work\nBody.\n",
+        )
+        .unwrap();
+        let layer =
+            PluginCompatLayer::with_home(dir.path().to_path_buf(), home.path().to_path_buf());
+        let plugin = layer.load_all().await.unwrap();
+        let skill = plugin
+            .skills
+            .iter()
+            .find(|s| s.metadata.name == "github-work")
+            .expect("Pi 扁平 .md 技能应被加载");
+        assert_eq!(skill.metadata.description, "Work on GitHub issues and PRs.");
+        assert!(skill.metadata.file_path.ends_with("github-work.md"));
     }
 
     #[tokio::test]

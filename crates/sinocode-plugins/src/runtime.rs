@@ -735,9 +735,14 @@ impl PluginRuntime {
     fn locate_skill_on_disk(&self, skill_name: &str) -> Option<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
-        // 项目级根 skills
-        for d in &[".sinocode", ".claude"] {
-            candidates.push(self.project_root.join(d).join("skills").join(skill_name));
+        // 项目级根 skills（全部生态目录）
+        for d in crate::resolution::DotDir::ALL {
+            candidates.push(
+                self.project_root
+                    .join(d.as_str())
+                    .join("skills")
+                    .join(skill_name),
+            );
         }
         // 项目级插件包内 skills
         for d in &[".sinocode", ".claude"] {
@@ -750,8 +755,8 @@ impl PluginRuntime {
         }
         // 全局根 skills + 全局插件包内 skills
         if let Some(home) = dirs::home_dir() {
-            for d in &[".sinocode", ".claude"] {
-                candidates.push(home.join(d).join("skills").join(skill_name));
+            for d in crate::resolution::DotDir::ALL {
+                candidates.push(home.join(d.as_str()).join("skills").join(skill_name));
             }
             for d in &[".sinocode", ".claude"] {
                 let pkgs = home.join(d).join("plugins");

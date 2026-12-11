@@ -3372,6 +3372,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             actions.findInConversation(title);
           } else if (action === "copy-last-reply") {
             await actions.copyLastReply();
+          } else if (action === "refresh-plugins") {
+            // 聊天 /plugin install 装完后，与面板安装同事件刷新插件列表
+            window.dispatchEvent(new CustomEvent("plugins-changed"));
           }
         });
       } catch {

@@ -40,6 +40,7 @@ fn make_entry(name: &str, path: &str) -> MarketplaceSkillEntry {
         tags: vec![],
         triggers: vec![],
         entry_type: "skill".to_string(),
+        icon: None,
     }
 }
 

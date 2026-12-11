@@ -260,6 +260,9 @@ pub struct MarketplaceSkillEntry {
     /// 条目类型（skill / plugin / agent / command）
     #[serde(default = "default_entry_type")]
     pub entry_type: String,
+    /// 图标（emoji / 图片 URL / 仓库相对路径；前端无图标时回退字母头像）
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 fn default_version() -> String {
@@ -302,6 +305,8 @@ struct MarketplacePluginEntryRaw {
     category: Option<String>,
     #[serde(default)]
     source: Option<serde_json::Value>,
+    #[serde(default)]
+    icon: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for MarketplaceManifest {
@@ -352,6 +357,7 @@ impl<'de> Deserialize<'de> for MarketplaceManifest {
                 tags,
                 triggers: Vec::new(),
                 entry_type: "plugin".to_string(),
+                icon: p.icon,
             });
         }
         Ok(MarketplaceManifest {
@@ -607,6 +613,54 @@ impl MarketplaceSource {
             last_updated: now,
         }
     }
+
+    /// DeepSeek Harness 官方仓库技能源（`.agents/skills` 目录式 + 包内扁平 .md）。
+    ///
+    /// 仓库 deepseek-ai/deepseek-harness（默认分支 master），无 marketplace.json，
+    /// 走 git clone + 技能扫描合成清单（见 `synthesize_manifest`）。
+    pub fn deepseek_harness() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            name: "deepseek-harness".to_string(),
+            source_type: "git".to_string(),
+            source: "deepseek-ai/deepseek-harness".to_string(),
+            url: "https://github.com/deepseek-ai/deepseek-harness".to_string(),
+            branch: "master".to_string(),
+            added_at: now.clone(),
+            last_updated: now,
+        }
+    }
+
+    /// Pi（earendil-works/pi）技能源（`.pi/skills/<name>.md` 扁平）。
+    pub fn pi_skills() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            name: "pi-skills".to_string(),
+            source_type: "git".to_string(),
+            source: "earendil-works/pi".to_string(),
+            url: "https://github.com/earendil-works/pi".to_string(),
+            branch: "main".to_string(),
+            added_at: now.clone(),
+            last_updated: now,
+        }
+    }
+
+    /// 生态归属（供 UI 分组与入口链接），由 source/name 派生，无需额外字段。
+    pub fn ecosystem(&self) -> &'static str {
+        let s = self.source.to_lowercase();
+        let n = self.name.to_lowercase();
+        if s.starts_with("anthropics/") || n.starts_with("anthropic") || n.contains("claude") {
+            "claude"
+        } else if s.starts_with("openai/") || n.contains("codex") {
+            "codex"
+        } else if s.starts_with("deepseek-ai/") || n.contains("deepseek") || n.contains("dsh") {
+            "dsh"
+        } else if s.starts_with("earendil-works/") || n == "pi-skills" {
+            "pi"
+        } else {
+            "community"
+        }
+    }
 }
 
 /// 市场配置文件（~/.sinocode/marketplaces.json）
@@ -732,6 +786,8 @@ impl MarketplaceConfig {
                 MarketplaceSource::anthropic_skills(),
                 MarketplaceSource::anthropic_claude_code(),
                 MarketplaceSource::wshobson_agents(),
+                MarketplaceSource::deepseek_harness(),
+                MarketplaceSource::pi_skills(),
             ],
             manifest_cache: std::collections::HashMap::new(),
         }
@@ -1247,10 +1303,15 @@ impl MarketplaceClient {
             if alt_path.exists() {
                 alt_path
             } else {
-                return Err(PluginError::Other(format!(
-                    "市场清单不存在: {}",
-                    source.name
-                )));
+                // 无 marketplace.json：从技能目录合成清单（Codex/DSH/Pi 集合仓库）
+                let manifest = synthesize_manifest(tmp.path(), &source.name);
+                if manifest.skills.is_empty() {
+                    return Err(PluginError::Other(format!(
+                        "市场清单不存在且仓库中未找到可安装技能: {}",
+                        source.name
+                    )));
+                }
+                return Ok(manifest);
             }
         };
 
@@ -1274,10 +1335,14 @@ impl MarketplaceClient {
             if alt_path.exists() {
                 alt_path
             } else {
-                return Err(PluginError::Other(format!(
-                    "本地市场清单不存在: {}",
-                    source.source
-                )));
+                let manifest = synthesize_manifest(Path::new(&source.source), &source.name);
+                if manifest.skills.is_empty() {
+                    return Err(PluginError::Other(format!(
+                        "本地市场清单不存在且未找到可安装技能: {}",
+                        source.source
+                    )));
+                }
+                return Ok(manifest);
             }
         };
 
@@ -1353,6 +1418,12 @@ impl MarketplaceClient {
                         src_dir.display()
                     )));
                 }
+                // 扁平 .md 技能（Pi/DSH）：归一化为 <name>/SKILL.md 再走统一安装
+                let flat = self.materialize_flat_skill(&src_dir, &entry.name).await?;
+                let src_dir = match &flat {
+                    Some((_, d)) => d.clone(),
+                    None => src_dir,
+                };
                 let resolved = resolve_installable_dir(&src_dir, &entry.name)?;
                 let plan = InstallPlan {
                     scope,
@@ -1406,6 +1477,12 @@ impl MarketplaceClient {
                         entry.path
                     )));
                 }
+                // 扁平 .md 技能（Pi/DSH）：归一化为 <name>/SKILL.md 再走统一安装
+                let flat = self.materialize_flat_skill(&src_dir, &entry.name).await?;
+                let src_dir = match &flat {
+                    Some((_, d)) => d.clone(),
+                    None => src_dir,
+                };
                 let resolved = resolve_installable_dir(&src_dir, &entry.name)?;
                 let plan = InstallPlan {
                     scope,
@@ -1731,6 +1808,26 @@ impl MarketplaceClient {
     }
 
     /// 按内容决定安装类型（完整插件包 / 独立技能），再交给 [`Self::place`] 落盘
+    /// 扁平 .md 技能（Pi/DSH 生态）归一化：把 `<name>.md` 复制为临时目录下的
+    /// `<name>/SKILL.md`，复用统一的目录式安装路径。非扁平（目录式）源返回 None。
+    ///
+    /// 返回的 TempDir 必须在安装完成前保持存活（技能文件落在其中）。
+    async fn materialize_flat_skill(
+        &self,
+        src: &Path,
+        name: &str,
+    ) -> PluginResult<Option<(tempfile::TempDir, PathBuf)>> {
+        if src.is_file() && src.extension().and_then(|e| e.to_str()) == Some("md") {
+            let tmp = tempfile::tempdir()?;
+            let skill_dir = tmp.path().join(name);
+            tokio::fs::create_dir_all(&skill_dir).await?;
+            tokio::fs::copy(src, skill_dir.join("SKILL.md")).await?;
+            Ok(Some((tmp, skill_dir)))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn install_local_dir(
         &self,
         src_dir: &Path,
@@ -2367,6 +2464,110 @@ fn collect_skill_dirs(root: &Path, depth: usize) -> Vec<PathBuf> {
     out
 }
 
+/// 从仓库技能目录合成市场清单（无 marketplace.json 时的回退）。
+///
+/// 同时扫描目录式 `<name>/SKILL.md`（collect_skill_dirs）与生态技能目录下的
+/// 扁平 `<name>.md`（Pi/DSH），从 frontmatter 提取 name/description。条目 `path`
+/// 为仓库相对路径（目录或 .md 文件）；扁平条目安装时由 materialize_flat_skill 归一化。
+fn synthesize_manifest(root: &Path, market_name: &str) -> MarketplaceManifest {
+    let mut skills: Vec<MarketplaceSkillEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. 目录式 SKILL.md
+    for dir in collect_skill_dirs(root, 0) {
+        let name = dir_name(&dir);
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        let (description, icon) = read_skill_meta(&dir.join("SKILL.md"));
+        skills.push(MarketplaceSkillEntry {
+            name,
+            description,
+            version: default_version(),
+            path: relative_within(root, &dir),
+            author: None,
+            tags: Vec::new(),
+            triggers: Vec::new(),
+            entry_type: default_entry_type(),
+            icon,
+        });
+    }
+
+    // 2. 扁平 .md（生态技能目录）
+    for sub in [
+        ".pi/skills",
+        ".dsh/skills",
+        ".agents/skills",
+        ".codex/skills",
+        "skills",
+    ] {
+        let d = root.join(sub);
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() || p.extension().and_then(|x| x.to_str()) != Some("md") {
+                continue;
+            }
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() || !seen.insert(name.clone()) {
+                continue;
+            }
+            let (description, icon) = read_skill_meta(&p);
+            skills.push(MarketplaceSkillEntry {
+                name,
+                description,
+                version: default_version(),
+                path: relative_within(root, &p),
+                author: None,
+                tags: Vec::new(),
+                triggers: Vec::new(),
+                entry_type: default_entry_type(),
+                icon,
+            });
+        }
+    }
+
+    MarketplaceManifest {
+        name: market_name.to_string(),
+        description: format!("从仓库技能目录合成（共 {} 个技能）", skills.len()),
+        skills,
+    }
+}
+
+/// 读取技能文件 frontmatter 的 description 与 icon（合成清单卡片展示用）。
+///
+/// icon 依次取 frontmatter `icon` / `emoji` / `logo` 的首个非空字符串值。
+fn read_skill_meta(md: &Path) -> (String, Option<String>) {
+    let Ok(bytes) = std::fs::read(md) else {
+        return (String::new(), None);
+    };
+    let content = sinocode_tools::decode_output(&bytes);
+    let (fm, _body) = crate::skills::parse_front_matter(&content);
+    if let Some(fm) = fm {
+        if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(&fm) {
+            let description = v
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            let icon = ["icon", "emoji", "logo"]
+                .iter()
+                .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return (description, icon);
+        }
+    }
+    (String::new(), None)
+}
+
 /// 递归复制目录
 async fn copy_dir_recursive(src: &Path, dest: &Path) -> PluginResult<()> {
     tokio::fs::create_dir_all(dest).await?;
@@ -2761,13 +2962,15 @@ mod tests {
 
     #[test]
     fn test_marketplace_config_with_defaults() {
-        // R16-DEEP-029: 验证默认配置包含 4 个真实存在的市场源
+        // 验证默认配置包含 6 个真实存在的市场源（Claude×4 + DSH + Pi）
         let config = MarketplaceConfig::with_defaults();
-        assert_eq!(config.marketplaces.len(), 4);
+        assert_eq!(config.marketplaces.len(), 6);
         assert_eq!(config.marketplaces[0].name, "anthropic-official");
         assert_eq!(config.marketplaces[1].name, "anthropic-skills");
         assert_eq!(config.marketplaces[2].name, "anthropic-claude-code");
         assert_eq!(config.marketplaces[3].name, "wshobson-agents");
+        assert_eq!(config.marketplaces[4].name, "deepseek-harness");
+        assert_eq!(config.marketplaces[5].name, "pi-skills");
     }
 
     #[test]
@@ -2864,7 +3067,7 @@ mod tests {
         assert!(config.find("claude-official").is_none());
         // 新名应存在（重命名而来，不会重复添加）
         assert!(config.find("anthropic-official").is_some());
-        assert_eq!(config.marketplaces.len(), 4); // 1 重命名 + 3 补充
+        assert_eq!(config.marketplaces.len(), 6); // 1 重命名 + 5 补充
     }
 
     #[tokio::test]
@@ -2887,7 +3090,7 @@ mod tests {
         assert!(config.find("my-custom").is_some());
         // 默认源应被补充
         assert!(config.find("anthropic-official").is_some());
-        assert_eq!(config.marketplaces.len(), 5); // 1 自定义 + 4 默认
+        assert_eq!(config.marketplaces.len(), 7); // 1 自定义 + 6 默认
     }
 
     #[test]
@@ -2954,8 +3157,106 @@ mod tests {
 
         let loaded: MarketplaceConfig =
             serde_json::from_str(&tokio::fs::read_to_string(&config_path).await.unwrap()).unwrap();
-        // R16-DEEP-029: 默认市场源从 2 个变为 4 个
-        assert_eq!(loaded.marketplaces.len(), 4);
+        // 默认市场源 6 个（Claude×4 + DSH + Pi）
+        assert_eq!(loaded.marketplaces.len(), 6);
+    }
+
+    #[test]
+    fn test_synthesize_manifest_dir_and_flat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // 目录式 SKILL.md
+        let dir_skill = root.join("skills").join("dir-skill");
+        std::fs::create_dir_all(&dir_skill).unwrap();
+        std::fs::write(
+            dir_skill.join("SKILL.md"),
+            "---\nname: dir-skill\ndescription: A dir skill.\n---\nBody\n",
+        )
+        .unwrap();
+        // 扁平 .pi/skills/x.md
+        let pi = root.join(".pi").join("skills");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::write(
+            pi.join("flat-skill.md"),
+            "---\nname: flat-skill\ndescription: A flat skill.\n---\nBody\n",
+        )
+        .unwrap();
+        let manifest = synthesize_manifest(root, "test-market");
+        assert_eq!(manifest.skills.len(), 2);
+        let dir = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == "dir-skill")
+            .unwrap();
+        assert_eq!(dir.description, "A dir skill.");
+        assert_eq!(dir.path.replace('\\', "/"), "skills/dir-skill");
+        let flat = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == "flat-skill")
+            .unwrap();
+        assert_eq!(flat.description, "A flat skill.");
+        assert_eq!(flat.path.replace('\\', "/"), ".pi/skills/flat-skill.md");
+    }
+
+    #[test]
+    fn test_skill_icon_from_frontmatter_and_manifest() {
+        // frontmatter icon（目录式 SKILL.md）
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let skill = root.join("skills").join("icon-skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: icon-skill\ndescription: d\nicon: \"🧪\"\n---\nBody\n",
+        )
+        .unwrap();
+        // 扁平 .md 用 emoji 键
+        let pi = root.join(".pi").join("skills");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::write(
+            pi.join("emoji-skill.md"),
+            "---\nname: emoji-skill\ndescription: d\nemoji: 📦\n---\nBody\n",
+        )
+        .unwrap();
+        let manifest = synthesize_manifest(root, "test-market");
+        let a = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == "icon-skill")
+            .unwrap();
+        assert_eq!(a.icon.as_deref(), Some("🧪"));
+        let b = manifest
+            .skills
+            .iter()
+            .find(|s| s.name == "emoji-skill")
+            .unwrap();
+        assert_eq!(b.icon.as_deref(), Some("📦"));
+
+        // 旧格式清单 icon 字段透传；缺省为 None
+        let json = r#"{"name":"m","skills":[{"name":"a","icon":"https://example.com/a.png"},{"name":"b"}]}"#;
+        let m: MarketplaceManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            m.skills[0].icon.as_deref(),
+            Some("https://example.com/a.png")
+        );
+        assert_eq!(m.skills[1].icon, None);
+
+        // 新格式 plugins 条目 icon
+        let json2 =
+            r#"{"name":"m","plugins":[{"name":"p","icon":"📦","source":{"path":"plugins/p"}}]}"#;
+        let m2: MarketplaceManifest = serde_json::from_str(json2).unwrap();
+        assert_eq!(m2.skills[0].icon.as_deref(), Some("📦"));
+    }
+
+    #[test]
+    fn test_ecosystem_derivation() {
+        assert_eq!(
+            MarketplaceSource::anthropic_official().ecosystem(),
+            "claude"
+        );
+        assert_eq!(MarketplaceSource::deepseek_harness().ecosystem(), "dsh");
+        assert_eq!(MarketplaceSource::pi_skills().ecosystem(), "pi");
     }
 
     #[test]

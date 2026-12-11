@@ -17,6 +17,7 @@ import {
 } from "react-icons/fi";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
+import SkillMarketplaceSection from "./SkillMarketplaceSection";
 
 // =============================================================================
 // 类型（与 gui/src-tauri/src/plugin_catalog.rs 的 DTO 对齐）
@@ -648,6 +649,9 @@ export default function PluginSettingsSection() {
           items.map((item) => <PluginCard key={item.id} item={item} onChanged={load} />)
         )}
       </div>
+
+      {/* 技能市场（在线安装，多生态入口链接 + 卡片 + 一键安装） */}
+      <SkillMarketplaceSection />
 
       {/* 本地持久记忆 */}
       <LocalMemorySection />

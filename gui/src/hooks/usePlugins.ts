@@ -40,6 +40,7 @@ export interface MarketplaceSkillEntry {
   tags: string[];
   triggers: string[];
   entry_type: string;
+  icon: string | null;
 }
 
 // 市场源

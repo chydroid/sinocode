@@ -522,7 +522,7 @@ pub(crate) async fn dispatch(
         Route::ShowPlan => showplan_text(state_arc.clone()).await,
         Route::Approve => return approval_action(state_arc.clone(), app, session_id, true).await,
         Route::Reject => return approval_action(state_arc.clone(), app, session_id, false).await,
-        Route::Plugins => return plugins_action(state_arc.clone(), app, session_id).await,
+        Route::Plugins => return plugins_action(state_arc.clone(), app, session_id, args).await,
         Route::TaskGraph => {
             send_ui_value(app, "open-panel", "task-graph");
             task_graph_text(state_arc.clone(), session_id).await
@@ -2178,10 +2178,40 @@ fn approval_notice(result: Result<(), String>, approved: bool) -> String {
 }
 
 /// `/plugins`：打开插件管理面板并回显运行时已装的包与技能
-async fn plugins_action(state: Arc<AppState>, app: &tauri::AppHandle, session_id: &str) -> Outcome {
-    send_ui_value(app, "open-panel", "plugins");
-    let text = plugins_text(&state).await;
-    emit_system_event(app, session_id, text);
+async fn plugins_action(
+    state: Arc<AppState>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    args: &str,
+) -> Outcome {
+    let args = args.trim();
+    // 无参数：打开面板 + 已装清单（原行为）
+    if args.is_empty() {
+        send_ui_value(app, "open-panel", "plugins");
+        let text = plugins_text(&state).await;
+        emit_system_event(app, session_id, text);
+        return Outcome::Handled;
+    }
+    let (sub, rest) = match args.split_once(char::is_whitespace) {
+        Some((s, r)) => (s.to_lowercase(), r.trim()),
+        None => (args.to_lowercase(), ""),
+    };
+    match sub.as_str() {
+        "list" => {
+            let text = plugins_text(&state).await;
+            emit_system_event(app, session_id, text);
+        }
+        "search" => {
+            let text = plugin_search_text(rest).await;
+            emit_system_event(app, session_id, text);
+        }
+        "marketplace" | "markets" => {
+            let text = plugin_marketplace_text().await;
+            emit_system_event(app, session_id, text);
+        }
+        "install" => return plugin_install_action(&state, app, session_id, rest).await,
+        _ => emit_system_event(app, session_id, plugin_usage_text()),
+    }
     Outcome::Handled
 }
 
@@ -2213,9 +2243,133 @@ async fn plugins_text(state: &Arc<AppState>) -> String {
         s.push_str(&format!("    … 还有 {} 个\n", skills.len() - 20));
     }
     s.push_str(
-        "安装与市场在面板里做；命令行方式（两边读同一份配置）：\n  sinocode plugin list | search <关键词> | install <技能名|名称@市场> | install <git URL> --git | install <本地目录> --path | update [名称] | rollback <名称>\n项目内的 hooks / 扩展 / MCP 需要工作区受信任（/trust）。",
+        "聊天里直接装：/plugin install <技能名|名称@市场|git URL>；/plugin search <关键词>、/plugin marketplace、/plugin list。\n命令行方式（两边读同一份配置）：\n  sinocode plugin list | search <关键词> | install <技能名|名称@市场> | install <git URL> --git | install <本地目录> --path | update [名称] | rollback <名称>\n项目内的 hooks / 扩展 / MCP 需要工作区受信任（/trust）。",
     );
     s
+}
+
+fn plugin_usage_text() -> String {
+    "用法：/plugin <子命令>\n  list                      已装插件与技能\n  search <关键词>           搜索全部市场源\n  marketplace               查看已配置市场源\n  install <技能名>          从市场安装（自动搜全部源）\n  install <名称@市场>       从指定市场安装\n  install <git URL> [--all] 从 Git 仓库安装（--all 装整个集合）\n不带子命令时打开「插件管理」面板。"
+        .to_string()
+}
+
+/// `/plugin search <关键词>`：搜索全部市场源（与设置页市场同一命令）。
+async fn plugin_search_text(query: &str) -> String {
+    if query.is_empty() {
+        return "用法：/plugin search <关键词>\n搜索全部已配置市场源；/plugin marketplace 看源列表。"
+            .to_string();
+    }
+    match crate::commands::marketplace::marketplace_search(query.to_string(), None).await {
+        Ok(entries) if entries.is_empty() => {
+            format!("🔍 全部市场源里没有找到匹配「{query}」的技能。")
+        }
+        Ok(entries) => {
+            let mut s = format!("🔍 市场搜索「{query}」（{} 个命中）：\n", entries.len());
+            for e in entries.iter().take(20) {
+                s.push_str(&format!("  - {}：{}\n", e.name, e.description));
+            }
+            if entries.len() > 20 {
+                s.push_str(&format!("  … 还有 {} 个\n", entries.len() - 20));
+            }
+            s.push_str("安装：/plugin install <技能名> 或 /plugin install <名称@市场>");
+            s
+        }
+        Err(e) => format!("⚠️ 市场搜索失败：{e}"),
+    }
+}
+
+/// `/plugin marketplace`：已配置市场源清单（带生态归属）。
+async fn plugin_marketplace_text() -> String {
+    match crate::commands::marketplace::marketplace_list().await {
+        Ok(sources) if sources.is_empty() => {
+            "还没有配置市场源。在设置「插件/技能」页添加，或直接用 /plugin install <git URL> 安装。"
+                .to_string()
+        }
+        Ok(sources) => {
+            let mut s = format!("🏪 市场源（共 {} 个）：\n", sources.len());
+            for m in &sources {
+                s.push_str(&format!(
+                    "  - {} [{}] {}\n",
+                    m.name,
+                    m.ecosystem(),
+                    m.source
+                ));
+            }
+            s.push_str("搜索：/plugin search <关键词>；安装：/plugin install <名称@市场>");
+            s
+        }
+        Err(e) => format!("⚠️ 读取市场源失败：{e}"),
+    }
+}
+
+/// `/plugin install` 目标解析：提取 --all/--git 旗标并判定是否 Git 源。
+fn parse_install_target(rest: &str) -> (String, bool, bool) {
+    let mut all = false;
+    let mut force_git = false;
+    let mut parts: Vec<&str> = Vec::new();
+    for tok in rest.split_whitespace() {
+        match tok {
+            "--all" => all = true,
+            "--git" => force_git = true,
+            _ => parts.push(tok),
+        }
+    }
+    let target = parts.join(" ");
+    let is_git = force_git
+        || target.contains("://")
+        || target.starts_with("git@")
+        || target.ends_with(".git");
+    (target, all, is_git)
+}
+
+/// `/plugin install …`：与设置页安装共用同一落盘 + 热加载路径（impl）。
+async fn plugin_install_action(
+    state: &Arc<AppState>,
+    app: &tauri::AppHandle,
+    session_id: &str,
+    rest: &str,
+) -> Outcome {
+    let (target, all, is_git) = parse_install_target(rest);
+    if target.is_empty() {
+        emit_system_event(app, session_id, plugin_usage_text());
+        return Outcome::Handled;
+    }
+    let outcome: Result<String, String> = if is_git {
+        crate::commands::marketplace::install_skill_from_git_impl(state, &target, "user", all).await
+    } else {
+        let (market, name) = match target.rsplit_once('@') {
+            Some((n, m)) => (m, n),
+            None => ("", target.as_str()),
+        };
+        crate::commands::marketplace::install_skill_from_marketplace_impl(
+            state, market, name, "user",
+        )
+        .await
+        .map(|_| name.to_string())
+    };
+    match outcome {
+        Ok(installed) => {
+            // 与面板安装同源：通知前端刷新插件列表
+            send_ui(app, "refresh-plugins", None, None);
+            emit_system_event(
+                app,
+                session_id,
+                format!(
+                    "✅ 已安装 {installed}（已热加载，聊天中 @技能 即可调用）。\n/plugin list 看已装清单；/plugins 打开管理面板。"
+                ),
+            );
+        }
+        Err(e) => {
+            emit_system_event(
+                app,
+                session_id,
+                format!(
+                    "⚠️ 安装失败：{e}\n检查技能名（/plugin search <关键词>）或市场源（/plugin marketplace）；Git 安装请确认 git 可用且 URL 正确。"
+                ),
+            );
+        }
+    }
+    Outcome::Handled
 }
 
 /// `/task-graph`：状态分布 + 前若干行。面板（TaskGraphPanel）里有子任务缩进、
@@ -2330,7 +2484,7 @@ fn skills_list_text(skills: &[crate::dto::SkillBrief]) -> String {
     if skills.len() > 30 {
         s.push_str(&format!("  … 还有 {} 个\n", skills.len() - 30));
     }
-    s.push_str("用法：输入框里打 @ 选技能，或直接写 @skill:<名称>（名称用上面这份）。\n/plugin 看已安装的插件包，安装与更新在「插件管理」面板里做。");
+    s.push_str("用法：输入框里打 @ 选技能，或直接写 @skill:<名称>（名称用上面这份）。\n/plugin 看已安装的插件包；/plugin install <技能名|名称@市场|git URL> 在聊天里直接安装。");
     s
 }
 
@@ -2631,6 +2785,67 @@ mod tests {
             );
             assert!(seen.insert(*name), "路由表重复登记 /{name}");
         }
+    }
+
+    /// `/plugin` 是 `/plugins` 的别名，必须归到同一路由（聊天安装入口靠它）。
+    #[test]
+    fn plugin_alias_routes_to_plugins() {
+        assert!(matches!(routed("plugin"), Some(Route::Plugins)));
+    }
+
+    /// `/plugin install` 目标解析：旗标提取与 Git 源判定。
+    #[test]
+    fn plugin_install_target_parses_flags_and_git_urls() {
+        let (t, all, git) = parse_install_target("https://github.com/x/y --all");
+        assert_eq!(t, "https://github.com/x/y");
+        assert!(all && git);
+        let (t, all, git) = parse_install_target("demo-skill@anthropic-official");
+        assert_eq!(t, "demo-skill@anthropic-official");
+        assert!(!all && !git);
+        let (t, _, git) = parse_install_target("owner/repo --git");
+        assert_eq!(t, "owner/repo");
+        assert!(git);
+        let (_, _, git) = parse_install_target("git@github.com:x/y.git");
+        assert!(git);
+        let (t, _, git) = parse_install_target("demo-skill");
+        assert_eq!(t, "demo-skill");
+        assert!(!git);
+    }
+
+    /// 用法文案必须覆盖全部子命令，否则用户不知道聊天里能装。
+    #[test]
+    fn plugin_usage_lists_subcommands() {
+        let text = plugin_usage_text();
+        for sub in ["list", "search", "marketplace", "install"] {
+            assert!(text.contains(sub), "/plugin 用法缺少 {sub}");
+        }
+    }
+
+    /// 聊天安装与面板安装共用同一热加载路径：impl 里丢了 reload_plugin_runtime，
+    /// /plugin install 装完的技能就不会进运行时，@ 菜单也找不到。
+    #[test]
+    fn plugin_install_impls_keep_hot_reload() {
+        let src = include_str!("marketplace.rs");
+        let market_impl = src
+            .split("fn install_skill_from_marketplace_impl")
+            .nth(1)
+            .expect("市场安装 impl 不见了");
+        let market_body = market_impl
+            .split("fn install_skill_from_git_impl")
+            .next()
+            .unwrap();
+        assert!(
+            market_body.contains("reload_plugin_runtime"),
+            "市场安装 impl 丢了热加载"
+        );
+        let git_impl = src
+            .split("fn install_skill_from_git_impl")
+            .nth(1)
+            .expect("Git 安装 impl 不见了");
+        assert!(
+            git_impl.contains("reload_plugin_runtime"),
+            "Git 安装 impl 丢了热加载"
+        );
     }
 
     /// 帮助与下拉同源：GUI 未接入的命令不出现在 /help 列表里

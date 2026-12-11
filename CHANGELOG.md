@@ -1,3 +1,40 @@
+## [1.0.648] — 2026-12-12
+
+### 多生态技能/插件在线安装（Claude Code / Codex / DeepSeek Harness / Pi）+ 卡片图标
+
+**根因**：`catalog.rs:93` 官方目录被清空（v1.0.625 连接器下架），设置「插件」页只剩空态文案；
+市场浏览 UI 仍在 `PluginManager.tsx` 但挂在工具 tab、不在设置页主视线；技能发现只扫 `.sinocode`/`.claude`；
+GUI 聊天只有 `/plugins`（开面板）没有 `/plugin install` 真执行。方案与取证见
+`docs/skill-install-multi-ecosystem-plan.md`（§6 实施状态）。
+
+**后端**（`crates/sinocode-plugins`）：
+- `resolution.rs`/`compat.rs`/`runtime.rs`：`DotDir` 增 `Codex(.codex)`/`Dsh(.dsh)`/`Agents(.agents)`/`Pi(.pi)`，
+  发现覆盖目录式 `<name>/SKILL.md` + 生态扁平 `<name>.md`（`compat.rs:1701` flat_ok 判定）；rank 只插入新生态、不重排既有优先级。
+- `marketplace.rs`：默认源 4→6（新增 `deepseek_harness()`(git,master)、`pi_skills()`(git,main)）；
+  `ecosystem()` 由 source/name 派生（不加持久化字段、避免配置迁移）；无 `marketplace.json` 的 git/local 仓库走
+  `synthesize_manifest()` 扫描目录式+扁平技能合成清单；`materialize_flat_skill()` 把扁平 .md 归一化为
+  `<name>/SKILL.md` 并接入 local/marketplace 两条安装分支，复用统一 place/校验/回滚。
+- 卡片图标：`MarketplaceSkillEntry.icon`（serde default）+ 清单条目透传；`read_skill_meta()` 取 frontmatter
+  `icon`/`emoji`/`logo`，合成清单两分支带 icon。
+
+**GUI**：
+- 设置「插件/技能」页新增 `SkillMarketplaceSection.tsx`：生态入口卡片（仓库外链+浏览技能）、市场源下拉、搜索、
+  结果卡片、一键安装，接入 `PluginSettingsSection.tsx`。图标 `SkillIcon` 三级兜底：URL 图片（onError 回退）→
+  emoji/短文本 → 名称哈希取色首字母头像；`usePlugins.ts` 增 `icon: string|null`。
+- 聊天 `/plugin`（复用 `plugins` 路由别名）支持 `list|search|marketplace|install`；`install` 解析 `名称@市场`/
+  Git URL/`--all`，与 Tauri 命令共用 `install_skill_from_marketplace_impl`/`install_skill_from_git_impl`
+  （同一落盘 + `reload_plugin_runtime` 热加载），成功后发 `refresh-plugins` → `ChatPanel.tsx` 桥接为
+  window `plugins-changed` 刷新面板。
+
+**边界**：不运行 DSH npm/cordis TS bundle 本体（只安装其 SKILL.md 技能）；Codex 无官方市场（入口链接 + Git 安装）；
+不默认开启 `extension-wasm`；Codex prompts→命令映射、自然语言安装 agent 工具化另立项。
+
+**验证**：`cargo test -p sinocode-plugins --lib marketplace` 49 passed；`--test ecosystem_skills` 2 +
+`--test market_install_repro` 6 全绿；`cargo test -p sinocode-gui slash` 24 passed（含 4 条新 `/plugin` 守卫测试）；
+`cargo check -p sinocode-gui --all-targets` 通过；`npm run typecheck` 通过；`scripts/check-wiring.ps1`
+174 条契约 0 失败（新增 chat-plugin-install-marketplace/git、flat-skill-materialize、ecosystem-skill-discovery、
+chat-plugin-refresh-bridge 5 条），无新增零引用模块。
+
 ## [1.0.647] — 2026-12-11
 
 ### 会话占位循环双根因修复（session_202612111714464680002 取证）+ 提示词打磨

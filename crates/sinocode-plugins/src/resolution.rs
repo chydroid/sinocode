@@ -28,18 +28,46 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Component, Path};
 
-/// 资源的点目录归属：SinoCode 自有目录还是 Claude Code 兼容目录
+/// 资源的点目录归属：SinoCode 自有目录与各生态兼容目录。
+///
+/// 技能（SKILL.md / 扁平 .md + name/description frontmatter）是 Claude Code /
+/// Codex / DeepSeek Harness / Pi 的公共原语，因此把四生态的技能根目录都纳入
+/// 发现范围；新增生态时加一个变体，`rank()` 与 `label()` 会强制你把它放进
+/// 优先级与诊断里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DotDir {
     Sinocode,
     Claude,
+    /// OpenAI Codex：`~/.codex/skills`、`<repo>/.codex/skills`
+    Codex,
+    /// DeepSeek Harness：`.dsh/skills`（项目/用户）
+    Dsh,
+    /// 跨生态约定目录 `.agents/skills`（DSH 亦扫描）
+    Agents,
+    /// Pi（earendil-works/pi）：`.pi/skills/<name>.md` 扁平技能
+    Pi,
 }
 
 impl DotDir {
+    /// 全部生态目录，按「自有 → Claude → Codex → DSH → Agents → Pi」优先级排列。
+    /// 发现/兜底扫描统一迭代它，避免各处硬编码目录列表漂移。
+    pub const ALL: [DotDir; 6] = [
+        DotDir::Sinocode,
+        DotDir::Claude,
+        DotDir::Codex,
+        DotDir::Dsh,
+        DotDir::Agents,
+        DotDir::Pi,
+    ];
+
     fn from_segment(s: &str) -> Option<Self> {
         match s {
             ".sinocode" => Some(Self::Sinocode),
             ".claude" => Some(Self::Claude),
+            ".codex" => Some(Self::Codex),
+            ".dsh" => Some(Self::Dsh),
+            ".agents" => Some(Self::Agents),
+            ".pi" => Some(Self::Pi),
             _ => None,
         }
     }
@@ -48,6 +76,10 @@ impl DotDir {
         match self {
             Self::Sinocode => ".sinocode",
             Self::Claude => ".claude",
+            Self::Codex => ".codex",
+            Self::Dsh => ".dsh",
+            Self::Agents => ".agents",
+            Self::Pi => ".pi",
         }
     }
 }
@@ -83,13 +115,21 @@ impl ResourceSource {
         match self {
             Self::Project(DotDir::Sinocode) => 0,
             Self::Project(DotDir::Claude) => 1,
-            Self::User(DotDir::Sinocode) => 2,
-            Self::User(DotDir::Claude) => 3,
-            Self::ProjectPackage { .. } => 4,
-            Self::UserPackage { .. } => 5,
+            Self::Project(DotDir::Codex) => 2,
+            Self::Project(DotDir::Dsh) => 3,
+            Self::Project(DotDir::Agents) => 4,
+            Self::Project(DotDir::Pi) => 5,
+            Self::User(DotDir::Sinocode) => 6,
+            Self::User(DotDir::Claude) => 7,
+            Self::User(DotDir::Codex) => 8,
+            Self::User(DotDir::Dsh) => 9,
+            Self::User(DotDir::Agents) => 10,
+            Self::User(DotDir::Pi) => 11,
+            Self::ProjectPackage { .. } => 12,
+            Self::UserPackage { .. } => 13,
             // 与已盖戳的项比较时排最后；全为 Unknown（测试场景）时按加载顺序，
             // 与旧的「先加载者优先」一致。
-            Self::Unknown => 6,
+            Self::Unknown => 14,
         }
     }
 
@@ -454,6 +494,42 @@ mod tests {
             .rank()
                 < ResourceSource::Unknown.rank()
         );
+    }
+
+    #[test]
+    fn rank_includes_new_ecosystems_in_order() {
+        // 新生态插入后仍保持「项目 > 用户 > 插件包」与生态内相对顺序
+        let order = [
+            ResourceSource::Project(DotDir::Sinocode),
+            ResourceSource::Project(DotDir::Claude),
+            ResourceSource::Project(DotDir::Codex),
+            ResourceSource::Project(DotDir::Dsh),
+            ResourceSource::Project(DotDir::Agents),
+            ResourceSource::Project(DotDir::Pi),
+            ResourceSource::User(DotDir::Sinocode),
+            ResourceSource::User(DotDir::Claude),
+            ResourceSource::User(DotDir::Codex),
+            ResourceSource::User(DotDir::Dsh),
+            ResourceSource::User(DotDir::Agents),
+            ResourceSource::User(DotDir::Pi),
+            ResourceSource::ProjectPackage {
+                dot: DotDir::Sinocode,
+                package: "p".into(),
+            },
+            ResourceSource::UserPackage {
+                dot: DotDir::Sinocode,
+                package: "p".into(),
+            },
+            ResourceSource::Unknown,
+        ];
+        for w in order.windows(2) {
+            assert!(
+                w[0].rank() < w[1].rank(),
+                "{} 应优先于 {}",
+                w[0].label(),
+                w[1].label()
+            );
+        }
     }
 
     #[test]

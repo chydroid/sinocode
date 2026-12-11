@@ -869,6 +869,31 @@ $contracts = @(
         # 供给方：core 定义公开 setter + evals runner 在 run 之前注入 case.acceptance。
         id = 'goal-gate-acceptance-supply'; needle = 'set_acceptance_spec'; minFiles = 2
         note = '宿主 API（construct.rs）与离线评估 runner 必须都能注入验收判据；少一处则对应入口的验收静默失效'
+    },
+    @{
+        # 多生态技能在线安装（2026-12-11）：聊天 /plugin install 与设置页市场安装
+        # 必须共用同一落盘 + 热加载 impl；删掉 slash.rs 调用点 = 聊天安装退回「只开面板」
+        id = 'chat-plugin-install-marketplace'; needle = 'install_skill_from_marketplace_impl('; minFiles = 2
+        note = 'marketplace.rs 命令 wrapper + slash.rs /plugin install 两处都须调市场安装 impl；少一处则该入口安装后不热加载'
+    },
+    @{
+        id = 'chat-plugin-install-git'; needle = 'install_skill_from_git_impl('; minFiles = 2
+        note = 'marketplace.rs 命令 wrapper + slash.rs /plugin install <git URL> 共用 Git 安装 impl'
+    },
+    @{
+        # 扁平 .md（Pi/DSH）安装归一化：定义 + 两条安装分支调用都在 marketplace.rs，按命中计
+        id = 'flat-skill-materialize'; needle = 'materialize_flat_skill('; minHits = 2
+        note = '扁平技能须归一化为 <name>/SKILL.md 再走统一 place/校验/回滚；只定义不调用 = Pi/DSH 扁平技能装不上'
+    },
+    @{
+        # 多生态目录发现：compat.rs 扁平加载判定须覆盖 Dsh/Agents/Pi（Codex 目录式另走 load_plugins_from_dir）
+        id = 'ecosystem-skill-discovery'; needle = 'DotDir::Dsh | DotDir::Agents | DotDir::Pi'; minFiles = 1
+        note = 'compat.rs flat_ok 判定漏掉新生态 = 对应生态扁平 .md 技能不被发现'
+    },
+    @{
+        # 聊天安装后通知前端刷新：slash.rs 发 refresh-plugins，ChatPanel.tsx 桥接为 window plugins-changed
+        id = 'chat-plugin-refresh-bridge'; needle = 'refresh-plugins'; minFiles = 1
+        note = 'slash.rs 安装成功须发 refresh-plugins；删掉则聊天装完插件面板不刷新（前端 ChatPanel 桥接另由 typecheck/test 守）'
     }
 )
 

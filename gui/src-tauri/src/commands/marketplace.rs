@@ -209,11 +209,21 @@ pub(crate) async fn install_skill_from_marketplace(
     skill_name: String,
     scope: String,
 ) -> Result<(), String> {
+    install_skill_from_marketplace_impl(&state, &market_name, &skill_name, &scope).await
+}
+
+/// 市场安装核心逻辑（Tauri 命令与 GUI 聊天 `/plugin install` 共用同一落盘 + 热加载路径）。
+pub(crate) async fn install_skill_from_marketplace_impl(
+    state: &Arc<AppState>,
+    market_name: &str,
+    skill_name: &str,
+    scope: &str,
+) -> Result<(), String> {
     // 校验 scope：禁止路径遍历、绝对路径、空字节
     if scope.contains('\0') {
         return Err("scope 包含非法空字节".to_string());
     }
-    let scope_path = std::path::Path::new(&scope);
+    let scope_path = std::path::Path::new(scope);
     if scope_path.is_absolute() {
         return Err(format!("scope 不允许使用绝对路径: {}", scope));
     }
@@ -234,7 +244,7 @@ pub(crate) async fn install_skill_from_marketplace(
         }
     }
 
-    let project_root = get_project_root(&state).await;
+    let project_root = get_project_root(state).await;
     let project_path = std::path::Path::new(&project_root);
     let client = sinocode_plugins::MarketplaceClient::new();
     let config = sinocode_plugins::MarketplaceConfig::load().await;
@@ -256,7 +266,7 @@ pub(crate) async fn install_skill_from_marketplace(
         found.ok_or_else(|| format!("未在任何市场找到技能: {}", skill_name))?
     } else {
         let source = config
-            .find(&market_name)
+            .find(market_name)
             .cloned()
             .ok_or_else(|| format!("未找到市场源: {}", market_name))?;
         let manifest = client
@@ -274,11 +284,11 @@ pub(crate) async fn install_skill_from_marketplace(
 
     // 带依赖解析：plugin.json 声明的子依赖从同一市场递归补装（缺失/失败告警不阻断）
     let installed = client
-        .install_skill_with_dependencies(&source, &entry, &scope, Some(project_path))
+        .install_skill_with_dependencies(&source, &entry, scope, Some(project_path))
         .await
         .map_err(|e| format!("{}", e))?;
-    let reload_root = get_project_root(&state).await;
-    reload_plugin_runtime(&state, &reload_root).await?;
+    let reload_root = get_project_root(state).await;
+    reload_plugin_runtime(state, &reload_root).await?;
     tracing::info!(
         "{} {} 从市场 {} 安装完成",
         match installed.kind {
@@ -299,22 +309,32 @@ pub(crate) async fn install_skill_from_git(
     scope: String,
     all: Option<bool>,
 ) -> Result<String, String> {
-    let project_root = get_project_root(&state).await;
+    install_skill_from_git_impl(&state, &git_url, &scope, all.unwrap_or(false)).await
+}
+
+/// Git 安装核心逻辑（Tauri 命令与 GUI 聊天 `/plugin install <git-url>` 共用）。
+pub(crate) async fn install_skill_from_git_impl(
+    state: &Arc<AppState>,
+    git_url: &str,
+    scope: &str,
+    all: bool,
+) -> Result<String, String> {
+    let project_root = get_project_root(state).await;
     let project_path = std::path::Path::new(&project_root);
     let client = sinocode_plugins::MarketplaceClient::new();
     if !sinocode_plugins::MarketplaceClient::check_git_available() {
         return Err("系统未安装 git".to_string());
     }
-    let installed = if all.unwrap_or(false) {
+    let installed = if all {
         let entries = client
-            .install_all_skills_from_git(&git_url, &scope, Some(project_path))
+            .install_all_skills_from_git(git_url, scope, Some(project_path))
             .await
             .map_err(|e| format!("{}", e))?;
         if entries.is_empty() {
             return Err("Git 仓库中未找到可安装的技能".to_string());
         }
         let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-        reload_plugin_runtime(&state, &project_root).await?;
+        reload_plugin_runtime(state, &project_root).await?;
         tracing::info!(
             "Git 集合仓库安装完成: 共 {} 个技能 ({})",
             names.len(),
@@ -323,10 +343,10 @@ pub(crate) async fn install_skill_from_git(
         format!("共安装 {} 个技能: {}", names.len(), names.join(", "))
     } else {
         let installed = client
-            .install_from_git(&git_url, &scope, Some(project_path))
+            .install_from_git(git_url, scope, Some(project_path))
             .await
             .map_err(|e| format!("{}", e))?;
-        reload_plugin_runtime(&state, &project_root).await?;
+        reload_plugin_runtime(state, &project_root).await?;
         tracing::info!(
             "{} {} 从 Git 安装完成",
             match installed.kind {
