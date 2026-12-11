@@ -2,7 +2,7 @@ import React from "react";
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { I18nProvider } from "../../i18n";
-import type { ToolCallDisplayItem } from "../../utils/chatTransformers";
+import type { ToolCallDisplayItem, ChatDisplayItem } from "../../utils/chatTransformers";
 import { MessageItem } from "./message-item";
 
 const makeItem = (overrides: Partial<ToolCallDisplayItem> = {}): ToolCallDisplayItem => ({
@@ -114,5 +114,38 @@ describe("工具卡片 intent 行", () => {
     expect(screen.queryByText("输入:")).toBeNull();
     fireEvent.click(screen.getByText("跑测试"));
     expect(screen.getByText("输入:")).toBeInTheDocument();
+  });
+});
+
+/// 渲染一条用户消息，返回其最外层指令框（items-end 右对齐容器）。
+const renderUserItem = (item: ChatDisplayItem, index: number) => {
+  const r = render(
+    <I18nProvider>
+      <MessageItem
+        item={item}
+        index={index}
+        isStreaming={false}
+        isExpanded={false}
+        onToggleExpand={vi.fn()}
+        onApproval={vi.fn()}
+        isRunning={false}
+      />
+    </I18nProvider>
+  );
+  const box = r.container.querySelector(".items-end");
+  if (!box) throw new Error("未找到用户指令框容器");
+  return box as HTMLElement;
+};
+
+describe("用户指令框上边距（避免右上角 TODO 任务条压住首行）", () => {
+  it("首条用户消息（index=0）上方至少留 18px 外部 margin", () => {
+    const box = renderUserItem({ type: "user", content: "帮我写个脚本" }, 0);
+    expect(box.className).toContain("mt-[18px]");
+  });
+
+  it("非首条用户消息沿用 mt-6（呼吸节奏），且 ≥18px", () => {
+    const box = renderUserItem({ type: "user", content: "再改一下" }, 1);
+    expect(box.className).toContain("mt-6");
+    expect(box.className).not.toContain("mt-[18px]");
   });
 });
