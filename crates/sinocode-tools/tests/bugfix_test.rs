@@ -122,18 +122,18 @@ fn test_default_timeout_ms() {
     );
 }
 
-/// 验证命令空闲超时默认值为 180 秒
+/// 验证命令空闲超时默认值为 8 小时（28800 秒）
 #[test]
 fn test_command_idle_timeout_default() {
     let context = ToolContext::default();
     assert_eq!(
         context.command_idle_timeout(),
-        180,
-        "命令空闲超时默认应为 180 秒"
+        28_800,
+        "命令空闲超时默认应为 28800 秒（与 run_command 8h 上限对齐）"
     );
 }
 
-/// 验证命令空闲超时越界时被钳制到合法区间 60..=900
+/// 验证命令空闲超时越界时被钳制到合法区间 60..=28800
 #[test]
 fn test_command_idle_timeout_clamp() {
     let context = ToolContext::default();
@@ -144,12 +144,16 @@ fn test_command_idle_timeout_clamp() {
     }
     assert_eq!(context.command_idle_timeout(), 60, "小于 60 应钳制到 60");
 
-    // 过大：钳制到 900
+    // 过大：钳制到 28800
     {
         let mut lock = context.command_idle_timeout_secs.write().unwrap();
-        *lock = 9999;
+        *lock = 99_999;
     }
-    assert_eq!(context.command_idle_timeout(), 900, "大于 900 应钳制到 900");
+    assert_eq!(
+        context.command_idle_timeout(),
+        28_800,
+        "大于 28800 应钳制到 28800"
+    );
 
     // 合法值原样返回
     {

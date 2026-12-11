@@ -736,7 +736,7 @@ function intentFromRawJson(raw: string): string {
 /**
  * 单次工具调用允许的最长 running 时长。
  *
- * 各工具的差异（子代理批级墙钟 1200s、`run_command` 自带 `timeout_ms` 的放宽）
+ * 各工具的差异（子代理批级墙钟 1200s、`run_command` 的 8 小时执行上限）
  * 由展示注册表（`utils/toolRegistry`）提供，此处只负责「未注册则用默认值」。
  */
 function staleMaxAgeMsOf(item: ToolCallDisplayItem, defaultMaxAgeMs: number): number {

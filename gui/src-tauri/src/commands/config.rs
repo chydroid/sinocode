@@ -1531,8 +1531,8 @@ pub(crate) async fn set_config_impl(
             }
             "command_idle_timeout_secs" => {
                 let n: u64 = value.parse().map_err(|e| format!("无效的数字: {}", e))?;
-                // 钳制到合法区间 60..=900
-                let clamped = n.clamp(60, 900);
+                // 钳制到合法区间 60..=28800（8 小时，与 run_command 上限对齐）
+                let clamped = n.clamp(60, 28_800);
                 config.agent.command_idle_timeout_secs = clamped;
                 // 热更新：立即写入 executor 的 ToolContext，使运行中/后续命令即时生效，无需重启
                 if let Ok(mut lock) = state.executor.context().command_idle_timeout_secs.write() {

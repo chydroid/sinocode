@@ -1391,7 +1391,7 @@ pub struct ToolContext {
 
     /// 命令"空闲超时"（秒）：只要命令有输出/进程存活就继续等待，
     /// 仅当连续 command_idle_timeout_secs 秒无任何输出时才判定为卡死，
-    /// 自动转为后台进程而非直接终止。默认 180，合法区间 60..=900。
+    /// 自动转为后台进程而非直接终止。默认 28800（8 小时），合法区间 60..=28800。
     /// 使用 Arc<RwLock> 支持在设置面板热更新后即时生效。
     #[serde(skip)]
     pub command_idle_timeout_secs: Arc<RwLock<u64>>,
@@ -1567,7 +1567,7 @@ impl Default for ToolContext {
             timeout_ms: 30_000,
             max_file_read_size: 10 * 1024 * 1024, // 10MB
             command_timeout_secs: 120,
-            command_idle_timeout_secs: Arc::new(RwLock::new(180)),
+            command_idle_timeout_secs: Arc::new(RwLock::new(28_800)),
             default_shell: Arc::new(RwLock::new(ShellKind::default())),
             os_sandbox_config: None,
             checkpoint_callback: Arc::new(RwLock::new(None)),
@@ -1709,15 +1709,15 @@ impl ToolContext {
         }
     }
 
-    /// 读取命令空闲超时（秒），越界值就地钳制到合法区间 60..=900。
-    /// 锁毒化时回退默认 180。
+    /// 读取命令空闲超时（秒），越界值就地钳制到合法区间 60..=28800（8h）。
+    /// 锁毒化时回退默认 28800（与 run_command 的 8 小时执行上限对齐）。
     pub fn command_idle_timeout(&self) -> u64 {
         let v = self
             .command_idle_timeout_secs
             .read()
             .map(|g| *g)
-            .unwrap_or(180);
-        v.clamp(60, 900)
+            .unwrap_or(28_800);
+        v.clamp(60, 28_800)
     }
 
     /// 读取当前默认命令体系；锁毒化时回退到 Git Bash。

@@ -499,7 +499,7 @@ export default function Settings({ onClose }: SettingsProps) {
     default_model: "",
     context_window: 200000,
     inference_timeout_secs: 120,
-    agent_timeout_secs: 3600,
+    agent_timeout_secs: 28_800,
     compaction_threshold: 150000,
   });
   const [testingConnection, setTestingConnection] = useState(false);
@@ -747,7 +747,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             default_model: cardDefaultModel,
             context_window: result.context_window ?? 200000,
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
-            agent_timeout_secs: result.agent_timeout_secs ?? 3600,
+            agent_timeout_secs: result.agent_timeout_secs ?? 28_800,
             compaction_threshold: result.compaction_threshold ?? 150000,
           });
           setAutoSelectModels(result.auto_select_models ?? []);
@@ -2630,8 +2630,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               </SettingField>
 
               <SettingField
-                label="Agent 总超时"
-                description="整个 Agent 运行（多轮推理+工具调用）的总超时时间（秒），默认 3600（60 分钟）"
+                label="Agent 无产出超时"
+                description="连续多久没有任何正文输出或工具有效执行才判定卡死（秒）；默认 28800（8 小时），与 run_command 单次执行上限对齐"
               >
                 <input
                   type="number"
@@ -3024,16 +3024,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
             <SettingField
               label="命令空闲超时（秒）"
-              description="执行命令（打包/编译/装环境等）连续无任何输出的最大间隔，超过后自动转入后台并看护；有输出就一直等。默认 180，合法范围 60–900 秒"
+              description="执行命令（打包/编译/装环境/科学计算等）连续无任何输出的最大间隔，超过后自动转入后台并看护；有输出就一直等。默认 28800（8 小时），合法范围 60–28800 秒"
               saving={savingKey === "command_idle_timeout_secs"}
               saved={savedKey === "command_idle_timeout_secs"}
             >
               <input
                 type="number"
-                value={config.command_idle_timeout_secs ?? 180}
+                value={config.command_idle_timeout_secs ?? 28_800}
                 onChange={(e) => { const n = Number(e.target.value); if (!isNaN(n)) updateConfig("command_idle_timeout_secs", n); }}
                 min={60}
-                max={900}
+                max={28_800}
                 step={1}
                 className="input w-full"
               />

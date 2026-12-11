@@ -55,12 +55,17 @@ impl ToolExecutor {
                     .to_string(),
             ));
         }
+        // 与前台路径同一上限：8 小时，超出部分钳制而非报错。
+        let explicit_timeout_ms =
+            explicit_timeout_ms.map(|ms| ms.min(super::run_command::MAX_RUN_COMMAND_TIMEOUT_MS));
+        // 未显式声明 timeout_ms 时同样以 8 小时为默认窗口：
+        // 否则 context 的 120s 默认会让 `timeout_to_background` 在 2 分钟就转后台，
+        // 与 run_command 的 8 小时执行上限不一致。
         let effective_timeout = match explicit_timeout_ms {
             Some(ms) => std::time::Duration::from_millis(ms),
-            None if self.context.command_timeout_secs > 0 => {
-                std::time::Duration::from_secs(self.context.command_timeout_secs)
+            None => {
+                std::time::Duration::from_millis(super::run_command::MAX_RUN_COMMAND_TIMEOUT_MS)
             }
-            None => std::time::Duration::from_millis(self.context.timeout_ms),
         };
 
         // 启动为后台进程

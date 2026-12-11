@@ -1392,7 +1392,7 @@ impl ToolRegistry {
                 "properties": {
                     "command": {"type": "string", "description": "命令"},
                     "cwd": {"type": "string", "description": "工作目录"},
-                    "timeout_ms": {"type": "integer", "description": "前台时限（毫秒）；到点命令转后台继续运行不终止，每 60s 自动查进度。长任务（编译/装依赖/测试）省略或设大（如 600000）"},
+                    "timeout_ms": {"type": "integer", "description": "前台时限（毫秒），上限 28800000（8 小时）；到点命令转后台继续运行不终止，每 60s 自动查进度。长任务（编译/装依赖/测试/科学计算）直接省略即默认 8 小时，不要传小值"},
                     "run_in_background": {"type": "boolean", "description": "后台运行，返回进程 ID", "default": false},
                     "timeout_to_background": {"type": "boolean", "description": "超时后自动转后台", "default": false},
                     "verify": {"type": "string", "description": "可选只读回读命令；主命令成功后执行，与 expect 比对"},

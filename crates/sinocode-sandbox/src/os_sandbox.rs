@@ -16,6 +16,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tracing::info;
+
+/// 未配置 `wall_clock_timeout_secs` 时的默认壁钟超时（秒）。
+///
+/// 与 `run_command` 的 8 小时执行上限对齐：OS 沙箱不应比工具本身更早杀掉
+/// 仍在正常推进的长构建/科学计算。仍可由配置项显式调小。
+const DEFAULT_WALL_CLOCK_TIMEOUT_SECS: u64 = 8 * 60 * 60;
 #[cfg(target_os = "linux")]
 use tracing::{debug, warn};
 
@@ -54,7 +60,7 @@ pub struct OsSandboxConfig {
     ///
     /// R7-BUG-008 修复：原实现将 `cpu_time_limit_secs` 同时用作 CPU 时间限制
     /// 和壁钟超时，导致 sleep/IO 密集命令被过早终止。新增此字段分离两种语义。
-    /// None 时回退到 `cpu_time_limit_secs`，再 None 时使用默认 120 秒（保持向后兼容）。
+    /// None 时回退到 `cpu_time_limit_secs`，再 None 时使用默认 8 小时（与 run_command 上限对齐）。
     #[serde(default)]
     pub wall_clock_timeout_secs: Option<u32>,
     /// 严格模式：沙箱不可用时拒绝执行而非静默降级
@@ -286,7 +292,9 @@ async fn execute_with_bubblewrap(
         .wall_clock_timeout_secs
         .or(config.cpu_time_limit_secs)
         .map(|s| std::time::Duration::from_secs(s as u64))
-        .unwrap_or(std::time::Duration::from_secs(120));
+        .unwrap_or(std::time::Duration::from_secs(
+            DEFAULT_WALL_CLOCK_TIMEOUT_SECS,
+        ));
 
     let result = tokio::time::timeout(
         timeout_duration,
@@ -350,7 +358,9 @@ async fn execute_with_seatbelt(
         .wall_clock_timeout_secs
         .or(config.cpu_time_limit_secs)
         .map(|s| std::time::Duration::from_secs(s as u64))
-        .unwrap_or(std::time::Duration::from_secs(120));
+        .unwrap_or(std::time::Duration::from_secs(
+            DEFAULT_WALL_CLOCK_TIMEOUT_SECS,
+        ));
 
     let result = tokio::time::timeout(
         timeout_duration,
@@ -549,7 +559,9 @@ async fn execute_with_process_limits(
         .wall_clock_timeout_secs
         .or(config.cpu_time_limit_secs)
         .map(|s| std::time::Duration::from_secs(s as u64))
-        .unwrap_or(std::time::Duration::from_secs(120));
+        .unwrap_or(std::time::Duration::from_secs(
+            DEFAULT_WALL_CLOCK_TIMEOUT_SECS,
+        ));
 
     // 同步创建子进程并将其加入 Job Object。
     // BUG-2.1 修复：补齐 CREATE_NO_WINDOW，与 execute_directly 保持一致，

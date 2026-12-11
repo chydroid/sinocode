@@ -1356,6 +1356,27 @@ impl SinoCodeConfig {
                 config.agent.max_low_output_iterations
             );
         }
+
+        // v1.0.648：run_command 单次执行上限提升到 8 小时（28800s）。
+        // 旧配置里仍是历史默认值（空闲 180s / Agent 总超时 3600s）时，
+        // 若不迁移，用户升级后命令仍会在 3 分钟被移交后台、卡片提前结束，
+        // 与「8 小时内保持运行中」的新语义不符。只在值恰好等于旧默认值时迁移，
+        // 保留用户显式改过的其它值。
+        let mut console_timeout_migrated = false;
+        if config.agent.command_idle_timeout_secs == 180 {
+            config.agent.command_idle_timeout_secs = 28_800;
+            console_timeout_migrated = true;
+        }
+        if config.agent.agent_timeout_secs == 3_600 {
+            config.agent.agent_timeout_secs = 28_800;
+            console_timeout_migrated = true;
+        }
+        if console_timeout_migrated {
+            warn!(
+                "检测到历史默认命令超时（空闲 180s / 总超时 3600s），已按 8 小时上限\
+                 （28800s）生效（仅本次运行内存迁移，未改写配置文件）"
+            );
+        }
     }
 
     /// 合并后的统一后处理：反序列化、环境变量覆盖、api_keys 规范化、
@@ -2111,8 +2132,8 @@ api_key_env = "OPENAI_API_KEY"
 max_iterations = 200
 # 推理超时时间（秒）
 inference_timeout_secs = 120
-# Agent 运行总超时（秒，默认 3600=60 分钟，包裹整个 agent.run()）
-agent_timeout_secs = 3600
+# Agent 运行总超时（秒，默认 28800=8 小时，包裹整个 agent.run()）
+agent_timeout_secs = 28800
 # 上下文压缩阈值（Token 数，超过此值触发压缩）
 # v1.0.282：150000 → 100000，更早压缩以降低长会话单次推理成本并提升模型聚焦
 compaction_threshold = 100000
@@ -2131,9 +2152,9 @@ thinking_only_timeout_secs = 600
 # 正文输出、工具成功执行、后台任务进度都会刷新基准；长编译/打包等正常工具
 # 推进不会触发切换。仅保留对模型卡死/无法连接的兜底。
 no_content_wall_clock_timeout_secs = 300
-# 命令空闲超时（秒，合法区间 60..=900）：仅当连续 N 秒无任何输出且进程仍存活，
-# run_command 才判定"卡死/静默"并自动转入后台执行（不硬杀）。默认 180。
-command_idle_timeout_secs = 180
+# 命令空闲超时（秒，合法区间 60..=28800）：仅当连续 N 秒无任何输出且进程仍存活，
+# run_command 才判定"卡死/静默"并自动转入后台执行（不硬杀）。默认 28800（8 小时）。
+command_idle_timeout_secs = 28800
 # Windows 默认命令体系：git_bash（默认，POSIX 语法）/ powershell（PowerShell 7 优先）
 default_shell = "git_bash"
 
@@ -3014,12 +3035,13 @@ mod tests {
 
         assert_eq!(config.agent.max_iterations, 200);
         assert_eq!(config.agent.inference_timeout_secs, 120);
-        assert_eq!(config.agent.agent_timeout_secs, 3600);
+        assert_eq!(config.agent.agent_timeout_secs, 28_800);
+        assert_eq!(config.agent.command_idle_timeout_secs, 28_800);
         assert_eq!(config.agent.compaction_threshold, 100_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
         assert_eq!(config.agent.default_shell, "git_bash");
-        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 3600s 且 0/上限校验合法
+        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 28800s 且 0/上限校验合法
         assert_eq!(config.agent.no_content_wall_clock_timeout_secs, 600);
         assert!(config.agent.validate().is_ok());
         let mut cfg = config.agent;
@@ -3027,6 +3049,24 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.no_content_wall_clock_timeout_secs = 3601; // 超上限非法
         assert!(cfg.validate().is_err());
+    }
+
+    /// 历史默认命令超时（180s / 3600s）应迁移到 8h；其它显式值保持不动
+    #[test]
+    fn test_legacy_console_timeout_migration() {
+        let mut config = SinoCodeConfig::default();
+        config.agent.command_idle_timeout_secs = 180;
+        config.agent.agent_timeout_secs = 3_600;
+        SinoCodeConfig::apply_legacy_agent_migrations(&mut config);
+        assert_eq!(config.agent.command_idle_timeout_secs, 28_800);
+        assert_eq!(config.agent.agent_timeout_secs, 28_800);
+
+        let mut custom = SinoCodeConfig::default();
+        custom.agent.command_idle_timeout_secs = 240;
+        custom.agent.agent_timeout_secs = 7_200;
+        SinoCodeConfig::apply_legacy_agent_migrations(&mut custom);
+        assert_eq!(custom.agent.command_idle_timeout_secs, 240);
+        assert_eq!(custom.agent.agent_timeout_secs, 7_200);
     }
 
     /// 测试配置序列化和反序列化
@@ -3108,6 +3148,38 @@ mod tests {
         config.save_to_file(&path).unwrap();
         let loaded = SinoCodeConfig::load_from_file(&path).unwrap();
         assert_eq!(loaded.agent.max_low_output_iterations, 16);
+    }
+
+    /// 历史默认命令超时（180s / 3600s）在配置加载路径上也要迁移到 8h
+    #[test]
+    fn test_legacy_console_timeouts_migrate_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[agent]
+command_idle_timeout_secs = 180
+agent_timeout_secs = 3600
+",
+        )
+        .unwrap();
+
+        let config = SinoCodeConfig::load_scope_file(&path);
+        assert_eq!(config.agent.command_idle_timeout_secs, 28_800);
+        assert_eq!(config.agent.agent_timeout_secs, 28_800);
+
+        // 用户显式改过的其它值不得被迁移误改
+        std::fs::write(
+            &path,
+            "[agent]
+command_idle_timeout_secs = 240
+agent_timeout_secs = 7200
+",
+        )
+        .unwrap();
+        let custom = SinoCodeConfig::load_scope_file(&path);
+        assert_eq!(custom.agent.command_idle_timeout_secs, 240);
+        assert_eq!(custom.agent.agent_timeout_secs, 7_200);
     }
 
     /// 用户显式选择的非历史默认值（32/8 等）必须保留，不能被迁移误改。

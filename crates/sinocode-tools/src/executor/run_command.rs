@@ -290,6 +290,10 @@ pub(super) async fn execute_run_command(
                 .to_string(),
         ));
     }
+    // 上限 8 小时（28800s）：打包/编译/科学计算这类任务可能运行极久。
+    // 超过上限的显式值钳制到上限，而不是报错浪费一轮模型往返；
+    // 到点后仍是「移交后台继续跑」，不会终止进程。
+    let explicit_timeout_ms = explicit_timeout_ms.map(clamp_run_command_timeout_ms);
     let effective_timeout = match explicit_timeout_ms {
         Some(ms) => std::time::Duration::from_millis(ms),
         None if context.command_timeout_secs > 0 => {
@@ -297,16 +301,15 @@ pub(super) async fn execute_run_command(
         }
         None => std::time::Duration::from_millis(context.timeout_ms),
     };
-    // v1.0.445：非流式路径的默认超时下限 180 秒。
+    // 非流式路径（无 output_callback，例如子代理/后台调用）的超时下限。
     //
     // 该路径用 `run_command_with_process_tree`（spawn_blocking 同步等待），到点只能
-    // 硬杀进程树、无法像流式路径那样移交后台。生产配置里 `command_timeout_secs`
-    // 默认 120 秒偏短，编译/装依赖类命令常在接近完成时被杀 —— 这是「run_command
-    // 经常中断」的另一来源（流式路径之外的场景，例如子代理 / 无 output_callback 的调用）。
+    // 硬杀进程树、无法像流式路径那样移交后台。此前上限 180 秒会让编译/科学计算
+    // 在接近完成时被杀。现与流式路径统一：默认就有 8 小时窗口。
     //
-    // 这里只对**默认值**（模型未显式传 timeout_ms）抬高下限，不动显式传值：
+    // 只对**默认值**（模型未显式传 timeout_ms）抬高下限，不动显式传值：
     // 模型明确要求短超时时属其本意，应予尊重。
-    const NON_STREAMING_MIN_TIMEOUT_SECS: u64 = 180;
+    const NON_STREAMING_MIN_TIMEOUT_SECS: u64 = MAX_RUN_COMMAND_TIMEOUT_SECS;
     let effective_timeout = if explicit_timeout_ms.is_none() {
         effective_timeout.max(std::time::Duration::from_secs(
             NON_STREAMING_MIN_TIMEOUT_SECS,
@@ -314,6 +317,9 @@ pub(super) async fn execute_run_command(
     } else {
         effective_timeout
     };
+    // 上下文默认值同样封顶 8 小时，避免配置里写入更大值绕过上限。
+    let effective_timeout =
+        effective_timeout.min(std::time::Duration::from_millis(MAX_RUN_COMMAND_TIMEOUT_MS));
 
     // 是否启用流式输出（默认 true，且需要 output_callback 可用）
     let stream_output = args.get("stream").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -516,21 +522,39 @@ pub(super) async fn execute_run_command(
     apply_inline_verify(res, args, context, executor).await
 }
 
+/// `run_command` 单次执行的硬上限：8 小时（28800 秒）。
+///
+/// 打包/构建、全量测试、科学计算等任务可能运行很久；此前 180 秒/30 分钟级别的
+/// 兜底会把仍在正常推进的命令判成"中断/长驻"，用户无从区分「任务出错」与
+/// 「只是还没跑完」。此处把工具自身的执行窗口统一抬到 8 小时：
+/// - 显式 `timeout_ms` 超过该值时钳制到上限（不报错浪费一轮往返）；
+/// - 上下文默认值同样封顶，避免配置绕过；
+/// - 到点仍按原语义「移交后台继续运行」，不终止进程。
+pub(crate) const MAX_RUN_COMMAND_TIMEOUT_MS: u64 = 28_800_000;
+
+/// 把显式 `timeout_ms` 钳制到 8 小时上限（0 已在上游拒绝）。
+pub(crate) fn clamp_run_command_timeout_ms(ms: u64) -> u64 {
+    ms.min(MAX_RUN_COMMAND_TIMEOUT_MS)
+}
+
+/// 同上，秒制（供非流式路径与前端阈值对齐）。
+pub(crate) const MAX_RUN_COMMAND_TIMEOUT_SECS: u64 = 28_800;
+
 /// 流式执行命令：使用 spawn + 逐行读取，实时通过回调发送输出
 ///
 /// 前台执行总时长兜底（秒）：即使命令持续输出不触发"空闲超时"，只要在前台执行达到该
 /// 界限且进程仍存活，就判定为长驻进程（模拟器/服务器/watch 等）自动转入后台返回，
-/// 避免不解退出的驻留进程无限阻塞整个 agent 循环直到任务级超时被误判为失败。
+/// 避免不退出的驻留进程无限阻塞整个 agent 循环直到任务级超时被误判为失败。
 ///
-/// v1.0.445：600 → 180 秒，与 `command_idle_timeout` 默认值对齐。
-/// 原 600s 意味着持续输出的长命令要占住 agent 整整 10 分钟才转后台，
-/// 期间用户无法插话、agent 无法推进下一步；180s 后即移交后台并由
-/// 看护任务每 60s 轮询，兼顾"不误杀"与"不阻塞"。
-pub(super) const MAX_FOREGROUND_WALL: u64 = 180;
+/// v1.0.648：180 → 28800 秒，与 `run_command` 的 8 小时执行上限对齐。
+/// 长构建/科学计算在没有输出时不应被 3 分钟兜底踢进后台（那会让卡片提前结束、
+/// 用时停止增长，看起来像任务已中断）；真正的常驻进程可显式用小 `timeout_ms`
+/// 或 `run_in_background`，到点仍是移交后台而非终止。
+pub(super) const MAX_FOREGROUND_WALL: u64 = MAX_RUN_COMMAND_TIMEOUT_SECS;
 
 /// 前台执行总时长上限：模型显式传入的 `timeout_ms` 大过兜底值时以显式值为准。
 ///
-/// `MAX_FOREGROUND_WALL` 是为「不显式传超时也别把 agent 卡死」准备的兜底，它不该
+/// `MAX_FOREGROUND_WALL` 是「不显式传超时也别把 agent 卡死」的兜底，它不该
 /// 反过来架空模型明确表达的超时意图。此前两条判定同在 100ms tick 分支里，180 秒的
 /// 兜底**先于**用户 timeout 命中，等于把显式 timeout 的上限压到 180 秒——
 /// 【会话实证】session_202611042048359350000（2026-11-05 00:58）里 `cargo test`
@@ -541,6 +565,7 @@ pub(super) const MAX_FOREGROUND_WALL: u64 = 180;
 /// NON_STREAMING_MIN_TIMEOUT_SECS 的注释），这里与它对齐同一口径。
 /// 两条路径到点都只是移交后台、不终止进程，故放大上限不会造成进程泄漏；
 /// 外层仍有 agent 超时兜底，不存在"前台无限阻塞"。
+/// v1.0.648：兜底与显式上限统一为 8 小时。
 pub(super) fn foreground_wall_cap(
     user_timeout: Option<std::time::Duration>,
 ) -> std::time::Duration {
@@ -829,7 +854,7 @@ pub(super) async fn execute_run_command_streaming(
                     // ② 空闲看门狗：连续 idle_timeout 秒无任何输出且进程仍存活，
                     // 判定为"卡死/静默"，转后台（不硬杀）。
                     //
-                    // 必须先于③判断：两者默认都是 180 秒，旧顺序让「一声不响」的命令
+                    // 必须先于③判断：两者默认都是 28800 秒（8h），旧顺序让「一声不响」的命令
                     // 抢先命中③，回给模型的却是 hand_off 文案「命令持续输出，但前台执行
                     // 时间较长仍未退出」——恰好把事实说反，模型据此以为自己在等的还是进度
                     // 输出，于是反复去 tail 后台日志。让「无输出」走它自己的文案。

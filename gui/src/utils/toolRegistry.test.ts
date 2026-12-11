@@ -6,7 +6,7 @@ import {
   registerTool,
   FILE_EDITING_TOOL_NAMES,
   LONG_RUNNING_TOOL_MAX_AGE_MS,
-  RUN_COMMAND_TIMEOUT_MARGIN_MS,
+  RUN_COMMAND_MAX_AGE_MS,
 } from "./toolRegistry";
 
 describe("toolRegistry：工具展示能力注册表", () => {
@@ -35,16 +35,24 @@ describe("toolRegistry：工具展示能力注册表", () => {
     expect(toolRunningTimeoutMs("task", null, 150_000)).toBe(LONG_RUNNING_TOOL_MAX_AGE_MS);
   });
 
-  it("run_command 按声明的 timeout_ms 放宽，未声明时沿用默认值", () => {
+  it("run_command 统一使用 8 小时 + 余量的兜底阈值（不再按声明值缩短）", () => {
+    // 声明 600s 只约束后端前台窗口；终态事件到达前，前端保持运行中的上限
+    // 必须覆盖到 run_command 自身的 8 小时执行上限。
     expect(
       toolRunningTimeoutMs("run_command", { timeout_ms: 600_000 }, 150_000)
-    ).toBe(600_000 + RUN_COMMAND_TIMEOUT_MARGIN_MS);
-    // 声明值小于默认值时仍取默认值，不缩短既有兜底
-    expect(toolRunningTimeoutMs("run_command", { timeout_ms: 1_000 }, 150_000)).toBe(150_000);
-    // 未声明 / 非法值 → 交给调用方默认值
-    expect(toolRunningTimeoutMs("run_command", {}, 150_000)).toBeUndefined();
-    expect(toolRunningTimeoutMs("run_command", { timeout_ms: "abc" }, 150_000)).toBeUndefined();
-    expect(toolRunningTimeoutMs("run_command", null, 150_000)).toBeUndefined();
+    ).toBe(RUN_COMMAND_MAX_AGE_MS);
+    // 声明值小于 8h 时同样不能缩短前端兜底
+    expect(toolRunningTimeoutMs("run_command", { timeout_ms: 1_000 }, 150_000)).toBe(
+      RUN_COMMAND_MAX_AGE_MS
+    );
+    // 未声明 / 非法值 / 空参数 → 同样返回 8h 兜底
+    expect(toolRunningTimeoutMs("run_command", {}, 150_000)).toBe(RUN_COMMAND_MAX_AGE_MS);
+    expect(toolRunningTimeoutMs("run_command", { timeout_ms: "abc" }, 150_000)).toBe(
+      RUN_COMMAND_MAX_AGE_MS
+    );
+    expect(toolRunningTimeoutMs("run_command", null, 150_000)).toBe(RUN_COMMAND_MAX_AGE_MS);
+    // 阈值必须大于后端 28800s，避免临界点误判
+    expect(RUN_COMMAND_MAX_AGE_MS).toBeGreaterThan(28_800_000);
   });
 
   it("普通工具不声明超时差异", () => {

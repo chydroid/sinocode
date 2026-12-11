@@ -1813,20 +1813,22 @@ describe("appendEvents", () => {
     expect(result[0]).toBe(longRun); // 引用不变
   });
 
-  it("markStaleRunningTools：run_command 超过 timeout_ms + 余量后仍兜底标中断", () => {
+  it("markStaleRunningTools：run_command 声明短 timeout_ms 时，超过该值仍未被标中断", () => {
+    // 声明 600s 只约束后端前台窗口；到点后端会「移交后台」并回 finished。
+    // 在终态事件到达前，前端不能凭 150s/600s 自行判定中断。
     const overtime: ChatDisplayItem = {
       type: "tool_call",
       call_id: "rc-2",
       tool_name: "run_command",
       tool_args: JSON.stringify({ command: "cargo build", timeout_ms: 600_000 }),
       status: "running",
-      startedAt: Date.now() - 700_000, // > 600s + 60s 余量
+      startedAt: Date.now() - 700_000,
     };
     const result = markStaleRunningTools([overtime], 150_000);
-    expect(asToolCall(result[0]).status).toBe("interrupted");
+    expect(asToolCall(result[0]).status).toBe("running");
   });
 
-  it("markStaleRunningTools：run_command 未声明 timeout_ms 时沿用默认阈值", () => {
+  it("markStaleRunningTools：run_command 未声明 timeout_ms 时也保持运行中（不再 150s 误判）", () => {
     const noTimeout: ChatDisplayItem = {
       type: "tool_call",
       call_id: "rc-3",
@@ -1836,6 +1838,20 @@ describe("appendEvents", () => {
       startedAt: Date.now() - 200_000,
     };
     const result = markStaleRunningTools([noTimeout], 150_000);
+    expect(asToolCall(result[0]).status).toBe("running");
+    expect(result[0]).toBe(noTimeout); // 引用不变：不触发无谓重渲染
+  });
+
+  it("markStaleRunningTools：run_command 超过 8 小时 + 余量后仍兜底标中断（兜底仍生效）", () => {
+    const overtime: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "rc-4",
+      tool_name: "run_command",
+      tool_args: JSON.stringify({ command: "cargo build" }),
+      status: "running",
+      startedAt: Date.now() - (28_800_000 + 120_000),
+    };
+    const result = markStaleRunningTools([overtime], 150_000);
     expect(asToolCall(result[0]).status).toBe("interrupted");
   });
 

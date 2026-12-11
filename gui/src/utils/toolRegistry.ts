@@ -25,8 +25,17 @@ export interface ToolRegistryEntry {
 /** 长耗时工具的超时阈值：后端批级墙钟 1200s，留 300s 收尾余量。 */
 export const LONG_RUNNING_TOOL_MAX_AGE_MS = 1_500_000;
 
-/** run_command 收尾余量：工具自身 timeout_ms 之外再给 60s，避免临界点误判。 */
+/** run_command 收尾余量：8 小时执行上限之外再给 60s，避免临界点误判。 */
 export const RUN_COMMAND_TIMEOUT_MARGIN_MS = 60_000;
+
+/**
+ * run_command 的前端兜底阈值上限：8 小时（28800s）+ 收尾余量。
+ *
+ * 后端单次执行上限就是 28800s；前端「残留 running」兜底必须不小于它，
+ * 否则命令仍在正常执行（尤其是长时间无输出的编译/科学计算）时，
+ * 卡片会先被标成「已中断」，误导用户以为工具执行出错、用时也停止增长。
+ */
+export const RUN_COMMAND_MAX_AGE_MS = 28_800_000 + RUN_COMMAND_TIMEOUT_MARGIN_MS;
 
 const registry = new Map<string, ToolRegistryEntry>();
 
@@ -87,13 +96,10 @@ for (const name of ["run_subagents_parallel", "task"]) {
   });
 }
 
-// run_command 自己声明了 timeout_ms 时，后端会合法地跑到该时限
+// run_command 的执行上限是 8 小时；在它返回终态事件之前，前端一律保持
+// 「运行中」，让「已用 Ns」继续增长。此前只在模型显式传 timeout_ms 时放宽，
+// 未传时沿用 150s 兜底：长构建跑到 150s 就被标成「已中断」，而命令其实还在跑。
 registerTool("run_command", {
-  runningTimeoutMs: (args, defaultMaxAgeMs) => {
-    const declared = Number(args?.timeout_ms);
-    if (Number.isFinite(declared) && declared > 0) {
-      return Math.max(defaultMaxAgeMs, declared + RUN_COMMAND_TIMEOUT_MARGIN_MS);
-    }
-    return undefined;
-  },
+  runningTimeoutMs: (_args, defaultMaxAgeMs) =>
+    Math.max(defaultMaxAgeMs, RUN_COMMAND_MAX_AGE_MS),
 });

@@ -1739,7 +1739,8 @@ pub struct AgentLoopConfig {
     /// 整个 Agent 运行的总超时时间（秒）
     ///
     /// 与 `inference_timeout_secs` 解耦：后者保护单次 LLM 调用，本字段保护整个
-    /// agent.run() 的「静止窗口」。语义为**产出感知滚动超时**（默认 3600s）：
+    /// agent.run() 的「静止窗口」。语义为**产出感知滚动超时**（默认 28800s = 8h，
+    /// 与 run_command 单次上限对齐）：
     /// 只要近期有正文输出或有工具在有效执行，滚动基准 `last_activity_instant`
     /// 就会被重置，持续推进的长任务不会因固定墙钟被误停；仅当整个窗口内既无
     /// 正文、也无工具活动（模型/网络真正卡死）才触发，并先自动注入一次「继续」
@@ -1943,7 +1944,7 @@ pub struct AgentLoopConfig {
     ///
     /// 与 `thinking_only_timeout_secs`（单次流式推理内）互补：模型可能
     /// 陷入"思考→工具调用→再思考"的跨流循环，每个流都很短（以工具调用
-    /// 结束），单流超时无法触发，导致循环直到总超时（3600s）才被中断，
+    /// 结束），单流超时无法触发，导致循环直到总超时（默认 8h）才被中断，
     /// 期间前端被事件洪泛冻结、停止按钮无效。本字段在 run 循环层面兜底。
     /// 默认 180 秒（3 分钟），0 表示禁用（仅依赖总超时）。
     #[serde(default = "default_no_content_timeout_secs")]
@@ -2009,7 +2010,8 @@ pub struct AgentLoopConfig {
     pub no_mutation_stall_secs: u64,
 
     /// 命令"空闲超时"（秒）：仅当连续 N 秒无任何输出且进程仍存活时才判定为
-    /// "卡死/静默"，此时 run_command 自动转入后台执行（不硬杀）。默认 180，合法区间 60..=900。
+    /// "卡死/静默"，此时 run_command 自动转入后台执行（不硬杀）。默认 28800（8 小时），
+    /// 合法区间 60..=28800；与 `run_command` 的单次执行上限对齐。
     #[serde(default = "default_command_idle_timeout_secs")]
     pub command_idle_timeout_secs: u64,
 
@@ -2387,13 +2389,13 @@ impl AgentLoopConfig {
                 self.no_mutation_stall_secs
             )));
         }
-        // command_idle_timeout_secs 校验：必须落在 60..=900，否则警告。
+        // command_idle_timeout_secs 校验：必须落在 60..=28800（8h），否则警告。
         // 运行期 getter（command_idle_timeout()）与 GUI set_config 已做实时钳制，
         // 此处仅日志告警，不在此 &self 校验中就地写入。
-        if !(60..=900).contains(&self.command_idle_timeout_secs) {
-            let clamped = self.command_idle_timeout_secs.clamp(60, 900);
+        if !(60..=28_800).contains(&self.command_idle_timeout_secs) {
+            let clamped = self.command_idle_timeout_secs.clamp(60, 28_800);
             warn!(
-                "AgentLoopConfig.command_idle_timeout_secs={} 越界，运行期会钳制到 {}（合法区间 60..=900）",
+                "AgentLoopConfig.command_idle_timeout_secs={} 越界，运行期会钳制到 {}（合法区间 60..=28800）",
                 self.command_idle_timeout_secs, clamped
             );
         }

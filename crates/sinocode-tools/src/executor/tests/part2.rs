@@ -550,76 +550,60 @@ async fn test_run_command_user_timeout_converts_to_background_not_kill() {
     let _ = executor.kill_background_process(bg_id).await;
 }
 
-/// 回归测试：非流式路径的**默认**超时下限被抬到 180 秒。
+/// 回归测试：非流式路径的**默认**超时下限为 8 小时。
 ///
-/// 生产配置 `command_timeout_secs = 120` 偏短，编译/装依赖类命令常在
-/// 接近完成时被杀。修复后未显式传 timeout_ms 时下限为 180s。
-/// 注意：显式传 timeout_ms 仍按模型本意生效（不被抬高）。
-#[tokio::test]
-async fn test_non_streaming_default_timeout_floor_is_180s() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let registry = Arc::new(ToolRegistry::default());
-    let mut context = test_context(temp_dir.path());
-    // 模拟生产配置：command_timeout_secs = 120（低于 180 下限）
-    context.command_timeout_secs = 120;
-    // 无 output_callback → 走非流式路径
-    context.output_callback = Arc::new(std::sync::RwLock::new(None));
-    let _executor = ToolExecutor::new(registry, context);
+/// 生产配置 `command_timeout_secs = 120`、`timeout_ms = 30000` 都远短于
+/// 编译/科学计算的真实耗时。未显式传 timeout_ms 时，下限必须抬到 8h，
+/// 否则无 output_callback 的路径（子代理 / 后台调用）会在接近完成时被杀。
+/// 显式传 timeout_ms 仍按模型本意生效（只做 8h 上限钳制）。
+#[test]
+fn test_non_streaming_default_timeout_floor_is_8h() {
+    assert_eq!(MAX_RUN_COMMAND_TIMEOUT_SECS, 28_800);
+}
 
-    // 直接验证下限常量与换算：180s = 180_000ms
-    // （不真正跑命令，避免测试挂 3 分钟）
-    const NON_STREAMING_MIN_TIMEOUT_SECS: u64 = 180;
+/// 回归测试：前台总时长上限 `MAX_FOREGROUND_WALL` 为 8 小时。
+///
+/// 长构建/科学计算可能长时间没有输出；3 分钟兜底会把仍在正常执行的命令
+/// 提前移交后台，工具卡片随之结束、用时停止增长（看起来像已中断）。
+#[test]
+fn test_max_foreground_wall_is_8h() {
     assert_eq!(
-        NON_STREAMING_MIN_TIMEOUT_SECS, 180,
-        "非流式默认超时下限应为 180 秒"
-    );
-    assert!(
-        std::time::Duration::from_secs(120) < std::time::Duration::from_secs(180),
-        "生产默认 120s 应小于新下限 180s（否则本修复无意义）"
+        MAX_FOREGROUND_WALL, 28_800,
+        "前台总时长上限应为 28800 秒（与 run_command 执行上限对齐）"
     );
 }
 
-/// 回归测试：前台总时长上限 `MAX_FOREGROUND_WALL` 由 600 下调到 180 秒。
-///
-/// 600s 意味着持续输出的长命令要占住 agent 整整 10 分钟才转背景，
-/// 期间用户无法插话、agent 无法推进下一步。
+/// 回归测试：显式 `timeout_ms` 只受 8 小时上限约束，不被更小的兜底架空。
 #[test]
-fn test_max_foreground_wall_is_180s() {
-    assert_eq!(
-        MAX_FOREGROUND_WALL, 180,
-        "前台总时长上限应为 180 秒（与 command_idle_timeout 默认值对齐）"
-    );
-}
-
-/// 回归测试：显式 `timeout_ms` 不再被 180 秒兜底提前架空。
-///
-/// 【会话实证】session_202611042048359350000（2026-11-05 00:58）里 `cargo test`
-/// 显式传了 `timeout_ms: 900000`，却在 180 秒处被判定为「长驻进程」移交后台，
-/// 模型只能另加 3 次调用去轮询后台日志——而它要的就是在前台拿到测试结果。
-#[test]
-fn test_foreground_wall_cap_honors_explicit_timeout() {
+fn test_foreground_wall_cap_and_timeout_clamp() {
     let secs = |d: std::time::Duration| d.as_secs();
 
-    // 不传超时：沿用 180s 兜底（持续输出的长命令不该占住 agent 更久）
-    assert_eq!(secs(foreground_wall_cap(None)), 180);
+    // 不传超时：沿用 8h 兜底
+    assert_eq!(secs(foreground_wall_cap(None)), 28_800);
 
-    // 传了比兜底更短的超时：兜底仍是下限。显式短超时若直接当上限用，
-    // 会让「前台跑 30 秒」这类调用比不传参数更早被赶进后台。
+    // 显式短超时：前台兜底仍是 8h，短超时由 user_timeout 分支自行移交后台
     assert_eq!(
         secs(foreground_wall_cap(Some(std::time::Duration::from_secs(
             60
         )))),
-        180,
+        28_800,
         "小于兜底的显式超时不应缩短前台窗口"
     );
 
-    // 传了比兜底更长的超时：以显式值为准（实测的 900s 场景）
+    // 显式长超时：以显式值为准
     assert_eq!(
         secs(foreground_wall_cap(Some(std::time::Duration::from_secs(
-            900
+            30_000
         )))),
-        900,
+        30_000,
         "显式 timeout_ms 大过兜底时应作为前台上限"
+    );
+
+    // 显式 timeout_ms 超过 8h：钳制到 28800000ms，而不是报错
+    assert_eq!(clamp_run_command_timeout_ms(28_800_000), 28_800_000);
+    assert_eq!(
+        clamp_run_command_timeout_ms(24 * 60 * 60 * 1000),
+        28_800_000
     );
 }
 

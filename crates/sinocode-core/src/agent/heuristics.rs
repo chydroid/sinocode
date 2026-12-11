@@ -576,8 +576,12 @@ pub(super) fn default_stream_idle_timeout_secs() -> u64 {
 }
 
 /// `command_idle_timeout_secs` 的默认值函数（供 serde 属性使用）
+///
+/// v1.0.648：180 → 28800（8 小时）。长构建/科学计算可能很久没有新输出，
+/// 3 分钟无输出就转后台会让工具卡片提前结束、用时停止增长，看起来像任务中断。
+/// 常驻进程可显式传较小的 `timeout_ms` 或直接用后台模式。
 pub(super) fn default_command_idle_timeout_secs() -> u64 {
-    180
+    28_800
 }
 
 /// Windows 默认命令体系：`git_bash`（POSIX 语法）。
@@ -588,10 +592,11 @@ pub(super) fn default_shell_kind() -> String {
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
 ///
 /// 语义是「产出感知滚动超时」：正文输出或工具有效执行都会重置基准，只有
-/// 整个窗口内既无正文也无工具活动才触发。v1.0.627 提高到 3600s，给多轮
-/// 长推理审查留出余量；跨轮空转仍由 13 轮 Think-only 阶梯更早收敛。
+/// 整个窗口内既无正文也无工具活动才触发。v1.0.648 提高到 28800s（8 小时），
+/// 与 run_command 的单次执行上限对齐——否则设置页显示的「总超时」会小于
+/// 合法的最长命令。真正的卡死仍由 no_content_timeout（600s）等守卫更早收敛。
 pub(super) fn default_agent_timeout_secs() -> u64 {
-    3600
+    28_800
 }
 
 /// `goal_judge_before_stop` 的默认值函数（供 serde 属性使用）
