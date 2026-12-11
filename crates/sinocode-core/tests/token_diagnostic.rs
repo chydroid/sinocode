@@ -76,8 +76,13 @@ fn greeting_baseline_stays_within_budget() {
     // 2026-12-02：定时任务 5 个工具名与媒体生成的 2 个延迟工具名进入
     // available-tools 清单，本地估算 +112 → 8762；同样属于有意能力扩展，
     // 护栏抬到 8800，仍严防数量级回归。
+    // 2026-12-11（v1.0.646 根因修复）：DEFAULT_SYSTEM_PROMPT 三条增量（铁律新增
+    // 「推理中的计划不算进展 / deferred tools 按名直调」两条 + 原则 3 探索有界同轮首改、
+    // 原则 6 灾难命令清单）使基线 8800 → 8876。均为「占位循环 / 危险命令误拦 / 错误
+    // 重试误导」修复刻意保留的弱模型护栏，非膨胀；护栏抬到 8900，余量 24。
+    // 再次膨胀须先删冗余项腾预算，不得继续抬护栏。
     assert!(
-        subtotal <= 8_800,
+        subtotal <= 8_900,
         "greeting baseline grew to {subtotal} local tokens; base prompt/tool schemas are ballooning again"
     );
     // MCP must be off in this baseline; a connected MCP server would blow the budget.
