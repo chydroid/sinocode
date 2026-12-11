@@ -1,3 +1,35 @@
+## [1.0.649] — 2026-12-11
+
+### 修复 Pi/DSH「暂无可用市场源」+ 生态入口纠正为真实技能仓库
+
+**根因**：① 存量 `marketplaces.json` 已完成 legacy 迁移后 `load()` 不再触发 `migrate_legacy`，
+新生态默认源（DSH/Pi）永远补不进去，设置页生态卡片找不到匹配源即提示「暂无可用市场源」；
+② Codex/Pi 入口链接与 fallback 源指向客户端本体仓库（`openai/codex`、`earendil-works/pi`），
+不是技能/插件仓库（用户指出）。
+
+**真实技能仓库核实**（git ls-remote + 浅克隆确认结构）：
+- Codex：**openai/skills**（main，44 个 `skills/.curated/<name>/SKILL.md`，depth 2 可被
+  `collect_skill_dirs` 扫出；Codex 官方 skill-installer 与 DSH 文档均引用此仓）。
+- Pi：**badlogic/pi-skills**（main，8 个根目录目录式 `<name>/SKILL.md`；Pi 官方文档
+  `docs/skills.md` 唯一引用的技能集合；`earendil-works/pi-skills` 不存在）。
+- DSH：无独立市场仓库（官方文档明言不内置索引源），技能就在 harness 仓 `.agents/skills`
+  （22 个可扫出）；入口链接改指 `.agents/skills` 子树。
+
+**修复**（`crates/sinocode-plugins/src/marketplace.rs`）：
+- 新增 `defaults_version` 字段（旧文件反序列化为 0），`load()` 一次性 `supplement_new_defaults()`
+  补齐 Codex/DSH/Pi 源后置为最新；用户删除的源不会被再次加回。
+- 新增 `codex_skills()` 默认源（git/main/openai/skills）；`pi_skills()` 改指 badlogic/pi-skills；
+  默认源 6→7。`supplement_new_defaults()` 同时纠正早期 fallback 的错误源
+  （codex-skills：openai/codex→openai/skills；pi-skills：earendil-works/pi→badlogic/pi-skills），
+  按 name+source 去重不产生重复条目。
+- `parse_source` 对 openai/skills、badlogic/pi-skills 用规范定义（git/main）；
+  `ecosystem()` pi 分支兼容 badlogic/ 与 earendil-works/。
+- 前端 `SkillMarketplaceSection.tsx` 生态卡片链接/fallback 源同步为真实技能仓库。
+
+**验证**：`cargo test -p sinocode-plugins --lib marketplace` 54 passed（新增
+`test_supplement_corrects_client_repo_sources` 等守卫）；`cargo test -p sinocode-plugins` 全 crate 回归；
+`npm run typecheck` 通过；`check-wiring.ps1` 175 条契约 0 失败（新增 `marketplace-defaults-supplement`）。
+
 ## [1.0.648] — 2026-12-12
 
 ### 多生态技能/插件在线安装（Claude Code / Codex / DeepSeek Harness / Pi）+ 卡片图标

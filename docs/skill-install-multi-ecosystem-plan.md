@@ -52,9 +52,9 @@
 | 生态 | 技能格式 | 目录 | 插件/市场机制 | 证据 |
 |---|---|---|---|---|
 | Claude Code | `<name>/SKILL.md` + YAML frontmatter（name/description/allowed-tools…） | `.claude/skills`、`~/.claude/skills` | `.claude-plugin/plugin.json` 插件包 + `.claude-plugin/marketplace.json` 市场 | 本项目 compat/marketplace 已实现 |
-| Codex | 同款 `SKILL.md` 渐进披露（name/description） | `~/.codex/skills`、`<repo>/.codex/skills`；自定义命令 `~/.codex/prompts/*.md` | 无独立插件市场；技能以目录拷贝安装 | DSH skill-system 文档明言 Codex/Claude/OpenCode/Kimi 同用 SKILL.md 原语 |
+| Codex | 同款 `SKILL.md` 渐进披露（name/description） | `~/.codex/skills`、`<repo>/.codex/skills`；自定义命令 `~/.codex/prompts/*.md` | 官方技能仓库 `openai/skills`（`skills/.curated/<name>/SKILL.md`，无 marketplace.json 走合成清单）；技能以目录拷贝安装 | DSH skill-system 文档明言 Codex/Claude/OpenCode/Kimi 同用 SKILL.md 原语 |
 | DeepSeek Harness | `<name>/SKILL.md` **或** `<name>.md` + YAML frontmatter（name/description 必填，whenToUse/metadata/disable-model-invocation/user-invocable 可选，kebab-case） | 项目 `.dsh`、项目 `.agents`、`customSkillDirs`、用户 `.dsh`、用户 `.agents`（first-wins；用户 `.dsh/skills` 跳过 `.system`） | 插件=npm「bundle」（cordis TS 运行时，pnpm 安装）；`upstream-skills` 连接器按 pinned commit 下载 vendor GitHub 目录 | 本地参考源码 `D:/develop/sinocode-ref/deepseek-harness`（skill-system.md / skills.md / plugin-manager README）；公开仓库 `github.com/deepseek-ai/deepseek-harness` |
-| Pi | 扁平 `<name>.md` + YAML frontmatter（name/description） | 项目 `.pi`、项目 `.agents`、用户 `.pi`、用户 `.agents` | 无独立插件市场；技能集合仓库按目录/扁平 .md 安装 | 本地参考 `D:/develop/pi`（main）；技能集合仓库走 git 源 + 合成清单 |
+| Pi | 扁平 `<name>.md` + YAML frontmatter（name/description） | 项目 `.pi`、项目 `.agents`、用户 `.pi`、用户 `.agents` | 官方技能集合 `badlogic/pi-skills`（根目录目录式 SKILL.md，官方文档唯一引用）；客户端 `.pi/skills` 扁平 .md 亦兼容 | 本地参考 `D:/develop/pi`（main）；技能集合仓库走 git 源 + 合成清单 |
 
 **关键结论：三生态的技能都收敛到 `SKILL.md` 这一事实标准**，frontmatter 以
 `name`/`description` 为公共子集。SinoCode 已能解析 SKILL.md 并从 GitHub 安装，
@@ -89,8 +89,10 @@
 
 ### Phase 2 — 在线源与生态标注
 - `MarketplaceSource` 增 `ecosystem` 字段（claude/codex/dsh/community，默认 community，向后兼容）。
-- 默认源补充 Codex/DSH 技能集合（先核实仓库布局，优先有 `skills/` 或 marketplace.json 者；
-  DSH 官方仓库技能在 `packages/extensions/*/skills`，用子路径源）。安装逻辑已生态无关（SKILL.md 通用）。
+- 默认源补充 Codex/DSH/Pi 技能集合（已在线核实仓库布局）：Codex 官方技能仓 `openai/skills`
+  （`skills/.curated/<name>/SKILL.md`）、Pi 官方技能集合 `badlogic/pi-skills`（根目录目录式 SKILL.md）；
+  DSH 无独立市场仓，技能在 harness 仓 `.agents/skills`（目录式）与 connector/preset 包内。
+  安装逻辑已生态无关（SKILL.md 通用）。
 - GUI 市场浏览/设置页按 ecosystem 过滤。
 
 ### Phase 3 — 设置「插件/技能」页在线安装入口（恢复可见性）
@@ -126,11 +128,17 @@
   `compat.rs:1701` `flat_ok = matches!(dot, DotDir::Dsh | DotDir::Agents | DotDir::Pi)` 覆盖生态扁平 `.md`，
   目录式 `<name>/SKILL.md` 复用 `load_plugins_from_dir`；`runtime.rs` `find_skill` 候选目录扩到全部生态。
   rank 只插入新生态、不重排既有 `.sinocode`/`.claude` 优先级。
-- **Phase2 市场源/合成清单/扁平归一化**：`marketplace.rs` 默认源 4→6（新增 `deepseek_harness()`(git,master)、
-  `pi_skills()`(git,main)）；`ecosystem()` 由 source/name **派生**（claude/codex/dsh/pi/community，不加持久化字段、避免配置迁移）；
+- **Phase2 市场源/合成清单/扁平归一化**：`marketplace.rs` 默认源 4→7（新增 `codex_skills()`(git,main,openai/skills)、
+  `deepseek_harness()`(git,master)、`pi_skills()`(git,main,badlogic/pi-skills)）；`ecosystem()` 由 source/name **派生**（claude/codex/dsh/pi/community，不加持久化字段、避免配置迁移）；
   无 `marketplace.json` 的 git/local 仓库走 `synthesize_manifest()`（扫描目录式 SKILL.md + 生态目录扁平 .md 合成条目）；
   `materialize_flat_skill()`（marketplace.rs:1815）把扁平 .md 归一化为临时 `<name>/SKILL.md`，接入 local(1422)/marketplace(1481)
   两条安装分支，复用统一 place/校验/回滚（TempDir 存活到安装结束）。
+- **存量配置补齐与源纠正（v1.0.649）**：`MarketplaceConfig.defaults_version`（旧文件反序列化为 0）+
+  `load()` 一次性 `supplement_new_defaults()` 补齐 Codex/DSH/Pi 源（用户删除的源不再加回）；
+  同时纠正早期 fallback 指向客户端本体仓的源（codex-skills：openai/codex→openai/skills；
+  pi-skills：earendil-works/pi→badlogic/pi-skills）。真实技能仓已在线核实并浅克隆确认结构：
+  openai/skills 44 个 `skills/.curated/<name>/SKILL.md`（depth 2 可扫出）、badlogic/pi-skills 8 个
+  根目录目录式 SKILL.md；DSH 无独立市场仓，harness 仓 `.agents/skills` 22 个可扫出。
 - **图标（用户补充2）**：`MarketplaceSkillEntry.icon: Option<String>`（serde default）+ `MarketplacePluginEntryRaw.icon` 透传；
   `read_skill_meta(md) -> (String, Option<String>)` 取 frontmatter `icon`/`emoji`/`logo`；合成清单两分支带 icon。
 
@@ -150,9 +158,9 @@
 ### 6.3 Phase5 接线契约 / 验证
 - `scripts/check-wiring.ps1` 新增 5 条契约：`chat-plugin-install-marketplace`(minFiles=2)、`chat-plugin-install-git`(minFiles=2)、
   `flat-skill-materialize`(minHits=2)、`ecosystem-skill-discovery`(minFiles=1)、`chat-plugin-refresh-bridge`(minFiles=1)。
-- 验证结果：`cargo test -p sinocode-plugins --lib marketplace` 49 passed；`--test ecosystem_skills` 2 + `--test market_install_repro` 6 全绿；
+- 验证结果：`cargo test -p sinocode-plugins --lib marketplace` 54 passed（含补齐/纠正/parse 守卫）；`--test ecosystem_skills` 2 + `--test market_install_repro` 6 全绿；
   `cargo test -p sinocode-gui slash` 24 passed（含 `plugin_alias_routes_to_plugins`/`plugin_install_target_parses_flags_and_git_urls`/
   `plugin_usage_lists_subcommands`/`plugin_install_impls_keep_hot_reload` 4 新守卫）；`cargo check -p sinocode-gui --all-targets` 通过；
-  `npm run typecheck` 通过；`check-wiring.ps1` 174 条契约 0 失败、无新增零引用模块。
-- 边界如实声明：Codex 无官方市场（入口链接 + Git 安装，fallbackSource `openai/codex`）；不运行 DSH TS bundle 本体；
+  `npm run typecheck` 通过；`check-wiring.ps1` 175 条契约 0 失败（含 `marketplace-defaults-supplement`）、无新增零引用模块。
+- 边界如实声明：Codex 官方技能仓 `openai/skills`（无 marketplace.json，合成清单）；DSH 无独立市场仓（技能在 harness 仓 `.agents/skills`）；不运行 DSH TS bundle 本体；
   Codex prompts→命令映射、自然语言安装 agent 工具化另立项。

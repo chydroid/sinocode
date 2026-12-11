@@ -614,6 +614,24 @@ impl MarketplaceSource {
         }
     }
 
+    /// OpenAI Codex 官方技能仓库源（openai/skills）。
+    ///
+    /// 技能在 `skills/.curated/<name>/SKILL.md`（44 个，与 Claude 同款 SKILL.md 标准），
+    /// 无 marketplace.json，走 git clone + 技能扫描合成清单。
+    /// 注意：openai/codex 是客户端本体仓库，不是技能仓库。
+    pub fn codex_skills() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            name: "codex-skills".to_string(),
+            source_type: "git".to_string(),
+            source: "openai/skills".to_string(),
+            url: "https://github.com/openai/skills".to_string(),
+            branch: "main".to_string(),
+            added_at: now.clone(),
+            last_updated: now,
+        }
+    }
+
     /// DeepSeek Harness 官方仓库技能源（`.agents/skills` 目录式 + 包内扁平 .md）。
     ///
     /// 仓库 deepseek-ai/deepseek-harness（默认分支 master），无 marketplace.json，
@@ -631,14 +649,17 @@ impl MarketplaceSource {
         }
     }
 
-    /// Pi（earendil-works/pi）技能源（`.pi/skills/<name>.md` 扁平）。
+    /// Pi 官方技能集合源（badlogic/pi-skills，Pi 官方文档唯一引用的技能仓库）。
+    ///
+    /// 根目录目录式 `<name>/SKILL.md`（8 个技能）；客户端本体仓 earendil-works/pi
+    /// 只有 `.pi/skills` 少量扁平开发技能，不作为默认源。
     pub fn pi_skills() -> Self {
         let now = Utc::now().to_rfc3339();
         Self {
             name: "pi-skills".to_string(),
             source_type: "git".to_string(),
-            source: "earendil-works/pi".to_string(),
-            url: "https://github.com/earendil-works/pi".to_string(),
+            source: "badlogic/pi-skills".to_string(),
+            url: "https://github.com/badlogic/pi-skills".to_string(),
             branch: "main".to_string(),
             added_at: now.clone(),
             last_updated: now,
@@ -655,7 +676,8 @@ impl MarketplaceSource {
             "codex"
         } else if s.starts_with("deepseek-ai/") || n.contains("deepseek") || n.contains("dsh") {
             "dsh"
-        } else if s.starts_with("earendil-works/") || n == "pi-skills" {
+        } else if s.starts_with("badlogic/") || s.starts_with("earendil-works/") || n == "pi-skills"
+        {
             "pi"
         } else {
             "community"
@@ -663,12 +685,19 @@ impl MarketplaceSource {
     }
 }
 
+/// 默认源方案版本：v1 = 最初 4 源；v2 = 新增 Codex/DSH/Pi 生态技能源。
+const DEFAULTS_VERSION: u32 = 2;
+
 /// 市场配置文件（~/.sinocode/marketplaces.json）
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MarketplaceConfig {
     /// 已注册的市场源列表
     #[serde(default)]
     pub marketplaces: Vec<MarketplaceSource>,
+    /// 默认源方案版本：旧文件无此字段反序列化为 0，加载时一次性补齐
+    /// 新生态默认源；补齐后用户删除的源不会被再次加回。
+    #[serde(default)]
+    defaults_version: u32,
     /// 市场清单缓存（市场名 → 最近一次成功拉取的清单）
     ///
     /// R17-DEEP-032: 网络不佳时（尤其是国内访问 GitHub），市场浏览可能全部拉取失败。
@@ -754,6 +783,15 @@ impl MarketplaceConfig {
             }
         }
 
+        // 已做过 legacy 迁移的存量配置不会再触发 migrate_legacy，
+        // 新生态默认源（DSH/Pi）按 defaults_version 一次性补齐。
+        if config.defaults_version < DEFAULTS_VERSION {
+            config.supplement_new_defaults();
+            if let Err(e) = config.save().await {
+                warn!("保存补齐新生态默认源后的市场配置失败: {}", e);
+            }
+        }
+
         config
     }
 
@@ -786,9 +824,11 @@ impl MarketplaceConfig {
                 MarketplaceSource::anthropic_skills(),
                 MarketplaceSource::anthropic_claude_code(),
                 MarketplaceSource::wshobson_agents(),
+                MarketplaceSource::codex_skills(),
                 MarketplaceSource::deepseek_harness(),
                 MarketplaceSource::pi_skills(),
             ],
+            defaults_version: DEFAULTS_VERSION,
             manifest_cache: std::collections::HashMap::new(),
         }
     }
@@ -857,7 +897,37 @@ impl MarketplaceConfig {
             }
         }
 
+        self.defaults_version = DEFAULTS_VERSION;
         changed
+    }
+
+    /// 一次性补齐新生态默认源（v2：Codex/DSH/Pi），保留用户自定义源与删除选择。
+    ///
+    /// 同时纠正早期 fallback 指向客户端本体仓库的源：openai/codex、earendil-works/pi
+    /// 是客户端代码仓，真实技能仓应为 openai/skills、badlogic/pi-skills。
+    fn supplement_new_defaults(&mut self) {
+        for m in &mut self.marketplaces {
+            if m.name == "codex-skills" && m.source == "openai/codex" {
+                *m = MarketplaceSource::codex_skills();
+            } else if m.name == "pi-skills" && m.source == "earendil-works/pi" {
+                *m = MarketplaceSource::pi_skills();
+            }
+        }
+        for default in [
+            MarketplaceSource::codex_skills(),
+            MarketplaceSource::deepseek_harness(),
+            MarketplaceSource::pi_skills(),
+        ] {
+            if !self
+                .marketplaces
+                .iter()
+                .any(|m| m.name == default.name || m.source == default.source)
+            {
+                info!("补齐新生态默认市场源 {}", default.name);
+                self.marketplaces.push(default);
+            }
+        }
+        self.defaults_version = DEFAULTS_VERSION;
     }
 
     /// 添加市场源
@@ -1032,6 +1102,25 @@ impl MarketplaceClient {
     pub fn parse_source(name: &str, source: &str) -> PluginResult<MarketplaceSource> {
         let now = Utc::now().to_rfc3339();
         let trimmed = source.trim();
+
+        // 已知生态官方仓库：复用规范定义（source_type/branch 已实测），
+        // 避免手动添加走 owner/repo 分支拿错分支（DSH 默认分支是 master）。
+        let known = match trimmed.trim_end_matches(".git") {
+            "deepseek-ai/deepseek-harness" | "https://github.com/deepseek-ai/deepseek-harness" => {
+                Some(MarketplaceSource::deepseek_harness())
+            }
+            "openai/skills" | "https://github.com/openai/skills" => {
+                Some(MarketplaceSource::codex_skills())
+            }
+            "badlogic/pi-skills" | "https://github.com/badlogic/pi-skills" => {
+                Some(MarketplaceSource::pi_skills())
+            }
+            _ => None,
+        };
+        if let Some(mut canonical) = known {
+            canonical.name = name.to_string();
+            return Ok(canonical);
+        }
 
         // 本地路径
         if trimmed.starts_with('/') || trimmed.starts_with('.') || Path::new(trimmed).is_absolute()
@@ -2962,15 +3051,16 @@ mod tests {
 
     #[test]
     fn test_marketplace_config_with_defaults() {
-        // 验证默认配置包含 6 个真实存在的市场源（Claude×4 + DSH + Pi）
+        // 验证默认配置包含 7 个真实存在的市场源（Claude×4 + Codex + DSH + Pi）
         let config = MarketplaceConfig::with_defaults();
-        assert_eq!(config.marketplaces.len(), 6);
+        assert_eq!(config.marketplaces.len(), 7);
         assert_eq!(config.marketplaces[0].name, "anthropic-official");
         assert_eq!(config.marketplaces[1].name, "anthropic-skills");
         assert_eq!(config.marketplaces[2].name, "anthropic-claude-code");
         assert_eq!(config.marketplaces[3].name, "wshobson-agents");
-        assert_eq!(config.marketplaces[4].name, "deepseek-harness");
-        assert_eq!(config.marketplaces[5].name, "pi-skills");
+        assert_eq!(config.marketplaces[4].name, "codex-skills");
+        assert_eq!(config.marketplaces[5].name, "deepseek-harness");
+        assert_eq!(config.marketplaces[6].name, "pi-skills");
     }
 
     #[test]
@@ -3036,6 +3126,7 @@ mod tests {
                 added_at: "2026-01-01T00:00:00Z".to_string(),
                 last_updated: "2026-01-01T00:00:00Z".to_string(),
             }],
+            defaults_version: 0,
             manifest_cache: std::collections::HashMap::new(),
         };
         let changed = config.migrate_legacy().await;
@@ -3059,6 +3150,7 @@ mod tests {
                 added_at: "2026-01-01T00:00:00Z".to_string(),
                 last_updated: "2026-01-01T00:00:00Z".to_string(),
             }],
+            defaults_version: 0,
             manifest_cache: std::collections::HashMap::new(),
         };
         let changed = config.migrate_legacy().await;
@@ -3067,7 +3159,7 @@ mod tests {
         assert!(config.find("claude-official").is_none());
         // 新名应存在（重命名而来，不会重复添加）
         assert!(config.find("anthropic-official").is_some());
-        assert_eq!(config.marketplaces.len(), 6); // 1 重命名 + 5 补充
+        assert_eq!(config.marketplaces.len(), 7); // 1 重命名 + 6 补充
     }
 
     #[tokio::test]
@@ -3083,6 +3175,7 @@ mod tests {
                 added_at: "2026-01-01T00:00:00Z".to_string(),
                 last_updated: "2026-01-01T00:00:00Z".to_string(),
             }],
+            defaults_version: 0,
             manifest_cache: std::collections::HashMap::new(),
         };
         let _ = config.migrate_legacy().await;
@@ -3090,7 +3183,124 @@ mod tests {
         assert!(config.find("my-custom").is_some());
         // 默认源应被补充
         assert!(config.find("anthropic-official").is_some());
-        assert_eq!(config.marketplaces.len(), 7); // 1 自定义 + 6 默认
+        assert_eq!(config.marketplaces.len(), 8); // 1 自定义 + 7 默认
+    }
+
+    #[test]
+    fn test_supplement_new_defaults_once() {
+        // 回归：已 legacy 迁移的存量配置（defaults_version=0）应一次性补齐 Codex/DSH/Pi 源；
+        // 补齐后版本置为最新，用户删除的源不会被再次加回。
+        let mut config = MarketplaceConfig {
+            marketplaces: vec![MarketplaceSource::anthropic_official()],
+            defaults_version: 0,
+            manifest_cache: std::collections::HashMap::new(),
+        };
+        config.supplement_new_defaults();
+        assert_eq!(config.defaults_version, DEFAULTS_VERSION);
+        let codex = config.find("codex-skills").expect("应补齐 Codex 源");
+        assert_eq!(codex.source, "openai/skills");
+        assert_eq!(codex.branch, "main");
+        let dsh = config.find("deepseek-harness").expect("应补齐 DSH 源");
+        assert_eq!(dsh.source_type, "git");
+        assert_eq!(dsh.branch, "master");
+        let pi = config.find("pi-skills").expect("应补齐 Pi 源");
+        assert_eq!(pi.source, "badlogic/pi-skills");
+        assert_eq!(pi.branch, "main");
+        // 用户删除 DSH 源后版本已是最新，load 不会再触发补齐
+        config.remove("deepseek-harness");
+        assert!(config.find("deepseek-harness").is_none());
+        assert_eq!(config.defaults_version, DEFAULTS_VERSION);
+    }
+
+    #[test]
+    fn test_supplement_new_defaults_skips_existing_by_source() {
+        // 用户已手动添加同仓库源（不同名）：按 source 去重，不重复补齐
+        let mut config = MarketplaceConfig {
+            marketplaces: vec![MarketplaceSource {
+                name: "my-dsh".to_string(),
+                source_type: "git".to_string(),
+                source: "deepseek-ai/deepseek-harness".to_string(),
+                url: "https://github.com/deepseek-ai/deepseek-harness".to_string(),
+                branch: "master".to_string(),
+                added_at: "2026-01-01T00:00:00Z".to_string(),
+                last_updated: "2026-01-01T00:00:00Z".to_string(),
+            }],
+            defaults_version: 0,
+            manifest_cache: std::collections::HashMap::new(),
+        };
+        config.supplement_new_defaults();
+        assert!(config.find("deepseek-harness").is_none());
+        assert!(config.find("my-dsh").is_some());
+        assert!(config.find("pi-skills").is_some());
+    }
+
+    #[test]
+    fn test_supplement_corrects_client_repo_sources() {
+        // 回归：早期 fallback 把客户端本体仓当技能源（openai/codex、earendil-works/pi），
+        // 补齐时应纠正为真实技能仓（openai/skills、badlogic/pi-skills），不产生重复条目。
+        let mut config = MarketplaceConfig {
+            marketplaces: vec![
+                MarketplaceSource {
+                    name: "codex-skills".to_string(),
+                    source_type: "github".to_string(),
+                    source: "openai/codex".to_string(),
+                    url: "https://github.com/openai/codex".to_string(),
+                    branch: "main".to_string(),
+                    added_at: "2026-01-01T00:00:00Z".to_string(),
+                    last_updated: "2026-01-01T00:00:00Z".to_string(),
+                },
+                MarketplaceSource {
+                    name: "pi-skills".to_string(),
+                    source_type: "git".to_string(),
+                    source: "earendil-works/pi".to_string(),
+                    url: "https://github.com/earendil-works/pi".to_string(),
+                    branch: "main".to_string(),
+                    added_at: "2026-01-01T00:00:00Z".to_string(),
+                    last_updated: "2026-01-01T00:00:00Z".to_string(),
+                },
+            ],
+            defaults_version: 0,
+            manifest_cache: std::collections::HashMap::new(),
+        };
+        config.supplement_new_defaults();
+        assert_eq!(config.find("codex-skills").unwrap().source, "openai/skills");
+        assert_eq!(
+            config.find("pi-skills").unwrap().source,
+            "badlogic/pi-skills"
+        );
+        assert!(config.find("deepseek-harness").is_some());
+        // 三个生态源各一条，无重复
+        assert_eq!(config.marketplaces.len(), 3);
+    }
+
+    #[test]
+    fn test_parse_source_known_ecosystem_repos_use_canonical_branch() {
+        // DSH 默认分支是 master：手动添加（简写/URL）不得落到 github/main
+        let dsh =
+            MarketplaceClient::parse_source("deepseek-harness", "deepseek-ai/deepseek-harness")
+                .unwrap();
+        assert_eq!(dsh.source_type, "git");
+        assert_eq!(dsh.branch, "master");
+        let dsh_url = MarketplaceClient::parse_source(
+            "dsh",
+            "https://github.com/deepseek-ai/deepseek-harness",
+        )
+        .unwrap();
+        assert_eq!(dsh_url.branch, "master");
+        assert_eq!(dsh_url.name, "dsh");
+        let pi = MarketplaceClient::parse_source("pi-skills", "badlogic/pi-skills").unwrap();
+        assert_eq!(pi.source_type, "git");
+        assert_eq!(pi.branch, "main");
+        let codex = MarketplaceClient::parse_source("codex-skills", "openai/skills").unwrap();
+        assert_eq!(codex.source_type, "git");
+        assert_eq!(codex.branch, "main");
+    }
+
+    #[test]
+    fn test_old_config_json_deserializes_defaults_version_zero() {
+        // 旧文件无 defaults_version 字段应反序列化为 0，从而触发补齐
+        let config: MarketplaceConfig = serde_json::from_str(r#"{"marketplaces":[]}"#).unwrap();
+        assert_eq!(config.defaults_version, 0);
     }
 
     #[test]
@@ -3157,8 +3367,8 @@ mod tests {
 
         let loaded: MarketplaceConfig =
             serde_json::from_str(&tokio::fs::read_to_string(&config_path).await.unwrap()).unwrap();
-        // 默认市场源 6 个（Claude×4 + DSH + Pi）
-        assert_eq!(loaded.marketplaces.len(), 6);
+        // 默认市场源 7 个（Claude×4 + Codex + DSH + Pi）
+        assert_eq!(loaded.marketplaces.len(), 7);
     }
 
     #[test]

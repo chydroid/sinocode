@@ -894,6 +894,12 @@ $contracts = @(
         # 聊天安装后通知前端刷新：slash.rs 发 refresh-plugins，ChatPanel.tsx 桥接为 window plugins-changed
         id = 'chat-plugin-refresh-bridge'; needle = 'refresh-plugins'; minFiles = 1
         note = 'slash.rs 安装成功须发 refresh-plugins；删掉则聊天装完插件面板不刷新（前端 ChatPanel 桥接另由 typecheck/test 守）'
+    },
+    @{
+        # 存量配置补齐新生态默认源（2026-12-11）：load() 按 defaults_version 一次性补齐 DSH/Pi。
+        # 删掉该门 = 老用户配置永远缺 DSH/Pi 源，生态卡片报「暂无可用市场源」
+        id = 'marketplace-defaults-supplement'; needle = 'defaults_version < DEFAULTS_VERSION'; minFiles = 1
+        note = 'marketplace.rs load() 须按 defaults_version 触发 supplement_new_defaults；只定义不调用 = 存量配置缺 DSH/Pi 源'
     }
 )
 

@@ -17,7 +17,7 @@ interface EcosystemMeta {
   label: string;
   repo: string;
   desc: string;
-  // 无匹配源时用于「添加市场源」的 owner/repo（Codex 无官方市场，按需添加）
+  // 无匹配源时用于「添加市场源」的 owner/repo（后端 parse_source 对已知生态仓库用规范分支）
   fallbackSource: { name: string; source: string } | null;
   match: (m: MarketplaceSource) => boolean;
 }
@@ -37,17 +37,17 @@ const ECOSYSTEMS: EcosystemMeta[] = [
   {
     key: "codex",
     label: "Codex",
-    repo: "https://github.com/openai/codex",
-    desc: "OpenAI Codex 技能（SKILL.md 兼容，无独立市场，可 Git 安装）",
-    fallbackSource: { name: "codex-skills", source: "openai/codex" },
+    repo: "https://github.com/openai/skills",
+    desc: "OpenAI 官方技能仓库（skills/.curated，SKILL.md 兼容）",
+    fallbackSource: { name: "codex-skills", source: "openai/skills" },
     match: (m) => m.source.startsWith("openai/") || m.name.includes("codex"),
   },
   {
     key: "dsh",
     label: "DeepSeek Harness",
-    repo: "https://github.com/deepseek-ai/deepseek-harness",
-    desc: "DSH 官方技能（.agents/skills 目录式 + 扁平 .md）",
-    fallbackSource: null,
+    repo: "https://github.com/deepseek-ai/deepseek-harness/tree/master/.agents/skills",
+    desc: "DSH 官方技能（无独立市场仓，技能在 harness 仓 .agents/skills）",
+    fallbackSource: { name: "deepseek-harness", source: "deepseek-ai/deepseek-harness" },
     match: (m) =>
       m.source.startsWith("deepseek-ai/") ||
       m.name.includes("deepseek") ||
@@ -56,10 +56,13 @@ const ECOSYSTEMS: EcosystemMeta[] = [
   {
     key: "pi",
     label: "Pi",
-    repo: "https://github.com/earendil-works/pi",
-    desc: "Pi 技能（.pi/skills 扁平 .md）",
-    fallbackSource: null,
-    match: (m) => m.source.startsWith("earendil-works/") || m.name === "pi-skills",
+    repo: "https://github.com/badlogic/pi-skills",
+    desc: "Pi 官方技能集合（目录式 SKILL.md，官方文档引用）",
+    fallbackSource: { name: "pi-skills", source: "badlogic/pi-skills" },
+    match: (m) =>
+      m.source.startsWith("badlogic/") ||
+      m.source.startsWith("earendil-works/") ||
+      m.name === "pi-skills",
   },
 ];
 
