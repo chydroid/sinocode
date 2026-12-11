@@ -243,6 +243,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [providerModelsMap, setProviderModelsMap] = useState<Map<string, string[]>>(new Map());
   // 底部模型选择下拉框
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  // v1.0.647：思考强度五档（off/自动/低/中/高），模型弹出窗口最下行固定显示
+  const [thinkingStrength, setThinkingStrength] = useState<"off" | "auto" | "low" | "medium" | "high">("auto");
   // 输入框展开状态（false=默认约5行，true=展开至约12行/400px）
   const [inputExpanded, setInputExpanded] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -1460,6 +1462,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       onModelChange?.(initialModel);
     };
     loadModels();
+
+    // v1.0.647：回显思考强度五档（与模型加载同一挂载期读取一次）。
+    // 用 Promise.resolve 包裹：单测里 invoke 被 mock 成返回普通值（非 Promise），
+    // 直接 .then 会崩（与 loadModels 用 Promise.allSettled 的防御口径一致）。
+    Promise.resolve(
+      invoke<string>("get_thinking_strength")
+    )
+      .then((v) => {
+        if (v === "off" || v === "auto" || v === "low" || v === "medium" || v === "high") {
+          setThinkingStrength(v);
+        }
+      })
+      .catch(() => {});
 
     // 监听配置变更事件，重新加载模型列表（Settings保存后触发）
     const handler = () => loadModels();
@@ -4788,8 +4803,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                        className="fixed inset-0 z-[199]"
                        onClick={() => setModelDropdownOpen(false)}
                      />
-                    {/* 向上弹出的模型列表 */}
-                     <div className="absolute bottom-full left-0 mb-1.5 z-[200] min-w-[200px] max-h-[260px] overflow-y-auto rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating py-1">
+                    {/* 向上弹出的模型列表（v1.0.647：外层不再整体滚动，
+                        思考强度行固定在弹出窗口最下行，模型列表内部滚动） */}
+                     <div className="absolute bottom-full left-0 mb-1.5 z-[200] min-w-[200px] rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating">
+                      <div className="max-h-[260px] overflow-y-auto py-1">
                       {/* "让AI自行选择" 选项（固定在顶部） */}
                       <button
                         key={AUTO_MODEL_SELECT}
@@ -4845,6 +4862,38 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                           })}
                         </div>
                       ))}
+                      </div>
+                      {/* v1.0.647：思考强度五档（固定显示在弹出窗口最下行） */}
+                      <div className="flex items-center gap-1 px-3 pt-2 pb-1.5 mt-1 border-t border-border/60">
+                        <span className="text-2xs font-medium text-text-tertiary uppercase tracking-wide mr-1">
+                          思考强度
+                        </span>
+                        {([["off", "关闭"], ["auto", "自动"], ["low", "低"], ["medium", "中"], ["high", "高"]] as const).map(([value, label]) => (
+                          <button
+                            key={value}
+                            type="button"
+                            onClick={() => {
+                              setThinkingStrength(value);
+                              invoke("set_thinking_strength", { level: value }).catch((e) => {
+                                console.error("设置思考强度失败:", e);
+                                toast("error", `设置思考强度失败：${String(e)}`, 4000);
+                              });
+                            }}
+                            className={`px-1.5 py-0.5 rounded text-2xs transition-colors ${
+                              thinkingStrength === value
+                                ? "bg-accent/15 text-accent font-medium"
+                                : "text-text-tertiary hover:text-text hover:bg-surface-hover"
+                            }`}
+                            title={
+                              value === "off" ? "关闭推理思考（仅直答）"
+                              : value === "auto" ? "自动：按模型能力与任务难度定档"
+                              : "显式定档，跨提供商生效"
+                            }
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </>
                 )}

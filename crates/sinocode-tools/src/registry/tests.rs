@@ -405,6 +405,12 @@ fn mcp_name_collision_keeps_both_tools_routable() {
 /// search_files/read_file；新建文件比改已有文件低频）。核心集从 7 降到 5，
 /// 进一步压缩每轮输入 token。二者按名调用仍会自动装载，能力不减弱。
 ///
+/// v1.0.647：write_file 与 run_subagents_parallel 提回核心集。session_20261211
+/// 会话实证：提示词教模型「一次性派发子代理 / 用 write_file 写文档」，但两个
+/// 工具停在延迟池不进模型可见 tools 数组，模型只能连续 echo 占位、无法真正
+/// 调用。核心集从 5 回到 7（写文件与并行派发是刚需路径，常驻 schema 的
+/// token 代价换来「提示词与工具暴露同表」）。
+///
 /// 目的不是禁止增删，而是禁止**悄悄**增删：任何人改动数量都会让测试变红，
 /// 逼他打开这个文件想清楚「为什么」，再同步更新清单与 CHANGELOG。
 #[test]
@@ -417,8 +423,10 @@ fn core_builtin_tool_inventory_is_frozen() {
         "edit_file",
         "read_file",
         "run_command",
+        "run_subagents_parallel",
         "search_files",
         "todo_write",
+        "write_file",
     ];
 
     assert_eq!(
@@ -440,9 +448,12 @@ fn core_builtin_tool_inventory_is_frozen() {
 /// 这些工具注册在延迟池：不进模型可见清单，schema 不占每轮输入 token，
 /// 系统提示词里只留一行「名字 + 用途」索引；模型按名字调用时自动装载。
 ///
+/// v1.0.647：write_file 与 run_subagents_parallel 移出延迟池进入核心集
+/// （session_20261211 占位循环实证，见 core_builtin_tool_inventory_is_frozen）。
+///
 /// 判定标准（新增工具时应照此自查）：
 /// - 高频必用（read/write/edit/search/list/run/todo）→ 核心集
-/// - 低频但必要（script 批量处理、联网、历史会话、子代理、截断恢复）→ 延迟池
+/// - 低频但必要（script 批量处理、联网、历史会话、截断恢复）→ 延迟池
 /// - OS 命令能方便替代（rm/mv/cp/git）→ 根本不做工具
 #[test]
 fn deferred_tool_inventory_is_frozen() {
@@ -470,7 +481,6 @@ fn deferred_tool_inventory_is_frozen() {
         "read_mcp_resource",
         "read_session_history",
         "read_tool_result",
-        "run_subagents_parallel",
         "script",
         "send_message",
         "terminal_close",
@@ -484,7 +494,6 @@ fn deferred_tool_inventory_is_frozen() {
         "web_fetch",
         "web_search",
         "worktree_list",
-        "write_file",
     ];
 
     assert_eq!(
@@ -532,7 +541,7 @@ fn write_file_schema_declares_path_aliases_without_forcing_file_path() {
     let registry = ToolRegistry::default();
     let schema = registry
         .get("write_file")
-        .expect("write_file 应在延迟池注册")
+        .expect("write_file 应已注册（v1.0.647 起在核心集）")
         .parameters;
     let required = schema
         .get("required")
@@ -661,7 +670,6 @@ fn deferred_tools_section_is_byte_stable_and_compact() {
         "script",
         "web_search",
         "web_fetch",
-        "run_subagents_parallel",
         "list_sessions",
         "read_session_history",
         "read_tool_result",
@@ -669,6 +677,14 @@ fn deferred_tools_section_is_byte_stable_and_compact() {
         assert!(
             section.contains(&format!("- {}:", name)),
             "延迟索引缺少 {} 的条目",
+            name
+        );
+    }
+    // v1.0.647：run_subagents_parallel / write_file 提回核心集，不得回到延迟索引
+    for name in ["run_subagents_parallel", "write_file"] {
+        assert!(
+            !section.contains(&format!("- {}:", name)),
+            "{} 在核心集常驻，不应出现在延迟索引：\n{section}",
             name
         );
     }
@@ -690,29 +706,24 @@ fn deferred_tools_section_is_byte_stable_and_compact() {
 }
 
 /// 回归测试（2026-11-19 12:32 GUI 会话）：延迟工具索引里带参数形状的工具
-/// （如 `run_subagents_parallel` 的 `tasks=[{prompt,...}]`）不得被 `short_hint`
-/// 在中文停顿符处截断——否则模型看不到 schema，不敢调用，进而在派发前空转
-/// 40+ 轮、反复触发「第 1 次」进度检查提示。
+/// 不得被 `short_hint` 在中文停顿符处截断——否则模型看不到参数名，不敢调用。
+///
+/// v1.0.647：run_subagents_parallel 与 write_file 提回核心集（常驻 schema），
+/// 本回归改钉「它们已离开延迟索引」——若又被打回延迟池，占位循环事故复发。
 #[test]
 fn deferred_index_keeps_parameter_shape_for_subagent_tool() {
     let registry = ToolRegistry::new();
     registry.register_builtin_tools().unwrap();
     let section = registry.deferred_tools_section();
-    // 参数形状必须出现在索引里（而不仅仅是分号前的「何时用」）
+    // 核心集工具不应再出现在延迟索引（它们有常驻 schema，索引是冗余）
     assert!(
-        section.contains("tasks=[{prompt"),
-        "run_subagents_parallel 的参数形状被 short_hint 截断了：\n{}",
+        !section.contains("- run_subagents_parallel") && !section.contains("- write_file"),
+        "run_subagents_parallel / write_file 应在核心集常驻，不应回到延迟索引：\n{}",
         section
     );
-    // 同时保留「何时用」的语义
-    assert!(
-        section.contains("并行派发"),
-        "索引丢失了子代理工具的用途说明"
-    );
-    // v1.0.588：短句里的「何时用」限定也不得被 18 字截断砍掉
+    // 仍留在延迟池的带参数形状工具，短句「何时用」限定不被截断
     for must_keep in [
         "recursive=true 一次拿到项目结构骨架", // list_directory
-        "改局部优先 edit_file",                // write_file
         "配合 web_search 用",                  // web_fetch
         "按 tool_call_id（或别名 id）分页取回完整结果", // read_tool_result
     ] {
@@ -757,22 +768,25 @@ fn short_hint_preserves_whole_sentences_and_cuts_at_boundary() {
     assert_eq!(short_hint(&no_boundary).chars().count(), MAX_HINT_CHARS);
 }
 
-/// v1.0.440：会话/子代理工具在**所有**入口都在延迟池里就位（不再只属于 GUI）。
+/// v1.0.440：会话工具在**所有**入口都就位（不再只属于 GUI）。
+///
+/// v1.0.647：run_subagents_parallel 提回核心集（session_20261211 占位循环实证），
+/// 此处只钉会话工具仍在延迟池、子代理工具在核心集可见。
 #[test]
 fn session_and_subagent_tools_available_everywhere() {
     let registry = ToolRegistry::new();
     registry.register_builtin_tools().expect("注册内置工具失败");
-    for name in [
-        "list_sessions",
-        "read_session_history",
-        "run_subagents_parallel",
-    ] {
+    for name in ["list_sessions", "read_session_history"] {
         assert!(
             registry.is_deferred(name),
             "{} 应在延迟池就位（CLI 与 GUI 一视同仁），当前不在",
             name
         );
     }
+    assert!(
+        registry.contains("run_subagents_parallel"),
+        "run_subagents_parallel 应在核心集常驻（v1.0.647），当前不在"
+    );
     // 且再次调用旧的两个入口方法不会报错（兼容既有调用方）
     registry.register_session_tools().unwrap();
     registry.register_subagent_tools().unwrap();

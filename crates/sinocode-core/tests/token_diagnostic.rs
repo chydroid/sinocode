@@ -81,8 +81,20 @@ fn greeting_baseline_stays_within_budget() {
     // 原则 6 灾难命令清单）使基线 8800 → 8876。均为「占位循环 / 危险命令误拦 / 错误
     // 重试误导」修复刻意保留的弱模型护栏，非膨胀；护栏抬到 8900，余量 24。
     // 再次膨胀须先删冗余项腾预算，不得继续抬护栏。
+    // 2026-12-11（v1.0.647 会话事故修复）：write_file 与 run_subagents_parallel
+    // 从 deferred 池提升进核心工具集（session_202612111714464680002 实证：两个工具
+    // 在 deferred 里不在模型侧 tools 数组，但提示词教它直调 → 15+ 轮占位循环）。
+    // 提升使两个工具的 schema（约 1.1k）+ guideline 片段（约 0.1k）+ 从 deferred
+    // 索引移出（-0.05k）进入基线，叠加本次打磨的提示词增量（铁律 1 同轮取参、
+    // deferred 段「不要先去找说明」增补）：8876 → 10164，+1288。同一次有意的
+    // 能力扩展（prompt 教的与工具暴露必须同表），故护栏抬到 10200，余量 36，
+    // 仍严防数量级回归；再次膨胀须先删冗余项腾预算，不得继续抬护栏。
+    // 同日（v1.0.647 提示词精简，对照 DSH/ZCode 删重复思考诱导表述）：
+    // DEFAULT_SYSTEM_PROMPT 静态段 5456 → 4685（-771），基线 10164 → 9393。
+    // 护栏保持 10200（余量回升 807），为后续思考强度调节等功能预留预算，
+    // 不再抬护栏。
     assert!(
-        subtotal <= 8_900,
+        subtotal <= 10_200,
         "greeting baseline grew to {subtotal} local tokens; base prompt/tool schemas are ballooning again"
     );
     // MCP must be off in this baseline; a connected MCP server would blow the budget.

@@ -316,8 +316,9 @@ impl ToolRegistry {
             .collect();
         format!(
             "<deferred_tools>\n\
-             以下工具默认不带完整说明（省上下文）；需要时直接按名字调用，\
-             首次调用会自动装载并立即执行：\n{}\n</deferred_tools>",
+             以下工具默认不带完整说明（省上下文）；需要时直接按名字调用即可，\
+             不要先去找说明或 schema——首次调用宿主自动装载并立即执行，\
+             缺参数时错误会列出确切字段名，照报错改参再调：\n{}\n</deferred_tools>",
             lines.join("\n")
         )
     }
@@ -1291,9 +1292,11 @@ impl ToolRegistry {
                 "覆盖前先 read_file 确认现有内容，防止误删"
             ])
             .with_system_prompt_snippet("创建新文件或整体覆盖写入（改局部优先 edit_file）")
-            // v1.0.492：移入延迟池——新建文件比「改已有文件」低频，其 schema
-            // 不再每轮携带；名字仍在延迟索引中，按名调用即自动装载，功能不变。
-            .with_deferred(),
+            // v1.0.492 曾移入延迟池（新建文件低频）；v1.0.647 提回核心集：
+            // session_202612111714464680002 实证——heredoc/printf 写文档被沙箱
+            // 灾难性守卫误杀后，模型想改用 write_file，但它不在模型可见工具
+            // 清单里（延迟池不进 tools 数组），只能连续 5+ 轮 echo 占位、始终
+            // 无法真正调用。写文件是审计/修复工作流的刚需路径，必须常驻。
         )?;
 
         self.register(
@@ -1986,7 +1989,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_subagents_parallel",
-                 "并行派发多个独立子代理并汇总结果。单批最多 4 个、超出分批；只读探索用 explore，边查边改用 general，规划用 plan。",
+                "并行派发独立子代理并汇总结果；只读探索用 explore，读写用 general，规划用 plan。",
                 ToolCategory::System,
                 RiskLevel::Medium,
             )
@@ -2007,7 +2010,7 @@ impl ToolRegistry {
                                 "depends_on": {
                                     "type": "array",
                                     "items": {"type": "integer"},
-                                    "description": "可选：本任务依赖的同批任务序号（从 1 开始，如 [1] 表示等第 1 个任务完成）。有依赖的任务先入等待，前置全部结束后才开始跑；前置失败则跳过。不填=立即并行"
+                                    "description": "依赖的同批任务序号（1-based，前置失败则跳过）；不填=立即并行"
                                 }
                             },
                             "required": ["prompt"]
@@ -2025,7 +2028,11 @@ impl ToolRegistry {
                 "任务按区域切分、互不重叠，写操作各管不同文件；一批跑完再派下一批",
                 "有先后顺序用 depends_on 声明（如 2 依赖 1），不要塞进同一个 prompt",
             ])
-            .with_deferred(),
+            // v1.0.449 曾移入延迟池；v1.0.647 提回核心集：session_202612111714464680002
+            // 实证——系统提示词 SUBAGENT_PARALLEL_SECTION 教模型「一次性派发」，但
+            // 工具本体停在延迟池、不进模型可见 tools 数组，模型连续 15+ 轮在
+            // reasoning 里计划派发、实际只发出 echo 占位。提示词与工具暴露必须
+            // 同表，否则「教模型调用不存在的工具」。
         )?;
         tracing::info!("已注册子代理工具 run_subagents_parallel");
 

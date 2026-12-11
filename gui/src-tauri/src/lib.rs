@@ -1472,6 +1472,9 @@ Start-Sleep -Milliseconds 300
             // 扩展思考
             commands::effort::set_effort_level,
             commands::effort::get_effort_level,
+            // 思考强度五档（v1.0.647，模型弹出窗固定行）
+            commands::effort::set_thinking_strength,
+            commands::effort::get_thinking_strength,
             // 插件
             commands::plugins::list_plugins,
             commands::plugins::list_installed_packages,

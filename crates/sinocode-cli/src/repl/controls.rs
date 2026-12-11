@@ -306,55 +306,115 @@ impl ReplSession {
         println!("使用 /approve 批准执行，/reject 拒绝计划");
     }
 
-    /// 切换扩展思考模式
+    /// 切换扩展思考模式（`/think` 无参）
+    ///
+    /// 双向管理两条通道（与 `/think <level>` 同一口径）：
+    ///   关 → 开 = 自动档（清除显式定档，按任务难度定预算）；
+    ///   开 → 关 = off（双通道全关：extended_thinking 关闭 + 推理强度覆盖置
+    ///   `Some(None)` 显式关闭档）。
+    ///
+    /// 显式定档请用 `/think <level>`。
     pub(crate) fn toggle_thinking(&mut self) {
-        self.extended_thinking.enabled = !self.extended_thinking.enabled;
-        if self.extended_thinking.enabled && self.extended_thinking.budget_tokens.is_none() {
-            self.extended_thinking.budget_tokens =
-                Some(ExtendedThinkingConfig::default_budget_for_level(
-                    &self.extended_thinking.effort_level,
-                ));
-        }
-        // 同步到 AgentLoop
-        if let Some(ref mut al) = self.agent_loop {
-            al.toggle_thinking();
-        }
         if self.extended_thinking.enabled {
-            println!(
-                "扩展思考: 已启用 (级别: {:?}, 预算: {:?} tokens)",
-                self.extended_thinking.effort_level, self.extended_thinking.budget_tokens
-            );
+            // 开 → 关（off）：两条通道全关。
+            self.extended_thinking.enabled = false;
+            self.extended_thinking.budget_tokens = None;
+            self.agent_cfg.reasoning_effort_override =
+                Some(sinocode_models::reasoning_effort::ReasoningEffort::None);
+            if let Some(ref mut al) = self.agent_loop {
+                al.set_effort_level(EffortLevel::None);
+                al.set_reasoning_effort_override(Some(
+                    sinocode_models::reasoning_effort::ReasoningEffort::None,
+                ));
+            }
+            println!("思考: 已关闭（off，含 OpenAI 系推理强度通道）");
         } else {
-            println!("扩展思考: 已关闭");
+            // 关 → 开 = 自动档：清除显式定档，按任务难度定预算。
+            self.extended_thinking.enabled = true;
+            self.extended_thinking.budget_tokens = None;
+            self.agent_cfg.reasoning_effort_override = None;
+            if let Some(ref mut al) = self.agent_loop {
+                al.set_effort_level(self.extended_thinking.effort_level.clone());
+                al.set_reasoning_effort_override(None);
+            }
+            println!("思考: 已启用（自动档，按任务难度定预算；显式定档用 /think <level>）");
         }
     }
 
-    /// 设置思考级别
+    /// 设置思考强度（v1.0.647：off / auto / low / medium / high 五档）
+    ///
+    /// 双通道写入，与 GUI `set_thinking_strength` 同一口径：
+    ///   1. `agent_cfg.reasoning_effort_override`（`None` = auto，`Some(None)` = off）
+    ///      ——OpenAI 系 / 聚合网关 / custom 走 `reasoning_effort` 字段；
+    ///   2. `extended_thinking`（本会话字段 + 运行时 AgentLoop）——
+    ///      Anthropic 系走 `thinking.budget_tokens` 字段。
+    ///
+    /// 通道 1 写进 `self.agent_cfg` 后，AgentLoop 重建（/model 切换）自动携带，
+    /// 不重建也会同步进当前运行时引擎，立即生效。
     pub(crate) fn set_effort_level(&mut self, level: &str) {
-        let effort = match level.to_lowercase().as_str() {
-            "low" => EffortLevel::Low,
-            "medium" | "med" => EffortLevel::Medium,
-            "high" => EffortLevel::High,
-            "xhigh" | "x-high" | "extreme" => EffortLevel::XHigh,
+        let lowered = level.to_lowercase();
+        // auto/default/reset：清除推理强度覆盖，扩展思考回到按任务难度自动定档。
+        if matches!(lowered.as_str(), "auto" | "default" | "reset") {
+            self.agent_cfg.reasoning_effort_override = None;
+            self.extended_thinking.enabled = true;
+            self.extended_thinking.effort_level = EffortLevel::Medium;
+            self.extended_thinking.budget_tokens = None;
+            if let Some(ref mut al) = self.agent_loop {
+                al.set_reasoning_effort_override(None);
+                al.set_effort_level(EffortLevel::Medium);
+            }
+            println!("思考强度: 自动（清除显式定档，跟随 effort level 映射，按任务难度自动定档）");
+            return;
+        }
+
+        // 主五档 off/auto/low/medium/high + 扩展档位 minimal/xhigh/max
+        // （`ReasoningEffort::from_str` 全阶梯，REPL 比 GUI 入口多三档）。
+        let strength = match lowered.as_str() {
+            "off" | "none" | "no" => sinocode_models::reasoning_effort::ReasoningEffort::None,
+            "minimal" => sinocode_models::reasoning_effort::ReasoningEffort::Minimal,
+            "low" => sinocode_models::reasoning_effort::ReasoningEffort::Low,
+            "medium" | "med" => sinocode_models::reasoning_effort::ReasoningEffort::Medium,
+            "high" => sinocode_models::reasoning_effort::ReasoningEffort::High,
+            "xhigh" | "x-high" => sinocode_models::reasoning_effort::ReasoningEffort::Xhigh,
+            "extreme" | "max" => sinocode_models::reasoning_effort::ReasoningEffort::Max,
             _ => {
-                println!("未知思考级别: {}。可选: low, medium, high, xhigh", level);
+                println!(
+                    "未知思考强度: {}。可选: off, auto, low, medium, high（扩展: minimal, xhigh, max）",
+                    level
+                );
                 return;
             }
         };
+
+        // 扩展思考通道的档位映射（EffortLevel 阶梯 None/Low/Medium/High/XHigh；
+        // off → 关闭扩展思考，其余 → 打开并同步派生预算）。
+        let effort = match strength {
+            sinocode_models::reasoning_effort::ReasoningEffort::None => EffortLevel::None,
+            sinocode_models::reasoning_effort::ReasoningEffort::Minimal
+            | sinocode_models::reasoning_effort::ReasoningEffort::Low => EffortLevel::Low,
+            sinocode_models::reasoning_effort::ReasoningEffort::Medium => EffortLevel::Medium,
+            sinocode_models::reasoning_effort::ReasoningEffort::High
+            | sinocode_models::reasoning_effort::ReasoningEffort::Max => EffortLevel::High,
+            sinocode_models::reasoning_effort::ReasoningEffort::Xhigh => EffortLevel::XHigh,
+        };
+
+        self.agent_cfg.reasoning_effort_override = Some(strength);
         self.extended_thinking.effort_level = effort.clone();
-        if self.extended_thinking.enabled {
-            self.extended_thinking.budget_tokens =
-                Some(ExtendedThinkingConfig::default_budget_for_level(
-                    &self.extended_thinking.effort_level,
-                ));
-        }
-        // 同步到 AgentLoop
+        self.extended_thinking.enabled =
+            strength != sinocode_models::reasoning_effort::ReasoningEffort::None;
+        self.extended_thinking.budget_tokens = if self.extended_thinking.enabled {
+            Some(ExtendedThinkingConfig::default_budget_for_level(&effort))
+        } else {
+            None
+        };
+        // 同步到运行时 AgentLoop（两条通道都写）
         if let Some(ref mut al) = self.agent_loop {
-            al.set_effort_level(effort);
+            al.set_reasoning_effort_override(Some(strength));
+            al.set_effort_level(effort.clone());
         }
         println!(
-            "思考级别已设置为: {:?}",
-            self.extended_thinking.effort_level
+            "思考强度已设置为: {}（扩展思考档位: {:?}），下一条消息生效",
+            lowered, effort
         );
     }
 

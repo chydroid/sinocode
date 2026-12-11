@@ -1604,10 +1604,12 @@ async fn test_collect_stream_marks_truncated_tool_arguments_as_batch_fail() {
 /// 延迟工具的参数在流式传输中**整段丢失**，历史清洗把它归一成合法的 `{}`。
 ///
 /// 旧闸门只判「参数文本是否原样合法」，`{}` 合法；`tool_accepts_parameters` 又只查
-/// `self.tools`，而 write_file / run_subagents_parallel 是延迟工具、不在可见清单里，
-/// 恒返回 false —— 于是空参数一路放行，执行器报「缺少 tasks/content」，模型据此
-/// 原样重发（实测 14 次 + 1 次）。修复后按 registry（含延迟池）的 schema 判定：
-/// 声明了 required 的工具拿到空对象，等同参数丢失，整批失败化。
+/// `self.tools`，而 write_file / run_subagents_parallel 当时是延迟工具、不在可见
+/// 清单里，恒返回 false —— 于是空参数一路放行，执行器报「缺少 tasks/content」，
+/// 模型据此原样重发（实测 14 次 + 1 次）。修复后按 registry（含延迟池）的 schema
+/// 判定：声明了 required 的工具拿到空对象，等同参数丢失，整批失败化。
+/// v1.0.647：这两个工具已提回核心集（占位循环事故修复），但空参数闸门仍须
+/// 覆盖 registry 全池，用例保留以防再退化。
 #[tokio::test]
 async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
     use sinocode_models::error::ModelError;

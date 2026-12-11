@@ -184,6 +184,26 @@ impl AgentLoop {
         &self.config.agent_effort_level
     }
 
+    /// v1.0.647：设置/清除推理强度显式覆盖（`reasoning_effort_override`）。
+    ///
+    /// `Some(e)` = 用户显式定档（GUI 模型弹出窗「思考强度」五档 / REPL `/think` 写
+    /// 入）；`None` = 清除覆盖，回到 `agent_effort_level` 四档映射。
+    /// 与 `set_agent_effort_level` 不同，本方法不联动子代理并发度——推理强度
+    /// 只管 thinking 预算，不动工作流宏观档位。
+    pub fn set_reasoning_effort_override(
+        &mut self,
+        effort: Option<sinocode_models::reasoning_effort::ReasoningEffort>,
+    ) {
+        self.config.reasoning_effort_override = effort;
+    }
+
+    /// v1.0.647：读取推理强度显式覆盖（配套 getter，供宿主回显）。
+    pub fn reasoning_effort_override(
+        &self,
+    ) -> Option<sinocode_models::reasoning_effort::ReasoningEffort> {
+        self.config.reasoning_effort_override
+    }
+
     /// 判断工具是否为只读（Low 风险）工具
     ///
     /// 只读工具（read_file / grep_search / list_directory 等）失败多为

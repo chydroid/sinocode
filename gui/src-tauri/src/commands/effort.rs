@@ -96,3 +96,111 @@ pub(crate) async fn get_effort_level(
     let current = state.effort_level.read().await;
     Ok(format!("{:?}", *current))
 }
+
+// =============================================================================
+// 思考强度五档（v1.0.647）：模型弹出窗固定行入口
+// =============================================================================
+//
+// 档位：off（关闭思考）/ auto（自动，默认）/ low / medium / high。
+// 双通道写入，保证跨 provider 生效：
+//   1. `config.agent.reasoning_effort_override`（`None`|`Some(None)`|`Some(Low/Medium/High)`
+//      恰好表达五态）——OpenAI 系 / 聚合网关 / custom 走 `reasoning_effort` 字段；
+//   2. `config.agent.extended_thinking`（与既有 set_effort_level 同口径）——
+//      Anthropic 系走 `thinking.budget_tokens` 字段。
+// chat.rs 每轮从 config.agent 克隆装配 AgentLoop，两条通道都在其中，无需改
+// 装配点；运行中 agent 由 chat.rs 既有的 set_effort_level(state.effort_level)
+// 同步扩展思考通道。
+
+fn map_thinking_strength(
+    lowered: &str,
+) -> Result<sinocode_models::reasoning_effort::ReasoningEffort, String> {
+    use sinocode_models::reasoning_effort::ReasoningEffort;
+    Ok(match lowered {
+        "off" | "none" | "no" => ReasoningEffort::None,
+        "low" => ReasoningEffort::Low,
+        "medium" | "med" => ReasoningEffort::Medium,
+        "high" => ReasoningEffort::High,
+        _ => {
+            return Err(format!(
+                "未知思考强度: {lowered}。可选: off, auto, low, medium, high"
+            ))
+        }
+    })
+}
+
+/// 设置思考强度（五档：off / auto / low / medium / high）
+#[tauri::command]
+pub(crate) async fn set_thinking_strength(
+    state: tauri::State<'_, Arc<AppState>>,
+    level: String,
+) -> Result<String, String> {
+    let lowered = level.to_lowercase();
+
+    if matches!(lowered.as_str(), "auto" | "default" | "reset") {
+        // 自动：清除 reasoning 覆盖（回到 agent_effort_level 四档映射），
+        // 扩展思考通道回到按任务难度自动定档（与 set_effort_level 的 auto 同口径）。
+        state
+            .mutate_config(|config| {
+                config.agent.reasoning_effort_override = None;
+                config.agent.extended_thinking.enabled = true;
+                config.agent.extended_thinking.effort_level = EffortLevel::Medium;
+                config.agent.extended_thinking.budget_tokens = None;
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("保存失败: {e}"))?;
+        *state.effort_level.write().await = EffortLevel::Medium;
+        return Ok("auto".to_string());
+    }
+
+    let strength = map_thinking_strength(&lowered)?;
+    let effort_level = match strength {
+        sinocode_models::reasoning_effort::ReasoningEffort::None => EffortLevel::None,
+        sinocode_models::reasoning_effort::ReasoningEffort::Low => EffortLevel::Low,
+        sinocode_models::reasoning_effort::ReasoningEffort::Medium => EffortLevel::Medium,
+        sinocode_models::reasoning_effort::ReasoningEffort::High => EffortLevel::High,
+        // 五档不含 xhigh/max，映射函数只产出 None/Low/Medium/High，不会到这里
+        _ => EffortLevel::High,
+    };
+
+    *state.effort_level.write().await = effort_level.clone();
+    state
+        .mutate_config(|config| {
+            config.agent.reasoning_effort_override = Some(strength);
+            config.agent.extended_thinking.enabled =
+                strength != sinocode_models::reasoning_effort::ReasoningEffort::None;
+            config.agent.extended_thinking.effort_level = effort_level.clone();
+            config.agent.extended_thinking.budget_tokens =
+                if strength == sinocode_models::reasoning_effort::ReasoningEffort::None {
+                    None
+                } else {
+                    Some(
+                        sinocode_models::types::ExtendedThinkingConfig::default_budget_for_level(
+                            &effort_level,
+                        ),
+                    )
+                };
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("保存失败: {e}"))?;
+    Ok(lowered)
+}
+
+/// 获取当前思考强度（五档标签，配套回显）
+#[tauri::command]
+pub(crate) async fn get_thinking_strength(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let config = state.config.read().await.clone();
+    match config.agent.reasoning_effort_override {
+        None => Ok("auto".to_string()),
+        Some(e) => Ok(
+            if e == sinocode_models::reasoning_effort::ReasoningEffort::None {
+                "off".to_string()
+            } else {
+                e.as_str().to_string()
+            },
+        ),
+    }
+}

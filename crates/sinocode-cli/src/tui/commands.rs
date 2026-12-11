@@ -1112,7 +1112,7 @@ impl App {
                 s.push_str("可用模型：均未声明（可直接 /model <模型名> 指定）。\n");
             }
         }
-        s.push_str("切换：/model 打开选择器，或 /model <模型名>；推理强度：/think low|medium|high|xhigh|max");
+        s.push_str("切换：/model 打开选择器，或 /model <模型名>；推理强度：/think off|auto|low|medium|high");
         s
     }
 
@@ -1124,12 +1124,13 @@ impl App {
                 .map(|effort| effort.as_str())
                 .unwrap_or("(跟随 agent_effort_level 默认)");
             self.push_notice(&format!(
-                "当前推理强度：{current}\n用法：/think <auto|none|minimal|low|medium|high|xhigh|max>\n快捷：/fast /normal /high /ultra\n说明：auto 清除覆盖，回到 agent.agent_effort_level 的四档映射。"
+                "当前推理强度：{current}\n用法：/think <off|auto|low|medium|high>（扩展: minimal, xhigh, max）\n快捷：/fast /normal /high /ultra\n说明：off 关闭思考；auto 清除覆盖，回到 agent.agent_effort_level 的四档映射。"
             ));
             return;
         }
-        // auto/default 清除显式覆盖：回到 config 里的 agent_effort_level 映射。
-        // 需要这个出口是因为覆盖值随 config 进引擎，没有它就没法「撤回」。
+        // off：显式关闭思考（ReasoningEffort::None 覆盖）；
+        // auto/default/reset：清除显式覆盖，回到 config 里的 agent_effort_level 映射。
+        // 需要这两个出口是因为覆盖值随 config 进引擎，没有它就没法「撤回/关闭」。
         if matches!(level.to_lowercase().as_str(), "auto" | "default" | "reset") {
             self.reasoning_effort = None;
             self.push_notice(
@@ -1137,10 +1138,14 @@ impl App {
             );
             return;
         }
+        if matches!(level.to_lowercase().as_str(), "off") {
+            self.set_effort(ReasoningEffort::None, "off");
+            return;
+        }
         match ReasoningEffort::from_str(level) {
             Some(effort) => self.set_effort(effort, level),
             None => self.push_notice(
-                "未知推理强度。可选：auto、none、minimal、low、medium、high、xhigh、max。",
+                "未知推理强度。可选：off、auto、low、medium、high（扩展：minimal、xhigh、max）。",
             ),
         }
     }

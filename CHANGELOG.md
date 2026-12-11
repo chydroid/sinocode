@@ -1,3 +1,89 @@
+## [1.0.647] — 2026-12-11
+
+### 会话占位循环双根因修复（session_202612111714464680002 取证）+ 提示词打磨
+
+详见 `docs/session-analysis-2026-12-11.md`（取证输入
+`C:\Users\CY\.sinocode\sessions\session_202612111714464680002.jsonl`）。
+
+#### 1｜`write_file` / `run_subagents_parallel` 提回核心工具集（第一急迫问题）
+
+**根因**：两工具注册在延迟池（`.with_deferred()`），不在模型侧 `tools` 数组；
+但 `construct.rs` 把延迟目录并入 `set_available_tools`，`prompt.rs:164` 因此注入
+`SUBAGENT_PARALLEL_SECTION` 教模型直调。custom provider 不为缺失名字的 tool 发起
+调用 → 15+ 轮 echo 占位（取证索引 15–29）、第二组 5 轮（66–70），0 次延迟工具
+调用、0 次 InvalidTool。
+
+**修复**（`registry/mod.rs` + `registry/tests.rs`）：两工具去 `.with_deferred()`
+进核心集，提示词教的与工具暴露同表。冻结盘点测试同步（核心 5→7 名、延迟
+34→32 名）；字节稳定测试增「两工具不得回归延迟索引」负向断言；
+`agent/tests/part2.rs` 空参数闸门注释更新（闸门仍须覆盖全池，防再退化）。
+
+**验证**：`cargo test -p sinocode-tools --lib registry::` 38 passed；
+greeting 基线 8876 → 10164（+1288，含 §3 提示词打磨增量），`token_diagnostic.rs`
+护栏抬到 10200（有意能力扩展，同 8400→8900 历史先例），
+`docs/prompt-slimming-2026-12-09.md` 登记更新段。
+
+#### 2｜沙箱灾难性守卫数据感知（误杀写文档命令 → 二次占位循环）
+
+**根因**：`sandbox/permission.rs` 的 `is_catastrophic_command` 无引号/heredoc
+感知，整串 token 扫描；会话里 heredoc/printf 写审计文档正文引用 `rm GNU 长选项
+--recursive --force` 被硬拒两次，模型被迫改调不可见的 `write_file` → 第二组占位
+循环。tools 层（`search_shell.rs`）2026-12-10 已有数据感知，sandbox 层缺。
+
+**修复**（`sandbox/permission.rs`）：新增扫描区间机制——成对闭合引号内容 +
+已闭合 heredoc 正文为「数据」，映射到归一化坐标；`command_contains_pattern` /
+`is_root_deletion` / `has_disk_dd` / `has_pipe_to_shell` 全部区间感知；未闭合
+引号/heredoc 不产生区间（fail-closed）。真实命令照拦：`rm -rf "/etc"` 目标 token
+含引号本身不被完整覆盖、剥引号后精确比较命中；`curl http://x | sh` 照拦而
+`echo "curl x | sh"` 不误拦。回归测试 `test_catastrophic_scan_is_data_aware`
+（会话两条被误杀命令必须放行 + 9 条真实灾难性命令必须照拦）。
+
+**验证**：`cargo test -p sinocode-sandbox --lib` 120 passed。
+
+#### 3｜提示词打磨（消除诱导反复思考的表述，对照 DSH / ZCode）
+
+- `prompt_sections.rs` 铁律 1：「if any is missing, find the source first」
+  （预告式指令，弱模型停在计划层）→「obtain its value in the **same turn**
+  (read the file, check state) and make the call — do not defer it or
+  re-deliberate」。
+- `registry/mod.rs` `deferred_tools_section()`：增补「不要先去找说明或 schema」
+  与缺参出口（「错误会列出确切字段名，照报错改参再调」），消除中间态。
+- 契约测试 `context/tests.rs` 断言（`Gather all required parameters before
+  calling` / `auto-loads the schema`）保持匹配，防退化。
+
+**验证**：`cargo test -p sinocode-core --lib context::tests` 191 passed；
+`cargo test -p sinocode-core --test token_diagnostic` passed（9393 ≤ 10200）。
+
+#### 4｜思考强度五档调节入口（GUI / TUI / REPL 三端）
+
+**动机**：此前默认思考强度偏高且无处可调（TUI `/think` 只改
+`reasoning_effort_override` 单通道；REPL `/think` 只改 `extended_thinking`
+单通道；GUI 无入口）。默认过度思考会加剧「想太多不行动」，需要一个用户
+可降档的入口。
+
+**修复**：
+
+- core（`agent/persistence_effort.rs`）：`AgentLoop` 增
+  `set_reasoning_effort_override` / `reasoning_effort_override`（生产调用点：
+  REPL `set_effort_level` 双通道写入）。
+- GUI（`gui/src-tauri` `commands/effort.rs` + `lib.rs` + `ChatPanel.tsx` +
+  `e2e/mock-tauri.ts`）：新增 `set_thinking_strength` / `get_thinking_strength`
+  命令；模型选择弹出窗**最下一行固定**显示五档（关闭 / 自动 / 低 / 中 / 高）。
+  双通道写入：`config.agent.reasoning_effort_override`（OpenAI 系 / 网关走
+  `reasoning_effort` 字段）+ `extended_thinking`（Anthropic 系走
+  `thinking.budget_tokens`），auto 档清除覆盖回到 `agent_effort_level` 映射。
+- REPL（`repl/controls.rs::set_effort_level`）：`/think off|auto|low|medium|high`
+  （扩展 `minimal|xhigh|max`）双通道写入本会话 `agent_cfg` + 运行时引擎，
+  `/model` 切换重建引擎自动携带；`toggle_thinking`（`/think` 无参）开 = 自动档、
+  关 = off。
+- TUI（`tui/commands.rs::cmd_think`）：`/think` 增 `off` 别名（→ `Some(None)`
+  覆盖），帮助文案对齐五档口径。
+
+**验证**：`cargo check -p sinocode-core -p sinocode-cli -p sinocode-gui`
+全绿；`cargo clippy -p ... --all-targets -- -D warnings` 零告警（编译全部测试目标）；
+`cd gui && npm run test` 761 passed；`check-wiring.ps1` 169 条契约 + 零引用
+棘轮基线 28 不变。
+
 ## [1.0.646] — 2026-12-11
 
 ### 三类根因修复（占位循环 / 危险命令误拦 / 错误重试误导）+ intent 行点击 + 工作流卫生门禁
