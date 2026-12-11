@@ -378,11 +378,11 @@ export const MessageItem = memo(
         const userTime = formatMessageTime(item.timestamp);
         return (
           <div
-            className={`flex flex-col items-end fade-in ${
+            className={`flex flex-col items-end fade-in mt-[18px] ${
               // 右上角 TODO 任务条浮在聊天区上边缘（见 utils/chatAnchor.ts），
-              // 用户指令框上方须留 ≥18px 外部 margin，否则首行会被压住
-              index > 0 ? "mt-6" : "mt-[18px]"
-            } ${msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""}`}
+              // 每条用户指令框上方都须留 18px 外部 margin，避免首行被压住
+              msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""
+            }`}
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
           >
             <div className="flex items-start gap-2 max-w-[90%]">

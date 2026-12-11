@@ -138,14 +138,13 @@ const renderUserItem = (item: ChatDisplayItem, index: number) => {
 };
 
 describe("用户指令框上边距（避免右上角 TODO 任务条压住首行）", () => {
-  it("首条用户消息（index=0）上方至少留 18px 外部 margin", () => {
+  it("首条用户消息（index=0）上方留 18px 外部 margin", () => {
     const box = renderUserItem({ type: "user", content: "帮我写个脚本" }, 0);
     expect(box.className).toContain("mt-[18px]");
   });
 
-  it("非首条用户消息沿用 mt-6（呼吸节奏），且 ≥18px", () => {
+  it("非首条用户消息（index>0）上方同样留 18px 外部 margin", () => {
     const box = renderUserItem({ type: "user", content: "再改一下" }, 1);
-    expect(box.className).toContain("mt-6");
-    expect(box.className).not.toContain("mt-[18px]");
+    expect(box.className).toContain("mt-[18px]");
   });
 });
