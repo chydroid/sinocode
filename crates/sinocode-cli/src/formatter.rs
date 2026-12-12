@@ -385,7 +385,12 @@ impl MarkdownFormatter {
         }
     }
 
-    /// 表格行套 ANSI：边框灰、表头青色加粗、正文保持默认色
+    /// 表格行套 ANSI：与 TUI 同口径——横线/竖线与正文同色（默认色），
+    /// 表头只加粗不改色。
+    ///
+    /// 此前边框上灰（`\x1b[90m`）、表头青色（`\x1b[1;36m`），而每行内的 `│`
+    /// 属于表头/正文文本，同一张表会出现两三种线色（2026-12-12 用户反馈：
+    /// TUI 已改为与正文同色，REPL/headless 同步）。
     fn layout_table(
         &self,
         header_raw: &str,
@@ -415,8 +420,11 @@ impl MarkdownFormatter {
             lines
                 .iter()
                 .map(|line| match line.kind {
-                    RowKind::Border => self.paint("\x1b[90m", &line.text),
-                    RowKind::Header => self.paint("\x1b[1;36m", &line.text),
+                    // 横线与正文同色：只输出纯文本，不再单独上灰
+                    RowKind::Border => line.text.clone(),
+                    // 表头保留加粗，但颜色跟随正文（否则表头行内的 `│` 会与
+                    // 其它行的竖线异色）
+                    RowKind::Header => self.paint("\x1b[1m", &line.text),
                     RowKind::Body => line.text.clone(),
                 })
                 .collect::<Vec<_>>()
@@ -572,6 +580,31 @@ mod tests {
             "表格每行显示宽度必须一致: {widths:?}\n{out}"
         );
         assert!(!out.contains('\x1b'), "plain 模式不应输出 ANSI: {out:?}");
+    }
+
+    /// 表格线与正文同色（与 TUI 同口径）：横线不再上灰、表头只加粗不改色，
+    /// 表头行内的 `│` 与正文竖线一致，整张表只有一种线色。
+    #[test]
+    fn table_grid_lines_use_body_color() {
+        let out = render_ansi(60, "| 名称 | 状态 |\n|---|---|\n| alpha | OK |\n");
+        assert!(out.contains('┌'), "应渲染成框线表: {out:?}");
+        assert!(!out.contains("\x1b[90m"), "表格横线不得再上灰色: {out:?}");
+        assert!(
+            !out.contains("36m"),
+            "表头不得再上青色（会让表头内竖线异色）: {out:?}"
+        );
+        assert!(out.contains("\x1b[1m"), "表头保留加粗: {out:?}");
+        // 表格行只允许出现「加粗」这一种 SGR，其余一律默认色
+        for line in out.lines() {
+            if !line.contains(['│', '┌', '├', '└', '─']) {
+                continue;
+            }
+            let stripped = line.replace("\x1b[1m", "").replace("\x1b[0m", "");
+            assert!(
+                !stripped.contains('\x1b'),
+                "表格行除加粗外不得再带颜色: {line:?}"
+            );
+        }
     }
 
     /// 总结块标记（2026-11-20）：REPL 与 TUI 同语义——开始标记画分隔线，

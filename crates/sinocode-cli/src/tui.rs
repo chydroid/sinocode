@@ -1253,6 +1253,36 @@ pub enum DiffLineType {
     Notice,
 }
 
+/// 本端展示通知的行前缀（`push_notice` 唯一来源）
+const LOCAL_NOTICE_PREFIX: &str = "[系统] ";
+
+/// 本端推理错误行的前缀（`InferenceError` 直接入列时用）
+const LOCAL_ERROR_PREFIX: &str = "[错误] ";
+
+/// 用户 Esc 停止本轮时插入的本端状态行（core 不会把它写进权威历史）
+const LOCAL_STOP_TEXT: &str = "[本轮推理已被用户停止]";
+
+/// 是否为本端展示专用消息（`push_notice` 通知 / 推理错误行）。
+///
+/// 这类 assistant 消息只活在 TUI 的 `messages` 里供本端渲染，权威历史
+/// （`MessagesSynced` 整体替换的那份）里没有它们。一旦计入展示下标，
+/// 同步替换后编号整体变小，此前创建的卡片 `msg_index` 偏大，会挂到**后面**
+/// 的消息下——实测 2026-12-12（gifts_new 会话）：一轮内的 `[系统]` 警告之后
+/// 创建的 edit_file 卡片，最终落在末尾 `<summary-start>` 总结消息下方，
+/// 总结里凭空出现一次带 diff 的编辑调用。
+///
+/// 因此展示下标（以及 `/resume` 重建卡片时的编号）必须跳过这类消息；渲染
+/// 层仍照常画它们，只是不推进编号。带 `tool_calls` 的 assistant 一律不算
+/// ——模型自己以 `[系统]` 开头的回复不能被误吞。
+pub(super) fn is_local_display_message(m: &ChatMessage) -> bool {
+    if m.role != "assistant" || m.tool_calls.is_some() {
+        return false;
+    }
+    let text = m.content.as_text();
+    let t = text.trim_start();
+    t.starts_with(LOCAL_NOTICE_PREFIX) || t.starts_with(LOCAL_ERROR_PREFIX) || t == LOCAL_STOP_TEXT
+}
+
 impl App {
     /// 创建新的 TUI 应用
     pub fn new(
@@ -1469,6 +1499,9 @@ impl App {
     /// TUI 的对话区只渲染 user/assistant 两种角色，这里以带 `[系统]` 前缀的
     /// assistant 消息作为最低开销的本地回显通道；短文本随历史进入下一轮
     /// 上下文，模型也能看到此前命令的执行结果。
+    ///
+    /// 这类消息**只属于本端展示**（见 [`is_local_display_message`]）：权威历史
+    /// 里没有它们，因此不得占用展示下标。
     fn push_notice(&mut self, text: &str) {
         self.messages
             .push(ChatMessage::assistant(format!("[系统] {}", text)));
@@ -1479,8 +1512,8 @@ impl App {
     ///
     /// 只放 user/assistant：tool 结果由工具卡片承担，system（含压缩摘要）
     /// 不进对话区；引擎注入的 user 消息（守卫提示/自动续跑/分支摘要等，
-    /// 见 [`sinocode_core::agent::is_agent_injected_user_message`]）同样不进——
-    /// 它们在权威历史里存在而实时装配里没有，若计入展示下标，MessagesSynced
+    /// 见 [`sinocode_core::agent::is_agent_injected_user_message`]）与本端通知
+    /// 同样不进——它们在权威历史里不存在，若计入展示下标，MessagesSynced
     /// 整体替换后所有卡片的 `msg_index` 都会漂移，历史区成片显示
     /// 「工具调用准备中…」（实测 2026-11-16）。工具卡片的 `msg_index` 与这里
     /// enumerate 出的下标同源，因此归档前缀追加在 `messages` 之前不会移动
@@ -1492,6 +1525,7 @@ impl App {
             .filter(|m| {
                 matches!(m.role.as_str(), "user" | "assistant")
                     && !sinocode_core::agent::is_agent_injected_user_message(m)
+                    && !is_local_display_message(m)
             })
     }
 
@@ -5119,10 +5153,17 @@ impl App {
                 // 挂靠键：此刻最后一条**展示消息**就是刚入列的 assistant
                 //（StreamDone/InferenceComplete 先 push、ToolCallStart 后到）。
                 // 口径只数 user/assistant（见 `display_messages`）：权威历史里的
-                // tool 行、压缩摘要 system 都不占下标，压缩归档也不移动它。
+                // tool 行、压缩摘要 system、本端通知都**不占下标**，压缩归档也不
+                // 移动它。本端通知（`[系统]`）必须跳过——它常在两轮之间插入，
+                // 若当成「刚入列的 assistant」，卡片会挂到上一条真实消息下。
                 // 兜底：尾部不是 assistant（非流式回退补 push 前的间隙）时指向
                 // 下一条的位置，与旧口径一致，保证卡片分组键稳定。
-                let msg_index = match self.messages.last() {
+                let last_real = self
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| !is_local_display_message(m));
+                let msg_index = match last_real {
                     Some(m) if m.role == "assistant" => {
                         self.display_message_count().saturating_sub(1)
                     }
@@ -5697,8 +5738,11 @@ impl App {
             if m.role != "user" && m.role != "assistant" {
                 continue;
             }
-            // 与 display_messages 同口径：引擎注入的 user 消息不占展示下标
-            if sinocode_core::agent::is_agent_injected_user_message(m) {
+            // 与 display_messages 同口径：引擎注入的 user 消息与本端通知
+            // 都不占展示下标（后者不在权威历史里，计入会让后续卡片错位）
+            if sinocode_core::agent::is_agent_injected_user_message(m)
+                || is_local_display_message(m)
+            {
                 continue;
             }
             let idx = display_idx;

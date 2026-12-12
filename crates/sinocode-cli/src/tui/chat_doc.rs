@@ -97,6 +97,7 @@ pub(super) fn display_message_count_in(messages: &[ChatMessage]) -> usize {
         .filter(|m| {
             matches!(m.role.as_str(), "user" | "assistant")
                 && !sinocode_core::agent::is_agent_injected_user_message(m)
+                && !crate::tui::is_local_display_message(m)
         })
         .count()
 }
@@ -125,6 +126,20 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
         }
         // 注入的 user 消息不占展示下标也不渲染（与 display_messages 同口径）
         if sinocode_core::agent::is_agent_injected_user_message(msg) {
+            continue;
+        }
+        // 本端通知：照常渲染，但不推进展示下标（权威历史里没有它们，
+        // 推进会让后续卡片在同步后整体错位，见 is_local_display_message）
+        if crate::tui::is_local_display_message(msg) {
+            push_message_rows(
+                app,
+                usize::MAX,
+                msg,
+                width,
+                &mut lines,
+                &mut card_rows,
+                &mut prompt_rows,
+            );
             continue;
         }
         push_message_rows(
@@ -189,6 +204,19 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
         }
         // 其余注入的 user 消息不占展示下标也不渲染（与 display_messages 同口径）
         if sinocode_core::agent::is_agent_injected_user_message(msg) {
+            continue;
+        }
+        // 本端通知：渲染但不占展示下标（详见 is_local_display_message）
+        if crate::tui::is_local_display_message(msg) {
+            push_message_rows(
+                app,
+                usize::MAX,
+                msg,
+                width,
+                &mut lines,
+                &mut card_rows,
+                &mut prompt_rows,
+            );
             continue;
         }
         push_message_rows(
@@ -824,11 +852,14 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
             i += 1;
             continue;
         }
+        // 表格横线与正文/表头同色：行内的竖线 `│` 是正文 span（assistant 色），
+        // 横线若用 border 色，同一张表就会出现两种线色（2026-12-12 用户反馈）。
+        // 表头仍加粗，但颜色与正文一致。
         if let Some((table_rows, next)) = table::render_markdown_table(
             &raw,
             i,
             width,
-            Style::default().fg(t.border),
+            Style::default().fg(t.assistant),
             Style::default()
                 .fg(t.assistant)
                 .add_modifier(Modifier::BOLD),

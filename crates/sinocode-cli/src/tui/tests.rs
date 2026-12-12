@@ -957,6 +957,143 @@ fn messages_synced_keeps_card_indices_stable_despite_tool_rows() {
     assert_eq!(app.tool_calls[2].msg_index, 3);
 }
 
+/// 2026-12-12 实测（gifts_new 会话）：本端 `[系统]` 警告此前占用展示下标，
+/// 一轮结束 MessagesSynced 用权威历史（没有这些通知）整体替换后编号变小，
+/// 警告之后创建的 edit_file 卡片挂到了末尾 `<summary-start>` 总结消息下——
+/// 总结里凭空出现一次带 diff 的编辑调用。通知必须不占下标，卡片在渲染里
+/// 也必须留在总结分隔线之前。
+#[test]
+fn local_notice_does_not_shift_cards_into_summary() {
+    fn call(id: &str, name: &str) -> sinocode_models::types::ToolCall {
+        sinocode_models::types::ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+        }
+    }
+
+    let mut app = test_app();
+    app.messages.push(ChatMessage::user("全面检查"));
+    app.messages.push(ChatMessage::assistant_with_tools(
+        "",
+        vec![call("t1:0", "edit_file")],
+    ));
+    app.handle_app_event(card_event_start("t1:0", "edit_file", "{}"));
+    assert_eq!(app.tool_calls[0].msg_index, 1);
+
+    // 运行期本端警告：只在本端渲染，权威历史里没有
+    app.handle_app_event(AppEvent::CommandNotice("⚠ 工具结果已截断".to_string()));
+    assert_eq!(app.display_message_count(), 2, "本端通知不占展示下标");
+
+    // 通知之后创建的卡片仍指向紧随其后的 assistant 消息
+    app.messages.push(ChatMessage::assistant_with_tools(
+        "",
+        vec![call("t2:0", "run_command")],
+    ));
+    app.handle_app_event(card_event_start("t2:0", "run_command", "{}"));
+    assert_eq!(app.tool_calls[1].msg_index, 2);
+
+    // 一轮结束：权威历史整体替换（通知不在其中）
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        ChatMessage::user("全面检查"),
+        ChatMessage::assistant_with_tools("", vec![call("t1:0", "edit_file")]),
+        ChatMessage::tool_result("t1:0", "已写入"),
+        ChatMessage::assistant_with_tools("", vec![call("t2:0", "run_command")]),
+        ChatMessage::tool_result("t2:0", "ok"),
+        ChatMessage::assistant("<summary-start>\n完成\n</summary-end>"),
+    ]));
+    assert_eq!(app.tool_calls[0].msg_index, 1, "同步后卡片仍挂在发起消息下");
+    assert_eq!(app.tool_calls[1].msg_index, 2);
+
+    // 渲染位置：编辑卡片必须在总结分隔线之前，不得落进总结块
+    let doc = super::chat_doc::build(&app, 72);
+    let texts: Vec<String> = doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect();
+    let separator = texts
+        .iter()
+        .position(|l| l.contains("══"))
+        .expect("总结标记应画分隔线");
+    let card_row = doc.card_row("t1:0").expect("编辑卡片应渲染");
+    assert!(
+        card_row < separator,
+        "卡片必须在总结分隔线之前: card={card_row}, separator={separator}"
+    );
+}
+
+/// 本端状态行判定：只认 TUI 自己插入的 `[系统]` / `[错误]` / 停止行，
+/// 模型的正常回复（哪怕恰好以 `[系统]` 开头但没有工具调用也要靠
+/// tool_calls 之外的条件守住——这里用不带工具调用的模型消息验证不误伤）。
+#[test]
+fn local_display_message_only_matches_tui_status_lines() {
+    assert!(is_local_display_message(&ChatMessage::assistant(
+        "[系统] ⚠ 工具结果已截断"
+    )));
+    assert!(is_local_display_message(&ChatMessage::assistant(
+        "[错误] 连接超时"
+    )));
+    assert!(is_local_display_message(&ChatMessage::assistant(
+        "[本轮推理已被用户停止]"
+    )));
+    assert!(!is_local_display_message(&ChatMessage::assistant(
+        "（系统提示）继续"
+    )));
+    assert!(!is_local_display_message(&ChatMessage::assistant(
+        "## 完成情况"
+    )));
+    assert!(!is_local_display_message(&ChatMessage::user(
+        "[系统] 用户原话"
+    )));
+    // 带工具调用的 assistant 一律不是本端通知（模型消息不得被吞）
+    assert!(!is_local_display_message(
+        &ChatMessage::assistant_with_tools(
+            "[系统] 伪装的模型消息",
+            vec![sinocode_models::types::ToolCall {
+                id: "x:0".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "run_command".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        )
+    ));
+}
+
+/// 表格横线与竖线、正文必须同色：此前横线用 `theme.border`（灰）、
+/// 行内 `│` 用 `theme.assistant`，同一张表出现两种线色（2026-12-12 反馈）。
+#[test]
+fn markdown_table_grid_lines_match_body_color() {
+    let mut app = test_app();
+    app.messages = vec![ChatMessage::assistant(
+        "| ID | 问题 |\n|---|---|\n| A1 | 越权读 |",
+    )];
+    let doc = super::chat_doc::build(&app, 60);
+    let grid = "┌┬┐├┼┤└┴┘│─";
+    let body_fg = Some(app.theme.assistant);
+    let mut borders = 0usize;
+    for row in &doc.rows {
+        let text: String = row.spans.iter().map(|s| s.text.as_ref()).collect();
+        if !text.chars().any(|c| grid.contains(c)) {
+            continue;
+        }
+        if text.chars().any(|c| "┌├└".contains(c)) {
+            borders += 1;
+        }
+        for span in &row.spans {
+            if span.text.chars().any(|c| grid.contains(c)) {
+                assert_eq!(span.style.fg, body_fg, "表格线颜色必须与文字一致（{text}）");
+            }
+        }
+    }
+    assert!(borders > 0, "表格应渲染出横线");
+}
+
 /// 压缩归档只取被裁掉的旧前缀，system（系统提示/摘要）不进对话区。
 #[test]
 fn compacted_away_prefix_returns_dropped_history_without_system() {
