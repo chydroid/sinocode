@@ -1042,6 +1042,51 @@ fn test_is_background_log_path() {
     assert!(!is_background_log_poll(&[]));
 }
 
+/// 「后台在飞 ≠ 本轮在等」的判定本身。
+///
+/// 只有等待类轮询 / 读后台日志算真在等；`run_command git status` 这类与等待无关
+/// 的只读命令不算——2026-12-12 会话就是靠这个漏洞连续 20 轮原样重复。
+#[test]
+fn test_is_background_wait_round() {
+    let call = |name: &str, args: &str| ToolCall {
+        id: "t".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: args.to_string(),
+        },
+    };
+    // 等待类轮询工具
+    assert!(is_background_wait_round(&[call(
+        "read_tool_result",
+        r#"{"call_id":"c1"}"#
+    )]));
+    assert!(is_background_wait_round(&[call(
+        "job_output",
+        r#"{"job_id":"j1"}"#
+    )]));
+    // 读框架后台日志（read_file 与 run_command 带尾部参数两种形态）
+    assert!(is_background_wait_round(&[call(
+        "read_file",
+        r#"{"file_path":".sinocode/background/bg-1.log"}"#
+    )]));
+    assert!(is_background_wait_round(&[call(
+        "run_command",
+        r#"{"command":"Get-Content C:/p/.sinocode/background/bg-1.log -Tail 4"}"#
+    )]));
+    // 与等待无关的只读命令：不算
+    assert!(!is_background_wait_round(&[call(
+        "run_command",
+        r#"{"command":"git status --short; git log --oneline -1"}"#
+    )]));
+    // 混合批次只要有一个不是等待类，就不算真在等
+    assert!(!is_background_wait_round(&[
+        call("read_tool_result", r#"{"call_id":"c1"}"#),
+        call("read_file", r#"{"file_path":"src/main.rs"}"#),
+    ]));
+    assert!(!is_background_wait_round(&[]));
+}
+
 /// 历史修复：夹在 tool_calls 与 tool_result 之间的 system 提示应被移到结果之后，
 /// 而不是把真实结果当孤立消息删除。
 ///
@@ -7949,5 +7994,181 @@ async fn guard_nudge_after_mutation_is_still_delivered() {
             .contains("只读"),
         "投递的应是 churn 收敛提示，实际: {:?}",
         agent.last_delivered_guard_nudge
+    );
+}
+
+// ── 2026-12-12：后台在飞 ≠ 本轮在等 ──
+
+/// 构造「只发 tool_call、无正文」的助手响应（关闭思考时的实际形态）。
+fn bg_tool_resp(name: &str, args: &str) -> sinocode_models::types::ChatResponse {
+    use sinocode_models::types::{ChatResponse, Choice, FunctionCall, ToolCall, Usage};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    ChatResponse {
+        capture: Default::default(),
+        id: "m".into(),
+        model: "mm".into(),
+        choices: vec![Choice {
+            index: 0,
+            message: ChatMessage::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: format!("call_bg_{}", N.fetch_add(1, Ordering::Relaxed)),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: name.into(),
+                        arguments: args.into(),
+                    },
+                }],
+            ),
+            finish_reason: "tool_calls".into(),
+        }],
+        usage: Usage {
+            cache_fields_reported: true,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            total_tokens: 2,
+            ..Default::default()
+        },
+        thinking: None,
+    }
+}
+
+/// 回归：后台任务在飞**不得**豁免与等待无关的重复调用。
+///
+/// 会话实证（`session_202612121219534900000`）：子代理批次在飞期间，主代理在
+/// 「关闭思考」下连续约 20 轮原样调用 `git status --short; git log --oneline -1`
+/// 且无正文输出。旧实现只按 `has_pending_async_tools()` 判定，每轮把
+/// `consecutive_no_content_iterations` / `low_output_iterations` 清零，并让
+/// 无正文硬停被 `!awaiting_background_work` 跳过——所有停滞守卫同时失效，
+/// 直到用户手动停止。
+///
+/// 本测试断言：非等待类工具（`run_command` 跑 git status）重复时，无正文计数
+/// 正常累积并在阈值处硬停。
+#[tokio::test]
+async fn test_background_in_flight_does_not_exempt_non_waiting_repeat_calls() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    );
+    executor.set_doom_loop_threshold(99);
+    let executor = Arc::new(executor);
+    let args = serde_json::json!({
+        "command": "git status --short; git log --oneline -1",
+        "cwd": temp.path().to_string_lossy()
+    })
+    .to_string();
+    let mut responses = Vec::new();
+    for _ in 0..12 {
+        responses.push(bg_tool_resp("run_command", &args));
+    }
+    responses.push(MockQueueProvider::text_response("完成"));
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 40;
+    // 隔离变量：只看「无正文硬停」，低产出守卫另有覆盖。
+    agent.config.max_low_output_iterations = 0;
+    agent.config.max_consecutive_no_content_iterations = 3;
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    // 在飞的后台阻塞任务（模拟子代理批次）：60s 内保持 in-flight。
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: "call_batch_regress".to_string(),
+            tool_name: "run_subagents_parallel".to_string(),
+            label: "3 个子代理并行执行".to_string(),
+            max_wait_secs: 1800,
+            total: 3,
+            blocking: true,
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            crate::async_tool::AsyncToolOutcome::success("全部完成")
+        },
+    );
+    assert!(
+        agent.has_pending_async_tools(),
+        "前置：后台任务应在飞（旧实现据此永久豁免）"
+    );
+
+    let (output, _) = agent
+        .run_turn("复查双语 README".to_string())
+        .await
+        .expect("run_turn 不应返回 Err");
+
+    assert!(
+        matches!(&output, AgentOutput::Error(msg) if msg.contains("未输出实际内容")),
+        "后台在飞期间重复非等待调用必须触发无正文硬停，实际: {output:?}"
+    );
+    assert!(
+        agent.state.iteration <= 8,
+        "硬停应在阈值附近触发，实际迭代 {}（旧实现会跑满 40 轮）",
+        agent.state.iteration
+    );
+}
+
+/// 对照：后台任务在飞 + 真正的等待轮询（`read_tool_result` 等）仍豁免停滞守卫。
+///
+/// 长编译 / 子代理批次期间模型合法轮询属于正常行为，不得被无正文硬停误杀。
+#[tokio::test]
+async fn test_background_in_flight_wait_polling_still_exempt_from_no_content_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    );
+    executor.set_doom_loop_threshold(99);
+    let executor = Arc::new(executor);
+    let args = serde_json::json!({ "call_id": "call_batch_regress" }).to_string();
+    // 只给等待轮询响应、不给收尾文本：后台任务永不完成，循环最终只会因
+    // mock provider 耗尽而结束——这正好用来区分「被硬停」与「合法轮询」。
+    let mut responses = Vec::new();
+    for _ in 0..12 {
+        responses.push(bg_tool_resp("read_tool_result", &args));
+    }
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 40;
+    agent.config.max_low_output_iterations = 0;
+    // 阈值刻意设为 2：若等待轮询被误计数，必然在第 3 轮就硬停。
+    agent.config.max_consecutive_no_content_iterations = 2;
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: "call_batch_regress".to_string(),
+            tool_name: "run_subagents_parallel".to_string(),
+            label: "3 个子代理并行执行".to_string(),
+            max_wait_secs: 1800,
+            total: 3,
+            blocking: false,
+        },
+        async { std::future::pending::<crate::async_tool::AsyncToolOutcome>().await },
+    );
+    assert!(agent.has_pending_async_tools(), "前置：后台任务应在飞");
+
+    let (output, _) = agent
+        .run_turn("等批次结果".to_string())
+        .await
+        .expect("run_turn 不应返回 Err");
+
+    match &output {
+        AgentOutput::Error(msg) => assert!(
+            !msg.contains("未输出实际内容"),
+            "合法等待轮询不得被无正文硬停误杀，实际: {msg}"
+        ),
+        other => panic!("预期 mock provider 耗尽导致的错误输出，实际: {other:?}"),
+    }
+    assert!(
+        agent.state.iteration >= 6,
+        "等待轮询应完整跑完 6 轮以上，实际迭代 {}（被误计数时会停在 3 轮）",
+        agent.state.iteration
     );
 }

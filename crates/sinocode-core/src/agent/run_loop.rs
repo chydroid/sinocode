@@ -946,7 +946,18 @@ impl AgentLoop {
             // 是否有在飞的后台任务：等待期间模型反复轮询（同样的 check_command /
             // read_tool_result 调用）属于正常行为，不应计入"病态循环/空转"的
             // 模型异常判定，否则长编译会被误切模型。
-            let awaiting_background_work = self.has_pending_async_tools();
+            // v1.0.650：后台在飞 ≠ 本轮在等。只有上一轮确实在等后台任务
+            // （等待类轮询 / 读框架后台日志）才豁免停滞守卫；否则模型凭
+            // 「后台恰好有任务」就能无限原样重复与等待无关的调用。
+            // 2026-12-12 会话实证：子代理批次在飞期间，主代理连续 20 次
+            // `git status --short; git log --oneline -1`，所有停滞计数被每轮
+            // 清零，无正文硬停/低产出/无正文超时全部失效，最后由用户手动停止。
+            let background_in_flight = self.has_pending_async_tools();
+            let awaiting_background_work = background_in_flight
+                && self
+                    .last_inference_tool_calls
+                    .as_deref()
+                    .is_some_and(super::heuristics::is_background_wait_round);
             if awaiting_background_work {
                 // 后台任务在飞：等待/轮询属于正常推进，清空行为性停滞计数，
                 // 避免长编译/长批次期间被"连续无正文迭代 / 只读空转"守卫误切模型。
@@ -956,8 +967,10 @@ impl AgentLoop {
                 low_output_iterations = 0;
                 low_output_nudge_stage = 0;
                 low_output_seen_targets.clear();
-                // 后台任务在飞期间不计入「首次写操作」墙钟：等待长编译/子代理是
-                // 真实工作，不能让守卫在等待结束后立刻按两倍阈值切模型。
+            }
+            if background_in_flight {
+                // 「首次写操作」墙钟守卫保持原语义：后台任务在飞就是真实工作，
+                // 不论本轮是否在轮询都不得按两倍阈值切模型。
                 mutation_stall_started = std::time::Instant::now();
                 mutation_stall_advisory_sent = false;
             }
@@ -975,7 +988,7 @@ impl AgentLoop {
             );
             if mutation_stall_applicable
                 && !first_mutation_seen
-                && !awaiting_background_work
+                && !background_in_flight
                 && !about_to_write
             {
                 let elapsed = mutation_stall_started.elapsed().as_secs();
@@ -1442,7 +1455,14 @@ impl AgentLoop {
                             // （2026-11-16 01:26 会话实测：publish 后台跑 16 分钟，模型每
                             // 15s 轮询一次 build log，命令族签名相同，若计入停滞会在
                             // 180s 触发无意义的模型切换）。收敛压力由 churn 提示承担。
-                            let background_pending = !self.async_tools.is_empty();
+                            // v1.0.650：后台在飞 ≠ 本轮在等。只有重复的等待类
+                            // 轮询 / 后台日志读取才豁免；否则「后台恰好有任务」会让
+                            // 无关调用的原样重复永久免检（见 is_background_wait_round）。
+                            let background_pending = !self.async_tools.is_empty()
+                                && self
+                                    .last_inference_tool_calls
+                                    .as_deref()
+                                    .is_some_and(super::heuristics::is_background_wait_round);
                             match current_signature {
                                 Some(sig) => {
                                     if polling_only || background_pending {

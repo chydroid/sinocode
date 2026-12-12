@@ -2046,6 +2046,46 @@ pub(super) fn is_background_log_poll(tool_calls: &[ToolCall]) -> bool {
         })
 }
 
+/// 本轮是否**真的在等后台任务**，而不是「后台恰好在飞」时顺手空转。
+///
+/// 只有这种轮次才配豁免停滞守卫：等待类工具轮询（`read_tool_result` /
+/// `check_command` / `job_*`），以及读框架自己写的后台日志（`read_file` 或
+/// `run_command tail/Get-Content` 读 `.sinocode/background/*.log`）。
+///
+/// 2026-12-12 会话实证：3 个子代理批次在飞期间（思考关闭，模型只发 tool_call、
+/// 无正文），主代理把所有停滞计数都当成「等待中」清零，于是与等待毫无关系的
+/// `git status --short; git log --oneline -1` 被原样重复 20 次、约 3 分钟没有
+/// 任何守卫介入，最后由用户手动停止。后台在飞 ≠ 本轮在等。
+pub(super) fn is_background_wait_round(tool_calls: &[ToolCall]) -> bool {
+    if tool_calls.is_empty() {
+        return false;
+    }
+    if is_background_log_poll(tool_calls) {
+        return true;
+    }
+    tool_calls.iter().all(|tc| {
+        let name = tc.function.name.as_str();
+        if is_wait_polling_tool(name) {
+            return true;
+        }
+        // 后台命令的日志也允许用 run_command 读：`.sinocode/background/` 由本
+        // 进程独占，命令里出现该路径即等价于读后台日志。
+        name == "run_command"
+            && serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                .ok()
+                .and_then(|v| {
+                    v.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|cmd| cmd.replace('\\', "/"))
+                })
+                // 命令尾部常带 `-Tail 4` / `| head` 之类的管道与旗标，不能用
+                // `ends_with(".log")`：只要引用了框架后台日志路径并且确实在读日志。
+                .is_some_and(|cmd| {
+                    cmd.contains(".sinocode/background/") && cmd.to_lowercase().contains(".log")
+                })
+    })
+}
+
 /// 「任务要求落盘、但首次写操作迟迟没有发生」的守卫动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MutationStallAction {

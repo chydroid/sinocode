@@ -1,3 +1,42 @@
+## [Unreleased] — 后台在飞不再豁免停滞守卫
+
+### 关闭思考后连续 20 轮原样重复 `run_command`：后台任务豁免把停滞守卫整体废掉
+
+**现象**：2026-12-12 会话 `session_202612121219534900000`（`E:/develop/fastapi-php`，
+`extended_thinking.effort_level = none`、`permission_mode = full`）在派出子代理批次
+`bf88f8bf-7466-4412-9132-ae700fc5ed6e` 后，主代理从 12:23:26 起连续约 20 轮原样调用
+`git status --short; git log --oneline -1`，全程无正文输出，直到用户 12:27:19 手动停止。
+
+**根因**：`run_loop.rs` 用 `has_pending_async_tools()`（即 `!async_tools.is_empty()`）
+判定「正在等后台」，只要子代理批次仍在飞就为真：
+- 每轮把 `low_output_iterations` / `consecutive_no_content_iterations` 清零；
+- 无正文硬停（`consecutive_no_content_iterations >= max_consecutive_no_content_iterations`）
+  与只读空转的 `background_pending` 分支同样被这个恒真条件短路。
+
+于是「与等待毫无关系的重复只读命令」全程免检；关闭思考只是让模型不再输出正文，
+把原本还能靠正文变化的掩盖去掉，真正失效的是守卫本身。
+
+**修复**：把豁免从「后台有任务」收窄为「本轮真的在等」——
+`heuristics::is_background_wait_round`：上一轮全部是等待类轮询
+（`check_command` / `read_tool_result` / `job_output` 等 `is_wait_polling_tool`）
+或 `run_command` 读 `.sinocode/background/*.log`（兼容 `-Tail N` / 管道后缀）。
+`awaiting_background_work`（停滞计数清零）与 `background_pending`（只读空转豁免）
+都改为 `background_in_flight && is_background_wait_round(...)`；
+「首次写操作」墙钟守卫仍按 `background_in_flight` 豁免（等待长编译/批次是真实工作）。
+
+**验证**：
+- `test_background_in_flight_does_not_exempt_non_waiting_repeat_calls`：在飞阻塞批次 +
+  12 轮相同 `run_command`，断言 `AgentOutput::Error` 含「未输出实际内容」且迭代数 ≤ 8
+  （修复前会跑满上限）。
+- `test_background_in_flight_wait_polling_still_exempt_from_no_content_stop`：在飞批次 +
+  12 轮 `read_tool_result` 轮询，断言**未**被无正文硬停误杀（保护长编译/长批次场景）。
+- 负向验证：把 `awaiting_background_work` 临时改回 `background_in_flight`，
+  上面第一条测试立即失败（跑满 mock 队列后以「无响应」收场，始终没有无正文硬停），
+  证明该测试确实咬住了这个回归。
+- `cargo test -p sinocode-core --lib`：2737 passed；`cargo clippy -p sinocode-core
+  --all-targets -- -D warnings`、`cargo fmt --all -- --check` 干净；
+  `scripts/check-wiring.ps1` 门禁通过（无新增零引用模块）。
+
 ## [1.0.649] — 2026-12-12
 
 ### run_command 长任务：8 小时执行上限，运行中不再误显示「已中断」
