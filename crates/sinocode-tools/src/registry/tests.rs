@@ -411,23 +411,16 @@ fn mcp_name_collision_keeps_both_tools_routable() {
 /// 调用。核心集从 5 回到 7（写文件与并行派发是刚需路径，常驻 schema 的
 /// token 代价换来「提示词与工具暴露同表」）。
 ///
-/// 目的不是禁止增删，而是禁止**悄悄**增删：任何人改动数量都会让测试变红，
-/// 逼他打开这个文件想清楚「为什么」，再同步更新清单与 CHANGELOG。
+/// 目的不是禁止增删，而是禁止**悄悄**增删：清单本身是
+/// [`CORE_BUILTIN_TOOLS`] / [`DEFERRED_BUILTIN_TOOLS`]（`registry/mod.rs`），
+/// `sinocode-core` 的集成测试也从同一常量派生——两处不可能再各自漂移。
 #[test]
 fn core_builtin_tool_inventory_is_frozen() {
     let registry = ToolRegistry::new();
     registry.register_builtin_tools().expect("注册内置工具失败");
 
     let names = visible_names(&registry);
-    let expected = vec![
-        "edit_file",
-        "read_file",
-        "run_command",
-        "run_subagents_parallel",
-        "search_files",
-        "todo_write",
-        "write_file",
-    ];
+    let expected: Vec<String> = CORE_BUILTIN_TOOLS.iter().map(|s| s.to_string()).collect();
 
     assert_eq!(
         names,
@@ -461,40 +454,10 @@ fn deferred_tool_inventory_is_frozen() {
     registry.register_builtin_tools().expect("注册内置工具失败");
 
     let names = deferred_names_sorted(&registry);
-    let expected = vec![
-        "ask_user",
-        "create_goal",
-        "enter_worktree",
-        "exit_worktree",
-        "get_goal",
-        "interrupt_agent",
-        "job_kill",
-        "job_list",
-        "job_output",
-        "list_agents",
-        "list_directory",
-        "list_mcp_resources",
-        "list_sessions",
-        "memory_save",
-        "memory_search",
-        "read_attachment",
-        "read_mcp_resource",
-        "read_session_history",
-        "read_tool_result",
-        "script",
-        "send_message",
-        "terminal_close",
-        "terminal_list",
-        "terminal_open",
-        "terminal_read",
-        "terminal_send",
-        "terminal_signal",
-        "update_goal",
-        "wait_agent",
-        "web_fetch",
-        "web_search",
-        "worktree_list",
-    ];
+    let expected: Vec<String> = DEFERRED_BUILTIN_TOOLS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 
     assert_eq!(
         names,

@@ -111,6 +111,66 @@ pub struct ToolRegistry {
     handlers: RwLock<HashMap<String, Arc<dyn ToolHandler>>>,
 }
 
+/// 内置工具冻结盘点：核心集（每轮携带 schema，进模型可见 tools 数组）。
+///
+/// **唯一事实源**：本 crate 的 `core_builtin_tool_inventory_is_frozen`
+/// （`registry/tests.rs`）断言注册表与它逐名一致；`sinocode-core` 的
+/// `tools_test.rs` 也从它派生清单/数量断言。两侧都不再硬编码数字 ——
+/// v1.0.647 曾因两处各自维护的「7 / 32」漂移，把 CI 的 Linux 与 Windows
+/// Test job 同时打红。
+///
+/// 增删工具只改这里并同步 CHANGELOG；测试会给出精确 diff。
+/// 顺序按工具名升序（与 `visible_to_llm` 的缓存友好序一致）。
+pub const CORE_BUILTIN_TOOLS: &[&str] = &[
+    "edit_file",
+    "read_file",
+    "run_command",
+    "run_subagents_parallel",
+    "search_files",
+    "todo_write",
+    "write_file",
+];
+
+/// 内置工具冻结盘点：延迟池（不进模型可见清单，按名调用时自动装载）。
+///
+/// 与 [`CORE_BUILTIN_TOOLS`] 同为唯一事实源，两侧测试同源派生。
+/// 增删会直接改变每轮输入 token（`<deferred_tools>` 索引），
+/// 变更须同步 CHANGELOG 并复核 token 护栏。顺序按工具名升序。
+pub const DEFERRED_BUILTIN_TOOLS: &[&str] = &[
+    "ask_user",
+    "create_goal",
+    "enter_worktree",
+    "exit_worktree",
+    "get_goal",
+    "interrupt_agent",
+    "job_kill",
+    "job_list",
+    "job_output",
+    "list_agents",
+    "list_directory",
+    "list_mcp_resources",
+    "list_sessions",
+    "memory_save",
+    "memory_search",
+    "read_attachment",
+    "read_mcp_resource",
+    "read_session_history",
+    "read_tool_result",
+    "script",
+    "send_message",
+    "terminal_close",
+    "terminal_list",
+    "terminal_open",
+    "terminal_read",
+    "terminal_send",
+    "terminal_signal",
+    "update_goal",
+    "wait_agent",
+    "web_fetch",
+    "web_search",
+    "worktree_list",
+];
+
 impl ToolRegistry {
     /// 创建空的工具注册表
     pub fn new() -> Self {

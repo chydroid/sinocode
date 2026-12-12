@@ -6,7 +6,7 @@
 // =============================================================================
 
 use sinocode_tools::executor::ToolExecutor;
-use sinocode_tools::registry::ToolRegistry;
+use sinocode_tools::registry::{ToolRegistry, CORE_BUILTIN_TOOLS, DEFERRED_BUILTIN_TOOLS};
 use sinocode_tools::types::{RiskLevel, ToolCategory, ToolContext};
 use std::sync::{Arc, RwLock};
 
@@ -195,32 +195,56 @@ async fn test_search_files_invalid_regex() {
 /// → 活跃核心集 7 个、延迟池 32 个。
 ///
 /// 判定点：
-/// - 活跃核心集 = 7（count 不含延迟池）
-/// - 延迟池 = 32
+/// - 活跃核心集与延迟池**逐名**等于冻结盘点常量（`CORE_BUILTIN_TOOLS` /
+///   `DEFERRED_BUILTIN_TOOLS`，唯一事实源在 `sinocode-tools::registry`，
+///   与 `registry/tests.rs` 的冻结盘点测试同源）。数量一律由清单长度派生，
+///   本文件不硬编码数字 —— v1.0.647 曾因两处各自维护的「7 / 32」漂移把 CI 打红。
 /// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
 /// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
 
-    // 活跃核心集 7 个（v1.0.647 起 write_file / run_subagents_parallel 常驻）
+    // 活跃核心集：与冻结盘点逐名比对（不只是数个数——「多一个、少一个、
+    // 换一个」都会被抓到）。顺序无关，取集合后排序再比。
+    let mut active: Vec<String> = registry
+        .visible_to_llm()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    active.sort();
+    let expected_core: Vec<String> = CORE_BUILTIN_TOOLS.iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        registry.count(),
-        7,
-        "活跃核心工具应为 7 个，实际 {}",
-        registry.count()
+        active,
+        expected_core,
+        "活跃核心工具清单与冻结盘点不一致（当前 {} 个，冻结 {} 个）。\n\\
+         增删核心工具须改 CORE_BUILTIN_TOOLS 并同步 CHANGELOG，不得只改这里。\n\\
+         当前实际: {:?}",
+        active.len(),
+        expected_core.len(),
+        active
     );
-    // 延迟池 32 个（v1.0.448 加入 memory_search / memory_save，
-    // v1.0.492 加入 list_directory，
-    // 2026-11-23 加入 job_list / job_output / job_kill，
-    // 2026-11-24 加入 read_attachment、4 个子代理控制工具与 3 个目标工具，
-    // 2026-11-26 加入 MCP 资源 2 个、ask_user schema、3 个 worktree 与 6 个 terminal 工具，
-    // v1.0.647 把 write_file 与 run_subagents_parallel 提回核心集，两项移出）
+
+    // 延迟池：同源逐名比对
+    let mut deferred: Vec<String> = registry
+        .deferred_catalog()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    deferred.sort();
+    let expected_deferred: Vec<String> = DEFERRED_BUILTIN_TOOLS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     assert_eq!(
-        registry.deferred_catalog().len(),
-        32,
-        "延迟工具应为 32 个，实际 {}",
-        registry.deferred_catalog().len()
+        deferred,
+        expected_deferred,
+        "延迟工具清单与冻结盘点不一致（当前 {} 个，冻结 {} 个）。\n\\
+         增删延迟工具会直接改变每轮输入 token，须改 DEFERRED_BUILTIN_TOOLS 并同步 CHANGELOG。\n\\
+         当前实际: {:?}",
+        deferred.len(),
+        expected_deferred.len(),
+        deferred
     );
 
     // 合并已注册集合（活跃 + 延迟），用于存在性校验
@@ -347,13 +371,27 @@ fn test_session_tools_on_demand() {
         "延迟工具不应进模型可见清单"
     );
 
-    // 活跃表仍是 7 个核心工具（count 不含延迟池）
-    assert_eq!(registry.count(), 7, "活跃表应为 7 个核心工具");
+    // 活跃表只含核心集（数量从冻结清单派生，不硬编码）
+    let expected_core = CORE_BUILTIN_TOOLS.len();
+    assert_eq!(
+        registry.count(),
+        expected_core,
+        "活跃表应只含核心集：count {} != 冻结清单 {}",
+        registry.count(),
+        expected_core
+    );
 
     // 幂等：重复调用不报错、不重复计数
+    let before = registry.count();
     registry.register_session_tools().unwrap();
     registry.register_subagent_tools().unwrap();
-    assert_eq!(registry.count(), 7);
+    assert_eq!(
+        registry.count(),
+        before,
+        "重复注册不应变活跃表数量：{} -> {}",
+        before,
+        registry.count()
+    );
     assert!(registry.is_deferred("list_sessions"));
 
     // 装载：延迟工具可被 take_deferred 移入活跃表
