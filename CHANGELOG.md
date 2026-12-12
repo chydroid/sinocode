@@ -1,3 +1,75 @@
+## [1.0.651] — 2026-12-12
+
+### 检查更新改为 Gitee + GitHub 双源，取版本更高者
+
+**根因**：GitHub 侧 release 长期停在草稿（见下条），CLI/GUI 又只查 Gitee，导致
+GitHub Releases 上的 Linux/macOS 产物对用户完全不可见——macOS 用户在本项目里
+根本拿不到可自动更新的发行版。
+
+**行为**（`crates/sinocode-cli/src/updater.rs::check_for_updates`、
+`gui/src-tauri/src/update.rs::check_update`）：
+- 先查 Gitee（原逻辑不变，含匿名限流时的 `tags.atom` 兜底），再查
+  `api.github.com/repos/chydroid/sinocode/releases`；两源 release JSON 同构，
+  合并成同一个列表后交给**同一套**平台过滤与版本比较，不存在第二套解析路径。
+- 两源都有更新时只下载安装**版本号更高**的那个；同版本保留 Gitee（Gitee 先入列，
+  `compare_versions_simple` 对同版本不判更优），国内用户继续走快源。
+- 任一源失败不影响另一源：GitHub 请求异常只降级为「仅 Gitee」，不会让更新检查整体报错。
+- GitHub 源可选 token 提升限流额度：优先 `GITHUB_TOKEN`，回退本机约定的
+  `GITHUB_PAT`（两处首轮实现只读 `GITHUB_TOKEN`，本机设的是 `GITHUB_PAT`，
+  实测会静默走匿名 60 次/小时；已改为 `github_token()` 统一取值）。
+
+**顺带修掉的两个真实缺陷**（均为双源接入后才暴露）：
+1. `updater.rs` 的平台/架构匹配会把 Linux 关键词命中到 `sinocode-macos-arm64.tar.gz`，
+   且 arm64 机器默认拿 amd64 包。新增 `mentions_other_arch` 与
+   `matches_only_own_platform` 守卫，选择顺序为「平台+本架构 → 平台+任意架构 →
+   无平台标记通用包」；补回归测试 `test_find_platform_asset_prefers_own_arch`。
+2. `update.rs` 的 `is_cli_zip_for_os` 必要条件写死 `name.contains("CLI")`，而 GitHub CI
+   产物名是 `sinocode-windows-amd64.exe.zip`（不带 CLI）——GitHub release 一旦胜出，
+   GUI 的 CLI 下载入口会**静默为空**。已兼容两源命名并补
+   `test_is_cli_zip_accepts_github_asset_names`。
+
+### GitHub release：草稿清理 + CI 直接发布 + SHA256SUMS
+
+- **真相**：v1.0.631..v1.0.650 的 12 个 release 全部停在草稿（`GET /releases/tags/vX.Y.Z`
+  一律 404、`download_count` 全为 0、约 1 GB 资产白占）。这不是「Gitee 没同步到 GitHub」，
+  而是 `.github/workflows/release.yml` 用了 `draft: true`。已改为 `draft: false` +
+  `make_latest: true`，正文取 `CHANGELOG.md` 对应版本段，与 Gitee 同源。
+- 已把 v1.0.650 转为正式发布，并删除 11 个历史草稿（v1.0.635..v1.0.649，全部 204）；
+  git tag 未受影响。**注意**：删除对象是 GitHub 上从未对外可见的草稿，
+  不是历史发布产物归档——AGENTS.md §3 关于「不以释放配额为由删除历史产物」的约束仍然有效。
+- `release.yml` 新增「生成 SHA256SUMS.txt」步骤并纳入 `files`：此前 GitHub 只有 5 个资产、
+  **没有校验和文件**，而双源逻辑下 GitHub 版本更高时会从 GitHub 下载，
+  `expected_sha256_for` 找不到清单只能跳过校验（降级为告警）。补上后两源都能校验，
+  资产数变为 6。
+- 本版本即为新 workflow 的首个发布物：发布后应能查到
+  `GET /repos/chydroid/sinocode/releases/tags/v1.0.651` 返回 200 且附件 6 个含 `SHA256SUMS.txt`。
+
+### publish.ps1：GitHub 回读核对 + 共享工作树提交白名单
+
+- **第 9 段回读核对（只读、非致命）**：Gitee 发布完成后查 GitHub
+  `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z`，核对 `draft=false` 与
+  6 个资产（含 `SHA256SUMS.txt`）。镜像与 CI 是异步的，404 / 仍是草稿 / 资产数不符
+  一律只 Warn 不 Die，避免 Gitee 发布已成功却被 CI 延迟误判为失败；异常时会打印**实际资产名**
+  便于直接判断是 CI 只跑完一半还是资产集变了。token 取 `GITHUB_PAT`，兼容 `GITHUB_TOKEN`；
+  `-SkipGitHubCheck` 可跳过，`-WhatIf` 下不核对。
+- **修掉一个会把同事代码卷进 release 的缺陷**：`Get-ChangedPaths` 是全量
+  `git status --porcelain`，其结果既是「待提交改动」清单也是第 6 步的暂存清单；
+  多 Agent 共享工作树时（本次工作树就有 17 个他人未提交的 GUI 改动），
+  一次发布会把别人的在飞改动一起 commit 并打上 tag，第 1.5 段的 rustfmt 门还会去检查
+  别人的 `.rs`。新增 `[string[]]$OnlyPaths`：给了就只提交白名单路径 + 版本同步的确定性产物
+  （`Cargo.toml` / `Cargo.lock` / `gui/package.json` / `gui/package-lock.json` /
+  `gui/src-tauri/tauri.conf.json` / `README*.md`，这些进不了提交会让 tag 版本号自相矛盾、
+  CI 的 `cargo metadata --locked` 直接 101），被排除的文件会 Warn 列出且保持未提交；
+  不给参数则完全保持旧行为。`CHANGELOG.md` **不**自动纳入，需调用方显式列入。
+- 顺带修正头部文档失真：删掉不存在的 `-SkipBuild` 用法、补齐 `-KeepHistory` /
+  `-SkipChecks` / `-SkipGitHubCheck` / `-OnlyPaths` 说明，并把「两侧产物集不同」写成事实：
+  Gitee 是本机 GNU 构建的 Windows 两件套 + SHA256SUMS，GitHub 是 CI 跨平台 6 资产。
+
+**验证**：`cargo test -p sinocode-cli --bins updater` 50 passed / 0 failed / 1 ignored；
+GUI `cargo test --lib update::` 14 passed / 0 failed；`scripts/check-wiring.ps1`
+175 条契约 + 发布链 4 条全部失败 0；`rustfmt --edition 2021` 与
+`pwsh` Parser 对 `publish.ps1` 校验通过；`release.yml` YAML 解析通过且 `draft: false`。
+
 ## [1.0.650] — 2026-12-12
 
 ### 思考等待提示：每 6 秒轮换一条可定制的「等待小贴士」

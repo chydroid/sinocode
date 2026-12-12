@@ -72,19 +72,33 @@ cd gui && npx playwright install chromium && npm run test:e2e
   - **不要在 `publish.ps1` 里再手工上传本机产物到 GitHub**：同 tag 会与 CI 创建的 release 抢资产名，
     且本机只产 Windows/GNU 包（无 MSVC、无 Linux/macOS），两侧产物集本就该不同；GitHub 侧一律以 CI 产物为准。
   - 构建 job 失败 ⇒ 该 tag 完全没有 release（v1.0.640 / 642 / 645 即如此，release 列表缺号）。发布后核对：
-    `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z` 返回 200 且 `assets == 5`（token 取环境变量 `GITHUB_PAT`；
-    注意本机 `curl` 被网络栈拦截返回 000，改用 .NET / `Invoke-WebRequest`）。
+    `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z` 返回 200 且 `assets == 6`（Linux/macOS amd64+arm64/
+    Windows 四个 CLI 包 + NSIS 安装包 + `SHA256SUMS.txt`；token 优先环境变量 `GITHUB_PAT`，兼容
+    `GITHUB_TOKEN`；注意本机 `curl` 被网络栈拦截返回 000，改用 .NET / `Invoke-WebRequest`）。
+  - **GitHub 侧 `SHA256SUMS.txt` 由 release.yml 生成（2026-12-12 起）**：两源合并后 GitHub release
+    可能因版本更高而胜出，没有校验和文件就会退回「跳过校验并告警」，不要在 CI 里删掉该步骤。
   - 本机仍只有 `origin = gitee` 一个远端，**不要为 GitHub 单独加 push 远端**（代码走同步，避免双向冲突）。
   - **发布后回读核对已内置**：`publish.ps1` 完成 Gitee 发布后会只读查 GitHub
-    `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z`，核对 `draft=false` 与附件数 5。
-    镜像/CI 异步常有延迟，404 或 5 个以外只 Warn 不判发布失败；确认不需要时可
+    `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z`，核对 `draft=false`、附件数 6
+    且含 `SHA256SUMS.txt`（不符时会打印实际资产名，便于定位哪个 build job 挂了）。
+    镜像/CI 异步常有延迟，404 或附件不符只 Warn 不判发布失败；确认不需要时可
     `-SkipGitHubCheck` 跳过。-WhatIf 下不核对。
+  - **多 Agent 共享工作树发布必须带 `-OnlyPaths`**（2026-12-12 起）：`publish.ps1` 的
+    待提交清单来自 `Get-ChangedPaths`（全量 `git status --porcelain`），不加参数会把
+    同事**未提交**的改动一起 commit 并打上 tag，质量门的 rustfmt 检查也会扫到别人的
+    `.rs`。给了 `-OnlyPaths a,b` 就只提交白名单路径 + 版本同步的确定性产物
+    （`Cargo.toml` / `Cargo.lock` / `gui/package.json` / `gui/package-lock.json` /
+    `gui/src-tauri/tauri.conf.json` / `README*.md`——这些漏提交会让 tag 版本号自相矛盾、
+    CI `cargo metadata --locked` 直接 101）；被排除文件会 Warn 列出并保持未提交。
+    **`CHANGELOG.md` 不在自动名单内**（并行发布时的共享文件），必须显式列入。
+    用法示例：`pwsh scripts/publish.ps1 -Version X.Y.Z -OnlyPaths CHANGELOG.md,scripts/publish.ps1`。
 - **检查更新双源（2026-12-12 起）**：CLI `crates/sinocode-cli/src/updater.rs::check_for_updates`
   与 GUI `gui/src-tauri/src/update.rs::check_update` 先查 Gitee（现有逻辑，含匿名限流时的
   `tags.atom` 兜底），再查 GitHub `api.github.com/repos/chydroid/sinocode/releases`。
   两源 release JSON 同构，合并后由同一套平台过滤取**版本号最高**者；两源都有更新时
-  只下载/安装更高版本，任一源失败不影响另一源。GitHub 源可选 `GITHUB_TOKEN`
-  （提升限流额度）；未设置时匿名只读（60 次/小时，25 分钟一次检查远够）。
+  只下载/安装更高版本，任一源失败不影响另一源。GitHub 源可选 `GITHUB_TOKEN`（或本机约定的
+  `GITHUB_PAT`，两者取前者优先，仅提升限流额度，客户端全程只读）；
+  未设置时匿名只读（60 次/小时，25 分钟一次检查远够）。
 
 ## 4. Git 与文件安全
 

@@ -2,14 +2,17 @@
 # SinoCode 打包并发布到 Gitee（一键脚本）
 #
 # 用法：
-#   pwsh scripts/publish.ps1                      # 默认：复用已构建产物，发布 v1.0.464
-#   pwsh scripts/publish.ps1 -Version 1.0.465    # 指定版本
-#   pwsh scripts/publish.ps1 -SkipBuild          # 默认即跳过构建（复用 target-gnu-* 产物）
+#   pwsh scripts/publish.ps1                      # 默认：复用已构建产物，发 Cargo.toml 当前版本
+#   pwsh scripts/publish.ps1 -Version 1.0.465    # 指定版本（会顺带 bump Cargo.toml + sync-version）
 #   pwsh scripts/publish.ps1 -Build              # 强制重新构建 CLI + GUI + NSIS（GNU 工具链）
+#                                                #   不加 -Build 就是复用 target-gnu-* 现成产物
 #   pwsh scripts/publish.ps1 -WhatIf             # 只读演练：打印计划，不改任何文件/不发布
 #   pwsh scripts/publish.ps1                     # 默认发布并只保留最新 release（删除 Gitee 历史 release）
 #   pwsh scripts/publish.ps1 -KeepHistory        # 本次保留全部历史 release（不删除）
 #   pwsh scripts/publish.ps1 -SkipChecks         # 跳过质量门（fmt/CI 对等预检/test），仅紧急发布使用
+#   pwsh scripts/publish.ps1 -SkipGitHubCheck    # 跳过发布后的 GitHub release 回读核对（第 9 段）
+#   pwsh scripts/publish.ps1 -OnlyPaths a,b      # 多 Agent 共享工作树时只提交指定路径
+#                                                #   （版本同步产物自动纳入；不传则提交全部改动）
 #   pwsh scripts/publish.ps1 -LimitRateKB 400    # 附件限速上传（KB/s）。注意 2026-10-30 实测
 #                                                #   限速救不了网关掐断；上传已默认「直连优先」
 #
@@ -23,9 +26,12 @@
 #   5. 构建（可选）：GNU 工具链增量构建 CLI + GUI + NSIS；复用模式直接取现成产物
 #   5.5 仓库体积闸门：构建后测整仓体积，超过 -MaxRepoSizeGB（默认 80 GB）就调
 #      clean-build-cache.ps1 -Guard 逐级清构建缓存（只删缓存，不碰 release 产物）
-#   6. 精确暂存本次改动 → commit → tag → push（禁止 git add -A）
+#   6. 精确暂存本次改动 → commit → tag → push（禁止 git add -A；-OnlyPaths 可限定范围）
 #   7. Gitee Release：创建/更新 + 上传附件（幂等覆盖同名）
-#   8. 历史 release：默认全部保留；仅 -PruneHistory 时删除其他 release
+#   8. 历史 release：**默认删除** Gitee 上其它版本（只留最新）；-KeepHistory 才全部保留。
+#      只动 Gitee release 及附件；git tag / release/<版本>/ 产物目录 / CHANGELOG 历史段不删。
+#   9. GitHub release 回读核对（只读）：代码含 tag 由 Gitee 单向镜像，release 由
+#      .github/workflows/release.yml 自行构建发布；本脚本**不往 GitHub 传任何产物**。
 #
 # 关键环境适配（本机无 MSVC / 无管理员权限）：
 #   - 所有构建走 stable-x86_64-pc-windows-gnu + WinLibs UCRT MinGW
@@ -47,6 +53,10 @@ param(
   [double]$MaxRepoSizeGB = 80,  # 仓库体积上限（GB）；构建后超过即触发清理
   [switch]$WhatIf,
   [switch]$SkipGitHubCheck,  # 跳过发布后的 GitHub release 回读核对（默认开启，见第 9 段）
+  # 多 Agent 共享工作树专用：只提交指定路径（+ 版本同步自动产物）。不给就是旧行为
+  # （全量提交）；工作树里有同事未提交改动时**必须**给，否则别人的代码会被卷进
+  # release commit 并被打上 tag（AGENTS.md §4：禁止 git add -A / 只提交自己改的文件）。
+  [string[]]$OnlyPaths = @(),
   [string]$Branch = "master"
 )
 
@@ -139,7 +149,30 @@ function Get-ChangedPaths {
     } | Sort-Object -Unique)
 }
 
-# ── 1. 预检 ──────────────────────────────────────────────────────────────
+# 判断某个改动路径是否属于「本次发布」。
+# -OnlyPaths 为空时保持旧行为（全量提交，单人工作树的常规用法）；非空时只认
+# 白名单 + 版本同步的确定性产物。后者必须自动纳入：publish 会自己 bump
+# Cargo.toml、sync-version.ps1 会回写 tauri.conf.json / package.json / README 版本号行，
+# 这些进不了提交就会让 tag 上的版本号自相矛盾（CI 的 cargo metadata --locked
+# 直接 101，同下 v1.0.577/578 事故注释）。CHANGELOG.md 不自动纳入：多 Agent
+# 并行时它是共享文件，要求调用方显式列入，避免带走别人的变更记录。
+function Test-OwnPath {
+  param([string]$Path)
+  if (-not $OnlyPaths -or $OnlyPaths.Count -eq 0) { return $true }
+  $p = $Path.Replace('\', '/')
+  $auto = @(
+    'Cargo.toml', 'Cargo.lock',
+    'gui/package.json', 'gui/package-lock.json', 'gui/src-tauri/tauri.conf.json',
+    'README.md', 'README.zh-CN.md'
+  )
+  if ($auto -contains $p) { return $true }
+  foreach ($o in $OnlyPaths) {
+    if ($o.Replace('\', '/') -eq $p) { return $true }
+  }
+  return $false
+}
+
+# ── 1. 预检 ──────────────────────────────────────────────────────────
 Step "预检：仓库 / 分支 / 工作树 / 产物 / 版本"
 if (-not (Test-Path "Cargo.toml")) { Die "非仓库根目录：$repoRoot" }
 
@@ -185,8 +218,10 @@ if ($SkipChecks) {
 
   # 已删除的 .rs 文件（如本次删除死代码 session_log.rs）也要从 rustfmt 检查里排除：
   # rustfmt 对不存在的路径会报错，但删除本身没有「未格式化代码」可言。
+  # Test-OwnPath：指定 -OnlyPaths 时不去检别人未提交的 .rs（那是对方的格式问题，
+  # 不该让本次发布背锅，也不要在别人的文件上动格式）。
   $changedRs = @(Get-ChangedPaths | Where-Object {
-      $_ -like '*.rs' -and (Test-Path -LiteralPath $_ -PathType Leaf)
+      (Test-OwnPath $_) -and $_ -like '*.rs' -and (Test-Path -LiteralPath $_ -PathType Leaf)
     })
   if ($changedRs.Count -eq 0) {
     Ok "无改动的 .rs 文件，跳过 rustfmt 检查"
@@ -325,7 +360,13 @@ if ($WhatIf) {
 }
 
 # 改动文件清单（这些就是本次要提交的源文件；版本 bump 之后的清单才是准的）
-$changed = @(Get-ChangedPaths)
+$changed = @(Get-ChangedPaths | Where-Object { Test-OwnPath $_ })
+if ($OnlyPaths.Count -gt 0) {
+  $excluded = @((Get-ChangedPaths) | Where-Object { -not (Test-OwnPath $_) })
+  if ($excluded.Count -gt 0) {
+    Warn "已按 -OnlyPaths 排除 $($excluded.Count) 个非本次文件（保留在工作区未提交）：$($excluded -join ', ')"
+  }
+}
 if (-not $changed) { Warn "工作树干净，无新改动（可能已提交过）" }
 else { Write-Host "待提交改动：$($changed -join ', ')" }
 
@@ -504,7 +545,9 @@ if ($WhatIf) {
       $stagePaths += $generated
     }
   }
-  $lateArrivals = @($nowChanged | Where-Object { $stagePaths -notcontains $_ })
+  # 只报「属于本次发布但采集时漏下」的文件；-OnlyPaths 排除的他人改动不是漏网，
+  # 而是有意不提交（采集阶段已有专项 Warn），不要每次发布刷出十几行噪音。
+  $lateArrivals = @($nowChanged | Where-Object { (Test-OwnPath $_) -and ($stagePaths -notcontains $_) })
   if ($lateArrivals.Count -gt 0) {
     Warn "构建期间出现的新改动（本次不提交，留待下个版本）：$($lateArrivals -join ', ')"
   }
@@ -1205,14 +1248,23 @@ if ($KeepHistory -or $NoPrune) {
 # 与 Gitee 发布**异步**（镜像同步 + 构建通常几分钟到十几分钟）。这里只做
 # 只读回读，**不创建/不修改** GitHub release（AGENTS.md §3：禁止本机手工上传）。
 # 未同步/未发布时只 Warn 不 Die —— 镜像延迟是常态，不能因此判发布失败。
-# token 取环境变量 GITHUB_PAT（本机约定）；无 token 时走匿名只读（公开仓库可读）。
+# token 优先取 GITHUB_PAT（本机约定），兼容 GitHub 官方惯用的 GITHUB_TOKEN；
+# 都没有时走匿名只读（公开仓库可读，60 次/小时）。
+#
+# 两侧产物**有意不同**，不要当 bug 拉齐：
+#   - Gitee：本机 GNU 构建，只有 Windows 两件套（NSIS setup.exe + CLI win64.zip）+ SHA256SUMS.txt
+#   - GitHub：CI 构建 Linux / macOS(amd64+arm64) / Windows(MSVC) + NSIS，共 6 个资产（含 SHA256SUMS.txt）
+# 客户端两源合并时（CLI updater.rs::check_for_updates / GUI update.rs::check_update）
+# 同版本保留先入列的 Gitee（国内下载更快），只有 GitHub 版本号更高才改走 GitHub。
+# GitHub 侧 SHA256SUMS.txt 由 release.yml 生成（2026-12-12 起），两源都能校验；
+# 若该资产缺失，客户端会退回「跳过校验并告警」（warn 而非硬失败），这里也只 Warn。
 if ($SkipGitHubCheck) {
   Warn "已跳过 GitHub release 回读核对（-SkipGitHubCheck）"
 } elseif ($WhatIf) {
   Warn "WhatIf：跳过 GitHub release 回读核对（真发布后才会核对）"
 } else {
   Step "GitHub release 回读核对（$tag）"
-  $ghToken = $env:GITHUB_PAT
+  $ghToken = if ($env:GITHUB_PAT) { $env:GITHUB_PAT } else { $env:GITHUB_TOKEN }
   $ghUri = "https://api.github.com/repos/chydroid/sinocode/releases/tags/$tag"
   $ghClient = $null
   try {
@@ -1235,12 +1287,18 @@ if ($SkipGitHubCheck) {
       } else {
         $ghAssets = @($ghData.assets)
         $ghDraft = [bool]$ghData.draft
+        # 预期 6 个：linux-amd64 / macos-amd64 / macos-arm64 / windows + NSIS 安装包 + SHA256SUMS.txt
+        $ghHasSums = [bool]($ghAssets | Where-Object { $_.name -eq 'SHA256SUMS.txt' })
         if ($ghDraft) {
           Warn "GitHub release $tag 仍是草稿（draft=true）—— 对外不可见，请检查 release.yml 是否被改回 draft"
-        } elseif ($ghAssets.Count -eq 5) {
-          Ok "GitHub release 已发布：draft=false，附件 5 个（$($ghData.html_url)）"
+        } elseif ($ghAssets.Count -eq 6 -and $ghHasSums) {
+          Ok "GitHub release 已发布：draft=false，附件 6 个（含 SHA256SUMS.txt）（$($ghData.html_url)）"
         } else {
-          Warn "GitHub release 已发布但附件数 = $($ghAssets.Count)（预期 5）：$($ghData.html_url)"
+          Warn "GitHub release 已发布但附件异常：数 = $($ghAssets.Count)（预期 6），SHA256SUMS.txt = $ghHasSums —— $($ghData.html_url)"
+          # 资产少于预期通常是某个 build job 失败（AGENTS.md §3：构建 job 挂 ⇒ 该 tag
+          # 根本没有 release，v1.0.640/642/645 即如此）；缺 SHA256SUMS.txt 则 GitHub 包
+          # 下载时会「跳过校验并告警」，需查 release.yml 的生成步骤。
+          Warn ("  实际资产: " + (($ghAssets | ForEach-Object { $_.name }) -join ", "))
         }
       }
     } else {
@@ -1284,6 +1342,7 @@ if ($WhatIf) {
 #     -Build             强制全量重编 CLI + GUI + NSIS（即使版本未变）
 #     -KeepHistory       本次保留全部历史 release（默认只保留最新）
 #     -SkipChecks        跳过 fmt/clippy/test 质量门（仅紧急发布）
+#     -SkipGitHubCheck   跳过发布后的 GitHub release 回读核对（第 9 段；只读，不会修改 GitHub）
 #     -MaxRepoSizeGB 80  仓库体积上限；构建后超过则自动逐级清理 target*/ 缓存
 #     -Note "说明"       附到 commit 与 release 正文末尾
 #     -WhatIf            干跑演练
