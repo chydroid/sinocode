@@ -102,7 +102,7 @@ export const PermissionApprovalCard = ({
 
   return (
     <div className="flex flex-col items-start">
-      <div className="my-2 border border-error/30 rounded bg-error/10 p-2 w-full">
+      <div className="my-2 border border-error/30 rounded-xl bg-error/10 p-2 w-full">
         <div className="text-xs text-text-secondary mb-2">{t("chat.permission.title")}</div>
         {item.tools.map((tool, i) => (
           <div key={i} className="mb-1 text-xs">

@@ -93,7 +93,7 @@ const FileChangeRow = memo(function FileChangeRow({
   const { t } = useI18n();
   const style = DIFF_TYPE_STYLE[file.diffType] || DIFF_TYPE_STYLE.Modified;
   return (
-    <div className="border border-border rounded overflow-hidden">
+    <div className="border border-border rounded-lg overflow-hidden">
       <div className="flex items-center gap-2 px-2 py-1.5 text-xs hover:bg-surface-hover/50 transition-colors">
         <button
           type="button"
@@ -142,11 +142,11 @@ export const ReviewSummaryCard = memo(function ReviewSummaryCard({
   const [open, setOpen] = useState(true);
   return (
     <div className="flex flex-col items-start max-w-[92%]">
-      <div className="w-full border border-accent/40 rounded bg-accent/5">
+      <div className="w-full border border-accent/40 rounded-xl bg-accent/5">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-accent hover:bg-accent/10 rounded"
+          className="w-full flex items-center gap-2 px-3 py-2 text-xs text-accent hover:bg-accent/10 rounded-t-xl"
           aria-expanded={open}
         >
           <span
@@ -494,7 +494,7 @@ export const SummaryChangesCard = memo(function SummaryChangesCard({
     if (changes.addedCount > 0) segs.push(`${t("chat.summary.countAdded")} ${changes.addedCount}`);
     if (changes.deletedCount > 0) segs.push(`${t("chat.summary.countDeleted")} ${changes.deletedCount}`);
     return (
-      <div className="my-2 border rounded border-border/70 bg-surface/40 fade-in">
+      <div className="my-2 border rounded-xl border-border/70 bg-surface/40 fade-in">
         <div className="px-3 py-2 flex items-center gap-2 text-xs">
           <FiLayers className="w-3.5 h-3.5 text-text-tertiary shrink-0" />
           <span className="font-medium text-text-secondary whitespace-nowrap">{t("chat.summary.title")}</span>
@@ -510,7 +510,7 @@ export const SummaryChangesCard = memo(function SummaryChangesCard({
 
   return (
     <>
-    <div className="my-2 border rounded border-border fade-in">
+    <div className="my-2 border rounded-xl border-border fade-in">
       {/* 头部：标题 + 统计 + 一键操作 */}
       <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs min-w-0">

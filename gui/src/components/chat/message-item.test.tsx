@@ -143,13 +143,37 @@ const renderUserItem = (item: ChatDisplayItem, index: number) => {
 };
 
 describe("用户指令框上边距（避免右上角 TODO 任务条压住首行）", () => {
-  it("首条用户消息（index=0）上方留 18px 外部 margin", () => {
+  it("首条用户消息（index=0）上方留 26px 外部 margin", () => {
     const box = renderUserItem({ type: "user", content: "帮我写个脚本" }, 0);
-    expect(box.className).toContain("mt-[18px]");
+    expect(box.className).toContain("mt-[26px]");
   });
 
-  it("非首条用户消息（index>0）上方同样留 18px 外部 margin", () => {
+  it("非首条用户消息（index>0）上方同样留 26px 外部 margin", () => {
     const box = renderUserItem({ type: "user", content: "再改一下" }, 1);
-    expect(box.className).toContain("mt-[18px]");
+    expect(box.className).toContain("mt-[26px]");
+  });
+
+  it("用户指令框使用 1px 细边框，不再用 2px 粗框", () => {
+    const box = renderUserItem({ type: "user", content: "边框细一点" }, 0);
+    const framed = box.querySelector(".border-accent");
+    if (!framed) throw new Error("未找到用户指令框边框");
+    expect(framed.className).toContain("border border-accent");
+    expect(framed.className).not.toContain("border-2");
+  });
+});
+
+describe("聊天内容显示框圆角与指令输入框一致（rounded-xl）", () => {
+  it("用户输入内容显示框使用 rounded-xl", () => {
+    const box = renderUserItem({ type: "user", content: "圆角大一点" }, 0);
+    const framed = box.querySelector(".border-accent");
+    if (!framed) throw new Error("未找到用户指令框边框");
+    expect(framed.className).toContain("rounded-xl");
+  });
+
+  it("助手侧工具调用卡片使用 rounded-xl", () => {
+    const r = renderCollapsed(makeItem());
+    const card = r.container.querySelector(".my-1");
+    if (!card) throw new Error("未找到工具调用卡片");
+    expect(card.className).toContain("rounded-xl");
   });
 });

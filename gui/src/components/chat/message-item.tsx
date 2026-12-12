@@ -378,9 +378,9 @@ export const MessageItem = memo(
         const userTime = formatMessageTime(item.timestamp);
         return (
           <div
-            className={`flex flex-col items-end fade-in mt-[18px] ${
+            className={`flex flex-col items-end fade-in mt-[26px] ${
               // 右上角 TODO 任务条浮在聊天区上边缘（见 utils/chatAnchor.ts），
-              // 每条用户指令框上方都须留 18px 外部 margin，避免首行被压住
+              // 每条用户指令框上方都须留 26px 外部 margin，避免首行被压住
               msgFocused ? "ring-2 ring-accent/70 rounded-xl" : ""
             }`}
             id={msgAnchorId ? `msg-${msgAnchorId}` : undefined}
@@ -398,7 +398,7 @@ export const MessageItem = memo(
                   <FiRotateCcw className="w-3.5 h-3.5" />
                 </button>
               )}
-              <div className="text-base border-2 border-accent rounded px-3 py-1.5">
+              <div className="text-base border border-accent rounded-xl px-3 py-1.5">
                 {item.images && item.images.length > 0 && (
                   <div className="flex flex-wrap gap-2 mb-2">
                     {item.images.map((img, i) => (
@@ -534,11 +534,11 @@ export const MessageItem = memo(
         return (
           <div className="flex flex-col items-start fade-in">
             <div
-              className={`my-1 border rounded bg-surface-active/50 transition-colors ${hardError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}
+              className={`my-1 border rounded-xl bg-surface-active/50 transition-colors ${hardError ? "border-error/30" : isFileEditing ? "border-accent/20" : "border-border"}`}
               title={conflictFiles.length > 0 ? conflictTooltip : undefined}
             >
               <div
-                className="px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t"
+                className="px-2 py-1.5 cursor-pointer text-xs hover:bg-surface-hover/50 transition-colors rounded-t-xl"
                 aria-expanded={isExpanded}
                 {...accessibleClick(() => onToggleExpand(toggleId))}
               >
@@ -680,7 +680,7 @@ export const MessageItem = memo(
       case "approval":
         return (
           <div className="flex flex-col items-start">
-            <div className="my-2 border border-warning/30 rounded bg-warning/10 p-2">
+            <div className="my-2 border border-warning/30 rounded-xl bg-warning/10 p-2">
               <div className="text-xs text-text-secondary mb-2">{t("chat.approval.title")}</div>
               {item.tools.map((tool, i) => (
                 <div key={i} className="mb-1 text-xs">
@@ -824,7 +824,7 @@ export const MessageItem = memo(
         }
         return (
           <div className="flex flex-col items-start">
-            <div className="max-w-[90%] border rounded border-border px-3 py-2 text-xs text-text-secondary">
+            <div className="max-w-[90%] border rounded-xl border-border px-3 py-2 text-xs text-text-secondary">
               <MarkdownContent content={item.content} />
             </div>
           </div>
@@ -832,7 +832,7 @@ export const MessageItem = memo(
       case "error":
         return (
           <div className="flex flex-col items-start gap-1">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-base bg-error/15 text-error border border-error/30">
+            <div className="max-w-[90%] rounded-xl px-3 py-2 text-base bg-error/15 text-error border border-error/30">
               <p className="whitespace-pre-wrap">{item.content}</p>
             </div>
             {onRetry && !isRunning && (
@@ -855,7 +855,7 @@ export const MessageItem = memo(
         const details = lines.slice(1).join("\n").trim();
         return (
           <div className="flex justify-start">
-            <div className="max-w-[90%] rounded-lg px-3 py-2 text-sm bg-warning/15 text-warning border border-warning/30">
+            <div className="max-w-[90%] rounded-xl px-3 py-2 text-sm bg-warning/15 text-warning border border-warning/30">
               <div className="flex items-start gap-1">
                 <span className="whitespace-pre-wrap flex-1">{summary}</span>
                 {hasDetails && (

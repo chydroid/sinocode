@@ -61,6 +61,7 @@ import {
 } from "../utils/sessionExport";
 import { useI18n, type TranslationKey } from "../i18n";
 import { MessageItem } from "./chat/message-item";
+import { ThinkingTip } from "./chat/thinking-tip";
 import { SummaryChangesCard, type SessionChangesDto } from "./chat/cards";
 import { formatHistoryTime } from "./chat/time";
 import { isFileEditingTool } from "../utils/toolRegistry";
@@ -4344,6 +4345,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     <div className={`rounded-lg px-3 py-2 text-base flex items-center gap-2 ${review ? "bg-accent/10 text-accent" : "bg-surface-hover text-text-secondary"}`}>
                       <span className={`w-4 h-4 border-2 rounded-full animate-spin ${review ? "border-accent/30 border-t-accent" : "border-text-tertiary/30 border-t-text-secondary"}`} />
                       <span>{statusText}</span>
+                      {/* 思考中右侧轮换提示：每 6 秒一条，可在设置→外观关闭或自定义 */}
+                      {!review && <ThinkingTip />}
                     </div>
                   </div>
                 );

@@ -142,7 +142,7 @@ export const AskUserCard = memo(function AskUserCard({
 
   return (
     <div className="flex flex-col items-start fade-in">
-      <div className="my-1 border rounded bg-surface-active/50 border-accent/20 max-w-[90%] min-w-[280px]">
+      <div className="my-1 border rounded-xl bg-surface-active/50 border-accent/20 max-w-[90%] min-w-[280px]">
         <div className="flex items-center gap-2 px-3 py-2 text-xs border-b border-border/60">
           <FiMessageSquare className="w-3.5 h-3.5 text-accent shrink-0" />
           <span className="text-text-secondary font-medium">{t(headerLabel)}</span>

@@ -5,6 +5,15 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { UpdateSettings } from "./UpdateSettings";
 import PluginSettingsSection from "./PluginSettingsSection";
 import {
+  BUILTIN_THINKING_TIPS,
+  THINKING_TIP_INTERVAL_MS,
+  loadThinkingTipsSettings,
+  parseCustomTips,
+  pickPreviewTip,
+  saveThinkingTipsSettings,
+  type ThinkingTipsSettings,
+} from "../services/thinkingTips";
+import {
   FiX,
   FiLoader,
   FiAlertCircle,
@@ -483,6 +492,16 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   });
 
+  // 思考等待提示：纯前端 localStorage 偏好（见 services/thinkingTips.ts）
+  const [thinkingTips, setThinkingTips] = useState<ThinkingTipsSettings>(() => loadThinkingTipsSettings());
+  const [thinkingTipPreview, setThinkingTipPreview] = useState(() => pickPreviewTip(thinkingTips) ?? "");
+  const thinkingTipsCustomCount = parseCustomTips(thinkingTips.customText).length;
+  const updateThinkingTips = (patch: Partial<ThinkingTipsSettings>) => {
+    // 保存时服务端会归一化并派发事件，聊天区的提示组件即时生效
+    const next = saveThinkingTipsSettings({ ...thinkingTips, ...patch });
+    setThinkingTips(next);
+    setThinkingTipPreview(pickPreviewTip(next) ?? "");
+  };
   // Derived state for output_style parsing
   const [outputStyleDropdown, setOutputStyleDropdown] = useState("Default");
   const [customInstructionsText, setCustomInstructionsText] = useState("");
@@ -3778,6 +3797,130 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               />
             </SettingField>
 
+            <SettingField
+              label={t("settings.appearance.thinking_tips")}
+              description={t("settings.appearance.thinking_tips_desc")}
+            >
+              <div className="space-y-3">
+                <ToggleSwitch
+                  checked={thinkingTips.enabled}
+                  onChange={(v) => updateThinkingTips({ enabled: v })}
+                  label={t("settings.appearance.thinking_tips_enable")}
+                />
+                <div>
+                  <label className="block text-xs text-text-secondary mb-1">
+                    {t("settings.appearance.thinking_tips_mode")}
+                  </label>
+                  <select
+                    value={thinkingTips.mode}
+                    onChange={(e) => updateThinkingTips({ mode: e.target.value as ThinkingTipsSettings["mode"] })}
+                    className="input w-full"
+                  >
+                    <option value="builtin">{t("settings.appearance.thinking_tips_mode_builtin")}</option>
+                    <option value="custom">{t("settings.appearance.thinking_tips_mode_custom")}</option>
+                    <option value="mixed">{t("settings.appearance.thinking_tips_mode_mixed")}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-text-secondary mb-1">
+                    {t("settings.appearance.thinking_tips_order")}
+                  </label>
+                  <select
+                    value={thinkingTips.order}
+                    onChange={(e) => updateThinkingTips({ order: e.target.value as ThinkingTipsSettings["order"] })}
+                    className="input w-full"
+                  >
+                    <option value="shuffle">{t("settings.appearance.thinking_tips_order_shuffle")}</option>
+                    <option value="sequential">{t("settings.appearance.thinking_tips_order_sequential")}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-text-secondary mb-1">
+                    {t("settings.appearance.thinking_tips_custom")}
+                  </label>
+                  <textarea
+                    value={thinkingTips.customText}
+                    onChange={(e) => updateThinkingTips({ customText: e.target.value })}
+                    placeholder={t("settings.appearance.thinking_tips_placeholder")}
+                    className="input w-full h-28 font-mono text-xs resize-y"
+                  />
+                  <p className="mt-1 text-xs text-text-tertiary">
+                    {t("settings.appearance.thinking_tips_count", {
+                      builtin: BUILTIN_THINKING_TIPS.length,
+                      custom: thinkingTipsCustomCount,
+                      seconds: THINKING_TIP_INTERVAL_MS / 1000,
+                    })}
+                  </p>
+                  <p className="mt-1 text-xs text-text-tertiary">
+                    {t("settings.appearance.thinking_tips_custom_desc")}
+                  </p>
+                  {thinkingTips.mode === "builtin" && thinkingTipsCustomCount > 0 && (
+                    <p className="mt-1 text-xs text-warning">
+                      {t("settings.appearance.thinking_tips_builtin_only")}
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs text-text-secondary mb-1">
+                    {t("settings.appearance.thinking_tips_style")}
+                  </label>
+                  <select
+                    value={thinkingTips.fontStyle}
+                    onChange={(e) => updateThinkingTips({ fontStyle: e.target.value as ThinkingTipsSettings["fontStyle"] })}
+                    className="input w-full"
+                  >
+                    <option value="italic">{t("settings.appearance.thinking_tips_style_italic")}</option>
+                    <option value="normal">{t("settings.appearance.thinking_tips_style_normal")}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-text-secondary mb-1">
+                    {t("settings.appearance.thinking_tips_color")}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      value={thinkingTips.color || "#fde68a"}
+                      onChange={(e) => updateThinkingTips({ color: e.target.value })}
+                      aria-label={t("settings.appearance.thinking_tips_color")}
+                      className="h-8 w-12 rounded border border-border bg-transparent p-0.5 cursor-pointer"
+                    />
+                    <span className="text-xs text-text-tertiary font-mono">
+                      {thinkingTips.color || "auto"}
+                    </span>
+                    <button
+                      type="button"
+                      className="ml-auto text-xs text-accent hover:underline disabled:opacity-50"
+                      onClick={() => updateThinkingTips({ color: "" })}
+                      disabled={!thinkingTips.color}
+                    >
+                      {t("settings.appearance.thinking_tips_color_reset")}
+                    </button>
+                  </div>
+                  <p className="mt-1 text-xs text-text-tertiary">
+                    {t("settings.appearance.thinking_tips_color_default")}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 text-xs text-text-tertiary min-w-0">
+                  <span className="shrink-0">{t("settings.appearance.thinking_tips_preview")}</span>
+                  <span
+                    className={`thinking-tip truncate ${thinkingTips.fontStyle === "normal" ? "not-italic" : "italic"}`}
+                    style={thinkingTips.color ? { color: thinkingTips.color } : undefined}
+                    title={thinkingTipPreview}
+                  >
+                    {thinkingTipPreview ? `“${thinkingTipPreview}”` : "—"}
+                  </span>
+                  <button
+                    type="button"
+                    className="ml-auto shrink-0 text-accent hover:underline disabled:opacity-50"
+                    onClick={() => setThinkingTipPreview(pickPreviewTip(thinkingTips) ?? "")}
+                    disabled={!thinkingTips.enabled}
+                  >
+                    {t("settings.appearance.thinking_tips_refresh")}
+                  </button>
+                </div>
+              </div>
+            </SettingField>
             <SettingField
               label="保存时自动格式化"
               description="Ctrl+S 保存文件时自动运行对应 formatter（rustfmt/prettier/black/gofmt）"
