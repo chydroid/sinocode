@@ -1,7 +1,8 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { FiZap, FiWifi, FiWifiOff, FiTerminal, FiSun, FiMoon, FiCpu } from "react-icons/fi";
+import { FiZap, FiTerminal, FiSun, FiMoon, FiCpu } from "react-icons/fi";
+import { LuBrainCircuit } from "react-icons/lu";
 import { useTheme } from "../hooks/useTheme";
 import { toast } from "./Toast";
 
@@ -118,6 +119,7 @@ export default function StatusBar({
   isConnected = false,
   connectionError = null,
   tokenCount = 0,
+  modelName,
   cost,
   contextUsage,
   contextWindow = 200000,
@@ -379,7 +381,10 @@ export default function StatusBar({
       {/* 右侧信息 */}
       <div className="flex items-center gap-4">
         {/* Token 使用量 */}
-        <span className="flex items-center gap-1">
+        <span
+          className="flex items-center gap-1"
+          data-tooltip={`本轮会话 Token 消耗估算: ${tokenCount.toLocaleString()}`}
+        >
           <span className="text-text-tertiary">Tokens:</span>
           <span>{tokenCount.toLocaleString()}</span>
         </span>
@@ -470,17 +475,16 @@ export default function StatusBar({
         {/* 连接状态 */}
         <span
           className="flex items-center gap-1"
-          data-tooltip={isConnected ? "已连接到模型 API" : (connectionError || "未连接")}
-          data-tooltip-long={isConnected || !connectionError || connectionError.length <= 30 ? undefined : "true"}
+          data-tooltip={isConnected ? `已连接 · ${modelName || "大模型"}` : "暂未连接大模型"}
         >
           {isConnected ? (
             <>
-              <FiWifi className="w-3 h-3 text-success" />
+              <LuBrainCircuit className="w-3 h-3 text-success" />
               <span className="text-success">已连接</span>
             </>
           ) : (
             <>
-              <FiWifiOff className="w-3 h-3 text-error" />
+              <LuBrainCircuit className="w-3 h-3 text-error opacity-60" />
               <span className="text-error">未连接</span>
             </>
           )}
