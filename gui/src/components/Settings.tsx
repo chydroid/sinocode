@@ -3329,26 +3329,30 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               description="允许沙箱环境访问网络"
               saving={savingKey === "network_enabled"}
               saved={savedKey === "network_enabled"}
-            >
-              <ToggleSwitch
-                checked={config.network_enabled ?? true}
-                onChange={(v) => updateConfig("network_enabled", v)}
-                label="网络访问"
-              />
-            </SettingField>
+              card
+              trailing={
+                <ToggleSwitch
+                  checked={config.network_enabled ?? true}
+                  onChange={(v) => updateConfig("network_enabled", v)}
+                  label="网络访问"
+                />
+              }
+            />
 
             <SettingField
               label="沙箱严格模式"
               description="Linux 下沙箱不可用时拒绝执行（独立于权限模式）"
               saving={savingKey === "strict_mode"}
               saved={savedKey === "strict_mode"}
-            >
-              <ToggleSwitch
-                checked={config.strict_mode ?? false}
-                onChange={(v) => updateConfig("strict_mode", v)}
-                label="沙箱严格模式"
-              />
-            </SettingField>
+              card
+              trailing={
+                <ToggleSwitch
+                  checked={config.strict_mode ?? false}
+                  onChange={(v) => updateConfig("strict_mode", v)}
+                  label="沙箱严格模式"
+                />
+              }
+            />
 
             {/* 工具权限策略 */}
             <div className="space-y-2">
@@ -3789,24 +3793,29 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               description={t("settings.appearance.collapse_completed_process_desc")}
               saving={savingKey === "collapse_completed_process"}
               saved={savedKey === "collapse_completed_process"}
-            >
-              <ToggleSwitch
-                checked={config.collapse_completed_process ?? false}
-                onChange={(v) => updateConfig("collapse_completed_process", v)}
-                label={t("settings.appearance.collapse_completed_process")}
-              />
-            </SettingField>
+              card
+              trailing={
+                <ToggleSwitch
+                  checked={config.collapse_completed_process ?? false}
+                  onChange={(v) => updateConfig("collapse_completed_process", v)}
+                  label={t("settings.appearance.collapse_completed_process")}
+                />
+              }
+            />
 
             <SettingField
               label={t("settings.appearance.thinking_tips")}
               description={t("settings.appearance.thinking_tips_desc")}
-            >
-              <div className="space-y-3">
+              card
+              trailing={
                 <ToggleSwitch
                   checked={thinkingTips.enabled}
                   onChange={(v) => updateThinkingTips({ enabled: v })}
                   label={t("settings.appearance.thinking_tips_enable")}
                 />
+              }
+            >
+              <div className="space-y-3">
                 <div>
                   <label className="block text-xs text-text-secondary mb-1">
                     {t("settings.appearance.thinking_tips_mode")}
@@ -5002,6 +5011,8 @@ function SettingField({
   saving,
   saved,
   inline,
+  card,
+  trailing,
   children,
 }: {
   label: string;
@@ -5009,6 +5020,9 @@ function SettingField({
   saving?: boolean;
   saved?: boolean;
   inline?: boolean;
+  /** 卡片行形态：标题+描述在左，`trailing` 控件靠右，`children` 排在卡片下方 */
+  card?: boolean;
+  trailing?: React.ReactNode;
   children?: React.ReactNode;
 }) {
   const labelRow = (
@@ -5022,6 +5036,23 @@ function SettingField({
       )}
     </div>
   );
+
+  // 卡片行形态（参照「更新 → 允许自动更新」）：开关固定在右侧，
+  // 说明文字留在左侧，长说明换行不影响开关位置。
+  if (card) {
+    return (
+      <div className="space-y-3">
+        <div className="flex items-start justify-between gap-3 p-3 bg-surface-hover border border-border rounded-lg">
+          <div className="flex-1 min-w-0">
+            {labelRow}
+            <p className="text-xs text-text-tertiary leading-relaxed">{description}</p>
+          </div>
+          {trailing && <div className="shrink-0 mt-0.5">{trailing}</div>}
+        </div>
+        {children}
+      </div>
+    );
+  }
 
   if (inline) {
     return (
