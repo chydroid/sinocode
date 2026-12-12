@@ -162,7 +162,10 @@ cd gui && npm run tauri dev
 
 ### 安装包
 
-每个稳定版本会发布 `SinoCode_<version>_x64-setup.exe` 安装包，可从 [Releases](https://gitee.com/chydroid/sinocode/releases) 页下载安装。
+每个稳定版本在两个站点同时发布安装包：
+
+- [GitHub Releases](https://github.com/chydroid/sinocode/releases) —— 由 GitHub Actions 在每个 tag 上构建：Linux（amd64）、macOS（amd64 / arm64）、Windows CLI（`sinocode-windows-amd64.exe.zip`）与 `SinoCode_<version>_x64-setup.exe` NSIS 安装包。
+- [Gitee Releases](https://gitee.com/chydroid/sinocode/releases) —— 维护者本机（GNU 工具链）构建的 Windows 产物，国内下载推荐走这里。
 
 CLI 便携包 `SinoCode_CLI_<version>_win64.zip` 同时提供 `sinocode.exe` 与短命令 `sino.exe`；两者无参数启动均进入 TUI。
 
