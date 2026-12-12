@@ -1112,7 +1112,7 @@ impl App {
                 s.push_str("可用模型：均未声明（可直接 /model <模型名> 指定）。\n");
             }
         }
-        s.push_str("切换：/model 打开选择器，或 /model <模型名>；推理强度：/think off|auto|low|medium|high");
+        s.push_str("切换：/model 打开选择器，或 /model <模型名>；推理强度：/think off|auto|low|medium|high|xhigh");
         s
     }
 
@@ -1124,7 +1124,7 @@ impl App {
                 .map(|effort| effort.as_str())
                 .unwrap_or("(跟随 agent_effort_level 默认)");
             self.push_notice(&format!(
-                "当前推理强度：{current}\n用法：/think <off|auto|low|medium|high>（扩展: minimal, xhigh, max）\n快捷：/fast /normal /high /ultra\n说明：off 关闭思考；auto 清除覆盖，回到 agent.agent_effort_level 的四档映射。"
+                "当前推理强度：{current}\n用法：/think <off|auto|low|medium|high|xhigh>（扩展: minimal, max）\n快捷：/fast /normal /high /ultra\n说明：off 关闭思考；auto 清除覆盖，回到 agent.agent_effort_level 的四档映射；xhigh 取模型支持的最高推理档。"
             ));
             return;
         }

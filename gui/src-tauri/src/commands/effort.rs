@@ -98,15 +98,19 @@ pub(crate) async fn get_effort_level(
 }
 
 // =============================================================================
-// 思考强度五档（v1.0.647）：模型弹出窗固定行入口
+// 思考强度六档（v1.0.647 五档；v1.0.650 增 xhigh）：模型弹出窗固定行入口
 // =============================================================================
 //
-// 档位：off（关闭思考）/ auto（自动，默认）/ low / medium / high。
+// 档位：off（关闭思考）/ auto（自动，默认）/ low / medium / high / xhigh（超高）。
 // 双通道写入，保证跨 provider 生效：
-//   1. `config.agent.reasoning_effort_override`（`None`|`Some(None)`|`Some(Low/Medium/High)`
-//      恰好表达五态）——OpenAI 系 / 聚合网关 / custom 走 `reasoning_effort` 字段；
+//   1. `config.agent.reasoning_effort_override`（`None` = auto，`Some(e)` = 显式定档）
+//      ——OpenAI 系 / 聚合网关 / custom 走 `reasoning_effort` 字段；
 //   2. `config.agent.extended_thinking`（与既有 set_effort_level 同口径）——
 //      Anthropic 系走 `thinking.budget_tokens` 字段。
+// xhigh 档语义是「模型最高推理档」：期望值取阶梯顶 `ReasoningEffort::Max`，由
+// `effective_reasoning_effort` 按 provider/model 阶梯夹取——OpenAI→max、
+// OpenRouter→xhigh、DeepSeek→max、Anthropic→High（扩展思考通道给 XHigh 64K 预算）、
+// 未知网关保守回退 High。以此覆盖各家 xhigh/Ultra/Max 的顶档命名差异。
 // chat.rs 每轮从 config.agent 克隆装配 AgentLoop，两条通道都在其中，无需改
 // 装配点；运行中 agent 由 chat.rs 既有的 set_effort_level(state.effort_level)
 // 同步扩展思考通道。
@@ -120,15 +124,18 @@ fn map_thinking_strength(
         "low" => ReasoningEffort::Low,
         "medium" | "med" => ReasoningEffort::Medium,
         "high" => ReasoningEffort::High,
+        // 第六档「超高」：期望取阶梯顶 Max，由 effective_reasoning_effort 按 provider
+        // 阶梯夹取到该模型支持的最高档（覆盖 xhigh/Ultra/Max 命名差异）。
+        "xhigh" | "x-high" | "x_high" | "ultra" | "max" | "extreme" => ReasoningEffort::Max,
         _ => {
             return Err(format!(
-                "未知思考强度: {lowered}。可选: off, auto, low, medium, high"
+                "未知思考强度: {lowered}。可选: off, auto, low, medium, high, xhigh"
             ))
         }
     })
 }
 
-/// 设置思考强度（五档：off / auto / low / medium / high）
+/// 设置思考强度（六档：off / auto / low / medium / high / xhigh）
 #[tauri::command]
 pub(crate) async fn set_thinking_strength(
     state: tauri::State<'_, Arc<AppState>>,
@@ -156,11 +163,13 @@ pub(crate) async fn set_thinking_strength(
     let strength = map_thinking_strength(&lowered)?;
     let effort_level = match strength {
         sinocode_models::reasoning_effort::ReasoningEffort::None => EffortLevel::None,
-        sinocode_models::reasoning_effort::ReasoningEffort::Low => EffortLevel::Low,
+        sinocode_models::reasoning_effort::ReasoningEffort::Minimal
+        | sinocode_models::reasoning_effort::ReasoningEffort::Low => EffortLevel::Low,
         sinocode_models::reasoning_effort::ReasoningEffort::Medium => EffortLevel::Medium,
         sinocode_models::reasoning_effort::ReasoningEffort::High => EffortLevel::High,
-        // 五档不含 xhigh/max，映射函数只产出 None/Low/Medium/High，不会到这里
-        _ => EffortLevel::High,
+        // 超高档：扩展思考通道给 XHigh 派生预算（64K），与 REPL /think xhigh 同口径
+        sinocode_models::reasoning_effort::ReasoningEffort::Xhigh
+        | sinocode_models::reasoning_effort::ReasoningEffort::Max => EffortLevel::XHigh,
     };
 
     *state.effort_level.write().await = effort_level.clone();
@@ -187,20 +196,58 @@ pub(crate) async fn set_thinking_strength(
     Ok(lowered)
 }
 
-/// 获取当前思考强度（五档标签，配套回显）
+/// 获取当前思考强度（六档标签，配套回显）。
+///
+/// REPL/TUI 写入的全阶梯值归一到 GUI 六档：Minimal→low、Xhigh/Max→xhigh
+/// （GUI 顶档语义是「模型最高推理档」，两者都归入）。
 #[tauri::command]
 pub(crate) async fn get_thinking_strength(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
+    use sinocode_models::reasoning_effort::ReasoningEffort;
     let config = state.config.read().await.clone();
     match config.agent.reasoning_effort_override {
         None => Ok("auto".to_string()),
-        Some(e) => Ok(
-            if e == sinocode_models::reasoning_effort::ReasoningEffort::None {
-                "off".to_string()
-            } else {
-                e.as_str().to_string()
-            },
-        ),
+        Some(e) => Ok(match e {
+            ReasoningEffort::None => "off",
+            ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Xhigh | ReasoningEffort::Max => "xhigh",
+        }
+        .to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinocode_models::reasoning_effort::ReasoningEffort;
+
+    /// v1.0.650：六档映射必须覆盖 xhigh（期望取阶梯顶 Max，由 core 按 provider 阶梯夹取）。
+    #[test]
+    fn map_thinking_strength_covers_six_levels() {
+        assert_eq!(map_thinking_strength("off").unwrap(), ReasoningEffort::None);
+        assert_eq!(map_thinking_strength("low").unwrap(), ReasoningEffort::Low);
+        assert_eq!(
+            map_thinking_strength("medium").unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert_eq!(
+            map_thinking_strength("med").unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert_eq!(
+            map_thinking_strength("high").unwrap(),
+            ReasoningEffort::High
+        );
+        for alias in ["xhigh", "x-high", "x_high", "ultra", "max", "extreme"] {
+            assert_eq!(
+                map_thinking_strength(alias).unwrap(),
+                ReasoningEffort::Max,
+                "超高档别名 {alias} 应映射到阶梯顶 Max"
+            );
+        }
+        assert!(map_thinking_strength("bogus").is_err());
     }
 }

@@ -341,7 +341,7 @@ impl ReplSession {
         }
     }
 
-    /// 设置思考强度（v1.0.647：off / auto / low / medium / high 五档）
+    /// 设置思考强度（v1.0.647 五档；v1.0.650 增 xhigh：off / auto / low / medium / high / xhigh）
     ///
     /// 双通道写入，与 GUI `set_thinking_strength` 同一口径：
     ///   1. `agent_cfg.reasoning_effort_override`（`None` = auto，`Some(None)` = off）
@@ -367,8 +367,8 @@ impl ReplSession {
             return;
         }
 
-        // 主五档 off/auto/low/medium/high + 扩展档位 minimal/xhigh/max
-        // （`ReasoningEffort::from_str` 全阶梯，REPL 比 GUI 入口多三档）。
+        // 主六档 off/auto/low/medium/high/xhigh + 扩展档位 minimal/max
+        // （`ReasoningEffort::from_str` 全阶梯，REPL 比 GUI 入口多两档）。
         let strength = match lowered.as_str() {
             "off" | "none" | "no" => sinocode_models::reasoning_effort::ReasoningEffort::None,
             "minimal" => sinocode_models::reasoning_effort::ReasoningEffort::Minimal,
@@ -379,7 +379,7 @@ impl ReplSession {
             "extreme" | "max" => sinocode_models::reasoning_effort::ReasoningEffort::Max,
             _ => {
                 println!(
-                    "未知思考强度: {}。可选: off, auto, low, medium, high（扩展: minimal, xhigh, max）",
+                    "未知思考强度: {}。可选: off, auto, low, medium, high, xhigh（扩展: minimal, max）",
                     level
                 );
                 return;

@@ -1,3 +1,55 @@
+## [1.0.650] — 2026-12-12
+
+### 思考等待提示：每 6 秒轮换一条可定制的「等待小贴士」
+
+**功能**：LLM 思考时，除转圈 +「思考中...」外，在右侧空两个字的位置每 6 秒
+轮换一条提示（字号比状态文字小一号，默认斜体、深色/高对比淡黄 `#fde68a`、
+浅色琥珀 `#b45309`）。内置 100 条 10–25 字提示：提示词技巧 40 条、快捷键 28 条
+（逐条对照 `Layout.tsx` / `ChatPanel.tsx` 真实绑定核对）、使用技巧 32 条。
+
+**设置 → 外观**新增「思考等待提示」：
+- 开关；来源模式：内置 / 仅我的内容 / 内置 + 我的内容；
+- 轮换顺序：随机洗牌（一轮内不重复、跨轮不连号）/ 顺序显示；
+- 自定义内容：每行一条，最多 200 行、单条 60 字（考研/托福词汇、名人名言等），
+  为空自动回落到内置；
+- 字体样式（斜体/常规）与文字颜色（取色器 + 恢复默认），带实时预览与「换一条」。
+
+**实现边界**：轮播计时器放模块级 store（`services/thinkingTips.ts`），而不是
+组件 `useState`——等待区由 Virtuoso `components.Footer` 渲染，ChatPanel 每次
+重渲染都会传入新的内联函数导致 Footer 重挂；外部 store 保证重挂不重置计时器，
+最后一个订阅者卸载时停表并在下次进入思考态时预取新条目。设置存 localStorage
+（与 autoFormat / layoutPrefs 同口径），保存时派发事件即时生效；颜色只接受
+`#rrggbb`，损坏数据一律回落默认值。
+
+**同批视觉调整**：用户指令框边框 2px→1px、上边距 18px→26px；聊天内容区
+用户框与助手侧卡片（工具卡片/系统/错误/警告/审批/提问/变更小结/审查小结）
+圆角统一为 `rounded-xl`，与底部指令输入框同规格。
+
+**验证**：GUI 全量单测 793 通过 / 1 跳过（新增 27 条：词库长度、解析去重、
+模式回落、洗牌一轮覆盖、顺序循环、设置持久化、6 秒切换、样式与颜色生效）；
+`npm run typecheck`、`npm run build` 通过，产物 CSS 含 `thinking-tip`、
+`ml-[2rem]` 与浅色主题配色规则。
+
+### 思考强度新增第六档 xhigh（超高）
+
+模型弹出窗口「思考强度」由五档扩为六档：`off / auto / low / medium / high /
+xhigh`。xhigh 语义是「模型支持的最高推理档」：期望值取 `ReasoningEffort::Max`，
+由 `effective_reasoning_effort` 按 provider/model 阶梯夹取（OpenAI→max、
+OpenRouter→xhigh、DeepSeek→max、Anthropic→扩展思考 XHigh 64K 预算、未知网关
+保守回退 High），覆盖各家 xhigh/Ultra/Max 命名差异。`get_thinking_strength`
+把 REPL/TUI 的 Minimal 归一为 low、Xhigh/Max 归一为 xhigh，回显与写入同口径；
+档位悬停文案逐档写明预算与代价，并提示思考空转会自动临时降档。
+
+### 子代理批墙钟 1200s→1800s，父层等待同步放宽
+
+- `SUBAGENT_BATCH_WALL_SECS` 1200s→1800s：全项目审计/重构类批次常在 10 分钟
+  以上被墙钟截断，阶段成果虽保全但需重派；父会话工具阶段外层硬闸改为共享常量
+  `TOOL_PHASE_WALL_SECS = 8h10m`，编译期护栏改为断言批墙钟仍留 600s 余量。
+- `SUBAGENT_BATCH_MAX_WAIT_SECS` 1800s→2100s（批墙钟 + 300s 收口余量），保证
+  批次墙钟先生效、已完成 worker 结果能正常回填；单工具独立墙钟 300s→360s。
+- 前端 `run_command` / 子代理展示的 running 上限同步（8h+60s、1800s），避免
+  正常长任务被误标「已中断」。
+
 ## [Unreleased] — 后台在飞不再豁免停滞守卫
 
 ### 关闭思考后连续 20 轮原样重复 `run_command`：后台任务豁免把停滞守卫整体废掉

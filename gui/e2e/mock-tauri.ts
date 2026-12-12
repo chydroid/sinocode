@@ -89,7 +89,7 @@ export async function mockTauriAPI(
       list_configured_providers: [],
       get_pending_messages: [],
       get_effort_level: "medium",
-      // v1.0.647：思考强度五档（ChatPanel 模型弹出窗固定行）挂载期回显 + 点击写入
+      // v1.0.647：思考强度五档；v1.0.650 增 xhigh（ChatPanel 模型弹出窗固定行）挂载期回显 + 点击写入
       get_thinking_strength: "auto",
       set_thinking_strength: "auto",
       // 定时任务面板（SchedulePanel）挂载期 invoke：给真实形状，避免 null.length 崩到错误边界

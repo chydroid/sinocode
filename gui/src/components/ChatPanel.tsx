@@ -244,8 +244,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [providerModelsMap, setProviderModelsMap] = useState<Map<string, string[]>>(new Map());
   // 底部模型选择下拉框
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
-  // v1.0.647：思考强度五档（off/自动/低/中/高），模型弹出窗口最下行固定显示
-  const [thinkingStrength, setThinkingStrength] = useState<"off" | "auto" | "low" | "medium" | "high">("auto");
+  // v1.0.647：思考强度五档；v1.0.650 增 xhigh（超高，模型最高推理档），模型弹出窗口最下行固定显示
+  const [thinkingStrength, setThinkingStrength] = useState<"off" | "auto" | "low" | "medium" | "high" | "xhigh">("auto");
   // 输入框展开状态（false=默认约5行，true=展开至约12行/400px）
   const [inputExpanded, setInputExpanded] = useState(false);
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set());
@@ -1464,14 +1464,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     };
     loadModels();
 
-    // v1.0.647：回显思考强度五档（与模型加载同一挂载期读取一次）。
+    // v1.0.647：回显思考强度档位（与模型加载同一挂载期读取一次）；v1.0.650 增 xhigh。
     // 用 Promise.resolve 包裹：单测里 invoke 被 mock 成返回普通值（非 Promise），
     // 直接 .then 会崩（与 loadModels 用 Promise.allSettled 的防御口径一致）。
     Promise.resolve(
       invoke<string>("get_thinking_strength")
     )
       .then((v) => {
-        if (v === "off" || v === "auto" || v === "low" || v === "medium" || v === "high") {
+        if (v === "off" || v === "auto" || v === "low" || v === "medium" || v === "high" || v === "xhigh") {
           setThinkingStrength(v);
         }
       })
@@ -4869,12 +4869,22 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         </div>
                       ))}
                       </div>
-                      {/* v1.0.647：思考强度五档（固定显示在弹出窗口最下行） */}
+                      {/* v1.0.647：思考强度五档；v1.0.650 增 xhigh（超高），固定显示在弹出窗口最下行。
+                          悬停文案逐档写明思考深度与代价；顶档附 Token 消耗与反复思考提醒
+                          （依据：estimated_thinking_tokens Xhigh/Max 为 High 的 2–4 倍；
+                          core 检测到思考空转时 last_assistant_overthought 会自动临时降档） */}
                       <div className="flex items-center gap-1 px-3 pt-2 pb-1.5 mt-1 border-t border-border/60">
                         <span className="text-2xs font-medium text-text-tertiary uppercase tracking-wide mr-1">
                           思考强度
                         </span>
-                        {([["off", "关闭"], ["auto", "自动"], ["low", "低"], ["medium", "中"], ["high", "高"]] as const).map(([value, label]) => (
+                        {([
+                          ["off", "关闭", "关闭思考：模型不经过推理直接作答。速度最快、Token 消耗最少；复杂任务可能欠考虑。"],
+                          ["auto", "自动", "自动（默认）：按任务难度自动定档——简单任务浅思考快答，复杂任务自动加深推理。"],
+                          ["low", "低", "低强度：少量思考（预算约 2K–4K Token），只推理关键步骤。适合简单问答、小改动；响应快、消耗低。"],
+                          ["medium", "中", "中强度：中等深度思考（预算约 8K–10K Token），兼顾速度与质量。大多数日常任务的均衡档。"],
+                          ["high", "高", "高强度：深入多步思考（预算约 32K Token），适合复杂调试、架构设计等难题；耗时与 Token 消耗明显增加。"],
+                          ["xhigh", "超高", "超高强度：启用模型支持的最高推理档（xhigh/Ultra/Max，预算 64K Token 起）。适合最难的推理任务；Token 消耗与耗时最高，可能反复思考——检测到思考空转会自动临时降档。"],
+                        ] as const).map(([value, label, tip]) => (
                           <button
                             key={value}
                             type="button"
@@ -4890,11 +4900,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                                 ? "bg-accent/15 text-accent font-medium"
                                 : "text-text-tertiary hover:text-text hover:bg-surface-hover"
                             }`}
-                            title={
-                              value === "off" ? "关闭推理思考（仅直答）"
-                              : value === "auto" ? "自动：按模型能力与任务难度定档"
-                              : "显式定档，跨提供商生效"
-                            }
+                            title={tip}
                           >
                             {label}
                           </button>

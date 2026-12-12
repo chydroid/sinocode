@@ -22,8 +22,8 @@ export interface ToolRegistryEntry {
   runningTimeoutMs?: (args: ToolArgsObject, defaultMaxAgeMs: number) => number | undefined;
 }
 
-/** 长耗时工具的超时阈值：后端批级墙钟 1200s，留 300s 收尾余量。 */
-export const LONG_RUNNING_TOOL_MAX_AGE_MS = 1_500_000;
+/** 长耗时工具的超时阈值：后端批级墙钟 1800s，留 300s 收尾余量。 */
+export const LONG_RUNNING_TOOL_MAX_AGE_MS = 2_100_000;
 
 /** run_command 收尾余量：8 小时执行上限之外再给 60s，避免临界点误判。 */
 export const RUN_COMMAND_TIMEOUT_MARGIN_MS = 60_000;

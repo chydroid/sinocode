@@ -425,6 +425,13 @@ pub(crate) const IDENTICAL_FAILURE_HARD_STOP: u32 = 5;
 /// 超过此上限后放弃重试，转为 Error 状态。
 const MAX_CONTEXT_LIMIT_RETRIES: u32 = 5;
 
+/// 工具阶段外层硬中止上限（秒）：单个 `run_command` 上限 8h + 10 分钟收尾余量。
+///
+/// 该值同时被主循环的工具阶段竞态与子代理批墙钟的编译期护栏引用：
+/// 批墙钟（`SUBAGENT_BATCH_WALL_SECS`）必须显著小于它，才能保证批次墙钟先生效、
+/// 已完成 worker 的结果不被外层硬闸整批丢弃。
+pub(crate) const TOOL_PHASE_WALL_SECS: u64 = 8 * 3600 + 600;
+
 impl fmt::Display for AgentState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {

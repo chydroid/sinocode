@@ -1222,7 +1222,7 @@ async fn run_subagent_waves(
     let mut last_error: Option<String> = None;
     let mut remaining = total;
     // v1.0.507：跨波总预算。每波各自享有 SUBAGENT_BATCH_WALL_SECS，波数一多就会
-    // 线性叠加（N × 1200s），顶穿异步工具等待上限（SUBAGENT_BATCH_MAX_WAIT_SECS）：
+    // 线性叠加（N × 1800s），顶穿异步工具等待上限（SUBAGENT_BATCH_MAX_WAIT_SECS）：
     // 到点后批次结果不再回填、聚合整批丢失，任务图节点也永远停在 Running。
     // 这里改为整批共享一个截止时刻，耗尽即把剩余任务显式收口。
     let batch_deadline = std::time::Instant::now()

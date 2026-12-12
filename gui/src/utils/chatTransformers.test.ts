@@ -1769,13 +1769,25 @@ describe("appendEvents", () => {
     expect(asToolCall(result[0]).status).toBe("running");
   });
 
-  it("markStaleRunningTools：子代理超过 1500s 硬上限才判定中断（兜底仍生效）", () => {
-    const absurd: ChatDisplayItem = {
+  it("markStaleRunningTools：子代理批墙钟提高到 1800s 后，1600s 仍保持运行中", () => {
+    const stillRunning: ChatDisplayItem = {
       type: "tool_call",
       call_id: "sub-2",
       tool_name: "run_subagents_parallel",
       status: "running",
-      startedAt: Date.now() - 1_600_000, // 超过 1500s 硬上限
+      startedAt: Date.now() - 1_600_000, // < 1800s + 300s 余量
+    };
+    const result = markStaleRunningTools([stillRunning], 150_000);
+    expect(asToolCall(result[0]).status).toBe("running");
+  });
+
+  it("markStaleRunningTools：子代理超过 2100s 硬上限才判定中断（兜底仍生效）", () => {
+    const absurd: ChatDisplayItem = {
+      type: "tool_call",
+      call_id: "sub-3",
+      tool_name: "run_subagents_parallel",
+      status: "running",
+      startedAt: Date.now() - 2_200_000, // 超过 1800s + 300s 硬上限
     };
     const result = markStaleRunningTools([absurd], 150_000);
     expect(asToolCall(result[0]).status).toBe("interrupted");

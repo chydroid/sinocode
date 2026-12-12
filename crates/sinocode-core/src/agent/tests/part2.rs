@@ -6368,6 +6368,7 @@ async fn test_reasoning_effort_override_reaches_request() {
     struct EffortCaptureProvider {
         config: ProviderConfig,
         seen: Arc<Mutex<Option<ChatRequest>>>,
+        ptype: ProviderType,
     }
 
     #[async_trait::async_trait]
@@ -6388,7 +6389,7 @@ async fn test_reasoning_effort_override_reaches_request() {
             })
         }
         fn provider_type(&self) -> ProviderType {
-            ProviderType::OpenAI
+            self.ptype.clone()
         }
         fn config(&self) -> &ProviderConfig {
             &self.config
@@ -6403,6 +6404,7 @@ async fn test_reasoning_effort_override_reaches_request() {
     let provider = EffortCaptureProvider {
         config: ProviderConfig::openai("mock-key"),
         seen: seen.clone(),
+        ptype: ProviderType::OpenAI,
     };
 
     // o3 在静态目录里登记为推理模型；Ultra 映射到 Xhigh 作对照。
@@ -6440,6 +6442,56 @@ async fn test_reasoning_effort_override_reaches_request() {
         agent.effective_reasoning_effort(),
         Some(ReasoningEffort::Xhigh),
         "清除覆盖后应回到 agent_effort_level 映射"
+    );
+
+    // v1.0.650：GUI 第六档「超高」（desired=Max）必须真正进入请求，并按 provider
+    // 阶梯夹取到该模型支持的最高档——覆盖各家 xhigh/Ultra/Max 顶档命名差异。
+    agent.config.reasoning_effort_override = Some(ReasoningEffort::Max);
+    assert_eq!(
+        agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Max),
+        "OpenAI 完整阶梯：超高档（Max）应原样保留"
+    );
+    let result = agent.step_infer().await;
+    assert!(result.is_ok(), "step_infer 失败: {:?}", result.err());
+    {
+        let captured = seen.lock().unwrap();
+        let captured = captured.as_ref().expect("应调用 provider 的 chat()");
+        assert_eq!(
+            captured.reasoning_effort,
+            Some(ReasoningEffort::Max),
+            "超高档覆盖值必须真正写入 ChatRequest"
+        );
+    }
+
+    // OpenRouter 阶梯顶是 Xhigh（无 Max）：超高档夹取到 Xhigh。
+    let router_provider = EffortCaptureProvider {
+        config: ProviderConfig::openai("mock-key"),
+        seen: Arc::new(Mutex::new(None)),
+        ptype: ProviderType::OpenRouter,
+    };
+    let mut router_agent = create_test_agent(router_provider);
+    router_agent.set_override_model(Some("o3".to_string()));
+    router_agent.config.reasoning_effort_override = Some(ReasoningEffort::Max);
+    assert_eq!(
+        router_agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Xhigh),
+        "OpenRouter 无 Max：超高档应夹取到阶梯顶 Xhigh"
+    );
+
+    // DeepSeek 阶梯有 Max 无 Xhigh：超高档直接落到 Max（而非降为 High）。
+    let ds_provider = EffortCaptureProvider {
+        config: ProviderConfig::openai("mock-key"),
+        seen: Arc::new(Mutex::new(None)),
+        ptype: ProviderType::DeepSeek,
+    };
+    let mut ds_agent = create_test_agent(ds_provider);
+    ds_agent.set_override_model(Some("o3".to_string()));
+    ds_agent.config.reasoning_effort_override = Some(ReasoningEffort::Max);
+    assert_eq!(
+        ds_agent.effective_reasoning_effort(),
+        Some(ReasoningEffort::Max),
+        "DeepSeek 阶梯顶是 Max：超高档应落到 Max"
     );
 }
 

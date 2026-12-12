@@ -1423,7 +1423,7 @@ async fn test_aborted_subagent_keeps_completed_round_accounting() {
 /// 于是 0 成功时也能印出「同批 3 个已完成子代理的结果已保留」，主动误导主代理。
 #[test]
 fn test_wall_abort_message_does_not_claim_completed_slots() {
-    let none = SubagentManager::wall_abort_message(std::time::Duration::from_secs(1200), 0, 0, 3);
+    let none = SubagentManager::wall_abort_message(std::time::Duration::from_secs(1800), 0, 0, 3);
     assert!(
         none.contains("已收口 0 个（成功 0、失败 0），其余 3 个被中止"),
         "实际: {}",
@@ -1436,7 +1436,7 @@ fn test_wall_abort_message_does_not_claim_completed_slots() {
     );
 
     // 混合批次：成功 / 失败 / 中止三个口径必须各自独立
-    let mixed = SubagentManager::wall_abort_message(std::time::Duration::from_secs(1200), 3, 1, 5);
+    let mixed = SubagentManager::wall_abort_message(std::time::Duration::from_secs(1800), 3, 1, 5);
     assert!(
         mixed.contains("已收口 3 个（成功 1、失败 2），其余 2 个被中止"),
         "实际: {}",

@@ -60,7 +60,7 @@ impl ReplSession {
             "║ 思考级别: {:<28} ║",
             format!("{:?}", self.extended_thinking.effort_level)
         );
-        // v1.0.647：思考强度五档（reasoning_effort_override 通道）回显
+        // v1.0.647：思考强度档位（reasoning_effort_override 通道）回显；v1.0.650 增 xhigh
         println!(
             "║ 思考强度: {:<28} ║",
             match self.agent_cfg.reasoning_effort_override {

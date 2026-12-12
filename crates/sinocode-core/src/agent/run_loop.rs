@@ -1786,14 +1786,11 @@ impl AgentLoop {
                     //   ② 前台上限 → 工具执行超过上限即强制中止返回，防止无限卡死。
                     // 被 drop 的 run_command future 会由 ProcessTreeChild::drop 回收整棵进程树；
                     // 已转入后台的命令仍留在 executor 后台表由看护轮询继续管理，不受影响。
-                    const TOOL_PHASE_WALL_SECS: u64 = 8 * 3600 + 600; // 8h10m：run_command 上限 8h + 收尾余量
-                                                                      // v1.0.648：30 分钟 → 8h10m，与 run_command 的 28800s 上限对齐。
-                                                                      // 真正的失控工具先由各自的 default_timeout_secs（120~300s）兜住；
-                                                                      // 这里只防「工具完全无视自身超时」的灾难性挂死。
-                                                                      // v1.0.412：从 1200s 放宽——子代理单批墙钟 1200s（150 轮 / 90% 预算），
-                                                                      // 需为同批留出余量；编译期护栏见 subagent/。
-                                                                      // step_err/step_aborted 是独立于 self 的局部变量，可在 select 分支内赋值
-                                                                      // （工具 future 持 &mut self，分支内不得触碰 self）。
+                    // 工具阶段上限见 `TOOL_PHASE_WALL_SECS`（8h10m：run_command 上限 8h + 收尾余量）。
+                    // 真正的失控工具先由各自的 default_timeout_secs 兜住；这里只防
+                    // 「工具完全无视自身超时」的灾难性挂死。子代理批墙钟的余量护栏见 subagent/。
+                    // step_err/step_aborted 是独立于 self 的局部变量，可在 select 分支内赋值
+                    // （工具 future 持 &mut self，分支内不得触碰 self）。
                     let mut step_err: Option<crate::error::CoreError> = None;
                     let mut step_aborted = false;
                     {

@@ -1664,7 +1664,7 @@ impl AgentLoop {
             std::collections::HashSet::new();
         // v1.0.393：同轮 fan-out 拆单拦截。真实事故中模型一轮连发 4 次
         // run_subagents_parallel（每次仅 1 个 explore task），零并行收益却串行
-        // 累加超时预算，撑爆工具阶段外层 1200s 墙钟后前 3 批已完成结果被整体丢弃。
+        // 累加超时预算，撑爆工具阶段外层墙钟后前 3 批已完成结果被整体丢弃。
         // 只放行本轮第一个真正进入执行批次的 fan-out 调用，其余引导合并。
         let mut fan_out_seen = false;
 

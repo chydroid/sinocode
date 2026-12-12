@@ -248,7 +248,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 println!("  /ambient          后台自主循环模式");
                 println!("  /recap            生成会话回顾摘要");
                 println!("  /think            切换扩展思考模式");
-                println!("  /think <level>    设置思考强度 (off/auto/low/medium/high)");
+                println!("  /think <level>    设置思考强度 (off/auto/low/medium/high/xhigh)");
                 println!("  /fast             快速模式（更快、更便宜）");
                 println!("  /normal           标准模式（默认）");
                 println!("  /high             高级模式（更强、更全面）");

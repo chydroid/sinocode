@@ -110,14 +110,14 @@ pub fn resolve_parallel_concurrency(
 pub const MAX_NESTING_DEPTH: u32 = 3;
 
 /// 单个并行批次的墙钟上限（秒）。必须显著小于父会话工具阶段外层兜底
-/// `TOOL_PHASE_WALL_SECS`（1800s）：批次超时后立即返回——已完成 worker 的结果
+/// 父会话工具阶段外层兜底 `TOOL_PHASE_WALL_SECS`（8h10m）：批次超时后立即返回——已完成 worker 的结果
 /// 原样保留，未完成 worker 标记超时失败，而不是让外层硬闸把整个工具阶段
 /// （含前序已完成结果）一起丢弃。v1.0.412：配合迭代上限 150 轮 / 预算 90%，
-/// 从 600s 放宽到 1200s——复杂全项目审计/重构实测单批需要 10 分钟以上，
+/// v1.0.649：1200s → 1800s。复杂全项目审计/重构实测单批需要 10 分钟以上，
 /// 旧值会在迭代与 token 远未触顶时先被墙钟截断（阶段成果虽保全，但任务要重派）。
-/// 配合「同轮只允许一次 fan-out 调用」约束，单轮工具阶段子代理最多占用 1200s，
-/// 为外层 1800s 留出 600s 同轮其它工具余量。
-pub const SUBAGENT_BATCH_WALL_SECS: u64 = 1200;
+/// 配合「同轮只允许一次 fan-out 调用」约束，单轮工具阶段子代理最多占用 1800s；
+/// 外层工具阶段兜底现为 8h10m，留有充足余量。
+pub const SUBAGENT_BATCH_WALL_SECS: u64 = 1800;
 
 /// 流式推理相邻两个 chunk 之间的最大静默间隔（秒）。
 /// 超过即判定网关半死/连接静默断开，本次推理提前失败而不是烧满 worker 总超时。
@@ -125,8 +125,8 @@ pub const SUBAGENT_BATCH_WALL_SECS: u64 = 1200;
 pub const SUBAGENT_CHUNK_IDLE_SECS: u64 = 180;
 
 /// Inline worker 单个工具执行的独立墙钟（秒）。超时只判该工具失败，
-/// worker 继续下一轮迭代（不杀整个子代理）。
-pub const SUBAGENT_TOOL_TIMEOUT_SECS: u64 = 300;
+/// worker 继续下一轮迭代（不杀整个子代理）。v1.0.649：300s → 360s。
+pub const SUBAGENT_TOOL_TIMEOUT_SECS: u64 = 360;
 
 /// 并行批次的外部作用域：跨波 / 跨自动分批共享的墙钟截止与进度口径。
 ///
@@ -135,7 +135,7 @@ pub const SUBAGENT_TOOL_TIMEOUT_SECS: u64 = 300;
 ///
 /// 分波调度（`agent::collect_subagent_batch`）会把**整批**的截止时刻与总任务数
 /// 传进来，解决两个问题：
-/// 1. 每波各自重建 1200s 批墙钟会线性叠加（N 波 × 1200s），一旦顶穿外层异步
+/// 1. 每波各自重建 1800s 批墙钟会线性叠加（N 波 × 1800s），一旦顶穿外层异步
 ///    等待（`SUBAGENT_BATCH_MAX_WAIT_SECS`），聚合结果整批丢失；
 /// 2. 进度以「本波任务数」为分母，先上报 3/3 再上报 1/2，前端看到进度回退。
 #[derive(Debug, Clone, Copy, Default)]
@@ -148,10 +148,11 @@ pub struct ParallelBatchScope {
     pub progress_total: usize,
 }
 
-// 超时预算护栏（编译期断言）：批墙钟必须为外层 1800s 留出至少 600s 余量，
-// 配合「同轮只允许一次 fan-out」约束，杜绝 2026-09-26 式预算倒挂。
+// 超时预算护栏（编译期断言）：批墙钟必须为父会话工具阶段外层兜底
+// （`crate::agent::TOOL_PHASE_WALL_SECS`，8h10m）留出至少 600s 余量，
+// 配合「同轮只允许一次 fan-out」约束，杜绝预算倒挂。
 const _: () = assert!(SUBAGENT_BATCH_WALL_SECS > 0);
-const _: () = assert!(SUBAGENT_BATCH_WALL_SECS + 600 <= 1800);
+const _: () = assert!(SUBAGENT_BATCH_WALL_SECS + 600 <= crate::agent::TOOL_PHASE_WALL_SECS);
 const _: () = assert!(SUBAGENT_CHUNK_IDLE_SECS > 0);
 const _: () = assert!(SUBAGENT_TOOL_TIMEOUT_SECS > 0);
 

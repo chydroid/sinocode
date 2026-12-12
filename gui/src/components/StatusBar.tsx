@@ -475,7 +475,13 @@ export default function StatusBar({
         {/* 连接状态 */}
         <span
           className="flex items-center gap-1"
-          data-tooltip={isConnected ? `已连接 · ${modelName || "大模型"}` : "暂未连接大模型"}
+          data-tooltip={
+            isConnected
+              ? `已连接 · ${modelName || "大模型"}`
+              : connectionError
+                ? `未连接：${connectionError}`
+                : "暂未连接大模型"
+          }
         >
           {isConnected ? (
             <>
