@@ -1017,11 +1017,19 @@ mod tests {
         // run_command 达到 timeout_ms 后把进程**移交后台**（不终止），
         // maybe_spawn_background_watch 据此注册看护异步任务 → async_tools
         // 全程非空，问题会话同形态。之后原样重复同一组只读命令，末尾给收尾文本。
+        // 跨平台等价的长命命令：Windows 的 ping 用 -n 计次，Unix 用 -c。
+        // 两者都约 300 秒、1 秒一次、静默常驻，1s 前台超时后同样走
+        // register_converted_to_background → maybe_spawn_background_watch。
+        #[cfg(windows)]
+        const LONG_RUNNING_CMD: &str = "ping -n 301 127.0.0.1";
+        #[cfg(not(windows))]
+        const LONG_RUNNING_CMD: &str = "ping -c 301 127.0.0.1";
+
         let mut responses = Vec::new();
         responses.push(QueueProvider::tool_calls(
             "run_command",
             &serde_json::json!({
-                "command": "ping -n 301 127.0.0.1",
+                "command": LONG_RUNNING_CMD,
                 "timeout_ms": 1000,
                 "cwd": dir
             })

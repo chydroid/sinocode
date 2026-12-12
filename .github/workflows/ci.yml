@@ -286,6 +286,12 @@ jobs:
       # 有独立、可读的夹具级输出（对照 DSH 的 test:snapshot lane）。
       - name: 会话级重放快照（keyless）
         run: cargo test -p sinocode-core --lib agent::tests::replay -- --nocapture
+      # CLI 装配路径停滞守卫：headless / RPC / TUI 三前端共用 build_engine +
+      # run_turn。用例真实 spawn 一条长命命令（Windows `ping -n` / Unix `ping -c`），
+      # 经前台超时移交后台后再原样重复同一只读命令，断言无正文硬停。
+      # workspace 全量测试已覆盖它，这里让该路径在两平台日志里都有独立、可读的判定。
+      - name: CLI 装配路径停滞守卫（后台在飞不豁免）
+        run: cargo test -p sinocode-cli --bin sinocode cli_engine_wiring_does_not_exempt_repeat_calls -- --nocapture
       - name: 上传一致性检查结果
         if: always()
         uses: actions/upload-artifact@v6
