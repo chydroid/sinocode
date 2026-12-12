@@ -380,10 +380,13 @@ export default function StatusBar({
 
       {/* 右侧信息 */}
       <div className="flex items-center gap-4">
-        {/* Token 使用量 */}
+        {/* Token 使用量：悬停提示「本轮会话Token消耗」。
+            状态栏在窗口最底缘，默认向下弹出的 tooltip 会落到窗口外（此前
+            这里虽有 data-tooltip 却看不见），因此必须朝上弹。 */}
         <span
           className="flex items-center gap-1"
-          data-tooltip={`本轮会话 Token 消耗估算: ${tokenCount.toLocaleString()}`}
+          data-tooltip="本轮会话Token消耗"
+          data-tooltip-pos="top"
         >
           <span className="text-text-tertiary">Tokens:</span>
           <span>{tokenCount.toLocaleString()}</span>

@@ -37,6 +37,14 @@ describe("StatusBar", () => {
     expect(screen.getByText("12,345")).toBeInTheDocument();
   });
 
+  it("Tokens 悬停显示「本轮会话Token消耗」，且朝上弹出避免底缘裁切", () => {
+    renderWithTheme(<StatusBar tokenCount={12345} />);
+    const tip = screen.getByText("Tokens:").closest("[data-tooltip]");
+    if (!tip) throw new Error("Tokens 项缺少悬停提示");
+    expect(tip).toHaveAttribute("data-tooltip", "本轮会话Token消耗");
+    expect(tip).toHaveAttribute("data-tooltip-pos", "top");
+  });
+
   it("Ctx 百分比随上下文使用率变化", () => {
     renderWithTheme(<StatusBar contextUsage={0.5} />);
     expect(screen.getByText("50%")).toBeInTheDocument();
