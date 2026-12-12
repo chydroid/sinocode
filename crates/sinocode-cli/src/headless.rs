@@ -881,4 +881,216 @@ mod tests {
         );
         assert_eq!(value["tokens_used"], 15);
     }
+
+    // =========================================================================
+    // 停滞守卫 CLI 侧回归（headless / RPC / TUI 的引擎装配入口）
+    // =========================================================================
+    //
+    // core 侧已有 `test_background_in_flight_does_not_exempt_non_waiting_repeat_calls`，
+    // 但它直接构造 `AgentLoop`。CLI 三个前端走的是 `build_engine` + `run_turn`，
+    // 本组用例证明那条真实装配路径上没有第二个旁路循环：修复前
+    // `awaiting_background_work = has_pending_async_tools()` 恒真，后台任务
+    // 在飞期间所有停滞守卫豁免，重复 `git status` 一路跑到 mock 队列耗尽。
+
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use sinocode_core::agent::AgentOutput;
+    use sinocode_models::error::ModelResult;
+    use sinocode_models::provider::{ModelProvider, ProviderConfig, ProviderType};
+    use sinocode_models::types::{
+        ChatMessage, ChatRequest, ChatResponse, Choice, FunctionCall, ToolCall, Usage,
+    };
+    use sinocode_plugins::hooks::HookManager;
+
+    static CALL_N: AtomicU32 = AtomicU32::new(0);
+
+    /// 顺序吐预设响应的假 provider（与 core `MockQueueProvider` 同形）：
+    /// 第 1 轮派后台任务，之后原样重复同一组工具调用，末尾给一条文本收尾。
+    struct QueueProvider {
+        config: ProviderConfig,
+        responses: std::sync::Mutex<VecDeque<ChatResponse>>,
+    }
+
+    impl QueueProvider {
+        fn new(responses: Vec<ChatResponse>) -> Self {
+            let mut config = ProviderConfig::openai("mock-key");
+            config.available_models = vec!["mock-model".to_string()];
+            Self {
+                config,
+                responses: std::sync::Mutex::new(responses.into()),
+            }
+        }
+
+        fn tool_calls(name: &str, args: &str) -> ChatResponse {
+            ChatResponse {
+                capture: Default::default(),
+                id: "mock-id".into(),
+                model: "mock-model".into(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant_with_tools(
+                        "",
+                        vec![ToolCall {
+                            id: format!("call_cli_{}", CALL_N.fetch_add(1, Ordering::Relaxed)),
+                            call_type: "function".into(),
+                            function: FunctionCall {
+                                name: name.into(),
+                                arguments: args.into(),
+                            },
+                        }],
+                    ),
+                    finish_reason: "tool_calls".into(),
+                }],
+                usage: Usage {
+                    cache_fields_reported: true,
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                    ..Default::default()
+                },
+                thinking: None,
+            }
+        }
+
+        fn text(text: &str) -> ChatResponse {
+            ChatResponse {
+                capture: Default::default(),
+                id: "mock-id".into(),
+                model: "mock-model".into(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant(text),
+                    finish_reason: "stop".into(),
+                }],
+                usage: Usage {
+                    cache_fields_reported: true,
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                    ..Default::default()
+                },
+                thinking: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for QueueProvider {
+        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+            let mut guard = self.responses.lock().unwrap();
+            guard
+                .pop_front()
+                .ok_or_else(|| sinocode_models::error::ModelError::ApiError("无响应".into()))
+        }
+
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    /// CLI 前端装配路径下的主回归：后台任务在飞期间，重复的非等待类工具调用
+    /// 仍必须触发无正文硬停。
+    #[tokio::test]
+    async fn cli_engine_wiring_does_not_exempt_repeat_calls_while_background_in_flight() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_string_lossy().to_string();
+
+        // ── 1. CLI 装配口径（headless / RPC / TUI 共用 build_engine）──
+        let mut executor = ToolExecutor::new(
+            Arc::new(ToolRegistry::default()),
+            ToolContext {
+                working_dir: dir.clone(),
+                skip_approval: true,
+                permission_mode: Arc::new(RwLock::new("full".to_string())),
+                ..Default::default()
+            },
+        );
+        executor.set_doom_loop_threshold(99);
+        let executor = Arc::new(executor);
+
+        // ── 2. 响应序列：第 1 轮派一条 300s 长命令但只给 1s 前台超时 ——
+        // run_command 达到 timeout_ms 后把进程**移交后台**（不终止），
+        // maybe_spawn_background_watch 据此注册看护异步任务 → async_tools
+        // 全程非空，问题会话同形态。之后原样重复同一组只读命令，末尾给收尾文本。
+        let mut responses = Vec::new();
+        responses.push(QueueProvider::tool_calls(
+            "run_command",
+            &serde_json::json!({
+                "command": "ping -n 301 127.0.0.1",
+                "timeout_ms": 1000,
+                "cwd": dir
+            })
+            .to_string(),
+        ));
+        let args = serde_json::json!({
+            "command": "git status --short; git log --oneline -1",
+            "cwd": dir
+        })
+        .to_string();
+        for _ in 0..13 {
+            responses.push(QueueProvider::tool_calls("run_command", &args));
+        }
+        responses.push(QueueProvider::text("完成"));
+
+        let provider = Arc::new(QueueProvider::new(responses));
+        let mut router = ModelRouter::new();
+        router.add_provider("mock", provider.clone(), None);
+        router.set_user_override(Some("mock-model".to_string()));
+
+        let config = sinocode_core::AgentLoopConfig {
+            max_iterations: 40,
+            max_low_output_iterations: 0,
+            max_consecutive_no_content_iterations: 3,
+            auto_approve_low_risk: true,
+            ..Default::default()
+        };
+        let spec = sinocode_core::EngineSpec::new(
+            config,
+            provider,
+            executor.clone(),
+            router,
+            Arc::new(tokio::sync::RwLock::new(HookManager::new())),
+        );
+        let (mut agent, _) = sinocode_core::build_engine(spec);
+
+        // ── 3. 跑一轮（与 headless::run_turn / TUI engine_adapter 同一入口）──
+        // 同时保留消息历史：旧实现会把 13 轮重复调用全部跑完（assistant 工具调用
+        // 消息数 = 14），修复后应在阈值附近硬停。
+        let (output, messages) = agent
+            .run_turn("复查双语 README".to_string())
+            .await
+            .expect("run_turn 不应返回 Err");
+
+        match &output {
+            AgentOutput::Error(msg) => assert!(
+                msg.contains("未输出实际内容"),
+                "后台在飞期间重复非等待调用必须触发无正文硬停，实际: {msg}"
+            ),
+            other => panic!("预期守卫硬停错误，实际: {other:?}"),
+        }
+
+        // ── 4. 佐证「在飞」真实发生：首轮命令达到前台超时后必须已被移交后台
+        // （否则本用例没咬住回归点，第 3 步只是普通无正文硬停的假通过）──
+        let bg = executor.list_background_processes().await;
+        assert!(
+            !bg.is_empty(),
+            "首轮长命令应已移交后台注册（生产路径 maybe_spawn_background_watch）"
+        );
+        for info in bg {
+            let _ = executor.kill_background_process(info.id).await;
+        }
+
+        // ── 5. 硬停应在守卫阈值附近触发（旧实现会跑满 mock 队列：
+        // assistant 工具调用消息 = 14，修复后 <= 8）──
+        let assistant_tool_rounds = messages.iter().filter(|m| m.role == "assistant").count();
+        assert!(
+            assistant_tool_rounds <= 8,
+            "硬停应在阈值附近触发，实际 assistant 工具调用轮数 {assistant_tool_rounds}"
+        );
+    }
 }

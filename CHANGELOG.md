@@ -85,6 +85,16 @@ OpenRouter→xhigh、DeepSeek→max、Anthropic→扩展思考 XHigh 64K 预算�
 - 负向验证：把 `awaiting_background_work` 临时改回 `background_in_flight`，
   上面第一条测试立即失败（跑满 mock 队列后以「无响应」收场，始终没有无正文硬停），
   证明该测试确实咬住了这个回归。
+- CLI 装配路径回归 `cli_engine_wiring_does_not_exempt_repeat_calls_while_background_in_flight`
+  （`sinocode-cli/src/headless.rs`）：切到真实装配入口 `build_engine` + `run_turn`
+  —— headless / RPC / TUI 三前端共用该路径，证明修复后无旁路循环。首轮命令
+  `ping -n 301 127.0.0.1` 带 `timeout_ms: 1000`，经生产路径前台超时移交后台
+  （`register_converted_to_background` → `maybe_spawn_background_watch` 注册
+  在飞异步任务，与事故会话同形态），随后 13 轮原样
+  `git status --short; git log --oneline -1`，断言守卫硬停含「未输出实际内容」
+  且 assistant 工具调用轮数 ≤ 8、后台进程确实注册。
+- CLI 侧负向验证：把两处豁免临时回退为旧口径（仅看后台在飞），该用例立即失败
+  （循环跑满 mock 队列、始终无硬停）；恢复修复后再次通过。
 - `cargo test -p sinocode-core --lib`：2737 passed；`cargo clippy -p sinocode-core
   --all-targets -- -D warnings`、`cargo fmt --all -- --check` 干净；
   `scripts/check-wiring.ps1` 门禁通过（无新增零引用模块）。
