@@ -1732,7 +1732,13 @@ impl MarketplaceClient {
         // 并列出候选，不再用 find_skill_dir 静默装第一个（可能装错）。
         // entry_name 传空：Git URL 安装没有市场条目名，跳过条目名匹配。
         let skill_dir = resolve_installable_dir(tmp.path(), "")?;
-        let skill_name = dir_name(&skill_dir);
+        // 根目录本身是技能时 skill_dir 就是随机暂存目录（.tmpXXXX），
+        // 目录名不能当安装名（点开头会被 validate_plugin_name 拒绝）
+        let skill_name = if skill_dir == tmp.path() {
+            root_skill_install_name(&skill_dir, &parsed.repo_url)
+        } else {
+            dir_name(&skill_dir)
+        };
         self.place(&skill_dir, InstalledKind::Skill, &skill_name, &plan)
             .await
     }
@@ -1842,9 +1848,15 @@ impl MarketplaceClient {
         project_root: Option<&Path>,
         commit: Option<String>,
     ) -> PluginResult<InstalledEntry> {
-        let skill_name = match src_dir.file_name().and_then(|n| n.to_str()) {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => repo_name_from_url(repo_url).unwrap_or_else(|| "unknown".to_string()),
+        // entry_path 为空 = 根目录本身是技能：src_dir 是随机暂存目录，
+        // 目录名不能当安装名，改用 frontmatter 名 / 仓库名
+        let skill_name = if entry_path.is_empty() {
+            root_skill_install_name(src_dir, repo_url)
+        } else {
+            match src_dir.file_name().and_then(|n| n.to_str()) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => repo_name_from_url(repo_url).unwrap_or_else(|| "unknown".to_string()),
+            }
         };
         let plan = InstallPlan {
             scope,
@@ -2766,6 +2778,33 @@ fn repo_name_from_url(url: &str) -> Option<String> {
     } else {
         Some(name.to_string())
     }
+}
+
+/// 「根目录本身是技能」时的安装名。
+///
+/// Git 安装把仓库 clone 进随机暂存目录（`.tmpXXXX`）；根目录即技能时
+/// `dir_name` 取到的是暂存目录名，会被 `validate_plugin_name` 以「点开头」
+/// 拒绝，导致整个安装失败（2026-12-12 实测：huashu-design 等根技能仓库，
+/// DSH 技能包普遍是这种形态）。优先取 SKILL.md frontmatter 自声明的 name，
+/// 缺失或非法时回退仓库名。
+fn root_skill_install_name(skill_dir: &Path, repo_url: &str) -> String {
+    if let Ok(bytes) = std::fs::read(skill_dir.join("SKILL.md")) {
+        let content = sinocode_tools::decode_output(&bytes);
+        let (fm, _body) = crate::skills::parse_front_matter(&content);
+        if let Some(fm) = fm {
+            if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(&fm) {
+                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                    let name = name.trim();
+                    if validate_plugin_name(name).is_ok() {
+                        return name.to_string();
+                    }
+                }
+            }
+        }
+    }
+    repo_name_from_url(repo_url)
+        .filter(|n| validate_plugin_name(n).is_ok())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// 暂存目录名：与 `plugins/`、`skills/` 平级
