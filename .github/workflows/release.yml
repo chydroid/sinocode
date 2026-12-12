@@ -129,6 +129,19 @@ jobs:
           path: release-assets
       - name: 列出资产
         run: find release-assets -type f | head -20
+      - name: 生成 SHA256SUMS.txt
+        # 客户端（CLI updater.rs / GUI update.rs）两源合并后，GitHub release 可能因
+        # 版本更高而胜出；届时找不到 SHA256 附件就会「跳过校验并告警」。发布侧必须
+        # 产出与 Gitee 同名同格式的校验和文件（每行 `<hash>  <basename>`），
+        # 且名字必须是 SHA256SUMS.txt——expected_sha256_for 按附件基名选行。
+        run: |
+          : > release-assets/SHA256SUMS.txt
+          find release-assets -type f \( -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' -o -name '*.exe' \) \
+            | sort | while read -r f; do
+              h=$(sha256sum "$f" | cut -d' ' -f1)
+              printf '%s  %s\n' "$h" "$(basename "$f")" >> release-assets/SHA256SUMS.txt
+            done
+          cat release-assets/SHA256SUMS.txt
       - name: 取 CHANGELOG 版本段作为正文
         run: |
           tag="${GITHUB_REF_NAME#v}"
@@ -150,3 +163,4 @@ jobs:
             release-assets/**/*.tar.gz
             release-assets/**/*.zip
             release-assets/**/*.exe
+            release-assets/SHA256SUMS.txt

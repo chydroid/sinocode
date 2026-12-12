@@ -457,6 +457,15 @@ async fn fetch_all_releases(
 // 平台过滤与版本比较，不需要第二套解析逻辑。
 // =============================================================================
 
+/// GitHub 只读 token：优先 `GITHUB_TOKEN`（GitHub 官方惯例），回退本机约定的
+/// `GITHUB_PAT`。两者都是可选：缺省则匿名只读（公开仓库可读，限 60 次/小时）。
+/// 这里只用于提升限流额度，**不会**因为拿到 token 就改变发布行为（客户端全程只读）。
+fn github_token() -> String {
+    std::env::var("GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_PAT"))
+        .unwrap_or_default()
+}
+
 /// 构造第 `page` 页的 GitHub `/releases` 请求 URL。
 fn github_releases_page_url(page: usize) -> String {
     format!(
@@ -468,10 +477,10 @@ fn github_releases_page_url(page: usize) -> String {
 /// 拉取 GitHub release 列表（页满才继续，过滤草稿）。
 ///
 /// 公开仓库匿名可读（限流 60 次/小时；本检查 25 分钟一次，远够）。
-/// 设置 `GITHUB_TOKEN` 可提升额度并看到草稿，因此这里显式过滤 `draft=true`
-/// —— 草稿对外不可见，装上去也没有意义。
+/// 设置 `GITHUB_TOKEN`（或本机约定的 `GITHUB_PAT`）可提升额度并看到草稿，
+/// 因此这里显式过滤 `draft=true` —— 草稿对外不可见，装上去也没有意义。
 async fn fetch_github_releases(client: &reqwest::Client) -> anyhow::Result<Vec<serde_json::Value>> {
-    let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+    let token = github_token();
     let mut all: Vec<serde_json::Value> = Vec::new();
     for page in 1..=MAX_RELEASE_PAGES {
         let mut req = client

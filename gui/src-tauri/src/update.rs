@@ -324,6 +324,15 @@ async fn fetch_all_releases(
 // 平台过滤与版本比较，不需要第二套解析逻辑。
 // =============================================================================
 
+/// GitHub 只读 token：优先 `GITHUB_TOKEN`（GitHub 官方惯例），回退本机约定的
+/// `GITHUB_PAT`。两者都是可选：缺省则匿名只读（公开仓库可读，限 60 次/小时）。
+/// 只用于提升限流额度，客户端对 GitHub 全程只读。
+fn github_token() -> String {
+    std::env::var("GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_PAT"))
+        .unwrap_or_default()
+}
+
 /// 构造第 `page` 页的 GitHub `/releases` 请求 URL。
 fn github_releases_page_url(page: u32) -> String {
     format!(
@@ -335,10 +344,10 @@ fn github_releases_page_url(page: u32) -> String {
 /// 翻页拉取 GitHub release 列表（页满才继续，过滤草稿）。
 ///
 /// 公开仓库匿名可读（限流 60 次/小时；本检查 25 分钟一次，远够）。
-/// 设置 `GITHUB_TOKEN` 可提升额度并看到草稿，因此这里显式过滤 `draft=true`
-/// —— 草稿对外不可见，装上去也没有意义。
+/// 设置 `GITHUB_TOKEN`（或本机约定的 `GITHUB_PAT`）可提升额度并看到草稿，
+/// 因此这里显式过滤 `draft=true` —— 草稿对外不可见，装上去也没有意义。
 async fn fetch_github_releases(client: &reqwest::Client) -> Result<Vec<serde_json::Value>, String> {
-    let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+    let token = github_token();
     let mut all: Vec<serde_json::Value> = Vec::new();
     for page in 1..=MAX_RELEASE_PAGES {
         let mut req = client
@@ -620,21 +629,23 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
     })
 }
 
-/// 该文件名是否为指定 OS 的 **CLI 便携 zip**（GUI 侧同时提供 CLI 下载入口）。
+/// 该文件名是否为指定 OS 的 **CLI 便携包**（GUI 侧同时提供 CLI 下载入口）。
+///
+/// 两源命名不同：Gitee 用 `SinoCode_CLI_<v>_win64.zip`，GitHub CI 用
+/// `sinocode-windows-amd64.exe.zip` / `sinocode-linux-amd64.tar.gz`（不带 “CLI”）。
+/// 旧实现只认「含 CLI 且 .zip」，GitHub release 胜出时这个入口会静默变空。
 fn is_cli_zip_for_os(name: &str, os: &str) -> bool {
-    if !(name.contains("CLI") && name.ends_with(".zip")) {
+    let n = name.to_lowercase();
+    // 只认归档形态；GUI 安装器（setup.exe / dmg）走 exe_url，不能混当 CLI 包
+    let is_archive = n.ends_with(".zip") || n.ends_with(".tar.gz") || n.ends_with(".tgz");
+    if !is_archive || n.contains("setup") || n.contains("installer") || n.contains(".dmg") {
         return false;
     }
+    // 必须带本平台标记，避免 Windows 上选到 linux/macos 包
     match os {
-        "windows" => {
-            let n = name.to_lowercase();
-            n.contains("win64") || n.contains("windows") || n.contains("win32")
-        }
-        "macos" => {
-            let n = name.to_lowercase();
-            n.contains("macos") || n.contains("darwin") || n.contains("apple")
-        }
-        "linux" => name.to_lowercase().contains("linux"),
+        "windows" => n.contains("win64") || n.contains("win32") || n.contains("windows"),
+        "macos" => n.contains("macos") || n.contains("darwin") || n.contains("apple"),
+        "linux" => n.contains("linux"),
         _ => false,
     }
 }
@@ -1765,5 +1776,28 @@ mod tests {
         );
         assert!(url.contains("per_page=100"), "{url}");
         assert!(url.contains("page=2"), "{url}");
+    }
+
+    /// 回归：GitHub CI 的 CLI 包不带 “CLI” 字样（`sinocode-windows-amd64.exe.zip`），
+    /// 旧实现要求 `name.contains("CLI")` → GitHub release 胜出时 CLI 下载入口静默为空。
+    #[test]
+    fn test_is_cli_zip_accepts_github_asset_names() {
+        assert!(
+            is_cli_zip_for_os("sinocode-windows-amd64.exe.zip", "windows"),
+            "GitHub Windows CLI 包必须被识别"
+        );
+        assert!(is_cli_zip_for_os("sinocode-linux-amd64.tar.gz", "linux"));
+        assert!(is_cli_zip_for_os(
+            "SinoCode_CLI_1.0.650_win64.zip",
+            "windows"
+        ));
+        // 跨平台不得命中
+        assert!(!is_cli_zip_for_os("sinocode-linux-amd64.tar.gz", "windows"));
+        assert!(!is_cli_zip_for_os("sinocode-macos-arm64.tar.gz", "windows"));
+        // GUI 安装器不是 CLI 便携包
+        assert!(!is_cli_zip_for_os(
+            "SinoCode_1.0.650_x64-setup.exe",
+            "windows"
+        ));
     }
 }
