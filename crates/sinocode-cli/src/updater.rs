@@ -391,6 +391,11 @@ fn compare_versions_simple(latest: &str, current: &str) -> bool {
 const GITEE_OWNER: &str = "chydroid";
 const GITEE_REPO: &str = "sinocode";
 
+/// GitHub 镜像仓库：代码与 tag 由 Gitee 单向同步，release 由
+/// `.github/workflows/release.yml` 在 tag 推送时构建发布。
+const GITHUB_OWNER: &str = "chydroid";
+const GITHUB_REPO: &str = "sinocode";
+
 /// 当前编译目标 OS/ARCH（收成函数便于跨平台单测与契约 needle 定位）。
 fn target_os() -> &'static str {
     std::env::consts::OS
@@ -438,6 +443,54 @@ async fn fetch_all_releases(
         let items: Vec<serde_json::Value> = resp.json().await?;
         let is_full_page = items.len() >= RELEASES_PER_PAGE;
         all.extend(items);
+        if !is_full_page {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+// =============================================================================
+// GitHub 源（2026-12-12 用户要求）：先查 Gitee，再查 GitHub；两边都有更新时
+// 只取版本号更高的那个。GitHub release 的 JSON 与 Gitee 同构（tag_name /
+// html_url / body / assets[{name,browser_download_url,size}]），可直接复用同一套
+// 平台过滤与版本比较，不需要第二套解析逻辑。
+// =============================================================================
+
+/// 构造第 `page` 页的 GitHub `/releases` 请求 URL。
+fn github_releases_page_url(page: usize) -> String {
+    format!(
+        "https://api.github.com/repos/{}/{}/releases?per_page={}&page={}",
+        GITHUB_OWNER, GITHUB_REPO, RELEASES_PER_PAGE, page
+    )
+}
+
+/// 拉取 GitHub release 列表（页满才继续，过滤草稿）。
+///
+/// 公开仓库匿名可读（限流 60 次/小时；本检查 25 分钟一次，远够）。
+/// 设置 `GITHUB_TOKEN` 可提升额度并看到草稿，因此这里显式过滤 `draft=true`
+/// —— 草稿对外不可见，装上去也没有意义。
+async fn fetch_github_releases(client: &reqwest::Client) -> anyhow::Result<Vec<serde_json::Value>> {
+    let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=MAX_RELEASE_PAGES {
+        let mut req = client
+            .get(github_releases_page_url(page))
+            .header("Accept", "application/vnd.github+json");
+        if !token.is_empty() {
+            req = req.bearer_auth(&token);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("GitHub API returned HTTP {}", resp.status());
+        }
+        let items: Vec<serde_json::Value> = resp.json().await?;
+        let is_full_page = items.len() >= RELEASES_PER_PAGE;
+        all.extend(
+            items
+                .into_iter()
+                .filter(|r| r["draft"].as_bool() != Some(true)),
+        );
         if !is_full_page {
             break;
         }
@@ -581,11 +634,15 @@ async fn check_for_updates_via_atom(
 /// 匿名兜底最多尝试的候选版本数（均为比当前版本新的 tag，降序）。
 const ANON_FALLBACK_MAX_TAGS: usize = 10;
 
-/// 我们的 release 只发在 Gitee（`chydroid/sinocode`）。此处曾指向
-/// `api.github.com/repos/sinocode-community/sinocode/releases/latest`，
-/// 该仓库 `releases/latest` 恒返回 404，而本函数遇到非 2xx 直接
-/// `Ok(None)`（静默）→ CLI 的 `--check-update` / `--auto-update`
-/// 从未真正工作过。改回 Gitee。
+/// 更新源：**Gitee 优先，GitHub 兜底**（2026-12-12 用户要求）。
+///
+/// 历史：此处曾指向 `api.github.com/repos/sinocode-community/sinocode/releases/latest`，
+/// 该仓库 `releases/latest` 恒返回 404，而本函数遇到非 2xx 直接 `Ok(None)`（静默）
+/// → CLI 的 `--check-update` / `--auto-update` 从未真正工作过。现在 GitHub 源指向
+/// 真实镜像 `chydroid/sinocode`（代码与 tag 由 Gitee 单向同步，release 由 CI 发布）。
+///
+/// **两源合并**：Gitee 与 GitHub 的 release 列表都取回后合并，再按版本号取最高者。
+/// 任一源失败不影响另一源；两源都没有更高版本才判定「无更新」。
 ///
 /// **平台/形态感知**：只在「带本平台可安装 CLI 便携包」的 release 里选最高
 /// 版本。Windows 连发新版而 macOS 还没跟上是常态；只看版本号会把装不上的
@@ -600,30 +657,49 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
-    let releases = match fetch_all_releases(&client, &token).await {
-        Ok(v) => v,
+    let mut releases: Vec<serde_json::Value> = Vec::new();
+    let mut gitee_ok = false;
+
+    match fetch_all_releases(&client, &token).await {
+        Ok(v) => {
+            gitee_ok = true;
+            releases.extend(v);
+        }
         Err(e) => {
             // API 不可用（匿名限流 / 网络故障）：改走 tags.atom + SHA256SUMS 兜底。
             // 旧实现这里直接 Ok(None) → 没有 GITEE_TOKEN 的用户**永远**收不到
             // 更新提示（2026-11-18 用户实测：1.0.583 的 TUI 一直不提示）。
             tracing::debug!("更新检查: Gitee API 不可用（{}），尝试 tags.atom 兜底", e);
             match check_for_updates_via_atom(&client, current_version).await {
-                Ok(v) => {
-                    if v.is_some() {
-                        tracing::info!("更新检查: API 限流，已通过 tags.atom 兜底发现新版本");
-                    }
-                    return Ok(v);
+                Ok(Some(info)) => {
+                    tracing::info!("更新检查: API 限流，已通过 tags.atom 兜底发现新版本");
+                    // 兜底结果已是「Gitee 侧最高可安装版本」，仍与 GitHub 比较后取更高者。
+                    releases.push(release_info_to_value(&info));
                 }
+                Ok(None) => {}
                 Err(fallback_err) => {
                     tracing::debug!("更新检查: 匿名兜底也失败: {}", fallback_err);
-                    return Ok(None);
                 }
             }
         }
-    };
+    }
+
+    // GitHub 源：Gitee 已发现更新时也照查，因为 GitHub 可能已发布更高版本
+    // （CI 构建完成即发布，不依赖本机）。失败只记日志，不影响 Gitee 结果。
+    match fetch_github_releases(&client).await {
+        Ok(v) => releases.extend(v),
+        Err(e) => tracing::debug!("更新检查: GitHub 源不可用: {}", e),
+    }
+
+    if releases.is_empty() {
+        if !gitee_ok {
+            tracing::debug!("更新检查: Gitee 与 GitHub 均不可用，本次跳过");
+        }
+        return Ok(None);
+    }
 
     // Gitee /releases 不是按创建时间倒序（实测 v1.0.430 排在 v1.0.431 前面），
-    // 因此不取 first()，改为自己挑版本号最高的那个。
+    // 因此不取 first()，改为自己挑版本号最高的那个；两源合并后同样适用。
     let Some(release) = pick_latest_installable_release(&releases, target_os(), target_arch())
     else {
         return Ok(None);
@@ -649,6 +725,21 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
     } else {
         Ok(None)
     }
+}
+
+/// 把匿名兜底得到的 `ReleaseInfo` 还原成 release JSON 形状，便于与 GitHub
+/// 结果一起走同一套 `pick_latest_installable_release` 比较。
+fn release_info_to_value(info: &ReleaseInfo) -> serde_json::Value {
+    serde_json::json!({
+        "tag_name": info.tag,
+        "html_url": info.url,
+        "body": info.notes,
+        "assets": info.assets.iter().map(|a| serde_json::json!({
+            "name": a.name,
+            "browser_download_url": a.browser_download_url,
+            "size": a.size,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// 解析 release JSON 的 assets 列表。
@@ -1323,17 +1414,30 @@ fn find_platform_asset_for<'a>(
     // 第一轮：平台关键词 + 便携包（zip/tar 等归档）。真实发布的 Windows 附件是
     // 「NSIS setup.exe + CLI win64.zip」两件套，旧实现按关键词命中即返回，
     // Gitee 附件序里 setup.exe 在前时会被选中——staging 把安装器当主程序落位。
-    for asset in &release.assets {
-        let name_lower = asset.name.to_lowercase();
-        if !is_payload(&name_lower) {
-            continue;
-        }
-        let is_archive = name_lower.ends_with(".zip")
+    // 先找「平台 + 本架构」的包；找不到再放宽到「平台 + 任意架构」（Gitee 历史
+    // 命名不带架构标记，或该平台只发了一种架构时靠 Rosetta 等兼容层运行）。
+    let is_archive = |name_lower: &str| -> bool {
+        name_lower.ends_with(".zip")
             || name_lower.ends_with(".tar.gz")
             || name_lower.ends_with(".tgz")
             || name_lower.ends_with(".tar.xz")
-            || name_lower.ends_with(".tar.bz2");
-        if is_archive && platform_keywords.iter().any(|k| name_lower.contains(k)) {
+            || name_lower.ends_with(".tar.bz2")
+    };
+    let matches_platform =
+        |name_lower: &str| platform_keywords.iter().any(|k| name_lower.contains(k));
+    // 跨平台守卫：平台关键词里含裸架构词（如 Linux 的 `arm64`/`amd64`），而 GitHub
+    // 的 `sinocode-macos-arm64.tar.gz` 也含 `arm64`——不加这道守卫，Linux 会先命中
+    // macOS 包。前三轮统一要求「不带其它平台标记」。
+    let matches_only_own_platform =
+        |name_lower: &str| matches_platform(name_lower) && !mentions_other_platform(name_lower, os);
+
+    for asset in &release.assets {
+        let name_lower = asset.name.to_lowercase();
+        if is_payload(&name_lower)
+            && is_archive(&name_lower)
+            && matches_only_own_platform(&name_lower)
+            && !mentions_other_arch(&name_lower, arch)
+        {
             return Ok(asset);
         }
     }
@@ -1341,12 +1445,24 @@ fn find_platform_asset_for<'a>(
     // 第二轮：平台关键词 + 裸二进制（历史发布形态 sinocode-windows-x86_64.exe）
     for asset in &release.assets {
         let name_lower = asset.name.to_lowercase();
-        if is_payload(&name_lower) && platform_keywords.iter().any(|k| name_lower.contains(k)) {
+        if is_payload(&name_lower)
+            && matches_only_own_platform(&name_lower)
+            && !mentions_other_arch(&name_lower, arch)
+        {
             return Ok(asset);
         }
     }
 
-    // 第三轮（**仅无平台标记的通用文件名**）：`sinocode-cli.zip` 这类完全不带
+    // 第三轮：放宽架构——同平台但只提供了另一种架构的包（如 arm64 Mac 上只有
+    // amd64 包，靠 Rosetta 2 运行）。宁可装可兼容的包，也不要误报「无更新」。
+    for asset in &release.assets {
+        let name_lower = asset.name.to_lowercase();
+        if is_payload(&name_lower) && matches_only_own_platform(&name_lower) {
+            return Ok(asset);
+        }
+    }
+
+    // 第四轮（**仅无平台标记的通用文件名**）：`sinocode-cli.zip` 这类完全不带
     // 平台词的附件。旧实现这里是 `name.contains("sinocode")`，macOS 上会把
     // `SinoCode_CLI_<v>_win64.zip` 当成「通用二进制」选中（装错平台）。
     // 现在要求：文件名不含任何**其它**平台的标记词。
@@ -1428,6 +1544,25 @@ fn get_platform_keywords_for(os: &str, arch: &str) -> Vec<&'static str> {
         }
         _ => vec![],
     }
+}
+
+/// 文件名是否带有**其它**架构的标记（用于同一平台同时提供 amd64/arm64 包时
+/// 避免错装架构包；不带架构标记的包对两种架构都放行）。
+///
+/// GitHub release 同时提供 `sinocode-macos-amd64.tar.gz` 与
+/// `sinocode-macos-arm64.tar.gz`（Linux 同理），只按平台词匹配会先命中
+/// 排在前面的 amd64 包，arm64 机器装错架构（无 Rosetta 直接 bad CPU type）。
+/// Gitee 历史命名（`SinoCode_CLI_*_macos.tar.gz`）不含架构标记，仍两侧放行。
+fn mentions_other_arch(name_lower: &str, arch: &str) -> bool {
+    let (own, others): (&[&str], &[&str]) = match arch {
+        "aarch64" => (&["arm64", "aarch64"], &["amd64", "x86_64", "x64"]),
+        "x86_64" => (&["amd64", "x86_64", "x64"], &["arm64", "aarch64"]),
+        _ => return false,
+    };
+    if own.iter().any(|k| name_lower.contains(k)) {
+        return false;
+    }
+    others.iter().any(|k| name_lower.contains(k))
 }
 
 /// 在 Release 附件中查找 SHA256 校验和文件
@@ -2000,6 +2135,74 @@ mod tests {
         assert!(mac.name.contains("macos"));
         let linux = find_platform_asset_for(&release, "linux", "x86_64").expect("Linux 应有包");
         assert!(linux.name.contains("linux"));
+    }
+
+    /// 回归（2026-12-12 GitHub 源）：GitHub release 同时提供 `sinocode-macos-amd64.tar.gz`
+    /// 与 `sinocode-macos-arm64.tar.gz`（Linux 同理）。只按平台词匹配会命中排在前面的
+    /// amd64 包，arm64 机器装错架构。必须按架构精确选；只有单一架构包时再放宽。
+    #[test]
+    fn test_find_platform_asset_prefers_own_arch() {
+        let release = ReleaseInfo {
+            version: "1.0.650".to_string(),
+            tag: "v1.0.650".to_string(),
+            url: "https://example.com".to_string(),
+            notes: "".to_string(),
+            assets: vec![
+                AssetInfo {
+                    name: "sinocode-macos-amd64.tar.gz".to_string(),
+                    browser_download_url: "https://example.com/mac-amd64".to_string(),
+                    size: 1024,
+                },
+                AssetInfo {
+                    name: "sinocode-macos-arm64.tar.gz".to_string(),
+                    browser_download_url: "https://example.com/mac-arm64".to_string(),
+                    size: 1024,
+                },
+                AssetInfo {
+                    name: "sinocode-linux-amd64.tar.gz".to_string(),
+                    browser_download_url: "https://example.com/linux-amd64".to_string(),
+                    size: 1024,
+                },
+                AssetInfo {
+                    name: "sinocode-linux-arm64.tar.gz".to_string(),
+                    browser_download_url: "https://example.com/linux-arm64".to_string(),
+                    size: 1024,
+                },
+            ],
+        };
+
+        let mac_arm =
+            find_platform_asset_for(&release, "macos", "aarch64").expect("arm64 应有 mac 包");
+        assert_eq!(mac_arm.name, "sinocode-macos-arm64.tar.gz");
+        let mac_amd =
+            find_platform_asset_for(&release, "macos", "x86_64").expect("amd64 应有 mac 包");
+        assert_eq!(mac_amd.name, "sinocode-macos-amd64.tar.gz");
+        let linux_arm =
+            find_platform_asset_for(&release, "linux", "aarch64").expect("arm64 应有 linux 包");
+        assert_eq!(linux_arm.name, "sinocode-linux-arm64.tar.gz");
+        let linux_amd =
+            find_platform_asset_for(&release, "linux", "x86_64").expect("amd64 应有 linux 包");
+        assert_eq!(linux_amd.name, "sinocode-linux-amd64.tar.gz");
+
+        // 只有另一种架构的包时，宁可按平台放宽选中（靠 Rosetta 等兼容层），
+        // 不要误报「无更新」
+        let only_amd64 = ReleaseInfo {
+            version: "1.0.650".to_string(),
+            tag: "v1.0.650".to_string(),
+            url: "https://example.com".to_string(),
+            notes: "".to_string(),
+            assets: vec![AssetInfo {
+                name: "sinocode-macos-amd64.tar.gz".to_string(),
+                browser_download_url: "https://example.com/mac-amd64".to_string(),
+                size: 1024,
+            }],
+        };
+        assert_eq!(
+            find_platform_asset_for(&only_amd64, "macos", "aarch64")
+                .expect("只有 amd64 包时 arm64 也应放宽选中")
+                .name,
+            "sinocode-macos-amd64.tar.gz"
+        );
     }
 
     /// 回归（2026-11-18）：旧 `find_platform_asset` 第三轮回退用
@@ -2788,5 +2991,82 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("Expand-Archive 失败"), "缺主路径错误: {msg}");
         assert!(msg.contains("tar 回退亦失败"), "缺回退错误: {msg}");
+    }
+
+    /// 两源合并：Gitee 落后、GitHub 更新时，合并列表应选 GitHub 的更高版本。
+    #[test]
+    fn test_merged_sources_pick_higher_version() {
+        let mut merged = vec![serde_json::json!({
+            "tag_name": "v1.0.600",
+            "assets": [{"name": "SinoCode_CLI_1.0.600_win64.zip", "browser_download_url": "https://gitee.com/600", "size": 1}],
+        })];
+        merged.push(serde_json::json!({
+            "tag_name": "v1.0.601",
+            "assets": [{"name": "sinocode-windows-amd64.exe.zip", "browser_download_url": "https://github.com/601", "size": 2}],
+        }));
+        let best = pick_latest_installable_release(&merged, "windows", "x86_64")
+            .expect("应有可安装 release");
+        assert_eq!(best["tag_name"], "v1.0.601");
+    }
+
+    /// GitHub 的 Windows CLI 资产（sinocode-windows-amd64.exe.zip）必须能被平台过滤识别。
+    #[test]
+    fn test_github_windows_asset_is_installable() {
+        let gh = vec![serde_json::json!({
+            "tag_name": "v1.0.601",
+            "assets": [
+                {"name": "SinoCode_1.0.601_x64-setup.exe", "browser_download_url": "https://github.com/setup", "size": 3},
+                {"name": "sinocode-windows-amd64.exe.zip", "browser_download_url": "https://github.com/zip", "size": 2},
+            ],
+        })];
+        let best =
+            pick_latest_installable_release(&gh, "windows", "x86_64").expect("应识别 GitHub 资产");
+        let info = ReleaseInfo {
+            version: best["tag_name"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches('v')
+                .to_string(),
+            tag: best["tag_name"].as_str().unwrap_or("").to_string(),
+            url: String::new(),
+            notes: String::new(),
+            assets: assets_of(best),
+        };
+        let asset = find_platform_asset_for(&info, "windows", "x86_64").expect("应找到 CLI 包");
+        assert_eq!(asset.name, "sinocode-windows-amd64.exe.zip");
+    }
+
+    #[test]
+    fn test_github_releases_page_url_params() {
+        let url = github_releases_page_url(2);
+        assert!(
+            url.contains("api.github.com/repos/chydroid/sinocode/releases"),
+            "{url}"
+        );
+        assert!(url.contains("per_page=100"), "{url}");
+        assert!(url.contains("page=2"), "{url}");
+    }
+
+    /// 匿名兜底结果要能无损转回 release JSON，否则与 GitHub 结果合并后会丢附件。
+    #[test]
+    fn test_release_info_to_value_roundtrip() {
+        let info = ReleaseInfo {
+            version: "1.0.601".to_string(),
+            tag: "v1.0.601".to_string(),
+            url: "https://gitee.com/x/releases/tag/v1.0.601".to_string(),
+            notes: "notes".to_string(),
+            assets: vec![AssetInfo {
+                name: "a.zip".to_string(),
+                browser_download_url: "https://gitee.com/a.zip".to_string(),
+                size: 7,
+            }],
+        };
+        let v = release_info_to_value(&info);
+        assert_eq!(v["tag_name"], "v1.0.601");
+        let back = assets_of(&v);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].name, "a.zip");
+        assert_eq!(back[0].browser_download_url, "https://gitee.com/a.zip");
+        assert_eq!(back[0].size, 7);
     }
 }

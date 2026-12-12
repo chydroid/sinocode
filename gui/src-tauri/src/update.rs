@@ -29,6 +29,11 @@ use tauri::Emitter;
 const GITEE_OWNER: &str = "chydroid";
 const GITEE_REPO: &str = "sinocode";
 
+/// GitHub 镜像仓库：代码与 tag 由 Gitee 单向同步，release 由
+/// `.github/workflows/release.yml` 在 tag 推送时构建发布。
+const GITHUB_OWNER: &str = "chydroid";
+const GITHUB_REPO: &str = "sinocode";
+
 /// /releases 单页大小。Gitee /releases 按**创建时间升序**返回（最新在列表尾部）。
 /// 旧实现固定 per_page=20：仓库 release 总数超过 20 后（v1.0.453 时已达 22 个），
 /// 最新版本落在第 2 页，检查更新只能看到最旧的 20 个 → 永远提示「已是最新」。
@@ -313,7 +318,58 @@ async fn fetch_all_releases(
 }
 
 // =============================================================================
-// 匿名兜底：Gitee API 对未认证请求限流（2026-11-18 实测匿名 403
+// GitHub 源（2026-12-12 用户要求）：先查 Gitee，再查 GitHub；两边都有更新时
+// 只取版本号更高的那个。GitHub release 的 JSON 与 Gitee 同构（tag_name /
+// html_url / body / assets[{name,browser_download_url,size}]），可直接复用同一套
+// 平台过滤与版本比较，不需要第二套解析逻辑。
+// =============================================================================
+
+/// 构造第 `page` 页的 GitHub `/releases` 请求 URL。
+fn github_releases_page_url(page: u32) -> String {
+    format!(
+        "https://api.github.com/repos/{}/{}/releases?per_page={}&page={}",
+        GITHUB_OWNER, GITHUB_REPO, RELEASES_PER_PAGE, page
+    )
+}
+
+/// 翻页拉取 GitHub release 列表（页满才继续，过滤草稿）。
+///
+/// 公开仓库匿名可读（限流 60 次/小时；本检查 25 分钟一次，远够）。
+/// 设置 `GITHUB_TOKEN` 可提升额度并看到草稿，因此这里显式过滤 `draft=true`
+/// —— 草稿对外不可见，装上去也没有意义。
+async fn fetch_github_releases(client: &reqwest::Client) -> Result<Vec<serde_json::Value>, String> {
+    let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for page in 1..=MAX_RELEASE_PAGES {
+        let mut req = client
+            .get(github_releases_page_url(page))
+            .header("Accept", "application/vnd.github+json");
+        if !token.is_empty() {
+            req = req.bearer_auth(&token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("GitHub API request failed: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!("GitHub API returned HTTP {}", resp.status()));
+        }
+        let items: Vec<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse GitHub releases JSON: {}", e))?;
+        let is_full_page = items.len() as u32 >= RELEASES_PER_PAGE;
+        all.extend(
+            items
+                .into_iter()
+                .filter(|r| r["draft"].as_bool() != Some(true)),
+        );
+        if !is_full_page {
+            break;
+        }
+    }
+    Ok(all)
+}
 // `Rate Limit Exceeded`，带 token 才 200）。而 `tags.atom` 与 release 附件
 // 下载路径（含 SHA256SUMS.txt）匿名可读 —— 两者足以还原「版本 + 附件清单」。
 // 没有 GITEE_TOKEN 的用户此前会静默地永远收不到更新提示，这里补上兜底。
@@ -446,7 +502,7 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
-    let releases = match fetch_all_releases(&client, &token).await {
+    let mut releases = match fetch_all_releases(&client, &token).await {
         Ok(v) => v,
         Err(e) => {
             // API 不可用（匿名限流 / 网络故障）：改走 tags.atom + SHA256SUMS 兜底。
@@ -460,6 +516,14 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
                 })?
         }
     };
+
+    // GitHub 源（2026-12-12 用户要求）：先查 Gitee，再查 GitHub，两边合并后取版本号
+    // 更高的那个。GitHub 不可用只记日志，不影响 Gitee 结果（反之亦然）。
+    match fetch_github_releases(&client).await {
+        Ok(v) => releases.extend(v),
+        Err(e) => crate::crash_log::record("UPDATE", &format!("GitHub 更新源不可用: {e}")),
+    }
+
     if releases.is_empty() {
         // 走到这里说明 Gitee 上确实没有任何带 release 附件的版本（API 返回空，
         // 或匿名兜底没拉到任何 SHA256SUMS）。注意与另一种情况区分：releases
@@ -1666,5 +1730,40 @@ mod tests {
         let (_l, tag3, available3) = decide_update_for_os("1.0.429", &releases, "windows").unwrap();
         assert_eq!(tag3, "v1.0.431");
         assert!(available3);
+    }
+
+    /// 两源合并：Gitee 落后、GitHub 更新时，合并列表应选 GitHub 的更高版本，
+    /// 且 release_url 指向 GitHub（用户要求：两边都有更新只装更新的那个）。
+    #[test]
+    fn test_merged_sources_pick_higher_version() {
+        let mut releases = vec![serde_json::json!({
+            "tag_name": "v1.0.600",
+            "html_url": "https://gitee.com/x/releases/tag/v1.0.600",
+            "assets": [{"name": "SinoCode_1.0.600_x64-setup.exe", "browser_download_url": "https://gitee.com/setup", "size": 1}],
+        })];
+        releases.push(serde_json::json!({
+            "tag_name": "v1.0.601",
+            "html_url": "https://github.com/x/releases/tag/v1.0.601",
+            "assets": [{"name": "SinoCode_1.0.601_x64-setup.exe", "browser_download_url": "https://github.com/setup", "size": 2}],
+        }));
+        let (latest, tag, available) =
+            decide_update_for_os("1.0.600", &releases, "windows").expect("应有可安装 release");
+        assert_eq!(tag, "v1.0.601");
+        assert!(available);
+        assert_eq!(
+            latest["html_url"],
+            "https://github.com/x/releases/tag/v1.0.601"
+        );
+    }
+
+    #[test]
+    fn test_github_releases_page_url_params() {
+        let url = github_releases_page_url(2);
+        assert!(
+            url.contains("api.github.com/repos/chydroid/sinocode/releases"),
+            "{url}"
+        );
+        assert!(url.contains("per_page=100"), "{url}");
+        assert!(url.contains("page=2"), "{url}");
     }
 }
