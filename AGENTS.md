@@ -75,6 +75,16 @@ cd gui && npx playwright install chromium && npm run test:e2e
     `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z` 返回 200 且 `assets == 5`（token 取环境变量 `GITHUB_PAT`；
     注意本机 `curl` 被网络栈拦截返回 000，改用 .NET / `Invoke-WebRequest`）。
   - 本机仍只有 `origin = gitee` 一个远端，**不要为 GitHub 单独加 push 远端**（代码走同步，避免双向冲突）。
+  - **发布后回读核对已内置**：`publish.ps1` 完成 Gitee 发布后会只读查 GitHub
+    `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z`，核对 `draft=false` 与附件数 5。
+    镜像/CI 异步常有延迟，404 或 5 个以外只 Warn 不判发布失败；确认不需要时可
+    `-SkipGitHubCheck` 跳过。-WhatIf 下不核对。
+- **检查更新双源（2026-12-12 起）**：CLI `crates/sinocode-cli/src/updater.rs::check_for_updates`
+  与 GUI `gui/src-tauri/src/update.rs::check_update` 先查 Gitee（现有逻辑，含匿名限流时的
+  `tags.atom` 兜底），再查 GitHub `api.github.com/repos/chydroid/sinocode/releases`。
+  两源 release JSON 同构，合并后由同一套平台过滤取**版本号最高**者；两源都有更新时
+  只下载/安装更高版本，任一源失败不影响另一源。GitHub 源可选 `GITHUB_TOKEN`
+  （提升限流额度）；未设置时匿名只读（60 次/小时，25 分钟一次检查远够）。
 
 ## 4. Git 与文件安全
 

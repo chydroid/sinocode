@@ -46,6 +46,7 @@ param(
   [int]$LimitRateKB = 0,   # 附件上传限速（KB/s），0 = 不限速（原全速路径）
   [double]$MaxRepoSizeGB = 80,  # 仓库体积上限（GB）；构建后超过即触发清理
   [switch]$WhatIf,
+  [switch]$SkipGitHubCheck,  # 跳过发布后的 GitHub release 回读核对（默认开启，见第 9 段）
   [string]$Branch = "master"
 )
 
@@ -1196,6 +1197,59 @@ if ($KeepHistory -or $NoPrune) {
         else { Warn "$failCount 个删除失败，请检查后重跑（幂等）" }
       }
     }
+  }
+}
+
+# ── 9. GitHub release 回读核对（可选，默认开启） ────────────────────────────
+# GitHub 侧 release 由 .github/workflows/release.yml 在 tag 推送后构建发布，
+# 与 Gitee 发布**异步**（镜像同步 + 构建通常几分钟到十几分钟）。这里只做
+# 只读回读，**不创建/不修改** GitHub release（AGENTS.md §3：禁止本机手工上传）。
+# 未同步/未发布时只 Warn 不 Die —— 镜像延迟是常态，不能因此判发布失败。
+# token 取环境变量 GITHUB_PAT（本机约定）；无 token 时走匿名只读（公开仓库可读）。
+if ($SkipGitHubCheck) {
+  Warn "已跳过 GitHub release 回读核对（-SkipGitHubCheck）"
+} elseif ($WhatIf) {
+  Warn "WhatIf：跳过 GitHub release 回读核对（真发布后才会核对）"
+} else {
+  Step "GitHub release 回读核对（$tag）"
+  $ghToken = $env:GITHUB_PAT
+  $ghUri = "https://api.github.com/repos/chydroid/sinocode/releases/tags/$tag"
+  $ghClient = $null
+  try {
+    $ghClient = New-Object System.Net.Http.HttpClient
+    $ghClient.Timeout = [TimeSpan]::FromSeconds(30)
+    $ghClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", $ua) | Out-Null
+    $ghClient.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/vnd.github+json") | Out-Null
+    if ($ghToken) { $ghClient.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer $ghToken") | Out-Null }
+    $ghReq = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::new("Get"), $ghUri)
+    $ghResp = $ghClient.Send($ghReq)
+    $ghStatus = [int]$ghResp.StatusCode
+    $ghRaw = $ghResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    if ($ghStatus -eq 404) {
+      Warn "GitHub 尚无 $tag 的 release（镜像/CI 可能还在进行）。稍后手动核对：$ghUri"
+    } elseif ($ghStatus -ge 200 -and $ghStatus -lt 300) {
+      $ghData = $null
+      try { $ghData = $ghRaw | ConvertFrom-Json } catch { $ghData = $null }
+      if ($null -eq $ghData) {
+        Warn "GitHub release 回读解析失败（HTTP $ghStatus）"
+      } else {
+        $ghAssets = @($ghData.assets)
+        $ghDraft = [bool]$ghData.draft
+        if ($ghDraft) {
+          Warn "GitHub release $tag 仍是草稿（draft=true）—— 对外不可见，请检查 release.yml 是否被改回 draft"
+        } elseif ($ghAssets.Count -eq 5) {
+          Ok "GitHub release 已发布：draft=false，附件 5 个（$($ghData.html_url)）"
+        } else {
+          Warn "GitHub release 已发布但附件数 = $($ghAssets.Count)（预期 5）：$($ghData.html_url)"
+        }
+      }
+    } else {
+      Warn "GitHub release 回读失败 HTTP $($ghStatus)：$ghRaw"
+    }
+  } catch {
+    Warn "GitHub release 回读异常（不影响 Gitee 发布结果）：$($_.Exception.Message)"
+  } finally {
+    if ($null -ne $ghClient) { $ghClient.Dispose() }
   }
 }
 
