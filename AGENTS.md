@@ -62,6 +62,19 @@ cd gui && npx playwright install chromium && npm run test:e2e
   - 范围限定：仅清理 **Gitee release**（含附件）。**git tag 不删**，`git ls-remote --tags` 仍可追溯每个版本；`release/<历史版本>/` 构建产物目录与 `CHANGELOG.md` 历史段一律保留，不受本条影响。
   - 例外仍保留旧约束：不以「释放磁盘配额 / 腾空间」为由删除**本地**历史产物目录或 CHANGELOG 历史段——本条只放开 Gitee release 这一处。
   - 变更原因：维护者要求发布页只呈现当前版本，避免用户在历史条目中下载到旧构建。
+- **GitHub 侧 release（2026-12-12 起）**：代码含 tag 由 Gitee 单向同步到 GitHub（`chydroid/sinocode`），
+  发布动作**全部交给 `.github/workflows/release.yml`**——它在 tag 推送时构建 Linux / macOS(amd64+arm64) /
+  Windows(MSVC) CLI 与 NSIS 安装包，并直接发布（`draft: false` + `make_latest: true`），正文取
+  `CHANGELOG.md` 对应版本段，与 Gitee 同源。
+  - **禁止把 `draft` 改回 `true`**：2026-12-12 排查发现 v1.0.631..v1.0.650 的 12 个 release 全停在草稿
+    （`GET /releases/tags/vX.Y.Z` 一律 404、`download_count` 全为 0、约 1GB 资产白占），GitHub 发布页对外
+    等于不存在——这就是「release 没同步到 GitHub」的真实原因，不是同步缺失。
+  - **不要在 `publish.ps1` 里再手工上传本机产物到 GitHub**：同 tag 会与 CI 创建的 release 抢资产名，
+    且本机只产 Windows/GNU 包（无 MSVC、无 Linux/macOS），两侧产物集本就该不同；GitHub 侧一律以 CI 产物为准。
+  - 构建 job 失败 ⇒ 该 tag 完全没有 release（v1.0.640 / 642 / 645 即如此，release 列表缺号）。发布后核对：
+    `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z` 返回 200 且 `assets == 5`（token 取环境变量 `GITHUB_PAT`；
+    注意本机 `curl` 被网络栈拦截返回 000，改用 .NET / `Invoke-WebRequest`）。
+  - 本机仍只有 `origin = gitee` 一个远端，**不要为 GitHub 单独加 push 远端**（代码走同步，避免双向冲突）。
 
 ## 4. Git 与文件安全
 
