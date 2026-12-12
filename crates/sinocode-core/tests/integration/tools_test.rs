@@ -190,32 +190,36 @@ async fn test_search_files_invalid_regex() {
 /// 2026-11-26 再新增 3 个 worktree 工具 → 延迟池 33 个。
 /// 2026-11-26 再新增 6 个 terminal 工具 → 延迟池 39 个。
 /// 2026-12-03 定时任务改为按需 Skill，移除 5 个 schedule_* 工具 → 延迟池 34 个。
+/// v1.0.647 把 write_file / run_subagents_parallel 提回核心集（session_20261211
+/// 占位循环实证：提示词教模型调用它们，但延迟池不进模型可见 tools 数组）
+/// → 活跃核心集 7 个、延迟池 32 个。
 ///
 /// 判定点：
-/// - 活跃核心集 = 5（count 不含延迟池）
-/// - 延迟池 = 34
+/// - 活跃核心集 = 7（count 不含延迟池）
+/// - 延迟池 = 32
 /// - 关键工具（无论活跃还是延迟）都已注册，可用 registry.get 取到
 /// - 真正删除过的工具名（grep_search / delete_file / check_command …）任何池都不在
 #[test]
 fn test_all_builtin_tools_registered() {
     let registry = ToolRegistry::default();
 
-    // 活跃核心集 5 个
+    // 活跃核心集 7 个（v1.0.647 起 write_file / run_subagents_parallel 常驻）
     assert_eq!(
         registry.count(),
-        5,
-        "活跃核心工具应为 5 个，实际 {}",
+        7,
+        "活跃核心工具应为 7 个，实际 {}",
         registry.count()
     );
-    // 延迟池 34 个（v1.0.448 加入 memory_search / memory_save，
-    // v1.0.492 加入 write_file / list_directory，
+    // 延迟池 32 个（v1.0.448 加入 memory_search / memory_save，
+    // v1.0.492 加入 list_directory，
     // 2026-11-23 加入 job_list / job_output / job_kill，
     // 2026-11-24 加入 read_attachment、4 个子代理控制工具与 3 个目标工具，
-    // 2026-11-26 加入 MCP 资源 2 个、ask_user schema、5 个 schedule、3 个 worktree 与 6 个 terminal 工具）
+    // 2026-11-26 加入 MCP 资源 2 个、ask_user schema、3 个 worktree 与 6 个 terminal 工具，
+    // v1.0.647 把 write_file 与 run_subagents_parallel 提回核心集，两项移出）
     assert_eq!(
         registry.deferred_catalog().len(),
-        34,
-        "延迟工具应为 34 个，实际 {}",
+        32,
+        "延迟工具应为 32 个，实际 {}",
         registry.deferred_catalog().len()
     );
 
@@ -291,6 +295,10 @@ fn test_all_builtin_tools_registered() {
 
 /// v1.0.440：会话历史 / 子代理工具改为「延迟工具」
 ///
+/// v1.0.647：run_subagents_parallel 因占位循环事故提回核心集（提示词教模型
+/// 「一次性派发」，工具却停在延迟池不进模型可见清单），只剩会话历史两个工具
+/// 留在延迟池；register_subagent_tools 的幂等兼容路径仍由本测试覆盖。
+///
 /// 历史做法：这两个工具仅由 GUI 的 register_session_tools /
 /// register_subagent_tools 注册（CLI/server 未接线，注册即必败），CLI 用户
 /// 完全没有它们。v1.0.440 把它们移入「延迟池」—— 注册不再占每轮输入 token，
@@ -299,8 +307,9 @@ fn test_all_builtin_tools_registered() {
 /// 保留为兼容方法，重复调用是幂等 no-op。
 ///
 /// 判定点：
-/// - 默认注册表里它们**已注册为延迟工具**（is_deferred = true），但不进活跃表
-///   （contains = false）、不进模型可见清单（节省每轮 token）。
+/// - 默认注册表里 list_sessions / read_session_history **已注册为延迟工具**
+///   （is_deferred = true），但不进活跃表（contains = false）、不进模型可见
+///   清单（节省每轮 token）；run_subagents_parallel 则常驻活跃表。
 /// - register_* 重复调用不报错、不重复。
 /// - take_deferred 能把它们装载进活跃表并推进 deferred_generation。
 #[test]
@@ -316,9 +325,14 @@ fn test_session_tools_on_demand() {
         registry.is_deferred("read_session_history"),
         "read_session_history 应默认注册为延迟工具"
     );
+    // v1.0.647：提回核心集，常驻活跃表、不留在延迟池
     assert!(
-        registry.is_deferred("run_subagents_parallel"),
-        "run_subagents_parallel 应默认注册为延迟工具"
+        registry.contains("run_subagents_parallel"),
+        "run_subagents_parallel 应常驻活跃表"
+    );
+    assert!(
+        !registry.is_deferred("run_subagents_parallel"),
+        "run_subagents_parallel 不应再留在延迟池"
     );
 
     // 不在活跃表、不在模型可见清单
@@ -333,13 +347,13 @@ fn test_session_tools_on_demand() {
         "延迟工具不应进模型可见清单"
     );
 
-    // 活跃表仍是 5 个核心工具（count 不含延迟池）
-    assert_eq!(registry.count(), 5, "活跃表应为 5 个核心工具");
+    // 活跃表仍是 7 个核心工具（count 不含延迟池）
+    assert_eq!(registry.count(), 7, "活跃表应为 7 个核心工具");
 
     // 幂等：重复调用不报错、不重复计数
     registry.register_session_tools().unwrap();
     registry.register_subagent_tools().unwrap();
-    assert_eq!(registry.count(), 5);
+    assert_eq!(registry.count(), 7);
     assert!(registry.is_deferred("list_sessions"));
 
     // 装载：延迟工具可被 take_deferred 移入活跃表
@@ -579,10 +593,7 @@ fn test_parallelizable_flags() {
     assert!(registry.is_parallelizable("list_directory"));
 
     // 写入工具应标记为不可并发
-    // v1.0.492 起 write_file 也移入延迟池，同样装载后再校验
-    registry
-        .take_deferred("write_file")
-        .expect("write_file 应在延迟池");
+    // v1.0.492 起 write_file 曾移入延迟池；v1.0.647 提回核心集，直接校验
     assert!(!registry.is_parallelizable("write_file"));
     assert!(!registry.is_parallelizable("edit_file"));
     assert!(!registry.is_parallelizable("delete_file"));
