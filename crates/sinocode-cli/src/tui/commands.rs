@@ -282,6 +282,7 @@ impl App {
         self.reset_conversation_state();
         self.session_id = None;
         self.session_title = None;
+        crate::terminal_title::sync_terminal_title(crate::terminal_title::CliSurface::Tui, None);
         self.push_notice("已开始新会话：下次 /save 会生成新的会话 ID。");
     }
 
@@ -326,6 +327,12 @@ impl App {
             .session_title
             .clone()
             .or_else(|| default_title(&self.messages));
+        // 保存后该会话就有了持久化标题：先让窗口标题跟随它（无标题则回落默认）。
+        self.session_title = title.clone();
+        crate::terminal_title::sync_terminal_title(
+            crate::terminal_title::CliSurface::Tui,
+            self.session_title.as_deref(),
+        );
         let messages = self.messages.clone();
         let model = self.model_name.clone();
         let project_root = self.executor.context().working_dir.clone();
@@ -664,6 +671,10 @@ impl App {
             return;
         }
         self.session_title = Some(title.to_string());
+        crate::terminal_title::sync_terminal_title(
+            crate::terminal_title::CliSurface::Tui,
+            self.session_title.as_deref(),
+        );
         self.push_notice(&format!("会话标题已设为「{title}」（/save 时持久化）。"));
     }
 

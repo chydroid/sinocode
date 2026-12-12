@@ -195,6 +195,32 @@ describe("ChatPanel 任务栏窗口名 = 当前会话名", () => {
     });
   });
 
+  it("dsh 命令是端上操作：首条输入为 dsh 命令时标签保持占位名", async () => {
+    const agent = makeAgent();
+    render(
+      <I18nProvider>
+        <ChatPanel agent={agent} loadedSession={null} onSessionLoaded={vi.fn()} />
+      </I18nProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("会话A")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTitle("新建会话"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("新对话")).toBeTruthy();
+    });
+    const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
+    const dshText = "dsh plugin --profile web add github:alchaincyf/huashu-design";
+    fireEvent.change(textarea, { target: { value: dshText } });
+    fireEvent.click(screen.getByLabelText("发送消息"));
+    // 命令照常发出（后端拦截安装），但不得把命令文本当任务描述写进标签
+    await waitFor(() => {
+      expect(agent.sendMessage).toHaveBeenCalledWith(dshText, "openai/gpt-4o", []);
+    });
+    expect(screen.getByLabelText("新对话")).toBeTruthy();
+    expect(screen.queryByLabelText(dshText)).toBeNull();
+  });
+
   it("后端更准确的会话名经 rename-session 到达时，标签同步更新", async () => {
     await renderPanel();
     await waitFor(() => {

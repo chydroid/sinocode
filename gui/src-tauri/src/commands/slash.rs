@@ -198,7 +198,7 @@ struct UiCommand<'a> {
     value: Option<&'a str>,
 }
 
-fn send_ui(
+pub(crate) fn send_ui(
     app: &tauri::AppHandle,
     action: &'static str,
     session_id: Option<&str>,

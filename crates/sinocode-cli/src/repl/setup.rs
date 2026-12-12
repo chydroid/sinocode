@@ -242,6 +242,7 @@ impl ReplSession {
             custom_agents,
             plugin_runtime,
             session_id: None,
+            session_title: None,
             context_snapshot,
             task_event_host: None,
             permission_rules,

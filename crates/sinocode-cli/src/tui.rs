@@ -176,6 +176,14 @@ pub(crate) enum AppEvent {
     CompactionNotice(String),
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
+    /// DSH 插件安装 + 热重载完成（后台任务回投）：新运行时的 Skills 元数据与
+    /// HookManager 句柄必须换进 App，下一轮 build_engine 才能拿到新装技能。
+    /// 不复用 CommandNotice：它只带文本，无法回传运行时句柄。
+    DshRuntimeReloaded {
+        notice: String,
+        skills_metadata: String,
+        hook_manager: Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
+    },
     /// 手动 `/compact` 完成（后台任务回投）：消息历史已整体替换，
     /// 同时带回最新的压缩状态快照。不复用 `MessagesSynced` 是因为它不是
     /// 引擎事件，且需要保留 App 侧已归档的前缀与压缩提示。
@@ -1032,6 +1040,10 @@ pub struct App {
     scheduler: Option<sinocode_core::scheduler::SharedTaskScheduler>,
     /// Skills 元数据（引擎归一 B4：交给 core 注入系统提示）
     skills_metadata: String,
+    /// 插件运行时（DSH 兼容层：`dsh plugin add` 安装后热重载用，与 REPL
+    /// `ReplSession.plugin_runtime` 同一个 Arc）。`run_tui` 装配；测试构造
+    /// （`test_app`）默认 None，此时 dsh 安装降级为「落盘 + 提示重启生效」。
+    plugin_runtime: Option<Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>>>,
     /// 当前轮次的取消令牌（替代 JoinHandle::abort()，见 stop_generation）
     engine_cancel: Option<tokio_util::sync::CancellationToken>,
     /// 用户通过 /quit 请求退出（主循环在处理完本轮事件后检查并 break）
@@ -1489,6 +1501,8 @@ impl App {
             // 单元测试不依赖定时任务时保持零成本。
             scheduler: None,
             skills_metadata: String::new(),
+            // DSH 兼容层：默认未装配，`run_tui` 用与 REPL 同源的 PluginRuntime 覆盖
+            plugin_runtime: None,
             engine_cancel: None,
             quit_requested: false,
         }
@@ -1554,6 +1568,146 @@ impl App {
     /// 返回 `false` 表示用户请求退出（/quit）。
     fn handle_tui_slash(&mut self, input: &str, tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
         self.handle_slash_command(input, tx)
+    }
+
+    /// DSH 插件命令（`dsh plugin ...`）：与斜杠命令同一套「后台 + 事件回灌」形状。
+    ///
+    /// Usage/MissingSource/Unsupported 是纯文案，直接本地回显（不触网）；
+    /// `add` 的安装（git clone / npm registry，可能几十秒）与热重载放进
+    /// tokio 任务，绝不阻塞 UI 线程。热重载完全复用 REPL `/plugin install`
+    /// 的步骤（`slash::reload_plugin_runtime`：SessionStop → 重建运行时 →
+    /// register_sdk_extension_tools + Skills 元数据 + HookManager 换句柄 →
+    /// SessionStart），完成后经 `DshRuntimeReloaded` 把新句柄换进 App，
+    /// 下一轮 build_engine 即拿到新装技能——装完立即可用，不是只落盘。
+    fn run_dsh_command(
+        &mut self,
+        cmd: sinocode_plugins::DshCommand,
+        tx: &mpsc::UnboundedSender<AppEvent>,
+    ) {
+        if let Some(reply) = crate::slash::dsh_non_install_reply(&cmd) {
+            self.push_notice(&reply);
+            return;
+        }
+        let sinocode_plugins::DshCommand::Add { profile, source } = cmd else {
+            return;
+        };
+        let Some(runtime) = self.plugin_runtime.clone() else {
+            // 未装配运行时（测试构造）：无法热重载，如实降级为只落盘。
+            let tx = tx.clone();
+            let project_root = self.project_dir.clone();
+            tokio::spawn(async move {
+                let text = match sinocode_plugins::install_dsh_source(
+                    &source,
+                    "user",
+                    Some(&project_root),
+                )
+                .await
+                {
+                    Ok(entry) => format!(
+                        "✓ 已安装: {} → {}（未装配插件运行时，重启后生效）",
+                        entry.name,
+                        entry.path.display()
+                    ),
+                    Err(e) => format!("[错误] 安装失败: {e}"),
+                };
+                let _ = tx.send(AppEvent::CommandNotice(text));
+            });
+            return;
+        };
+        let project_root = self.project_dir.clone();
+        let executor = self.executor.clone();
+        let session_id = self.session_id.clone();
+        let tx = tx.clone();
+        self.push_notice(&format!("正在安装 {source} …（后台执行，不阻塞界面）"));
+        tokio::spawn(async move {
+            use sinocode_plugins::hooks::{HookContext, HookEvent};
+            let entry =
+                match sinocode_plugins::install_dsh_source(&source, "user", Some(&project_root))
+                    .await
+                {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::CommandNotice(format!("[错误] 安装失败: {e}")));
+                        return;
+                    }
+                };
+
+            // ── 热重载：与 slash/plugin.rs `reload_plugin_runtime` 同一套步骤 ──
+            // TUI 没有 ReplSession/AgentLoop（引擎每轮由 build_engine 重建），
+            // 因此 Skills 元数据与 HookManager 句柄经事件回投换进 App。
+            let trusted = sinocode_core::is_workspace_trusted(&project_root);
+            let lifecycle_ctx = |event: HookEvent| {
+                let mut ctx = HookContext::new(event).with_user_input("reason=reload");
+                if let Some(sid) = session_id.as_deref() {
+                    ctx = ctx.with_session_id(sid.to_string());
+                }
+                ctx
+            };
+            let reload: anyhow::Result<(
+                String,
+                Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
+            )> = async {
+                // 1) 旧运行时：先给扩展一次清理机会（SessionStop）
+                {
+                    let old = runtime.read().await;
+                    let _ = old
+                        .execute_hooks(
+                            HookEvent::SessionStop,
+                            &lifecycle_ctx(HookEvent::SessionStop),
+                        )
+                        .await;
+                }
+                // 2) 重建运行时
+                let new_runtime = sinocode_plugins::PluginRuntime::new(project_root, trusted)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("重新加载插件运行时失败: {}", e))?;
+                {
+                    let mut guard = runtime.write().await;
+                    *guard = new_runtime;
+                }
+                let guard = runtime.read().await;
+                // 3) 重新接线 ext_<id>_ 工具（registry 是活的，下一轮引擎直接可用）
+                let wiring = guard.register_sdk_extension_tools(executor.registry());
+                for (id, name, reason) in &wiring.failures {
+                    tracing::warn!("热重载：扩展 '{id}' 工具 '{name}' 注册失败: {reason}");
+                }
+                // 4) Skills 元数据 + HookManager 句柄回投给 App
+                let skills = if guard.list_skill_metadata().is_empty() {
+                    String::new()
+                } else {
+                    guard.skill_metadata_summary()
+                };
+                let hooks = guard.hook_manager().clone();
+                // 5) 新运行时：允许扩展重建进程内状态（SessionStart）
+                let _ = guard
+                    .execute_hooks(
+                        HookEvent::SessionStart,
+                        &lifecycle_ctx(HookEvent::SessionStart),
+                    )
+                    .await;
+                Ok((skills, hooks))
+            }
+            .await;
+
+            match reload {
+                Ok((skills_metadata, hook_manager)) => {
+                    let ok: anyhow::Result<()> = Ok(());
+                    let _ = tx.send(AppEvent::DshRuntimeReloaded {
+                        notice: crate::slash::dsh_install_reply(&entry, profile.as_deref(), &ok),
+                        skills_metadata,
+                        hook_manager,
+                    });
+                }
+                Err(e) => {
+                    let err: anyhow::Result<()> = Err(e);
+                    let _ = tx.send(AppEvent::CommandNotice(crate::slash::dsh_install_reply(
+                        &entry,
+                        profile.as_deref(),
+                        &err,
+                    )));
+                }
+            }
+        });
     }
 
     /// 执行用户直连命令（`!` / `!!`），结果只落本端展示与（可选）模型上下文
@@ -1737,6 +1891,15 @@ impl App {
             }
             return;
         }
+        // DSH 插件命令兼容层：`dsh plugin ...` 是端上命令，不是聊天文本。
+        // 安装/热重载在后台 tokio 任务里跑（与 spawn_notice 同机制），
+        // 结果经 AppEvent 回灌主循环，绝不阻塞 UI 线程。
+        if let Some(dsh_cmd) = sinocode_plugins::parse_dsh_command(&expanded) {
+            self.run_dsh_command(dsh_cmd, &tx);
+            self.clear_input_after_send();
+            self.remember_history(expanded.trim());
+            return;
+        }
         // 本地命令拦截（`!` / `!!`）：用户直连执行，不占一轮推理。
         // 与斜杠命令同理——绝不把 "!xxx" 当普通文本发给模型（模型只会
         // 把它读成一句带感叹号的请求，而不是「请在本机跑这条命令」）。
@@ -1792,6 +1955,7 @@ impl App {
             if head.is_empty()
                 || head.starts_with('/')
                 || local_command::parse_local_command(&head).is_some()
+                || sinocode_plugins::parse_dsh_command(&head).is_some()
             {
                 self.status_flash =
                     Some("排队的第一条是命令，不能插话；仍在本轮结束后执行".to_string());
@@ -1805,7 +1969,9 @@ impl App {
         // 键入的命令不能插话：交回默认发送路径（生成中 → 排队，
         // 空闲 → 立即执行），保证命令语义不被当成聊天文本。
         if !from_queue
-            && (text.starts_with('/') || local_command::parse_local_command(&expanded).is_some())
+            && (text.starts_with('/')
+                || local_command::parse_local_command(&expanded).is_some()
+                || sinocode_plugins::parse_dsh_command(&text).is_some())
         {
             self.send_message(tx);
             return;
@@ -1902,10 +2068,11 @@ impl App {
         }
 
         let user_message = text;
-        // 终端窗口标题 = 当前任务精简描述（12 汉字 / 25 英文字符上限）。
-        crate::terminal_title::set_terminal_title(&sinocode_core::task_title::derive_task_title(
-            &user_message,
-        ));
+        // 终端窗口标题跟随当前会话标题；没有会话标题时保持 TUI 默认标题。
+        crate::terminal_title::sync_terminal_title(
+            crate::terminal_title::CliSurface::Tui,
+            self.session_title.as_deref(),
+        );
         // 「继续」不是新任务：新会话的首句是续跑提示时，接管上一会话的消息与 ID。
         // 否则用户看到的是一条从半截开始、模型也没有前文可接的新会话。
         // 会话全文改为异步加载：启动只留候选元数据，大历史目录不再拖慢首帧。
@@ -2322,6 +2489,17 @@ impl App {
             });
         });
         let _ = persist.join();
+        // 本轮落盘会给新会话生成标题（首条用户消息截取）。此前只写文件、
+        // 不更新 self.session_title，窗口标题会一直停在默认值；这里同步一次。
+        if self.session_title.is_none() {
+            if let Some(title) = crate::tui::commands::default_title(&self.messages) {
+                self.session_title = Some(title);
+                crate::terminal_title::sync_terminal_title(
+                    crate::terminal_title::CliSurface::Tui,
+                    self.session_title.as_deref(),
+                );
+            }
+        }
     }
 
     /// 首轮回复完成后 spawn AI 概括会话名（与 GUI/REPL 同一 core 口径）。
@@ -5318,7 +5496,10 @@ impl App {
                 // 会话可能已切走：只认仍是当前会话的结果。
                 if !title.is_empty() && self.session_id.as_deref() == Some(session_id.as_str()) {
                     self.session_title = Some(title.clone());
-                    crate::terminal_title::set_terminal_title(&title);
+                    crate::terminal_title::sync_terminal_title(
+                        crate::terminal_title::CliSurface::Tui,
+                        self.session_title.as_deref(),
+                    );
                     self.push_notice(&format!("✏️ 会话已命名：{title}"));
                 }
             }
@@ -5437,6 +5618,19 @@ impl App {
             AppEvent::CommandNotice(text) => {
                 self.push_notice(&text);
             }
+            AppEvent::DshRuntimeReloaded {
+                notice,
+                skills_metadata,
+                hook_manager,
+            } => {
+                // DSH 安装后热重载收口：换掉 Skills 元数据与 HookManager 句柄，
+                // 下一轮 build_engine 即用新装技能/hooks（与 REPL
+                // reload_plugin_runtime 对 AgentLoop 的 set_skills_metadata /
+                // set_hook_manager 同义）。
+                self.skills_metadata = skills_metadata;
+                self.hook_manager = hook_manager;
+                self.push_notice(&notice);
+            }
             AppEvent::ManualCompactDone {
                 messages,
                 archived,
@@ -5548,6 +5742,11 @@ impl App {
                 self.session_id = Some(session_id.clone());
                 self.session_title = title.clone();
                 self.follow_to_bottom();
+                // 换会话后窗口标题立即跟随会话标题（无标题则回落到默认）。
+                crate::terminal_title::sync_terminal_title(
+                    crate::terminal_title::CliSurface::Tui,
+                    self.session_title.as_deref(),
+                );
                 // 会话归属的项目根与当前目录不同时，整套运行时（executor /
                 // 白名单 / 沙箱 / 子代理 / 键位）都要跟着切——否则恢复出来的
                 // 历史属于 A 项目，后续工具调用却还落在 B 项目。
@@ -5589,6 +5788,10 @@ impl App {
                 self.session_id = Some(session_id.clone());
                 self.session_title = title.clone();
                 self.follow_to_bottom();
+                crate::terminal_title::sync_terminal_title(
+                    crate::terminal_title::CliSurface::Tui,
+                    self.session_title.as_deref(),
+                );
                 self.push_notice(&format!(
                     "已接续上一会话 {session_id}（{} 条消息）。",
                     self.messages.len()
@@ -6601,6 +6804,8 @@ pub async fn run_tui(
     router: sinocode_models::router::ModelRouter,
     // 引擎归一 B4：项目 HookManager（Gate deny/modify 生效）
     hook_manager: Arc<tokio::sync::RwLock<sinocode_plugins::hooks::HookManager>>,
+    // DSH 兼容层：与 REPL 同源的插件运行时（`dsh plugin add` 安装后热重载）
+    plugin_runtime: Arc<tokio::sync::RwLock<sinocode_plugins::PluginRuntime>>,
 ) -> anyhow::Result<()> {
     // 读回用户此前逐条确认过的路径白名单。
     // TUI 有自己的 executor，且 main.rs 里 AgentLoop 的那套装配在本函数之前就已
@@ -6628,6 +6833,8 @@ pub async fn run_tui(
 
     // 初始化终端
     let _guard = TerminalGuard::init()?;
+    // 窗口标题：启动时还没有会话标题，显示 TUI 默认标题。
+    crate::terminal_title::sync_terminal_title(crate::terminal_title::CliSurface::Tui, None);
 
     // panic hook：panic 报错默认打进备用屏，随后 LeaveAlternateScreen 一起被
     // 清掉——用户只看到"闪退"，线索全失。先恢复终端再走默认 hook，把 panic
@@ -6674,6 +6881,8 @@ pub async fn run_tui(
     app.router = router;
     app.hook_manager = hook_manager;
     app.skills_metadata = skills_metadata;
+    // DSH 兼容层：`dsh plugin add` 安装后在同一个运行时上热重载
+    app.plugin_runtime = Some(plugin_runtime);
     // 子代理管理器：run_subagents_parallel 由 core 派发（with_router 让子代理
     // 与主会话走同一套 provider 解析链 / failover）。
     app.subagent_manager = Some(Arc::new(

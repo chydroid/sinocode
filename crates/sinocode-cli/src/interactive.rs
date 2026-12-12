@@ -167,6 +167,11 @@ fn print_sandbox_config(config: &SinoCodeConfig) {
 
 /// 处理交互模式
 pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Result<()> {
+    // 窗口标题：有会话标题（如 --resume）就显示会话标题，否则显示 REPL 默认标题。
+    crate::terminal_title::sync_terminal_title(
+        crate::terminal_title::CliSurface::Repl,
+        session.session_title.as_deref(),
+    );
     // 触发宿主锁：REPL 与 TUI/GUI 是不同进程却共享 `~/.sinocode/scheduled_tasks.json`，
     // 只有拿到锁的宿主推进任务表（`repl::pump::fire_due_tasks` 据此判定是否 `tick`），
     // 其余宿主只读刷新 + 节流重抢。锁不可用（home 缺失）时为 None，按唯一宿主处理。
@@ -437,6 +442,23 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     };
                     if !exit {
                         break; // 退出命令
+                    }
+                    continue;
+                }
+
+                // DSH 插件命令兼容层：`dsh plugin ...` 是端上命令，不是聊天文本。
+                // 与斜杠命令同一套 Ctrl+C 监听形状（命令本体不可取消，仅提示）。
+                if let Some(dsh_cmd) = sinocode_plugins::parse_dsh_command(trimmed) {
+                    let dsh_fut = handle_dsh_command(dsh_cmd, session);
+                    tokio::pin!(dsh_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = tokio::signal::ctrl_c() => {
+                                println!("\n[中断] dsh 命令不可取消，等待其自然结束...");
+                            }
+                            () = &mut dsh_fut => break,
+                        }
                     }
                     continue;
                 }

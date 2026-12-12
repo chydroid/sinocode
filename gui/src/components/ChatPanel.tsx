@@ -74,6 +74,7 @@ import {
 } from "../utils/inputDrafts";
 import { resolveWindowSessionTitle } from "../utils/windowTitle";
 import { deriveSessionTitle } from "../utils/sessionTitle";
+import { isLocalCommand } from "../utils/dshCommand";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // 供既有测试与外部使用方从 ChatPanel 导入。
@@ -2513,8 +2514,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
 
     // 新会话首条消息：标签名立即从占位「新对话」换成输入摘要（27 汉字 / 52 英文字母）。
     // 只对仍是占位名的标签生效；后续 AI 概括出更准确的名字时，后端 rename-session
-    // 事件会覆盖这里（见下方 slash-ui 监听）。斜杠命令不当作任务描述。
-    if (trimmed && !trimmed.startsWith("/")) {
+    // 事件会覆盖这里（见下方 slash-ui 监听）。斜杠命令与 dsh 命令都不当作任务描述。
+    if (trimmed && !isLocalCommand(trimmed)) {
       const derivedTitle = deriveSessionTitle(trimmed);
       if (derivedTitle) {
         const placeholder = t("chat.new_session");
@@ -3193,7 +3194,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // R16-DEEP-033: 用户手动编辑时退出历史浏览模式
     historyNavIndexRef.current = -1;
 
-    // 斜杠命令补全
+    // 斜杠命令补全（仅 / 前缀触发；裸 dsh 命令无补全目录，仍走 @ 引用检测，
+    // 命令/聊天区分由 isLocalCommand 在标题与插话守卫处承担）
     if (value.startsWith("/")) {
       setRefOpen(false); // 互斥：斜杠命令打开时关闭 @ 引用
       setRefKind(null);
@@ -4535,11 +4537,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         <button
                           type="button"
                           onClick={() => handleInterject(s)}
-                          disabled={!agent.isRunning || s.text.trimStart().startsWith("/")}
+                          disabled={!agent.isRunning || isLocalCommand(s.text)}
                           className="px-1.5 py-0.5 rounded text-2xs text-accent hover:bg-accent/15 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                           title={
-                            s.text.trimStart().startsWith("/")
-                              ? "斜杠命令是端上操作，不能插话给模型；本轮结束后按命令执行"
+                            isLocalCommand(s.text)
+                              ? "斜杠 / dsh 命令是端上操作，不能插话给模型；本轮结束后按命令执行"
                               : "插话：立即发送给正在执行的任务"
                           }
                         >

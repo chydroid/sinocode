@@ -6,6 +6,8 @@
 
 use super::*;
 
+mod dsh;
+
 mod handlers;
 
 mod plugin;
@@ -13,6 +15,9 @@ mod plugin;
 pub(crate) mod session;
 
 // 重导出各子模块 handler，供 handle_slash_command 及外部 bare-name 调用
+
+// DSH 兼容层：TUI（tui.rs）经 `crate::slash::` 路径调用，需公开重导出
+pub(crate) use dsh::{dsh_install_reply, dsh_non_install_reply, handle_dsh_command};
 
 use handlers::*;
 
@@ -70,6 +75,8 @@ pub(crate) fn reset_conversation_for_new_session(session: &mut ReplSession) {
     session.total_completion_tokens = 0;
     // 下次 /save 生成新 ID（与 TUI `/new` 同语义）
     session.session_id = None;
+    session.session_title = None;
+    crate::terminal_title::sync_terminal_title(crate::terminal_title::CliSurface::Repl, None);
 }
 
 pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -> bool {
@@ -685,6 +692,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             // 与 TUI `/new` 同语义：清空对话并开始新会话（下次 /save 生成新 ID）。
             reset_conversation(session).await;
             session.session_id = None;
+            session.session_title = None;
+            crate::terminal_title::sync_terminal_title(
+                crate::terminal_title::CliSurface::Repl,
+                None,
+            );
             println!("已开始新会话：对话历史已清空，下次 /save 会生成新的会话 ID。");
             return true;
         }
@@ -2449,17 +2461,17 @@ fn draw_session_picker(
                 }
                 let title = m.title.as_deref().unwrap_or("(无标题)");
                 let time = m.updated_at.format("%m-%d %H:%M");
-                let id: String = m.id.chars().take(8).collect();
                 let marker = if i == cursor { "▸ " } else { "  " };
                 let idx = format!("{:>3}", i + 1);
-                let title_clip = truncate_str(title, 34);
+                // 去掉会话 ID 列后，标题多显示 3 个字（34 → 37 字符）。
+                let title_clip = truncate_str(title, 37);
                 if i == cursor {
                     queue!(out, SetAttribute(Attribute::Reverse))?;
                 }
                 write!(
                     out,
-                    "{marker}{idx}  {}  {}  [{:>3} 条]  {}\r\n",
-                    id, time, m.message_count, title_clip
+                    "{marker}{idx}  {}  [{:>3} 条]  {}\r\n",
+                    time, m.message_count, title_clip
                 )?;
                 if i == cursor {
                     queue!(out, SetAttribute(Attribute::Reset))?;
@@ -2561,12 +2573,35 @@ mod tests {
         let text = String::from_utf8(out).expect("选择器输出应为 UTF-8");
 
         // 第三条第 3 号，且只有 c 被反显标记；旧实现会把它画成第 4 号。
-        assert!(
-            text.contains("▸   3  c"),
-            "第三条应被高亮且编号为 3: {text}"
-        );
-        assert!(!text.contains("  4  c"), "第三条不应被编号为 4: {text}");
+        assert!(text.contains("▸   3  "), "第三条应被高亮且编号为 3: {text}");
+        assert!(text.contains("条]  c"), "第三条标题应正常显示: {text}");
+        assert!(!text.contains("▸   4  "), "第三条不应被编号为 4: {text}");
         // 标题 1 + 分隔 1 + 两个分组标题 2 + 三条会话 3 + 分隔 1 + 提示 1
         assert_eq!(lines, 9, "绘制行数应包含分组标题，供外层正确上移清屏");
+    }
+
+    /// `/resume` 列表第一列不再显示会话 ID（文件名太长），标题多出的宽度应给会话名。
+    #[test]
+    fn draw_session_picker_hides_session_id_column() {
+        let now = chrono::Utc::now();
+        let list = vec![SessionMetadata {
+            id: "abcdef1234567890".to_string(),
+            title: Some("识别得出的会话标题".to_string()),
+            created_at: now,
+            updated_at: now,
+            status: SessionStatus::Completed,
+            message_count: 3,
+            model: "test-model".to_string(),
+            parent_session_id: None,
+            project_root: Some("C:/proj".to_string()),
+        }];
+        let mut out = Vec::new();
+        draw_session_picker(&mut out, &list, 0, 0, 10).expect("绘制选择器失败");
+        let text = String::from_utf8(out).expect("选择器输出应为 UTF-8");
+        assert!(!text.contains("abcdef12"), "不应显示会话 ID: {text}");
+        assert!(
+            text.contains("识别得出的会话标题"),
+            "应显示会话标题: {text}"
+        );
     }
 }

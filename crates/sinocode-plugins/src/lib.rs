@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod commands;
 pub mod compat;
 pub mod dependency;
+pub mod dsh;
 pub mod error;
 pub mod extensions;
 pub mod hooks;
@@ -33,6 +34,10 @@ pub use commands::{load_all_custom_commands, load_commands_from_dir, CustomComma
 pub use compat::{
     skill_package_of, ClaudeCodePlugin, ClaudeCodeSettings, PluginCompatLayer,
     PluginMcpDeclaration, PluginPackageBrief, RuleFile,
+};
+pub use dsh::{
+    install_dsh_source, normalize_dsh_source, parse_dsh_command, DshCommand, DshSource,
+    NpmPackageInfo,
 };
 pub use error::{PluginError, PluginResult};
 pub use extensions::{

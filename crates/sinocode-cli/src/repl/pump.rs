@@ -81,6 +81,8 @@ pub(crate) fn idle_wake_allowed(session: &ReplSession) -> bool {
 pub(crate) enum Payload<'a> {
     /// 斜杠命令：在当前位置按命令执行
     Slash(&'a str),
+    /// DSH 插件命令（`dsh plugin ...`）：端上命令，按命令执行而非发给模型
+    Dsh(&'a str),
     /// 自然语言：作为一条用户消息注入会话（pi 的调度载荷同样是提示词）
     Prompt(&'a str),
     /// 会结束会话：不自动执行
@@ -102,6 +104,10 @@ pub(crate) enum Payload<'a> {
 /// 载荷能自动跑」在 REPL 与 TUI 只有一份实现。
 pub(crate) fn plan_payload(command: &str, idle_wake: bool) -> Payload<'_> {
     let trimmed = command.trim();
+    // DSH 兼容层：`dsh plugin ...`（可带前导 `/`）是命令，不能当提示词发给模型
+    if sinocode_plugins::parse_dsh_command(trimmed).is_some() {
+        return Payload::Dsh(trimmed);
+    }
     if !trimmed.starts_with('/') {
         return Payload::Prompt(trimmed);
     }
@@ -200,6 +206,13 @@ pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -
                 // 返回值 false 表示命令要求退出 REPL；泵不替用户结束会话，只提示。
                 if !handle_slash_command(cmd, session).await {
                     println!("⚠ 定时任务 {task_id} 的载荷请求结束会话，已忽略；REPL 继续。");
+                }
+            }
+            Payload::Dsh(cmd) => {
+                println!("\n⏰ 定时任务 {task_id} 触发：{cmd}");
+                // plan_payload 已判定为 dsh 命令，parse 必然命中
+                if let Some(dsh_cmd) = sinocode_plugins::parse_dsh_command(cmd) {
+                    handle_dsh_command(dsh_cmd, session).await;
                 }
             }
             Payload::Prompt(text) => {
@@ -355,6 +368,28 @@ mod tests {
         }
     }
 
+    /// DSH 兼容层：`dsh plugin ...` 载荷是端上命令，不能当提示词发给模型；
+    /// 形近的普通文本仍按提示词走。
+    #[test]
+    fn payload_plan_routes_dsh_commands_as_commands() {
+        for cmd in [
+            "dsh plugin --profile web add github:alchaincyf/huashu-design",
+            "dsh plugin add ds-harness-remote",
+            "/dsh plugin",
+            "DSH Plugin remove x",
+        ] {
+            assert_eq!(plan_payload(cmd, false), Payload::Dsh(cmd), "{cmd}");
+            assert_eq!(plan_payload(cmd, true), Payload::Dsh(cmd), "{cmd}");
+        }
+        for plain in ["帮我看看 dsh plugin 是什么", "dsh 是什么", "plugin add foo"] {
+            assert_eq!(
+                plan_payload(plain, false),
+                Payload::Prompt(plain),
+                "{plain}"
+            );
+        }
+    }
+
     /// 摘要只看本轮新增的消息：历史末尾上一轮的回复不能冒充本轮进展
     #[test]
     fn cycle_summary_uses_last_assistant_reply_of_the_round() {
@@ -504,6 +539,52 @@ mod tests {
         let before = session.plan_mode;
         assert_eq!(fire_due_tasks(&mut session, false).await, 0);
         assert_eq!(session.plan_mode, before, "未到点不应再动状态");
+    }
+
+    /// DSH 兼容层：到点的 `dsh plugin ...` 载荷必须走 handle_dsh_command，
+    /// 而不是当提示词发给模型。用 Unsupported 子命令做判据（不触网）：
+    /// 执行后任务照常推进记账，且会话历史里不会多出这条「用户消息」。
+    #[tokio::test]
+    async fn due_dsh_payload_is_executed_as_command_not_prompt() {
+        let mut session = offline_session("sched-dsh").await;
+        session.scheduler = Arc::new(std::sync::Mutex::new(
+            sinocode_core::scheduler::TaskScheduler::new(),
+        ));
+        let payload = "dsh plugin remove foo";
+        let id = session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_interval_task("dsh 卸载".to_string(), "5s", payload.to_string(), None)
+            .unwrap();
+        session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks_mut()
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .next_run = Some((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
+
+        assert_eq!(fire_due_tasks(&mut session, false).await, 1);
+        assert!(
+            !session
+                .messages
+                .iter()
+                .any(|m| m.content.as_text().contains("dsh plugin")),
+            "dsh 载荷不得作为聊天消息进入会话历史"
+        );
+        let task = session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .unwrap();
+        assert_eq!(task.run_count, 1, "dsh 载荷按命令执行并记账");
     }
 
     /// `new_session = true` 的任务：到点必须先清空当前会话，再执行载荷。

@@ -1,3 +1,51 @@
+## [1.0.652] — 2026-12-12
+
+### 新增 DSH 插件命令兼容层：终端 / 聊天输入框直接 `dsh plugin add` 安装
+
+**需求**：在 SinoCode 的 TUI/REPL 终端或 GUI 聊天输入框直接输入 DSH 原生命令安装
+插件/技能，无需改用 `/plugin install`：
+`dsh plugin --profile web add github:alchaincyf/huashu-design`、
+`dsh plugin --profile web add ds-harness-remote`。
+
+**共享层**（`crates/sinocode-plugins/src/dsh.rs`，CLI/GUI 共用）：
+- `parse_dsh_command`：识别 `dsh plugin`（大小写不敏感、可带前导 `/`），解析
+  `--profile <name>` 与 `add <source>`；非 dsh 输入返回 `None`，绝不吞普通聊天。
+- `normalize_dsh_source`：`github:owner/repo` 等 git 简写 → HTTPS URL；裸 npm 包名
+  （含 @scope/版本/dist-tag）经 registry `repository` 字段定位源码仓库；本地路径须显式
+  `./`/盘符（不用 `exists()` 判定，避免裸 npm 名碰巧同名目录被误吞）。
+- `install_dsh_source`：git 源走既有 `install_from_git`（含根技能仓库取名修复）；npm 源
+  经 registry.npmjs.org（失败回退 npmmirror）解析 repository，monorepo 子目录用
+  `/tree/HEAD/<dir>` 定位；**DSH cordis 运行时插件（TS bundle）若仓库无可安装
+  SKILL.md/插件包内容，明确报错拒绝安装，绝不幽灵安装**。
+- `--profile` 是 DSH 概念，SinoCode 无对应实体：接受但忽略，安装到 user 作用域并附注。
+
+**接线**（安装后必须热加载，装完即用，不能只落盘）：
+- CLI：TUI `send_message` / REPL 行循环 / 空闲泵拦截 → `slash/dsh.rs::handle_dsh_command`
+  → 安装 → `reload_plugin_runtime`（与 `/plugin install` 同一套 SessionStop→重建→
+  SessionStart）；插话守卫把 dsh 命令与斜杠命令并列，绝不作为聊天文本注入运行中任务。
+- GUI：`chat.rs::send_message_impl` 在 `SlashCommand::parse` 之前拦截 → 安装 →
+  `reload_plugin_runtime` + `refresh-plugins` 事件；前端 `utils/dshCommand.ts` 的
+  `isLocalCommand` 统一守卫（插话 / 会话标题）。
+
+**验证**：共享层单测 14/14 + 真实网络 e2e 2/2（`github:alchaincyf/huashu-design` 装为技能
+并进入运行时元数据、正文可加载；`ds-harness-remote` 诚实拒绝、零落盘）；CLI dsh 靶向
+14/14；GUI typecheck 零错误 + vitest 820 过；接线契约 `dsh-command-parse` /
+`dsh-install-hot-reload`（minFiles=3）防接线被删。
+
+**边界**：`ds-harness-remote` 是 DSH cordis 运行时插件（P2P 远程访问，TS bundle），
+SinoCode 不运行 DSH TS 本体、其仓库也无技能内容，故无法安装为可用插件——命令会明确解释
+并引导到 DSH 本体或含 SKILL.md 的技能仓库。这是诚实兼容，不是安装失败 bug。
+
+### 终端标题跟随会话名（TUI/REPL）+ 接线契约同步
+
+- `terminal_title.rs` 新增 `CliSurface` / `effective_terminal_title` / `sync_terminal_title`：
+  有会话标题显示会话标题，否则回落 `SinoCode:TUI` / `SinoCode:REPL`；TUI/REPL 的发送、
+  保存、改名、resume、新建会话各收口统一调用 `sync_terminal_title`（OSC 0 + Windows
+  SetConsoleTitle 双通道，过滤控制字符防注入）。
+- 接线契约 `task-title-terminal` 更新到 `sync_terminal_title(`（minFiles=4）；
+  `task-title-shared` 更新到重构后口径（`derive_task_title` 现为 core 纯函数 + 单测消费，
+  终端标题已改为跟随会话名）。
+
 ## [1.0.651] — 2026-12-12
 
 ### 检查更新改为 Gitee + GitHub 双源，取版本更高者

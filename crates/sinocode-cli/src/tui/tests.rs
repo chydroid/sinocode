@@ -7642,3 +7642,166 @@ fn media_config_value_keeps_json_with_spaces() {
     assert_eq!(value, r#"{"note": "--scope user"}"#);
     assert_eq!(rest, "", "非末尾的 --scope 不得被误当作用域");
 }
+
+// ── DSH 插件命令兼容层（`dsh plugin ...`）─────────────────────────────────
+//
+// 用户在聊天输入框直接敲 DSH 原生命令：必须被识别为端上命令（安装 + 热重载），
+// 绝不能当聊天文本发给模型；形近的普通文本不受影响。安装成功路径涉及网络，
+// 单测只覆盖不触网的分支（Usage/MissingSource/Unsupported）与路由/守卫接线。
+
+/// TUI 输入 `dsh plugin`（无子命令）被 send_message 拦截为命令：
+/// 本地回显用法、清空输入、记历史，且不进对话 user 消息 / 不排队。
+#[tokio::test]
+async fn dsh_usage_input_is_intercepted_as_command_not_chat() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input = "dsh plugin".to_string();
+    app.cursor_position = app.input.len();
+
+    app.send_message(tx);
+
+    assert!(app.input.is_empty(), "命令接受后必须清空输入框");
+    assert!(
+        app.history.iter().any(|h| h == "dsh plugin"),
+        "命令要记入输入历史（↑↓ 可翻）"
+    );
+    let last = app
+        .messages
+        .last()
+        .map(|m| m.content.as_text())
+        .unwrap_or_default();
+    assert!(last.starts_with("[系统]"), "用法以本地系统通知回显：{last}");
+    assert!(last.contains("dsh plugin [--profile <name>] add"), "{last}");
+    assert!(
+        !app.messages.iter().any(|m| m.role == "user"),
+        "dsh 命令不得作为聊天消息进入对话历史"
+    );
+    assert_eq!(app.queue_len(), 0, "命令不排 follow-up 队列");
+    assert!(!app.is_generating, "命令不启动推理");
+}
+
+/// `dsh plugin add`（缺 source）与 Unsupported 子命令：本地回显正确文案，不触网。
+#[tokio::test]
+async fn dsh_missing_source_and_unsupported_reply_locally() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input = "dsh plugin add".to_string();
+    app.cursor_position = app.input.len();
+    app.send_message(tx.clone());
+    let last = app
+        .messages
+        .last()
+        .map(|m| m.content.as_text())
+        .unwrap_or_default();
+    assert!(last.contains("用法: dsh plugin"), "{last}");
+
+    app.input = "dsh plugin remove foo".to_string();
+    app.cursor_position = app.input.len();
+    app.send_message(tx);
+    let last = app
+        .messages
+        .last()
+        .map(|m| m.content.as_text())
+        .unwrap_or_default();
+    assert!(last.contains("remove"), "{last}");
+    assert!(last.contains("暂不支持"), "{last}");
+    assert!(last.contains("/plugin"), "{last}");
+    assert!(!app.messages.iter().any(|m| m.role == "user"));
+}
+
+/// 普通文本（含形近文本）不受 dsh 拦截影响：照常作为用户消息提交。
+#[tokio::test]
+async fn plain_text_mentioning_dsh_still_goes_to_chat() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let text = "帮我看看 dsh plugin 是什么";
+    app.input = text.to_string();
+    app.cursor_position = app.input.len();
+
+    app.send_message(tx);
+
+    assert_eq!(
+        app.messages.last().map(|m| m.content.as_text()),
+        Some(text.to_string()),
+        "非 dsh 命令输入必须继续走普通聊天流程"
+    );
+    assert!(app.input.is_empty());
+}
+
+/// 生成中键入 dsh 命令按 Ctrl+Enter：不得当聊天文本插话，
+/// 而是交回默认发送路径按命令执行（与斜杠/`!` 命令同口径）。
+#[tokio::test]
+async fn typed_dsh_command_is_not_interjected() {
+    let sid = interject_session("typed-dsh");
+    let mut app = test_app();
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.input = "dsh plugin".to_string();
+    app.cursor_position = app.input.len();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert_eq!(
+        sinocode_core::soft_interrupt::pending_count(&sid),
+        0,
+        "dsh 命令不得注入运行中任务"
+    );
+    assert!(app.input.is_empty(), "应走 send_message 的命令分支");
+    let last = app
+        .messages
+        .last()
+        .map(|m| m.content.as_text())
+        .unwrap_or_default();
+    assert!(last.contains("用法: dsh plugin"), "{last}");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 队头是 dsh 命令时，空输入 Ctrl+Enter 不能把它升级为插话：留在队列按命令执行。
+#[tokio::test]
+async fn queued_dsh_command_is_not_interjected() {
+    let sid = interject_session("queued-dsh");
+    let mut app = test_app();
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.is_generating = true;
+    app.queue_push("dsh plugin add ds-harness-remote".to_string());
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+
+    assert_eq!(app.queue_len(), 1, "命令类排队不能当聊天文本注入模型");
+    assert_eq!(sinocode_core::soft_interrupt::pending_count(&sid), 0);
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
+/// 热重载收口事件：Skills 元数据与 HookManager 句柄必须换进 App，
+/// 下一轮 build_engine 才能拿到新装技能（只落盘不换句柄 = 装完不可用）。
+#[tokio::test]
+async fn dsh_runtime_reloaded_event_swaps_skills_and_hooks() {
+    let mut app = test_app();
+    let old_hooks = app.hook_manager.clone();
+    let new_hooks = Arc::new(tokio::sync::RwLock::new(
+        sinocode_plugins::hooks::HookManager::new(),
+    ));
+    assert!(!Arc::ptr_eq(&old_hooks, &new_hooks));
+
+    app.handle_app_event(AppEvent::DshRuntimeReloaded {
+        notice: "✓ 已安装: demo（类型: 技能）→ /tmp/demo\n✓ 已热加载，新插件立即可用".to_string(),
+        skills_metadata: "demo: 演示技能".to_string(),
+        hook_manager: new_hooks.clone(),
+    });
+
+    assert_eq!(app.skills_metadata, "demo: 演示技能");
+    assert!(
+        Arc::ptr_eq(&app.hook_manager, &new_hooks),
+        "HookManager 句柄必须换成新运行时的"
+    );
+    let last = app
+        .messages
+        .last()
+        .map(|m| m.content.as_text())
+        .unwrap_or_default();
+    assert!(last.contains("已热加载"), "{last}");
+}

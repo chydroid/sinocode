@@ -959,6 +959,8 @@ async fn main_inner() -> anyhow::Result<()> {
             skills_metadata,
             router.clone(),
             hook_manager,
+            // DSH 兼容层：TUI 内 `dsh plugin add` 安装后在同一个运行时上热重载
+            plugin_runtime.clone(),
         )
         .await;
     }
@@ -1060,8 +1062,14 @@ async fn main_inner() -> anyhow::Result<()> {
                             // 恢复对话消息历史
                             session.messages = data.messages;
                             session.session_id = Some(session_id.clone());
+                            session.session_title = data.title.clone();
                             // 更新进程标题为会话模式
                             sinocode_core::process_title::set_client_session_title(&session_id);
+                            // 进程标题之后再写窗口标题（Windows 上 proctitle 会改控制台标题）
+                            crate::terminal_title::sync_terminal_title(
+                                crate::terminal_title::CliSurface::Repl,
+                                session.session_title.as_deref(),
+                            );
                             // 恢复会话后，尝试重建 AgentLoop，保留完整能力
                             // 引擎归一 B2：resume 路径同样注入 hook_manager。
                             let restore_hook_manager = session

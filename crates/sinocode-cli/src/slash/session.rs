@@ -86,7 +86,14 @@ pub(crate) async fn resume_session_into(
 ) {
     session.messages = data.messages.clone();
     session.session_id = Some(session_id.clone());
+    session.session_title = data.title.clone();
     sinocode_core::process_title::set_client_session_title(&session_id);
+    // 进程标题先写，窗口标题最后写：Windows 上 proctitle 会改控制台标题，
+    // 顺序反了会把会话标题覆盖成 sinocode:c:<id>。
+    crate::terminal_title::sync_terminal_title(
+        crate::terminal_title::CliSurface::Repl,
+        session.session_title.as_deref(),
+    );
     // 先丢弃当前引擎，避免 rebuild 把**旧会话**的压缩快照搬运到目标会话；
     // 随后恢复目标会话自己的快照。
     session.agent_loop = None;
@@ -173,6 +180,11 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
             match store.save_data(&data).await {
                 Ok(_) => {
                     session.session_id = Some(session_id.clone());
+                    session.session_title = data.title.clone();
+                    crate::terminal_title::sync_terminal_title(
+                        crate::terminal_title::CliSurface::Repl,
+                        session.session_title.as_deref(),
+                    );
                     println!("✅ 会话已保存 (ID: {})", session_id);
                 }
                 Err(e) => println!("[错误] 保存会话失败: {}", e),

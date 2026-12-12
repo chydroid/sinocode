@@ -112,6 +112,14 @@ $contracts = @(
         note = '串行与并行工具路径必须共用同一后处理实现，不得回退成双份手工同步'
     },
     @{
+        id = 'dsh-command-parse'; needle = 'parse_dsh_command('; minFiles = 3
+        note = 'DSH 命令兼容层必须在 CLI（TUI/REPL）与 GUI 聊天输入拦截，非斜杠 dsh 文本不得发给模型'
+    },
+    @{
+        id = 'dsh-install-hot-reload'; needle = 'install_dsh_source('; minFiles = 3
+        note = 'dsh plugin add 安装必须接 CLI 与 GUI 生产路径，安装后热加载运行时（装完即用）'
+    },
+    @{
         id = 'did-you-mean'; needle = 'format_tool_suggestion('; minFiles = 2
         note = '工具名纠错必须接到 agent 前置拦截路径，模型不能只拿到全量清单'
     },
@@ -757,8 +765,8 @@ $contracts = @(
         note = 'PTY 会话表必须跨 clone_isolated / fork 共享，否则子任务看不到主会话终端'
     },
     @{
-        id = 'task-title-shared'; needle = 'derive_task_title('; minFiles = 4
-        note = '任务标题：core 纯函数 + TUI / REPL 终端标题（GUI 窗口标题已改为会话名，见 window-title-session）'
+        id = 'task-title-shared'; needle = 'derive_task_title('; minFiles = 2
+        note = '任务标题纯函数：core 定义 + terminal_title 单测消费；TUI/REPL 终端标题已改为跟随会话名（见 task-title-terminal），GUI 窗口名见 window-title-session'
     },
     @{
         id = 'window-title-session'; needle = 'sync_session_window_title('; minHits = 5
@@ -793,8 +801,8 @@ $contracts = @(
         note = 'TUI 每轮收尾落盘：函数定义 + MessagesSynced 收口调用；缺调用则 TUI 崩溃丢整轮，且与 AI 概括的文件存在性顺序失守'
     },
     @{
-        id = 'task-title-terminal'; needle = 'set_terminal_title('; minFiles = 3
-        note = '终端标题：模块定义 + TUI + REPL；缺一路则交互式 CLI 的终端标签不跟随任务'
+        id = 'task-title-terminal'; needle = 'sync_terminal_title('; minFiles = 4
+        note = '终端标题：模块定义 + TUI + REPL + 会话改名/保存收口；缺一路则交互式 CLI 的终端标签不跟随会话'
     },
     @{
         # 2026-11-27 GUI 空转（R2）：Git 快照必须按工具事件失效，否则同轮内

@@ -123,6 +123,9 @@ pub(crate) struct ReplSession {
     /// 当前会话 ID（用于自动保存和恢复）
     pub(crate) session_id: Option<String>,
 
+    /// 当前会话标题（用于终端窗口标题；None = 还没有已命名会话）
+    pub(crate) session_title: Option<String>,
+
     /// 上下文快照共享槽（CLI 补齐 GUI 同款接线，R-FIX-2026-10-26）
     ///
     /// AgentLoop 在压缩后 / 返回前把 `ContextSnapshot` 写进此槽

@@ -127,6 +127,10 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
         case "queue_user_steer":
           if (steerShouldFail) throw new Error("后端不可用");
           return 1;
+        case "slash_commands_list":
+          // /dsh 输入会触发斜杠补全拉取命令目录；handleInputChange 直接 .then，
+          // 必须返回 Promise（同步值会 undefined.then 崩溃）
+          return Promise.resolve([]);
         case "switch_session":
           return null;
         default:
@@ -269,6 +273,55 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
     await waitFor(() => {
       expect(screen.getByText("向 AI 助手提问")).toBeTruthy();
       expect(screen.queryByTestId("virtuoso")).toBeNull();
+    });
+  });
+
+  it("dsh 命令排队后「插话」禁用：端上命令不能发给模型（裸写法与 / 写法）", async () => {
+    const idleAgent = makeAgent();
+    const { container, rerender } = await renderPanel(idleAgent);
+    await startRunningTask(container, idleAgent, rerender);
+
+    const dshText = "dsh plugin --profile web add github:alchaincyf/huashu-design";
+    await sendOrQueue(container, dshText);
+    const disabledTitle = "斜杠 / dsh 命令是端上操作，不能插话给模型；本轮结束后按命令执行";
+    await waitFor(() => {
+      expect(screen.getByTitle(disabledTitle)).toBeTruthy();
+    });
+    const btn = screen.getByTitle(disabledTitle) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    // 禁用按钮点击不投递：dsh 文本绝不能经 queue_user_steer 发给模型
+    fireEvent.click(btn);
+    expect(steerCalls()).toHaveLength(0);
+
+    // /dsh 写法同样禁用
+    await sendOrQueue(container, "/dsh plugin add ds-harness-remote");
+    await waitFor(() => {
+      expect(screen.getAllByTitle(disabledTitle)).toHaveLength(2);
+    });
+    for (const b of screen.getAllByTitle(disabledTitle)) {
+      expect((b as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect(steerCalls()).toHaveLength(0);
+  });
+
+  it("普通聊天排队后「插话」仍可用（守卫不误伤非命令文本）", async () => {
+    const idleAgent = makeAgent();
+    const { container, rerender } = await renderPanel(idleAgent);
+    await startRunningTask(container, idleAgent, rerender);
+
+    // 句中提及 dsh 的普通聊天不是命令，必须仍可插话
+    await sendOrQueue(container, "请帮我运行 dsh plugin add x");
+    await waitFor(() => {
+      expect(screen.getByTitle("插话：立即发送给正在执行的任务")).toBeTruthy();
+    });
+    const btn = screen.getByTitle("插话：立即发送给正在执行的任务") as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(steerCalls()).toHaveLength(1);
+    });
+    expect(steerCalls()[0][1]).toMatchObject({
+      content: "请帮我运行 dsh plugin add x",
     });
   });
 });

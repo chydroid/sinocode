@@ -77,10 +77,11 @@ impl ReplSession {
     /// 优先通过 AgentLoop 状态机引擎执行，获得完整的审批、压缩、检查点功能。
     /// 如果 AgentLoop 不可用，降级为简化循环。
     pub(crate) async fn process_user_message(&mut self, user_message: &str) -> anyhow::Result<()> {
-        // 终端窗口标题 = 当前任务精简描述（与 TUI 共用同一份 core 口径）。
-        crate::terminal_title::set_terminal_title(&sinocode_core::task_title::derive_task_title(
-            user_message,
-        ));
+        // 终端窗口标题跟随当前会话标题；没有已命名会话时保持 REPL 默认标题。
+        crate::terminal_title::sync_terminal_title(
+            crate::terminal_title::CliSurface::Repl,
+            self.session_title.as_deref(),
+        );
         // R3b-10: 使用 RAII 守卫确保 agent_running 在任何退出路径下都被复位
         self.agent_running.store(true, Ordering::Relaxed);
         let _guard = self.agent_running_guard();
@@ -529,7 +530,11 @@ impl ReplSession {
                 .await
                 {
                     // 终端标题跟随会话名（与 GUI 窗口名同语义）
-                    crate::terminal_title::set_terminal_title(&title);
+                    self.session_title = Some(title.clone());
+                    crate::terminal_title::sync_terminal_title(
+                        crate::terminal_title::CliSurface::Repl,
+                        self.session_title.as_deref(),
+                    );
                     println!("[会话] 已命名：{title}");
                 }
             }
@@ -603,8 +608,18 @@ impl ReplSession {
         if data.project_root.is_none() {
             data.project_root = Some(self.project_dir.to_string_lossy().into_owned());
         }
-        if let Err(e) = store.save_data(&data).await {
-            tracing::warn!("本轮会话落盘失败（{session_id}）: {e}");
+        match store.save_data(&data).await {
+            Ok(()) => {
+                // 会话落盘后标题才真正存在：窗口标题从默认切到会话标题。
+                self.session_title = data.title.clone();
+                crate::terminal_title::sync_terminal_title(
+                    crate::terminal_title::CliSurface::Repl,
+                    self.session_title.as_deref(),
+                );
+            }
+            Err(e) => {
+                tracing::warn!("本轮会话落盘失败（{session_id}）: {e}");
+            }
         }
     }
 

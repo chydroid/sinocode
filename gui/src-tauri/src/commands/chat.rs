@@ -36,6 +36,97 @@ fn slash_handled(session_id: &str) -> String {
     format!("slash:{session_id}")
 }
 
+/// DSH 插件命令兼容层：`dsh plugin …`（含 `/dsh plugin …`）在 GUI 聊天里
+/// 本地执行，绝不发给模型。返回 Some 表示已按本地命令处理（调用方必须
+/// return slash_handled）；None 表示不是 dsh 命令，继续普通聊天/斜杠流程。
+///
+/// Add 分支与 GUI `/plugin install` 共用同一安装后热加载路径：
+/// install_dsh_source 只落盘，reload_plugin_runtime 重建运行时（内部完成
+/// SDK 扩展工具重接线 + SessionStop/SessionStart hook + MCP 调和），再发
+/// refresh-plugins 通知前端刷新插件列表；hook 注入无需额外处理——GUI 每次
+/// send_message 都从当前 plugin_runtime 重新注入（见 reload_plugin_runtime
+/// 的文档注释），装完下一条消息即可用新技能。
+async fn handle_dsh_command(
+    state: &Arc<AppState>,
+    app_handle: &tauri::AppHandle,
+    session_id: &str,
+    message: &str,
+) -> Option<()> {
+    let cmd = sinocode_plugins::parse_dsh_command(message)?;
+    match cmd {
+        sinocode_plugins::DshCommand::Add { profile, source } => {
+            let project_root = get_project_root(state.as_ref()).await;
+            let project_path = std::path::Path::new(&project_root);
+            match sinocode_plugins::install_dsh_source(&source, "user", Some(project_path)).await {
+                Ok(entry) => {
+                    // 与 /plugin install 同源的热加载 + 前端刷新（缺一装完不可用）
+                    if let Err(e) = crate::commands::plugins::reload_plugin_runtime(
+                        state.as_ref(),
+                        &project_root,
+                    )
+                    .await
+                    {
+                        emit_system_event(
+                            app_handle,
+                            session_id,
+                            format!(
+                                "⚠️ 已安装 {}，但热加载插件运行时失败：{e}\n重启应用或切换项目后重试。",
+                                entry.name
+                            ),
+                        );
+                        return Some(());
+                    }
+                    crate::commands::slash::send_ui(app_handle, "refresh-plugins", None, None);
+                    let mut text = format!(
+                        "✅ 已安装 {}（已热加载，聊天中 @技能 即可调用）。\n/plugin list 看已装清单；/plugins 打开管理面板。",
+                        entry.name
+                    );
+                    if let Some(p) = profile {
+                        text.push_str(&format!(
+                            "\n注：SinoCode 无 DSH profile 概念，--profile {p} 已忽略，已安装到 user 作用域。"
+                        ));
+                    }
+                    emit_system_event(app_handle, session_id, text);
+                }
+                Err(e) => emit_system_event(
+                    app_handle,
+                    session_id,
+                    format!(
+                        "❌ DSH 插件安装失败：{e}\n支持 github:owner/repo、git URL、npm 包名、本地路径；也可用 /plugin install <源>。"
+                    ),
+                ),
+            }
+        }
+        sinocode_plugins::DshCommand::Usage | sinocode_plugins::DshCommand::MissingSource => {
+            emit_system_event(app_handle, session_id, dsh_usage_text());
+        }
+        sinocode_plugins::DshCommand::Unsupported(sub) => {
+            emit_system_event(app_handle, session_id, dsh_unsupported_text(&sub));
+        }
+    }
+    Some(())
+}
+
+/// `dsh plugin` 用法提示（Usage / MissingSource 共用）。
+fn dsh_usage_text() -> String {
+    "用法: dsh plugin [--profile <name>] add <source>\n\
+     source 支持 github:owner/repo、git URL、npm 包名、本地路径。\n\
+     例: dsh plugin --profile web add github:alchaincyf/huashu-design\n\
+     注: SinoCode 无 DSH profile 概念，--profile 会被忽略，安装到 user 作用域。"
+        .to_string()
+}
+
+/// add 之外的 dsh 子命令：指到 /plugin 对应功能，不假装支持。
+fn dsh_unsupported_text(sub: &str) -> String {
+    let hint = match sub.to_ascii_lowercase().as_str() {
+        "remove" | "rm" | "uninstall" => "卸载请在 /plugins 管理面板操作",
+        "list" | "ls" => "查看已装清单请用 /plugin list",
+        "update" | "upgrade" => "更新请先在 /plugins 面板卸载再重新 add",
+        _ => "请用 /plugin 对应功能（/plugin list / search / install）",
+    };
+    format!("暂不支持 dsh plugin {sub}：{hint}。")
+}
+
 #[tauri::command]
 pub(crate) async fn send_message(
     state: tauri::State<'_, Arc<AppState>>,
@@ -902,6 +993,15 @@ async fn send_message_impl(
     // 4. 基于消息内容检索持久化记忆，注入相关上下文
     let effective_message = {
         let mut prompt = message.clone();
+
+        // DSH 插件命令兼容层：`dsh plugin …` / `/dsh plugin …` 本地安装 +
+        // 热加载，绝不发给模型；非 dsh 输入返回 None，继续原有流程。
+        if handle_dsh_command(&state, &app_handle, &session_id, &message)
+            .await
+            .is_some()
+        {
+            return Ok(slash_handled(&session_id));
+        }
 
         // Slash 命令解析
         if let Some((cmd, args)) = SlashCommand::parse(&message) {
@@ -2994,5 +3094,118 @@ mod stop_preserve_tests {
 
         soft_interrupt::clear_session(sid);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod dsh_command_tests {
+    use super::*;
+
+    /// 路由判定：dsh 文本（裸 / 带斜杠 / 大小写混写）必须被 handle_dsh_command
+    /// 认领（Some → slash_handled 路径，不触网不调模型）；普通聊天与句中提及
+    /// dsh 的文本必须放行（None → 继续普通聊天/斜杠流程）。
+    /// 这里只测解析路由（handle_dsh_command 的第一行同一函数），不构造
+    /// AppState/AppHandle——Usage/Unsupported 分支不触网，Add 分支的落盘与
+    /// 热加载由共享层测试 + 下方源码契约测试覆盖。
+    #[test]
+    fn dsh_inputs_route_to_local_handling_and_chat_passes_through() {
+        for input in [
+            "dsh plugin --profile web add github:alchaincyf/huashu-design",
+            "dsh plugin add ds-harness-remote",
+            "/dsh plugin add x",
+            "/DSH Plugin --profile=web ADD github:a/b",
+            "dsh plugin",
+            "dsh plugin add",
+            "dsh plugin remove x",
+        ] {
+            assert!(
+                sinocode_plugins::parse_dsh_command(input).is_some(),
+                "{input:?} 应走 slash_handled 本地处理路径"
+            );
+        }
+        for input in [
+            "你好，帮我修个 bug",
+            "请帮我运行 dsh plugin add x",
+            "dsh 是什么工具？",
+            "/cost",
+            "",
+        ] {
+            assert!(
+                sinocode_plugins::parse_dsh_command(input).is_none(),
+                "{input:?} 不应被 dsh 拦截，必须继续普通流程"
+            );
+        }
+    }
+
+    /// Usage / MissingSource 分支的回显文案：给出完整用法与 profile 说明。
+    #[test]
+    fn usage_text_covers_syntax_and_profile_note() {
+        let text = dsh_usage_text();
+        assert!(text.contains("dsh plugin [--profile <name>] add <source>"));
+        assert!(text.contains("github:"));
+        assert!(text.contains("--profile 会被忽略"));
+        assert!(text.contains("user 作用域"));
+    }
+
+    /// Unsupported 分支：保留原子命令名并指到 /plugin 对应功能，不假装支持。
+    #[test]
+    fn unsupported_text_points_to_plugin_commands() {
+        let remove = dsh_unsupported_text("remove");
+        assert!(remove.contains("remove"));
+        assert!(remove.contains("/plugins"));
+        let list = dsh_unsupported_text("list");
+        assert!(list.contains("/plugin list"));
+        let other = dsh_unsupported_text("frobnicate");
+        assert!(other.contains("frobnicate"));
+        assert!(other.contains("/plugin"));
+    }
+
+    /// 接线契约（跟随 slash.rs 的 plugin_install_impls_keep_hot_reload 模式）：
+    /// send_message_impl 必须在 SlashCommand::parse 之前调用 handle_dsh_command
+    /// 并 return slash_handled；Add 分支必须走 install_dsh_source →
+    /// reload_plugin_runtime → refresh-plugins 的完整安装后链路，缺一装完不可用。
+    #[test]
+    fn send_message_impl_wires_dsh_before_slash_parse_with_hot_reload() {
+        let src = include_str!("chat.rs");
+        let handler = src
+            .split("async fn handle_dsh_command")
+            .nth(1)
+            .expect("handle_dsh_command 不见了");
+        let handler_body = handler.split("\n#[tauri::command]").next().unwrap();
+        assert!(
+            handler_body.contains("install_dsh_source(&source, \"user\""),
+            "Add 分支必须安装到 user 作用域"
+        );
+        assert!(
+            handler_body.contains("reload_plugin_runtime"),
+            "Add 分支丢了热加载：装完技能不可用"
+        );
+        assert!(
+            handler_body.contains("\"refresh-plugins\""),
+            "Add 分支丢了前端插件列表刷新事件"
+        );
+        assert!(
+            handler_body.contains("SinoCode 无 DSH profile 概念"),
+            "profile 被忽略时必须向用户说明"
+        );
+        let impl_body = src
+            .split("async fn send_message_impl")
+            .nth(1)
+            .expect("send_message_impl 不见了");
+        let dsh_pos = impl_body
+            .find("handle_dsh_command(&state, &app_handle, &session_id, &message)")
+            .expect("send_message_impl 未接线 dsh 拦截");
+        let slash_pos = impl_body
+            .find("SlashCommand::parse(&message)")
+            .expect("SlashCommand::parse 不见了");
+        assert!(
+            dsh_pos < slash_pos,
+            "dsh 拦截必须在 SlashCommand::parse 之前，否则 /dsh 会被斜杠流程吞掉"
+        );
+        let between = &impl_body[dsh_pos..slash_pos];
+        assert!(
+            between.contains("return Ok(slash_handled(&session_id))"),
+            "dsh 命中后必须 return slash_handled，绝不落到模型推理"
+        );
     }
 }
