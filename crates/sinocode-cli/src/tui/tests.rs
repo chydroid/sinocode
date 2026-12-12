@@ -5938,7 +5938,10 @@ fn markdown_renders_summary_separator_and_block_syntax() {
     assert!(!joined.contains("summary-start"), "标记不应渲染: {joined}");
     assert!(!joined.contains("summary-end"), "标记不应渲染: {joined}");
     assert!(!joined.contains("## "), "标题 # 不应外显: {joined}");
-    assert!(texts.iter().any(|t| t == "结论"), "标题应剥离 #: {joined}");
+    assert!(
+        texts.iter().any(|t| t == "◇ 结论"),
+        "总结内标题应剥离 # 并加 ◇ 前缀: {joined}"
+    );
     assert!(
         texts.iter().any(|t| t.starts_with("• 要点一")),
         "列表应转圆点: {joined}"
@@ -5973,6 +5976,42 @@ fn markdown_renders_summary_separator_and_block_syntax() {
             .iter()
             .any(|s| s.style.fg == Some(ratatui::style::Color::Yellow)),
         "行内代码应用代码色"
+    );
+}
+
+/// 总结块内的小标题加 `◇ ` 前缀（用户 2026-12-12 要求）；结论块外的标题
+/// 保持原样，避免把普通回答的标题也套上装饰。
+#[test]
+fn summary_headings_get_diamond_prefix() {
+    let mut app = test_app();
+    app.messages = vec![sinocode_models::types::ChatMessage::assistant(
+        "## 过程标题
+<summary-start>
+## 完成情况
+### 已修复的 13 项
+</summary-end>",
+    )];
+    let doc = super::chat_doc::build(&app, 80);
+    let texts: Vec<String> = doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "◇ 完成情况"),
+        "总结内二级标题应加 ◇: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "◇ 已修复的 13 项"),
+        "总结内三级标题应加 ◇: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "过程标题"),
+        "结论块外标题不加前缀: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t == "◇ 过程标题"),
+        "结论块外标题不得被误加前缀: {texts:?}"
     );
 }
 

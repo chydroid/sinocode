@@ -767,7 +767,8 @@ fn push_interject_rows(text: &str, width: usize, t: &Theme, lines: &mut Vec<Cach
 
 /// 逐行渲染一段 Markdown：围栏代码块语法高亮、HTML 注释隐藏、管道表格、
 /// 标题/引用/分隔线/列表与行内样式；`<summary-start>` 结论块用空行加
-/// 绿色双线与任务过程分隔。
+/// 绿色双线与任务过程分隔，块内小标题前加 `◇ ` 做视觉层级（用户 2026-12-12
+/// 要求；块外标题保持原样）。
 ///
 /// 表格只在代码块外识别（代码块里的竖线是原文）；表格行已按 `width`
 /// 排好列并折好行，不会再进后续自管折行。
@@ -782,6 +783,8 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
     let mut code_lang = Lang::Generic;
     let mut code_buf: Vec<&str> = Vec::new();
     let mut in_html_comment = false;
+    // 是否位于 `<summary-start>` 结论块内（块内标题加 ◇ 前缀）
+    let mut in_summary = false;
     let mut i = 0;
     while i < raw.len() {
         let line = raw[i];
@@ -830,6 +833,7 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
         // 回放与流式半程仍会看到，渲染层必须自兜底）。
         let tline = line.trim();
         if tline == "<summary-start>" || tline == "<summary_start>" || tline == "<summary>" {
+            in_summary = true;
             lines.push(CachedRow::empty());
             lines.push(CachedRow::styled(
                 Style::default().fg(t.ok),
@@ -849,6 +853,7 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
                 | "</summary_start>"
                 | "</summary>"
         ) {
+            in_summary = false;
             i += 1;
             continue;
         }
@@ -869,7 +874,7 @@ fn push_markdown_lines(lines: &mut Vec<CachedRow>, text: &str, t: &Theme, width:
             i = next;
             continue;
         }
-        if render_block_line(lines, line, t, width) {
+        if render_block_line(lines, line, t, width, in_summary) {
             i += 1;
             continue;
         }
@@ -906,7 +911,16 @@ fn emit_code_block(lines: &mut Vec<CachedRow>, body: &[&str], lang: Lang, t: &Th
 /// 单行块级 Markdown（标题/引用/分隔线/无序列表）→ 渲染行。
 ///
 /// 返回 `false` 表示这一行不是块级语法，交给普通正文路径（仍吃行内样式）。
-fn render_block_line(lines: &mut Vec<CachedRow>, line: &str, t: &Theme, width: usize) -> bool {
+///
+/// `in_summary` 为真（`<summary-start>` 结论块内）时，标题前加 `◇ ` 前缀，
+/// 让总结里的小标题在长段落中一眼可辨；块外标题不加。
+fn render_block_line(
+    lines: &mut Vec<CachedRow>,
+    line: &str,
+    t: &Theme,
+    width: usize,
+    in_summary: bool,
+) -> bool {
     let trimmed = line.trim();
     // 分隔线：--- / *** / ___（整行至少 3 个同一字符）
     if let Some(first) = trimmed.chars().next() {
@@ -929,7 +943,12 @@ fn render_block_line(lines: &mut Vec<CachedRow>, line: &str, t: &Theme, width: u
         if hash_count == 1 {
             style = style.add_modifier(Modifier::UNDERLINED);
         }
-        lines.push(CachedRow::styled(style, title.to_string()));
+        let text = if in_summary {
+            format!("◇ {title}")
+        } else {
+            title.to_string()
+        };
+        lines.push(CachedRow::styled(style, text));
         return true;
     }
     // 引用：> 文本
