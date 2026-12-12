@@ -527,7 +527,7 @@ button {
 .fade-in {
   animation: fade-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-/* 等待提示轮换：文字上浮淡入（300ms 内完成，6s 周期下不抢注意力） */
+/* 等待提示轮换：文字上浮淡入（300ms 内完成，4.5s 周期下不抢注意力） */
 @keyframes tip-swap {
   from { opacity: 0; transform: translateY(2px); }
   to { opacity: 1; transform: translateY(0); }

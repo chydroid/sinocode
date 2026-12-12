@@ -7,6 +7,14 @@ export interface FileEntry {
   size?: number;
 }
 
+/** 项目级提示词（项目根本地覆盖文件，由 project_prompt_* 命令读写） */
+export interface ProjectPrompt {
+  fileName: string;
+  path: string;
+  content: string;
+  exists: boolean;
+}
+
 // 聊天消息
 export interface ChatMessage {
   id: string;

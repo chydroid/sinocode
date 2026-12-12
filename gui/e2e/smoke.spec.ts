@@ -68,8 +68,39 @@ test("点击设置按钮打开设置面板", async ({ page }) => {
   });
 });
 
+test("项目设置页加载项目提示词", async ({ page }) => {
+  const errors = collectRuntimeErrors(page);
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await page.locator('button[aria-label="设置"]').click();
+  await page.getByRole("button", { name: "项目", exact: true }).click();
+
+  const textarea = page.getByLabel("项目提示词");
+  await expect(textarea).toBeVisible({ timeout: 10_000 });
+  await expect(textarea).toHaveValue("");
+  await expect(page.getByText("SINOCODE.local.md")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 // 回归：设置页是编辑器工具标签，切到文件预览等其它标签会卸载重挂。曾因 activeTab
 // 初值硬编码为 "model"，每次回到设置页都跳回「模型设置」，用户停在「外观」的位置丢失。
+test("外观设置可调整思考提示字号与字体", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({
+    timeout: 10_000,
+  });
+  await page.locator('button[aria-label="设置"]').click();
+  await page.getByText("外观", { exact: true }).click();
+
+  const size = page.getByLabel("字号（px）");
+  await expect(size).toBeVisible({ timeout: 10_000 });
+  await expect(size).toHaveAttribute("min", "8");
+  await expect(size).toHaveAttribute("max", "24");
+  await expect(page.getByLabel("字体", { exact: true })).toBeVisible();
+});
+
 test("设置页重新打开后记住上次停留的标签", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByText("SinoCode", { exact: true }).first()).toBeVisible({

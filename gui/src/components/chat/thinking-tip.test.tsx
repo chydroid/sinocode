@@ -27,23 +27,23 @@ describe("ThinkingTip（思考中右侧轮换提示）", () => {
     vi.useRealTimers();
   });
 
-  it("按顺序模式显示自定义条目，字号比状态文字小一号且与状态文字间隔两个字", () => {
+  it("按顺序模式显示自定义条目，默认字号 14px 且与状态文字间隔两个字", () => {
     save({ enabled: true, mode: "custom", customText: "第一条提示\n第二条提示", order: "sequential" });
     const { container } = render(<ThinkingTip />);
     const node = tipNode(container);
     expect(node).not.toBeNull();
     expect(node!.textContent).toBe("第一条提示");
-    expect(node!.className).toContain("text-sm");
+    expect((node as HTMLElement).style.fontSize).toBe("14px");
     expect(node!.className).toContain("ml-[2rem]");
     expect(node!.getAttribute("aria-hidden")).toBe("true");
   });
 
-  it("每 6 秒切换到下一条", () => {
+  it("每 4.5 秒切换到下一条", () => {
     save({ enabled: true, mode: "custom", customText: "甲条\n乙条", order: "sequential" });
     const { container } = render(<ThinkingTip />);
     expect(tipNode(container)!.textContent).toBe("甲条");
     act(() => {
-      vi.advanceTimersByTime(6000);
+      vi.advanceTimersByTime(4500);
     });
     expect(tipNode(container)!.textContent).toBe("乙条");
   });
@@ -99,5 +99,20 @@ describe("ThinkingTip（思考中右侧轮换提示）", () => {
     const updated = tipNode(container)!;
     expect(updated.className).toContain("not-italic");
     expect((updated as HTMLElement).style.color).toBe("rgb(34, 211, 238)");
+  });
+
+  it("自定义字号与字体以内联样式生效", () => {
+    save({
+      enabled: true,
+      mode: "custom",
+      customText: "字号字体测试",
+      order: "sequential",
+      fontSize: 20,
+      fontFamily: "Georgia, serif",
+    });
+    const { container } = render(<ThinkingTip />);
+    const node = tipNode(container) as HTMLElement;
+    expect(node.style.fontSize).toBe("20px");
+    expect(node.style.fontFamily).toBe("Georgia, serif");
   });
 });

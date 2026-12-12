@@ -1391,6 +1391,8 @@ Start-Sleep -Milliseconds 300
             commands::fs::stop_preview_server,
             commands::fs::write_file_content,
             commands::fs::write_file,
+            commands::fs::project_prompt_load,
+            commands::fs::project_prompt_save,
             commands::fs::create_dir,
             commands::fs::delete_file,
             commands::fs::rename_file,

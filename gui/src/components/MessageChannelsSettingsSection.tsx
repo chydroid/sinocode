@@ -302,6 +302,32 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
         ))}
       </div>
 
+      <div className="rounded-lg border border-border bg-surface p-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-text">
+              {t("settings.channels.progress_interval")}
+            </div>
+            <div className="mt-1 text-xs text-text-tertiary">
+              {t("settings.channels.progress_interval_desc")}
+            </div>
+          </div>
+          <input
+            type="number"
+            min={0}
+            step={1}
+            value={Number(config?.channel_progress_interval ?? 5)}
+            onChange={(e) => {
+              const n = Number(e.target.value);
+              if (Number.isNaN(n)) return;
+              onFieldChange("channel_progress_interval", Math.max(0, Math.floor(n)));
+            }}
+            aria-label={t("settings.channels.progress_interval")}
+            className="input w-24 shrink-0"
+          />
+        </div>
+      </div>
+
       {webhookChannel && (
         <div className="space-y-4 p-4 rounded-lg border border-accent/30 bg-accent/5">
           <button

@@ -2,6 +2,7 @@
 // Tauri Commands - 文件系统
 // =============================================================================
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::commands::util::{get_project_root, validate_path_within_root};
@@ -310,6 +311,139 @@ pub(crate) async fn write_file(
     content: String,
 ) -> Result<(), String> {
     write_file_content(state, path, content).await
+}
+
+// =============================================================================
+// 项目提示词（项目根本地覆盖文件）
+// =============================================================================
+
+/// 项目提示词默认写入的文件名。
+///
+/// 选本地覆盖文件而不是 `SINOCODE.md`：后者在 `AGENTS.md` 存在时不会生效，
+/// 而本地覆盖会作为最具体的指令来源追加，且只从当前项目根加载。
+pub(crate) const PROJECT_PROMPT_FALLBACK_FILE: &str = "SINOCODE.local.md";
+/// 与 core `context::instructions` 的本地覆盖候选同序。
+const PROJECT_PROMPT_CANDIDATES: &[&str] =
+    &["SINOCODE.local.md", "AGENTS.local.md", "CLAUDE.local.md"];
+/// 与项目指令合并预算一致，避免 UI 写入一份注定被裁剪的提示词。
+const MAX_PROJECT_PROMPT_BYTES: usize = 64 * 1024;
+
+/// 解析项目提示词目标文件：优先编辑已存在的本地覆盖文件，否则新建默认文件。
+pub(crate) fn resolve_project_prompt_path(root: &Path) -> PathBuf {
+    PROJECT_PROMPT_CANDIDATES
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| root.join(PROJECT_PROMPT_FALLBACK_FILE))
+}
+
+fn read_project_prompt(root: &Path) -> std::io::Result<ProjectPrompt> {
+    let path = resolve_project_prompt_path(root);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let display_path = path.to_string_lossy().into_owned();
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(ProjectPrompt {
+            file_name,
+            path: display_path,
+            content: decode_file_content(&bytes),
+            exists: true,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProjectPrompt {
+            file_name,
+            path: display_path,
+            content: String::new(),
+            exists: false,
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// 写入项目提示词；内容为空白时删除文件（空白文件会占住本地覆盖候选位）。
+fn write_project_prompt(root: &Path, content: &str) -> std::io::Result<PathBuf> {
+    let path = resolve_project_prompt_path(root);
+    if content.trim().is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    } else {
+        std::fs::write(&path, content)?;
+    }
+    Ok(path)
+}
+
+/// 项目提示词需要明确的项目根；"."（未打开项目）写下去会落到应用工作目录。
+///
+/// 设置页会显式传入当前界面上的项目根，避免 `set_config` 与读盘之间的
+/// 状态竞态（刚改完根目录时 AppState 可能还没切换）。
+async fn project_prompt_root(state: &AppState, requested: Option<&str>) -> Result<PathBuf, String> {
+    let root = match requested.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(root) => root.to_string(),
+        None => get_project_root(state).await,
+    };
+    let trimmed = root.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+        return Err("请先在项目设置中选择项目根目录".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("项目根目录必须是绝对路径".to_string());
+    }
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("项目根目录不可访问: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("项目根目录不是目录: {}", path.display()));
+    }
+    Ok(path)
+}
+
+/// 读取当前项目的提示词（项目根本地覆盖文件）。
+#[tauri::command]
+pub(crate) async fn project_prompt_load(
+    state: tauri::State<'_, Arc<AppState>>,
+    project_root: Option<String>,
+) -> Result<ProjectPrompt, String> {
+    let root = project_prompt_root(&state, project_root.as_deref()).await?;
+    tokio::task::spawn_blocking(move || read_project_prompt(&root))
+        .await
+        .map_err(|e| format!("读取项目提示词任务失败: {e}"))?
+        .map_err(|e| format!("读取项目提示词失败: {e}"))
+}
+
+/// 保存当前项目的提示词并让项目上下文缓存立即失效。
+///
+/// 内容留空（或全空白）会删除提示词文件。
+#[tauri::command]
+pub(crate) async fn project_prompt_save(
+    state: tauri::State<'_, Arc<AppState>>,
+    project_root: Option<String>,
+    content: String,
+) -> Result<ProjectPrompt, String> {
+    if content.len() > MAX_PROJECT_PROMPT_BYTES {
+        return Err(format!(
+            "项目提示词超过 {} KiB 上限",
+            MAX_PROJECT_PROMPT_BYTES / 1024
+        ));
+    }
+    let root = project_prompt_root(&state, project_root.as_deref()).await?;
+    let write_root = root.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        write_project_prompt(&write_root, &content)?;
+        read_project_prompt(&write_root)
+    })
+    .await
+    .map_err(|e| format!("保存项目提示词任务失败: {e}"))?
+    .map_err(|e| format!("保存项目提示词失败: {e}"))?;
+
+    // 不依赖 mtime 粒度：显式失效，保证下一条消息就加载新提示词。
+    sinocode_core::context::invalidate_project_context(&root);
+    tracing::info!("项目提示词已保存: {}", saved.path);
+    Ok(saved)
 }
 
 /// 创建目录（兼容旧前端接口）
@@ -986,5 +1120,78 @@ mod symbol_search_tests {
         assert!(!is_source_ext("png"));
         assert!(!is_source_ext("json"));
         assert!(!is_source_ext("md"));
+    }
+}
+
+#[cfg(test)]
+mod project_prompt_tests {
+    use super::{
+        read_project_prompt, resolve_project_prompt_path, write_project_prompt,
+        PROJECT_PROMPT_FALLBACK_FILE,
+    };
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-project-prompt-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
+
+    #[test]
+    fn defaults_to_sinocode_local_when_absent() {
+        let root = temp_root("default");
+        assert_eq!(
+            resolve_project_prompt_path(&root),
+            root.join(PROJECT_PROMPT_FALLBACK_FILE)
+        );
+        let prompt = read_project_prompt(&root).expect("读取不存在的提示词应返回空值");
+        assert!(!prompt.exists);
+        assert!(prompt.content.is_empty());
+        assert_eq!(prompt.file_name, PROJECT_PROMPT_FALLBACK_FILE);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edits_existing_local_override_file() {
+        let root = temp_root("existing");
+        std::fs::write(root.join("CLAUDE.local.md"), "existing").unwrap();
+        assert_eq!(
+            resolve_project_prompt_path(&root),
+            root.join("CLAUDE.local.md")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_and_clear_roundtrip() {
+        let root = temp_root("roundtrip");
+        let path = write_project_prompt(&root, "# 项目规则\n只在本项目生效").expect("保存提示词");
+        assert_eq!(path, root.join(PROJECT_PROMPT_FALLBACK_FILE));
+
+        let prompt = read_project_prompt(&root).expect("读取提示词");
+        assert!(prompt.exists);
+        assert_eq!(prompt.content, "# 项目规则\n只在本项目生效");
+
+        write_project_prompt(&root, "   \n").expect("空白内容应删除文件");
+        let cleared = read_project_prompt(&root).expect("读取已清空提示词");
+        assert!(!cleared.exists);
+        assert!(!root.join(PROJECT_PROMPT_FALLBACK_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_prompt_is_loaded_by_core_instructions() {
+        let root = temp_root("core-load");
+        write_project_prompt(&root, "PROJECT_PROMPT_MARKER_9F3C").expect("保存提示词");
+        let loaded = sinocode_core::load_project_instructions(&root).expect("应加载项目指令");
+        assert!(
+            loaded.contains("PROJECT_PROMPT_MARKER_9F3C"),
+            "保存的项目提示词必须被 core 指令加载器识别: {loaded}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

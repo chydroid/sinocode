@@ -4342,10 +4342,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   : t("chat.thinking");
                 return (
                   <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={statusText}>
-                    <div className={`rounded-lg px-3 py-2 text-base flex items-center gap-2 ${review ? "bg-accent/10 text-accent" : "bg-surface-hover text-text-secondary"}`}>
+                    {/* 思考状态不再包一层背景框，让「思考中 + 提示」保持沉浸感；
+                        自动审查仍是独立状态，保留浅色底以区分。 */}
+                    <div className={`min-w-0 text-base flex items-center gap-2 ${review ? "rounded-lg bg-accent/10 px-3 py-2 text-accent" : "text-text-secondary"}`}>
                       <span className={`w-4 h-4 border-2 rounded-full animate-spin ${review ? "border-accent/30 border-t-accent" : "border-text-tertiary/30 border-t-text-secondary"}`} />
-                      <span>{statusText}</span>
-                      {/* 思考中右侧轮换提示：每 6 秒一条，可在设置→外观关闭或自定义 */}
+                      <span className="shrink-0">{statusText}</span>
+                      {/* 思考中右侧轮换提示：每 4.5 秒一条，可在设置→外观关闭、自定义内容与字号字体 */}
                       {!review && <ThinkingTip />}
                     </div>
                   </div>

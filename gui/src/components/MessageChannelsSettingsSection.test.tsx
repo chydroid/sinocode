@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
 import { listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
 import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
+import type { AppConfig } from "../types";
 import { I18nProvider } from "../i18n";
 import { mockInvoke } from "../test/setup";
 
@@ -103,6 +104,36 @@ describe("消息渠道配置步骤", () => {
 
     fireEvent.click(screen.getByText("平台配置步骤"));
     expect(screen.queryByText(firstStep)).not.toBeInTheDocument();
+  });
+});
+
+describe("渠道任务进度回发间隔", () => {
+  it("在消息渠道页展示并写回 channel_progress_interval", async () => {
+    const onFieldChange = vi.fn();
+    mockInvoke((cmd) => {
+      if (cmd === "message_channel_status") return Promise.resolve({});
+      if (cmd === "get_config") return Promise.resolve({ language: "zh-CN" });
+      return Promise.resolve(undefined);
+    });
+
+    render(
+      <I18nProvider>
+        <MessageChannelsSettingsSection
+          config={{ channel_progress_interval: 7 } as AppConfig}
+          onFieldChange={onFieldChange}
+          onSave={() => Promise.resolve()}
+        />
+      </I18nProvider>
+    );
+
+    const input = screen.getByLabelText("渠道任务进度回发间隔") as HTMLInputElement;
+    expect(input.value).toBe("7");
+
+    fireEvent.change(input, { target: { value: "3" } });
+    expect(onFieldChange).toHaveBeenCalledWith("channel_progress_interval", 3);
+
+    fireEvent.change(input, { target: { value: "-2" } });
+    expect(onFieldChange).toHaveBeenLastCalledWith("channel_progress_interval", 0);
   });
 });
 

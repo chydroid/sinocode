@@ -3,6 +3,9 @@ import {
   BUILTIN_THINKING_TIPS,
   DEFAULT_THINKING_TIPS_SETTINGS,
   MAX_CUSTOM_TIP_CHARS,
+  THINKING_TIP_FONT_SIZE_MAX,
+  THINKING_TIP_FONT_SIZE_MIN,
+  THINKING_TIP_INTERVAL_MS,
   THINKING_TIPS_CHANGED_EVENT,
   THINKING_TIPS_STORAGE_KEY,
   __resetThinkingTipRotationForTest,
@@ -73,10 +76,35 @@ describe("normalizeThinkingTipsSettings", () => {
     expect(normalizeThinkingTipsSettings({ fontStyle: "bold" }).fontStyle).toBe("italic");
   });
 
+  it("字号限制在 8–24px，非法值回落默认 14px", () => {
+    expect(normalizeThinkingTipsSettings({ fontSize: 20 }).fontSize).toBe(20);
+    expect(normalizeThinkingTipsSettings({ fontSize: 8 }).fontSize).toBe(THINKING_TIP_FONT_SIZE_MIN);
+    expect(normalizeThinkingTipsSettings({ fontSize: 24 }).fontSize).toBe(THINKING_TIP_FONT_SIZE_MAX);
+    expect(normalizeThinkingTipsSettings({ fontSize: 2 }).fontSize).toBe(THINKING_TIP_FONT_SIZE_MIN);
+    expect(normalizeThinkingTipsSettings({ fontSize: 99 }).fontSize).toBe(THINKING_TIP_FONT_SIZE_MAX);
+    expect(normalizeThinkingTipsSettings({ fontSize: 13.6 }).fontSize).toBe(14);
+    expect(normalizeThinkingTipsSettings({ fontSize: "20" }).fontSize).toBe(14);
+  });
+
+  it("字体族去控制字符、限长，非字符串回落空", () => {
+    expect(normalizeThinkingTipsSettings({ fontFamily: "  Georgia, serif  " }).fontFamily).toBe("Georgia, serif");
+    expect(normalizeThinkingTipsSettings({ fontFamily: `A${String.fromCharCode(0)}B` }).fontFamily).toBe("AB");
+    expect(normalizeThinkingTipsSettings({ fontFamily: 42 }).fontFamily).toBe("");
+  });
+
   it("保留合法字段", () => {
     expect(
       normalizeThinkingTipsSettings({ enabled: false, mode: "mixed", customText: "a", order: "sequential" }),
-    ).toEqual({ enabled: false, mode: "mixed", customText: "a", order: "sequential", fontStyle: "italic", color: "" });
+    ).toEqual({
+        enabled: false,
+        mode: "mixed",
+        customText: "a",
+        order: "sequential",
+        fontStyle: "italic",
+        fontSize: 14,
+        fontFamily: "",
+        color: "",
+      });
   });
 });
 
@@ -136,7 +164,16 @@ describe("设置持久化", () => {
     const listener = vi.fn();
     window.addEventListener(THINKING_TIPS_CHANGED_EVENT, listener);
     const next = saveThinkingTipsSettings(settings({ enabled: false, mode: "custom", customText: "考研词汇" }));
-    expect(next).toEqual({ enabled: false, mode: "custom", customText: "考研词汇", order: "shuffle", fontStyle: "italic", color: "" });
+    expect(next).toEqual({
+      enabled: false,
+      mode: "custom",
+      customText: "考研词汇",
+      order: "shuffle",
+      fontStyle: "italic",
+      fontSize: 14,
+      fontFamily: "",
+      color: "",
+    });
     expect(loadThinkingTipsSettings()).toEqual(next);
     expect(listener).toHaveBeenCalledTimes(1);
     window.removeEventListener(THINKING_TIPS_CHANGED_EVENT, listener);
@@ -159,12 +196,12 @@ describe("轮播状态 store", () => {
     vi.useRealTimers();
   });
 
-  it("启用后立即产出第一条，每 6 秒轮换", () => {
+  it("启用后立即产出第一条，每 4.5 秒轮换", () => {
     applyThinkingTipsSettings(settings({ mode: "custom", customText: "第一条\n第二条", order: "sequential" }));
     const seen: Array<string | null> = [];
     const unsubscribe = subscribeThinkingTipRotation(() => seen.push(getThinkingTipSnapshot()));
     expect(getThinkingTipSnapshot()).toBe("第一条");
-    vi.advanceTimersByTime(6000);
+    vi.advanceTimersByTime(THINKING_TIP_INTERVAL_MS);
     expect(seen).toContain("第二条");
     unsubscribe();
   });
@@ -183,7 +220,7 @@ describe("轮播状态 store", () => {
     const cfg = settings({ mode: "custom", customText: "甲\n乙", order: "sequential" });
     applyThinkingTipsSettings(cfg);
     const unsubscribe = subscribeThinkingTipRotation(() => {});
-    vi.advanceTimersByTime(6000);
+    vi.advanceTimersByTime(THINKING_TIP_INTERVAL_MS);
     expect(getThinkingTipSnapshot()).toBe("乙");
     applyThinkingTipsSettings(cfg);
     // 重复应用不应重置回第一条

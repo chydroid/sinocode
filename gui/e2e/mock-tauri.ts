@@ -72,6 +72,19 @@ export async function mockTauriAPI(
         project_root: "/tmp",
         plan_mode: false,
       },
+      // 项目提示词编辑器（项目设置页）：返回真实形状，避免 null.content 崩溃
+      project_prompt_load: {
+        fileName: "SINOCODE.local.md",
+        path: "/tmp/SINOCODE.local.md",
+        content: "",
+        exists: false,
+      },
+      project_prompt_save: {
+        fileName: "SINOCODE.local.md",
+        path: "/tmp/SINOCODE.local.md",
+        content: "",
+        exists: true,
+      },
       health_check: true,
       list_plugins: [],
       list_installed_packages: [],

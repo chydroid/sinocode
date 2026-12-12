@@ -6,6 +6,8 @@ import { UpdateSettings } from "./UpdateSettings";
 import PluginSettingsSection from "./PluginSettingsSection";
 import {
   BUILTIN_THINKING_TIPS,
+  THINKING_TIP_FONT_SIZE_MAX,
+  THINKING_TIP_FONT_SIZE_MIN,
   THINKING_TIP_INTERVAL_MS,
   loadThinkingTipsSettings,
   parseCustomTips,
@@ -70,6 +72,7 @@ import {
 import { buildSelectModelGroups } from "../utils/modelGroups";
 import { useI18n, type Language, type TranslationKey } from "../i18n";
 import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
+import ProjectPromptSettings from "./ProjectPromptSettings";
 import MediaModelSettings from "./MediaModelSettings";
 import ToolBrowserTab from "./ToolBrowserTab";
 import { applyAccentColor, DEFAULT_ACCENT, normalizeAccent } from "../services/accentColor";
@@ -3212,6 +3215,21 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             </SettingField>
 
             <SettingField
+              label="保存时自动格式化"
+              description="Ctrl+S 保存文件时自动运行对应 formatter（rustfmt/prettier/black/gofmt）"
+              inline
+            >
+              <ToggleSwitch
+                checked={autoFormat}
+                onChange={(v) => {
+                  setAutoFormat(v);
+                  try { localStorage.setItem("sinocode:autoFormat", String(v)); } catch { /* ignore */ }
+                }}
+                label="保存时自动格式化"
+              />
+            </SettingField>
+
+            <SettingField
               label="信任工具"
               description="自动信任的工具列表（逗号分隔，如 read_file,write_file,list_directory）"
               saving={savingKey === "trusted_tools"}
@@ -3882,6 +3900,62 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                     <option value="normal">{t("settings.appearance.thinking_tips_style_normal")}</option>
                   </select>
                 </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-text-secondary mb-1">
+                      {t("settings.appearance.thinking_tips_font_size")}
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={THINKING_TIP_FONT_SIZE_MIN}
+                        max={THINKING_TIP_FONT_SIZE_MAX}
+                        step={1}
+                        value={thinkingTips.fontSize}
+                        onChange={(e) => updateThinkingTips({ fontSize: Number(e.target.value) })}
+                        aria-label={t("settings.appearance.thinking_tips_font_size")}
+                        className="flex-1 accent-accent"
+                      />
+                      <span className="w-10 text-right text-xs font-mono text-text-secondary">
+                        {thinkingTips.fontSize}px
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-text-tertiary">
+                      {t("settings.appearance.thinking_tips_font_size_hint", {
+                        min: THINKING_TIP_FONT_SIZE_MIN,
+                        max: THINKING_TIP_FONT_SIZE_MAX,
+                      })}
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-text-secondary mb-1">
+                      {t("settings.appearance.thinking_tips_font_family")}
+                    </label>
+                    <input
+                      type="text"
+                      value={thinkingTips.fontFamily}
+                      onChange={(e) => updateThinkingTips({ fontFamily: e.target.value })}
+                      aria-label={t("settings.appearance.thinking_tips_font_family")}
+                      placeholder={t("settings.appearance.thinking_tips_font_family_placeholder")}
+                      list="thinking-tip-font-families"
+                      className="input w-full"
+                    />
+                    <datalist id="thinking-tip-font-families">
+                      <option value="Microsoft YaHei" />
+                      <option value="PingFang SC" />
+                      <option value="Noto Sans SC" />
+                      <option value="Source Han Sans SC" />
+                      <option value="SimSun" />
+                      <option value="KaiTi" />
+                      <option value="Segoe UI" />
+                      <option value="Georgia" />
+                      <option value="monospace" />
+                    </datalist>
+                    <p className="mt-1 text-xs text-text-tertiary">
+                      {t("settings.appearance.thinking_tips_font_family_hint")}
+                    </p>
+                  </div>
+                </div>
                 <div>
                   <label className="block text-xs text-text-secondary mb-1">
                     {t("settings.appearance.thinking_tips_color")}
@@ -3914,7 +3988,11 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   <span className="shrink-0">{t("settings.appearance.thinking_tips_preview")}</span>
                   <span
                     className={`thinking-tip truncate ${thinkingTips.fontStyle === "normal" ? "not-italic" : "italic"}`}
-                    style={thinkingTips.color ? { color: thinkingTips.color } : undefined}
+                    style={{
+                      fontSize: `${thinkingTips.fontSize}px`,
+                      ...(thinkingTips.fontFamily ? { fontFamily: thinkingTips.fontFamily } : {}),
+                      ...(thinkingTips.color ? { color: thinkingTips.color } : {}),
+                    }}
                     title={thinkingTipPreview}
                   >
                     {thinkingTipPreview ? `“${thinkingTipPreview}”` : "—"}
@@ -3929,19 +4007,6 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   </button>
                 </div>
               </div>
-            </SettingField>
-            <SettingField
-              label="保存时自动格式化"
-              description="Ctrl+S 保存文件时自动运行对应 formatter（rustfmt/prettier/black/gofmt）"
-            >
-              <ToggleSwitch
-                checked={autoFormat}
-                onChange={(v) => {
-                  setAutoFormat(v);
-                  try { localStorage.setItem("sinocode:autoFormat", String(v)); } catch { /* ignore */ }
-                }}
-                label="保存时自动格式化"
-              />
             </SettingField>
           </div>
         );
@@ -4464,24 +4529,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               </div>
             </SettingField>
             <SettingField
-              label="渠道任务进度回发间隔"
-              description="长任务执行中，每完成 N 次迭代向消息渠道（微信/钉钉等）回发一条进度报告（含迭代次数、工具调用次数、TODO 进度）。设为 0 关闭。仅对渠道触发的任务生效。"
-              saving={savingKey === "channel_progress_interval"}
-              saved={savedKey === "channel_progress_interval"}
+              label={t("settings.project_prompt.title")}
+              description={t("settings.project_prompt.desc")}
             >
-              <input
-                type="number"
-                min={0}
-                value={config.channel_progress_interval ?? 5}
-                onChange={(e) =>
-                  updateConfig(
-                    "channel_progress_interval",
-                    e.target.value,
-                  )
-                }
-                placeholder="5"
-                className="input w-32"
-              />
+              <ProjectPromptSettings projectRoot={config.project_root ?? ""} />
             </SettingField>
           </div>
         );

@@ -1,4 +1,4 @@
-// 等待提示（「思考中...」右侧每 6 秒轮换一条的提示语）的数据与设置。
+// 等待提示（「思考中...」右侧每 4.5 秒轮换一条的提示语）的数据与设置。
 //
 // 设计要点：
 // - 内置约 100 条短提示（10–25 字），覆盖提示词技巧 / 快捷键 / 使用技巧；
@@ -23,12 +23,21 @@ export interface ThinkingTipsSettings {
   order: ThinkingTipOrder;
   /** 字体样式：斜体（默认）/ 常规 */
   fontStyle: ThinkingTipFontStyle;
+  /** 字号（px），限制在 8–24，默认 14 */
+  fontSize: number;
+  /** 字体族（CSS font-family）；空 = 跟随界面字体 */
+  fontFamily: string;
   /** 自定义颜色（#rrggbb）；留空 = 跟随主题默认（深色/高对比淡黄、浅色琥珀） */
   color: string;
 }
 
-/** 轮换周期：每 6 秒换一条 */
-export const THINKING_TIP_INTERVAL_MS = 6000;
+/** 轮换周期：每 4.5 秒换一条 */
+export const THINKING_TIP_INTERVAL_MS = 4500;
+export const THINKING_TIP_FONT_SIZE_MIN = 8;
+export const THINKING_TIP_FONT_SIZE_MAX = 24;
+export const THINKING_TIP_FONT_SIZE_DEFAULT = 14;
+/** 字体族输入长度上限：避免把超长字符串写进内联样式 */
+const MAX_FONT_FAMILY_CHARS = 120;
 export const THINKING_TIPS_STORAGE_KEY = "sinocode:thinkingTips";
 /** 设置变更事件：同一窗口内即时生效（跨窗口另由 storage 事件兜底） */
 export const THINKING_TIPS_CHANGED_EVENT = "sinocode:thinking-tips-changed";
@@ -43,6 +52,8 @@ export const DEFAULT_THINKING_TIPS_SETTINGS: ThinkingTipsSettings = {
   customText: "",
   order: "shuffle",
   fontStyle: "italic",
+  fontSize: THINKING_TIP_FONT_SIZE_DEFAULT,
+  fontFamily: "",
   color: "",
 };
 
@@ -126,7 +137,7 @@ export const BUILTIN_THINKING_TIPS: readonly string[] = [
   "文件变更卡片可一键接受或还原",
   "每条用户消息都能复制链接",
   "会话可导出为 HTML 或 Markdown",
-  "思考提示每 6 秒换一条",
+  "思考提示每 4.5 秒换一条",
   "外观设置可关闭或自定义提示",
   "自定义提示可放考研词汇和名言",
   "把项目约束写进 AGENTS.md",
@@ -200,9 +211,21 @@ export function normalizeThinkingTipsSettings(raw: unknown): ThinkingTipsSetting
     typeof raw.fontStyle === "string" && (VALID_FONT_STYLES as readonly string[]).includes(raw.fontStyle)
       ? (raw.fontStyle as ThinkingTipFontStyle)
       : DEFAULT_THINKING_TIPS_SETTINGS.fontStyle;
+  const rawFontSize = typeof raw.fontSize === "number" ? raw.fontSize : NaN;
+  const fontSize = Number.isFinite(rawFontSize)
+    ? Math.min(
+        THINKING_TIP_FONT_SIZE_MAX,
+        Math.max(THINKING_TIP_FONT_SIZE_MIN, Math.round(rawFontSize)),
+      )
+    : THINKING_TIP_FONT_SIZE_DEFAULT;
+  // 字体族只作为单条 CSS 值使用；去掉控制字符并限长，避免把超长/畸形字符串写进样式
+  const fontFamily =
+    typeof raw.fontFamily === "string"
+      ? raw.fontFamily.replace(/[\u0000-\u001f]/g, "").trim().slice(0, MAX_FONT_FAMILY_CHARS)
+      : "";
   // 颜色只接受 #rrggbb：既避免把任意字符串写进内联样式，也符合取色器输出
   const color = typeof raw.color === "string" && /^#[0-9a-fA-F]{6}$/.test(raw.color.trim()) ? raw.color.trim() : "";
-  return { enabled, mode, customText, order, fontStyle, color };
+  return { enabled, mode, customText, order, fontStyle, fontSize, fontFamily, color };
 }
 
 export function loadThinkingTipsSettings(): ThinkingTipsSettings {

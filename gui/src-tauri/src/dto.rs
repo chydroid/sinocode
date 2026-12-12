@@ -387,6 +387,20 @@ pub(crate) struct ProjectFile {
     pub(crate) name: String,
 }
 
+/// 项目级提示词（项目根本地覆盖文件，如 SINOCODE.local.md）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectPrompt {
+    /// 文件名（界面展示）
+    pub(crate) file_name: String,
+    /// 绝对路径
+    pub(crate) path: String,
+    /// 当前内容；文件不存在时为空
+    pub(crate) content: String,
+    /// 文件是否已存在（false 表示保存时新建）
+    pub(crate) exists: bool,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct InlineEditRequest {
     pub(crate) file_path: String,
