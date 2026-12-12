@@ -177,3 +177,49 @@ describe("聊天内容显示框圆角与指令输入框一致（rounded-xl）", 
     expect(card.className).toContain("rounded-xl");
   });
 });
+
+describe("压缩进行中的临时提示（不套警告卡片框）", () => {
+  const renderWarning = (content: string) =>
+    render(
+      <I18nProvider>
+        <MessageItem
+          item={{ type: "warning", content } as ChatDisplayItem}
+          index={0}
+          isStreaming={false}
+          isExpanded={false}
+          onToggleExpand={vi.fn()}
+          onApproval={vi.fn()}
+          isRunning
+        />
+      </I18nProvider>
+    );
+
+  /// 提示行外层（承载边框/底色的那个 div）
+  const boxOf = (text: string) => {
+    const node = screen.getByText(text).parentElement?.parentElement;
+    if (!node) throw new Error("未找到提示行外层");
+    return node as HTMLElement;
+  };
+
+  it("正在执行上下文压缩：无边框、无背景、无圆角且居中", () => {
+    renderWarning("正在执行上下文压缩，请稍候...");
+    const box = boxOf("正在执行上下文压缩，请稍候...");
+    expect(box.dataset.compactionProgress).toBe("true");
+    expect(box.className).not.toContain("border");
+    expect(box.className).not.toContain("bg-warning");
+    expect(box.className).not.toContain("rounded");
+    // 文字仍按警告色提示，保证弱对比下可读
+    expect(box.className).toContain("text-warning");
+    // 居中：外层 justify-center + 文本 text-center
+    expect(box.className).toContain("text-center");
+    expect(box.parentElement?.className).toContain("justify-center");
+  });
+
+  it("其它警告保持原有卡片样式（边框 + 底色）", () => {
+    renderWarning("空响应，已自动重试");
+    const box = boxOf("空响应，已自动重试");
+    expect(box.dataset.compactionProgress).toBeUndefined();
+    expect(box.className).toContain("border-warning/30");
+    expect(box.className).toContain("bg-warning/15");
+  });
+});

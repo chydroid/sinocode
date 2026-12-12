@@ -19,6 +19,7 @@ import { isFileEditingTool, showsDiffHint } from "../../utils/toolRegistry";
 import {
   type ChatDisplayItem,
   type ToolCallDisplayItem,
+  COMPACTION_PROGRESS_PREFIX,
   getItemId,
   cleanToolErrorReason,
   fallbackToolErrorText,
@@ -848,14 +849,32 @@ export const MessageItem = memo(
           </div>
         );
       case "warning": {
+        // 压缩进行中的临时提示只是一行状态文字：不画边框、不给底色
+        // （2026-12-12 用户要求；压缩完成即被摘要卡片替换）。
+        const isCompactionProgress = item.content.startsWith(
+          COMPACTION_PROGRESS_PREFIX
+        );
         // R20-FE-003: 空响应/守门提示折叠显示 — 只显示首行摘要，详情可展开
         const lines = item.content.split("\n");
         const hasDetails = lines.length > 1;
         const summary = lines[0];
         const details = lines.slice(1).join("\n").trim();
         return (
-          <div className="flex justify-start">
-            <div className="max-w-[90%] rounded-xl px-3 py-2 text-sm bg-warning/15 text-warning border border-warning/30">
+          <div
+            className={`flex ${
+              isCompactionProgress ? "justify-center" : "justify-start"
+            }`}
+          >
+            <div
+              className={
+                isCompactionProgress
+                  ? "max-w-[90%] text-sm text-warning whitespace-pre-wrap text-center"
+                  : "max-w-[90%] rounded-xl px-3 py-2 text-sm bg-warning/15 text-warning border border-warning/30"
+              }
+              data-compaction-progress={
+                isCompactionProgress ? "true" : undefined
+              }
+            >
               <div className="flex items-start gap-1">
                 <span className="whitespace-pre-wrap flex-1">{summary}</span>
                 {hasDetails && (

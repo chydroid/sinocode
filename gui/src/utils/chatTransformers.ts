@@ -207,6 +207,11 @@ export type ChatDisplayItem = (
   _id?: string;
 };
 
+// 压缩进行中的临时提示（core 侧文案前缀）：只在压缩进行中展示，压缩摘要
+// 卡片出现后由 pushCompactionItem 清除。GUI 把它渲染成一行状态文字，
+// 不套警告卡片的边框/底色（2026-12-12 用户要求）。
+export const COMPACTION_PROGRESS_PREFIX = "正在执行上下文压缩";
+
 // 从 compaction 事件生成可折叠的摘要显示项。
 // 优先使用后端 LLM 摘要（summary 字段）并结构化解析 read-files/modified-files；
 // 摘要缺失时降级为事件的简短提示文本。
@@ -217,7 +222,7 @@ function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): 
   // 该提示仅在压缩进行中展示，压缩摘要卡片出现后不再有意义。
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
-    if (it.type === "warning" && it.content.startsWith("正在执行上下文压缩")) {
+    if (it.type === "warning" && it.content.startsWith(COMPACTION_PROGRESS_PREFIX)) {
       items.splice(i, 1);
     }
   }
