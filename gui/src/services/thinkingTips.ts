@@ -31,8 +31,8 @@ export interface ThinkingTipsSettings {
   color: string;
 }
 
-/** 轮换周期：每 4.5 秒换一条 */
-export const THINKING_TIP_INTERVAL_MS = 4500;
+/** 轮换周期：每 3.5 秒换一条 */
+export const THINKING_TIP_INTERVAL_MS = 3500;
 export const THINKING_TIP_FONT_SIZE_MIN = 8;
 export const THINKING_TIP_FONT_SIZE_MAX = 24;
 export const THINKING_TIP_FONT_SIZE_DEFAULT = 14;
@@ -137,7 +137,7 @@ export const BUILTIN_THINKING_TIPS: readonly string[] = [
   "文件变更卡片可一键接受或还原",
   "每条用户消息都能复制链接",
   "会话可导出为 HTML 或 Markdown",
-  "思考提示每 4.5 秒换一条",
+  "思考提示每 3.5 秒换一条",
   "外观设置可关闭或自定义提示",
   "这里的提示内容可改成你想展示的内容，如考研词汇或名言",
   "把项目约束写进 AGENTS.md",

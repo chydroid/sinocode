@@ -410,6 +410,9 @@ pub async fn install_dsh_source(
                         Err(PluginError::Other(format!(
                             "「{}」是 DSH cordis 运行时插件（TS bundle），SinoCode 不运行 DSH TS 本体，\
                              其仓库也没有可安装的 SKILL.md/插件包内容，无法安装为可用插件。\
+                             此类插件通常属 LLM 适配器、Web UI 面板、远程控制或工具流水线型，\
+                             深度绑定 DSH 的 cordis 宿主服务（如 llm/webServer/session），\
+                             SinoCode 的 Rust agent 与 Tauri GUI 架构无法承载。\
                              请在 DSH 本体中使用原命令安装，或改装含 SKILL.md 的技能仓库。",
                             name
                         )))

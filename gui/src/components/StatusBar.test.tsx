@@ -60,6 +60,41 @@ describe("StatusBar", () => {
     expect(screen.getByText("未连接")).toBeInTheDocument();
   });
 
+  it("已连接悬停显示「已连接到 + 当前模型」，朝上且右对齐避免底缘/右缘裁切", () => {
+    renderWithTheme(<StatusBar isConnected={true} modelName="deepseek-chat" />);
+    const tip = screen.getByText("已连接").closest("[data-tooltip]");
+    if (!tip) throw new Error("连接状态项缺少悬停提示");
+    expect(tip).toHaveAttribute("data-tooltip", "已连接到 deepseek-chat");
+    expect(tip).toHaveAttribute("data-tooltip-pos", "top");
+    expect(tip).toHaveAttribute("data-tooltip-align", "right");
+  });
+
+  it("已连接但模型名未知时悬停回退为「已连接到 大模型」", () => {
+    renderWithTheme(<StatusBar isConnected={true} />);
+    const tip = screen.getByText("已连接").closest("[data-tooltip]");
+    expect(tip).toHaveAttribute("data-tooltip", "已连接到 大模型");
+  });
+
+  it("未连接悬停显示「当前未连接大模型」，同样朝上弹出", () => {
+    renderWithTheme(<StatusBar isConnected={false} />);
+    const tip = screen.getByText("未连接").closest("[data-tooltip]");
+    if (!tip) throw new Error("连接状态项缺少悬停提示");
+    expect(tip).toHaveAttribute("data-tooltip", "当前未连接大模型");
+    expect(tip).toHaveAttribute("data-tooltip-pos", "top");
+    expect(tip).toHaveAttribute("data-tooltip-align", "right");
+  });
+
+  it("未连接且有错误信息时悬停附带失败原因", () => {
+    renderWithTheme(
+      <StatusBar isConnected={false} connectionError="健康检查请求失败" />
+    );
+    const tip = screen.getByText("未连接").closest("[data-tooltip]");
+    expect(tip).toHaveAttribute(
+      "data-tooltip",
+      "当前未连接大模型：健康检查请求失败"
+    );
+  });
+
   it("显示 Plan/Act 模式切换按钮", () => {
     renderWithTheme(<StatusBar planMode={false} />);
     expect(screen.getByText("act")).toBeInTheDocument();

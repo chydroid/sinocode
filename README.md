@@ -13,7 +13,7 @@
   <a href="README.zh-CN.md">中文文档</a>
 </p>
 
-🟢 **Stable** | Current version `1.0.653`
+🟢 **Stable** | Current version `1.0.654`
 
 ## Key features
 

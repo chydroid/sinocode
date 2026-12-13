@@ -823,10 +823,13 @@ export const MessageItem = memo(
             </div>
           );
         }
+        // 系统消息是纯文本通知（/plugins、/mcp、/status 等斜杠命令输出）：单个 \n
+        // 经 Markdown 会被折叠成空格，整段挤成一行似乱码。用 pre-wrap 原样保留
+        // 换行与缩进（与 error/warning 一致），不走 Markdown 渲染。
         return (
           <div className="flex flex-col items-start">
-            <div className="max-w-[90%] border rounded-xl border-border px-3 py-2 text-xs text-text-secondary">
-              <MarkdownContent content={item.content} />
+            <div className="max-w-[90%] border rounded-xl border-border px-3 py-2 text-xs text-text-secondary whitespace-pre-wrap break-words">
+              {item.content}
             </div>
           </div>
         );

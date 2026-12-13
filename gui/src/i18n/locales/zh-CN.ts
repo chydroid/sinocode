@@ -384,7 +384,7 @@ const zhCN = {
   "settings.appearance.collapse_completed_process": "折叠完成任务过程",
   "settings.appearance.collapse_completed_process_desc": "任务完成时自动折叠本轮的工具调用等执行过程，只保留任务完成总结（可点击折叠条随时展开查看，快捷键 Ctrl+. 一键切换全部折叠/展开）。默认开启",
   "settings.appearance.thinking_tips": "思考等待提示",
-  "settings.appearance.thinking_tips_desc": "在「思考中...」右侧每 4.5 秒轮换显示一条提示（字号、字体可调），内容可以是提示词技巧、快捷键或你自定义的词汇与名言；关闭后只显示「思考中...」",
+  "settings.appearance.thinking_tips_desc": "在「思考中...」右侧每 3.5 秒轮换显示一条提示（字号、字体可调），内容可以是提示词技巧、快捷键或你自定义的词汇与名言；关闭后只显示「思考中...」",
   "settings.appearance.thinking_tips_enable": "显示轮换提示",
   "settings.appearance.thinking_tips_mode": "提示来源",
   "settings.appearance.thinking_tips_mode_builtin": "内置技巧（约 100 条）",

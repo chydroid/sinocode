@@ -196,7 +196,7 @@ describe("轮播状态 store", () => {
     vi.useRealTimers();
   });
 
-  it("启用后立即产出第一条，每 4.5 秒轮换", () => {
+  it("启用后立即产出第一条，每 3.5 秒轮换", () => {
     applyThinkingTipsSettings(settings({ mode: "custom", customText: "第一条\n第二条", order: "sequential" }));
     const seen: Array<string | null> = [];
     const unsubscribe = subscribeThinkingTipRotation(() => seen.push(getThinkingTipSnapshot()));

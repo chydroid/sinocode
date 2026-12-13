@@ -223,3 +223,37 @@ describe("压缩进行中的临时提示（不套警告卡片框）", () => {
     expect(box.className).toContain("bg-warning/15");
   });
 });
+
+describe("系统消息（斜杠命令输出）保留换行与缩进", () => {
+  const renderSystem = (content: string) =>
+    render(
+      <I18nProvider>
+        <MessageItem
+          item={{ type: "system", content } as ChatDisplayItem}
+          index={0}
+          isStreaming={false}
+          isExpanded={false}
+          onToggleExpand={vi.fn()}
+          onApproval={vi.fn()}
+          isRunning={false}
+        />
+      </I18nProvider>
+    );
+
+  it("多行输出用 pre-wrap 原样保留换行（不挤成一行似乱码）", () => {
+    const content = "🧩 插件与技能\n  插件包：2 个\n    ▶ a：描述\n    ⏸ b：描述";
+    const r = renderSystem(content);
+    const box = r.container.querySelector(".whitespace-pre-wrap");
+    expect(box).not.toBeNull();
+    // 换行与缩进逐字保留；若走 Markdown 渲染，单个 \n 会被折叠成空格
+    expect(box?.textContent).toBe(content);
+  });
+
+  it("📊 统计行仍走斜体无边框样式（不受影响）", () => {
+    const r = renderSystem("📊 本轮对话：输入100 / 输出200 tokens");
+    const box = r.container.querySelector(".italic");
+    expect(box).not.toBeNull();
+    expect(box?.textContent).toContain("📊");
+    expect(box?.className).not.toContain("border");
+  });
+});

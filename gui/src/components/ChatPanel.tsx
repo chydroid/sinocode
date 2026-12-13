@@ -4349,7 +4349,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     <div className={`min-w-0 text-base flex items-center gap-2 ${review ? "rounded-lg bg-accent/10 px-3 py-2 text-accent" : "text-text-secondary"}`}>
                       <span className={`w-4 h-4 border-2 rounded-full animate-spin ${review ? "border-accent/30 border-t-accent" : "border-text-tertiary/30 border-t-text-secondary"}`} />
                       <span className="shrink-0">{statusText}</span>
-                      {/* 思考中右侧轮换提示：每 4.5 秒一条，可在设置→外观关闭、自定义内容与字号字体 */}
+                      {/* 思考中右侧轮换提示：每 3.5 秒一条，可在设置→外观关闭、自定义内容与字号字体 */}
                       {!review && <ThinkingTip />}
                     </div>
                   </div>

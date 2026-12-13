@@ -475,16 +475,19 @@ export default function StatusBar({
           </span>
         </button>
 
-        {/* 连接状态 */}
+        {/* 连接状态：悬停显示连接到的模型；未连接时提示「当前未连接大模型」。
+            状态栏贴窗口底缘且本项在最右，tooltip 必须朝上 + 右对齐，否则被裁切。 */}
         <span
           className="flex items-center gap-1"
           data-tooltip={
             isConnected
-              ? `已连接 · ${modelName || "大模型"}`
+              ? `已连接到 ${modelName || "大模型"}`
               : connectionError
-                ? `未连接：${connectionError}`
-                : "暂未连接大模型"
+                ? `当前未连接大模型：${connectionError}`
+                : "当前未连接大模型"
           }
+          data-tooltip-pos="top"
+          data-tooltip-align="right"
         >
           {isConnected ? (
             <>

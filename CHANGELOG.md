@@ -1,3 +1,39 @@
+## [1.0.654] — 2026-12-13
+
+### 审查：近 3 次修复复核无功能问题；思考提示轮换缩短到 3.5 秒
+
+**审查结论**（逐条复核 `4b83f91a` / `ca4bdac2` / `3314f5cc` 与工作树未提交修复，无行为变更）：
+- 压缩进度提示：唯一生产发射点 `impl_step.rs::step_compact_with` 与 GUI 前缀
+  `COMPACTION_PROGRESS_PREFIX`（「正在压缩上下文」）一致；清理覆盖摘要卡片、error、done
+  与历史重放（重放不残留「进行中」）；两侧契约测试在位。
+- 思考提示文案与 30 字上限：内置 100 条互不重复，新文案 26 字在上限内。
+- `3314f5cc` 为 docs 变更（发布全量提交口径），无代码影响。
+- StatusBar tooltip 朝上 + 右对齐：CSS 层叠顺序正确（base → pos=top → align=right，
+  同特异性后者胜、属性互不冲突）；系统消息纯文本 pre-wrap：核实斜杠命令输出无 Markdown
+  标记、📊 统计行分支在前；dsh 拒绝文案为纯文本补充。
+
+### 变更：思考提示轮换周期 4.5s → 3.5s
+
+- `THINKING_TIP_INTERVAL_MS` 4500 → 3500（`gui/src/services/thinkingTips.ts`）；Settings 的
+  seconds 参数由常量派生自动跟随。
+- 同步内置提示「思考提示每 3.5 秒换一条」、zh-CN/en 设置描述、ChatPanel / index.css 注释
+  与轮换测试名称。Toast / 麦克风权限的 4500ms 与轮换无关，未动。
+
+### 随本次发布入库（工作树修复，一并提交）
+
+- StatusBar 连接状态悬停文案改「已连接到 <模型>」/「当前未连接大模型」，tooltip 朝上且
+  右对齐，避免贴窗口底缘/右缘被裁切（`index.css` 新增 `[data-tooltip-align="right"]` 规则）。
+- 聊天系统消息（/plugins、/mcp、/status 等斜杠命令输出）按纯文本 pre-wrap 渲染，逐字保留
+  换行与缩进，不再被 Markdown 折叠成一行；📊 统计行保持斜体无边框。
+- DSH cordis 运行时插件（TS bundle）拒绝文案补充架构不兼容说明；新增
+  `docs/dsh-plugin-compat-assessment.md` 评估文档。
+
+**验证**：`cargo test -p sinocode-core --lib test_step_compact_emits_visible_progress_notice`
+1 通过；`cargo test -p sinocode-plugins dsh` 16 通过；`npm run typecheck` 通过、
+`npm run test` 81 文件 / 832 用例通过（1 跳过）；发布质量门跑 `preflight.ps1 -SkipFormat`
+（CI 对等 clippy + extension-wasm + Linux cfg + 契约门禁）、`cargo test --workspace --lib --bins`
+与前端门禁。
+
 ## [1.0.653] — 2026-12-13
 
 ### 修复：代码审计确认的 10 个缺陷（更新双源 / 后台作业 / 脚本 API / 渠道与 hooks）
