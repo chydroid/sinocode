@@ -426,6 +426,17 @@ describe("rebuildDisplayItemsFromEvents", () => {
     );
   });
 
+  // 2026-12-13：「正在压缩上下文...」是纯实时进度行，重放时压缩早已结束；
+  // 若进程在压缩中途被杀（没有 compaction 事件收尾），重放会出现永远「进行中」的假状态。
+  it("压缩进度提示不在历史重放中残留", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({ type: "warning", content: "正在压缩上下文..." }),
+      makeEvent({ type: "user", content: "继续" }),
+    ]);
+    expect(items.filter((i) => i.type === "warning")).toHaveLength(0);
+    expect(items.some((i) => i.type === "user" && i.content === "继续")).toBe(true);
+  });
+
   it("user 事件透传真实 created_at，且同序列两次重放时间一致（不随重开时刻变化）", () => {
     const realTs = "2026-09-27T10:31:47.214Z";
     const items = rebuildDisplayItemsFromEvents([
@@ -665,6 +676,38 @@ describe("rebuildDisplayItemsFromEvents", () => {
 // ============================================================================
 
 describe("appendEvents", () => {
+  // 2026-12-13：压缩动作必须在进行中就可见（黄色居中一行），
+  // 压缩摘要卡片出现 / 本轮结束时必须移除，不能留下永久「正在压缩上下文...」。
+  it("压缩进度提示：压缩完成后被摘要卡片替换", () => {
+    const r1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "warning", content: "正在压缩上下文..." }),
+    ]);
+    expect(r1.items).toHaveLength(1);
+    expect(r1.items[0]).toEqual(
+      expect.objectContaining({ type: "warning", content: "正在压缩上下文..." })
+    );
+
+    const r2 = appendEvents(r1.items, r1.streaming, new Map(), [
+      makeEvent({ type: "compaction", content: "" }),
+    ]);
+    expect(r2.items.some((it) => it.type === "compaction_summary")).toBe(true);
+    expect(
+      r2.items.some((it) => it.type === "warning" && it.content.includes("正在压缩上下文"))
+    ).toBe(false);
+  });
+
+  it("压缩进度提示：本轮结束时兜底移除（压缩失败/取消不留残行）", () => {
+    const r1 = appendEvents([], null, new Map(), [
+      makeEvent({ type: "warning", content: "正在压缩上下文..." }),
+    ]);
+    const r2 = appendEvents(r1.items, r1.streaming, new Map(), [
+      makeEvent({ type: "done", content: "" }),
+    ]);
+    expect(
+      r2.items.some((it) => it.type === "warning" && it.content.includes("正在压缩上下文"))
+    ).toBe(false);
+  });
+
   it("初始空 items + user 事件 → 1 个 user item", () => {
     const result = appendEvents([], null, new Map(), [
       makeEvent({ type: "user", content: "hi" }),

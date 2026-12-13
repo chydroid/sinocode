@@ -4315,6 +4315,38 @@ async fn test_llm_compaction_failure_keeps_conversation_history() {
     );
 }
 
+/// 2026-12-13：压缩「进行中」必须对用户可见。
+///
+/// 用户反馈：自动压缩期间界面没有任何提示，误以为任务停止。GUI 按前缀
+/// `chatTransformers::COMPACTION_PROGRESS_PREFIX` 把该 Warning 渲染成
+/// 黄色居中、无背景无框线的一行状态文字，压缩摘要卡片出现时再移除。
+/// 这里钉住生产调用点真的发出了这条提示，且文案与前端前缀一致。
+#[tokio::test]
+async fn test_step_compact_emits_visible_progress_notice() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_session_id("compact-progress-notice");
+
+    agent.transition_to(AgentState::Compacting, None);
+    for text in ["第一个问题", "第一个回答", "第二个问题", "第二个回答"] {
+        agent.messages.push(ChatMessage::user(text));
+    }
+
+    agent.step_compact_with("").await.expect("压缩应干净返回");
+
+    let mut notices = Vec::new();
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::Warning(text) = event {
+                notices.push(text);
+            }
+        }
+    }
+    assert!(
+        notices.iter().any(|w| w == "正在压缩上下文..."),
+        "压缩开始必须发出用户可见的进度提示（GUI 按此前缀渲染），实际事件: {notices:?}"
+    );
+}
+
 /// P0-1：FinishTurn 钩子未设置 HookManager 时应静默无副作用
 #[tokio::test]
 async fn test_p01_finish_turn_no_hook_manager() {

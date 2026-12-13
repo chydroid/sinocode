@@ -2091,12 +2091,15 @@ impl AgentLoop {
 
         // R1.3j: 在压缩开始前发送心跳事件，防止前端超时
         // 压缩过程（特别是 LLM 摘要压缩）可能需要较长时间，
-        // 需要在压缩开始时重置前端的超时计时器
+        // 需要在压缩开始时重置前端的超时计时器。
+        //
+        // 2026-12-13：文案统一为「正在压缩上下文...」，GUI 按前缀
+        // （chatTransformers::COMPACTION_PROGRESS_PREFIX）渲染成黄色居中、
+        // 无背景无框线的一行状态文字；压缩摘要卡片出现时按同一前缀移除，
+        // 保证「压缩进行中」与「压缩已完成」两态都可见。
         let _ = self
             .event_tx
-            .send(AgentStreamEvent::Warning(
-                "正在执行上下文压缩，请稍候...".to_string(),
-            ))
+            .send(AgentStreamEvent::Warning("正在压缩上下文...".to_string()))
             .await;
 
         // 先尝试 LLM 摘要压缩（语义保留更好）

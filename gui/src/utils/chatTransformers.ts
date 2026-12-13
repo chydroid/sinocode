@@ -208,9 +208,21 @@ export type ChatDisplayItem = (
 };
 
 // 压缩进行中的临时提示（core 侧文案前缀）：只在压缩进行中展示，压缩摘要
-// 卡片出现后由 pushCompactionItem 清除。GUI 把它渲染成一行状态文字，
+// 卡片出现后由 pushCompactionItem 清除；压缩失败/本轮结束时由
+// clearCompactionProgress 兜底清除。GUI 把它渲染成一行状态文字，
 // 不套警告卡片的边框/底色（2026-12-12 用户要求）。
-export const COMPACTION_PROGRESS_PREFIX = "正在执行上下文压缩";
+// 文案与 `step_compact_with` 里发出的进度 Warning 保持一致。
+export const COMPACTION_PROGRESS_PREFIX = "正在压缩上下文";
+
+/// 移除「正在压缩上下文...」临时提示行（压缩结束/失败/本轮结束时兜底）。
+function clearCompactionProgress(items: ChatDisplayItem[]): void {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.type === "warning" && it.content.startsWith(COMPACTION_PROGRESS_PREFIX)) {
+      items.splice(i, 1);
+    }
+  }
+}
 
 // 从 compaction 事件生成可折叠的摘要显示项。
 // 优先使用后端 LLM 摘要（summary 字段）并结构化解析 read-files/modified-files；
@@ -218,14 +230,9 @@ export const COMPACTION_PROGRESS_PREFIX = "正在执行上下文压缩";
 function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): void {
   const summary = event.summary?.trim() || event.content?.trim() || "";
   const parsed = summary ? parseCompactionSummary(summary) : null;
-  // 压缩已完成后，移除压缩开始时的临时"正在执行上下文压缩，请稍候..."提示，
+  // 压缩已完成后，移除压缩开始时的临时「正在压缩上下文...」提示，
   // 该提示仅在压缩进行中展示，压缩摘要卡片出现后不再有意义。
-  for (let i = items.length - 1; i >= 0; i--) {
-    const it = items[i];
-    if (it.type === "warning" && it.content.startsWith(COMPACTION_PROGRESS_PREFIX)) {
-      items.splice(i, 1);
-    }
-  }
+  clearCompactionProgress(items);
   items.push({
     type: "compaction_summary",
     header: "上下文已自动压缩",
@@ -1040,12 +1047,19 @@ export function rebuildDisplayItemsFromEvents(
         flushAssistant();
         // 任务终止：将残留的 running 工具卡片标记为 interrupted
         markRunningToolsInterrupted(items);
+        // 压缩失败/中止时不留下「正在压缩上下文...」临时行
+        clearCompactionProgress(items);
         errorAfterLastUser = true;
         items.push({ type: "error", content: event.content || "未知错误" });
         break;
       case "warning":
         flushAssistant();
-        items.push({ type: "warning", content: event.content || "" });
+        // 「正在压缩上下文...」是纯实时进度行：重放历史时压缩早已结束，
+        // 若照原样重放（尤其是进程在压缩中途被杀、没有 compaction 事件收尾的会话），
+        // 会在历史末尾留下一条永远「进行中」的假状态，故不入显示项。
+        if (!(event.content || "").startsWith(COMPACTION_PROGRESS_PREFIX)) {
+          items.push({ type: "warning", content: event.content || "" });
+        }
         break;
       // R-FIX-2026-10-12：斜杠系统命令的执行结果回执（灰色信息框）。
       // 原与 command_output 等一同「不产生展示项」，导致后端发出的 system 事件
@@ -1141,6 +1155,8 @@ export function rebuildDisplayItemsFromEvents(
         // 任务完成：将残留的 running 工具卡片标记为 interrupted
         flushAssistant();
         markRunningToolsInterrupted(items);
+        // 本轮结束：压缩若未以 compaction 事件收尾（失败/取消），临时行不能留到下次打开
+        clearCompactionProgress(items);
         // v1.0.315：无工具调用的纯问答直接加卡片（保持原行为）；
         // 有工具调用的任务先检查是否真的终态（避免选择性完成误报）
         if (!items.some((item) => item.type === "task_summary")) {
@@ -1640,6 +1656,7 @@ export function appendEvents(
       }
       case "error":
         flushStreaming();
+        clearCompactionProgress(newItems);
         const errorContent = event.content || "未知错误";
         if (errorContent.trim().length >= 2) {
           newItems.push({ type: "error", content: errorContent });
@@ -1649,6 +1666,11 @@ export function appendEvents(
         flushStreaming();
         const warningContent = event.content || "";
         if (warningContent.trim().length >= 2) {
+          // 压缩进度是单实例状态行：重复的「正在压缩上下文...」先去重再追加，
+          // 避免连续压缩在列表里堆出多行同样的提示。
+          if (warningContent.startsWith(COMPACTION_PROGRESS_PREFIX)) {
+            clearCompactionProgress(newItems);
+          }
           newItems.push({ type: "warning", content: warningContent });
         }
         break;
@@ -1662,6 +1684,7 @@ export function appendEvents(
         break;
       case "done":
         flushStreaming();
+        clearCompactionProgress(newItems);
         // ── 完善 <summary-start> 标志功能 ──
         // 任务完成总结在 run 结束时才可确定（即最后一个助手消息）。判断依据：
         // 1) 最后一个 user 消息之后是否出现过工具调用（跨批次持久——工具调用可能发生在

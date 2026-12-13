@@ -201,9 +201,9 @@ describe("压缩进行中的临时提示（不套警告卡片框）", () => {
     return node as HTMLElement;
   };
 
-  it("正在执行上下文压缩：无边框、无背景、无圆角且居中", () => {
-    renderWarning("正在执行上下文压缩，请稍候...");
-    const box = boxOf("正在执行上下文压缩，请稍候...");
+  it("正在压缩上下文：无边框、无背景、无圆角且居中", () => {
+    renderWarning("正在压缩上下文...");
+    const box = boxOf("正在压缩上下文...");
     expect(box.dataset.compactionProgress).toBe("true");
     expect(box.className).not.toContain("border");
     expect(box.className).not.toContain("bg-warning");
