@@ -271,6 +271,43 @@ impl ConnectorManager {
         }
         *self.status.write().await = ConnectorStatus::default();
     }
+
+    /// 断开**单个**渠道。未知渠道返回 Err 且不触碰其它渠道。
+    ///
+    /// 回归（2026-12-13 审计）：渠道详情面板里的「断开连接」原先调无参
+    /// `message_channel_disconnect` → `disconnect_all()`，在钉钉面板点一下会把
+    /// 企微/ClawBot 长连接一起 abort，入站消息全部停摆。
+    ///
+    /// 锁顺序与 `disconnect_all` 一致：先取连接句柄（释放其锁），再写 status。
+    pub async fn disconnect_channel(&self, channel: &str) -> Result<(), String> {
+        match channel {
+            "dingtalk" => {
+                let handle = self.dingtalk.lock().await.take();
+                if let Some(h) = handle {
+                    h.abort();
+                }
+                self.status.write().await.dingtalk = false;
+            }
+            "wecom" => {
+                let pair = self.wecom.lock().await.take();
+                if let Some((client, h)) = pair {
+                    h.abort();
+                    client.disconnect();
+                }
+                self.status.write().await.wecom = false;
+            }
+            "clawbot" => {
+                let pair = self.clawbot.lock().await.take();
+                if let Some((client, h)) = pair {
+                    h.abort();
+                    client.stop().await;
+                }
+                self.status.write().await.clawbot = false;
+            }
+            other => return Err(format!("未知消息渠道: {other}")),
+        }
+        Ok(())
+    }
 }
 
 // ── 钉钉 Stream ──
@@ -760,5 +797,24 @@ mod tests {
         // 释放后立即可获取。
         let g2 = m2.channel_processing_lock().lock().await;
         drop(g2);
+    }
+
+    /// 回归（2026-12-13 审计）：单渠道断开不得触碰其它渠道。
+    ///
+    /// 旧实现：渠道详情面板的「断开连接」调用无参 `message_channel_disconnect`
+    /// → `disconnect_all()`，在钉钉面板点一下会把企微/ClawBot 一起 abort。
+    #[tokio::test]
+    async fn disconnect_channel_only_touches_target() {
+        let mgr = super::ConnectorManager::default();
+        assert!(
+            mgr.disconnect_channel("unknown").await.is_err(),
+            "未知渠道必须返回错误，不能静默断开全部"
+        );
+        {
+            let status = mgr.status.read().await;
+            assert!(!status.dingtalk && !status.wecom && !status.clawbot);
+        }
+        assert!(mgr.disconnect_channel("dingtalk").await.is_ok());
+        assert!(!mgr.status.read().await.dingtalk);
     }
 }

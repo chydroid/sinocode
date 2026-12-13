@@ -691,7 +691,9 @@ impl ScriptTools {
             // 第一轮：结果尚未就绪，返回空串让脚本继续跑完
             return Ok(String::new());
         }
-        match g.get(i.max(0) as usize) {
+        // 2026-12-13 审计：负索引旧实现被 `i.max(0)` 静默钳到第 0 个结果，
+        // 与「越界必须明确报错、不静默给错值」的自身契约相悖。
+        match usize::try_from(i).ok().and_then(|idx| g.get(idx)) {
             Some((_, text)) => Ok(text.clone()),
             None => Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
                 format!(
@@ -737,7 +739,8 @@ impl ScriptTools {
         if g.is_empty() {
             return Ok(Dynamic::from_map(rhai::Map::new()));
         }
-        let Some((_, text)) = g.get(i.max(0) as usize) else {
+        // 2026-12-13 审计：负索引同样按越界报错（旧实现静默返回第 0 个结果）。
+        let Some((_, text)) = usize::try_from(i).ok().and_then(|idx| g.get(idx)) else {
             return Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
                 format!(
                     "tools.result_json({}) 索引越界（共 {} 个结果）。\

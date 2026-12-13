@@ -169,7 +169,7 @@ impl UpdateChecker {
         let _auto_install = self.auto_install;
         let last_check = self.last_check.clone();
         let on_update_available = self.on_update_available.clone();
-        let _config = self.config.clone();
+        let include_prerelease = self.config.include_prerelease;
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
@@ -181,7 +181,7 @@ impl UpdateChecker {
 
                 tracing::debug!("后台更新检查: 当前版本 {}", current_version);
 
-                match check_for_updates(&current_version).await {
+                match check_for_updates(&current_version, include_prerelease).await {
                     Ok(Some(release)) => {
                         tracing::info!("发现新版本: {} -> {}", current_version, release.version);
 
@@ -220,7 +220,8 @@ impl UpdateChecker {
 
     /// 立即检查一次
     pub async fn check_now(&self) -> anyhow::Result<Option<ReleaseInfo>> {
-        let result = check_for_updates(&self.current_version).await?;
+        let result =
+            check_for_updates(&self.current_version, self.config.include_prerelease).await?;
 
         if let Some(ref release) = result {
             if let Some(ref cb) = self.on_update_available {
@@ -461,8 +462,20 @@ async fn fetch_all_releases(
 /// `GITHUB_PAT`。两者都是可选：缺省则匿名只读（公开仓库可读，限 60 次/小时）。
 /// 这里只用于提升限流额度，**不会**因为拿到 token 就改变发布行为（客户端全程只读）。
 fn github_token() -> String {
-    std::env::var("GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GITHUB_PAT"))
+    pick_github_token(
+        std::env::var("GITHUB_TOKEN").ok(),
+        std::env::var("GITHUB_PAT").ok(),
+    )
+}
+
+/// 选择 GitHub 只读 token：**空串视同未设置**。
+///
+/// CI/容器常注入空的 `GITHUB_TOKEN`；`env::var` 对此返回 `Ok("")`，
+/// 旧实现直接收下 → 有效 `GITHUB_PAT` 被忽略、走匿名限流。
+fn pick_github_token(token: Option<String>, pat: Option<String>) -> String {
+    token
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| pat.filter(|p| !p.trim().is_empty()))
         .unwrap_or_default()
 }
 
@@ -657,7 +670,10 @@ const ANON_FALLBACK_MAX_TAGS: usize = 10;
 /// 版本。Windows 连发新版而 macOS 还没跟上是常态；只看版本号会把装不上的
 /// 版本提示给 macOS，直到安装阶段才报错。CLI 便携包与 GUI 安装器
 /// （setup.exe / dmg / AppImage）互不通用，这里只认前者。
-pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<ReleaseInfo>> {
+pub async fn check_for_updates(
+    current_version: &str,
+    include_prerelease: bool,
+) -> anyhow::Result<Option<ReleaseInfo>> {
     // access_token 可选；不加时 Gitee API 会限流（匿名 403 Rate Limit Exceeded，
     // 2026-11-18 实测），此时走 tags.atom 匿名兜底。
     let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
@@ -709,7 +725,8 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
 
     // Gitee /releases 不是按创建时间倒序（实测 v1.0.430 排在 v1.0.431 前面），
     // 因此不取 first()，改为自己挑版本号最高的那个；两源合并后同样适用。
-    let Some(release) = pick_latest_installable_release(&releases, target_os(), target_arch())
+    let Some(release) =
+        pick_latest_installable_release(&releases, target_os(), target_arch(), include_prerelease)
     else {
         return Ok(None);
     };
@@ -723,7 +740,7 @@ pub async fn check_for_updates(current_version: &str) -> anyhow::Result<Option<R
         return Ok(None);
     }
 
-    if compare_versions_simple(latest_version, current_version) {
+    if is_newer_version(latest_version, current_version) {
         Ok(Some(ReleaseInfo {
             version: latest_version.to_string(),
             tag: release["tag_name"].as_str().unwrap_or("").to_string(),
@@ -781,12 +798,17 @@ fn pick_latest_installable_release<'a>(
     releases: &'a [serde_json::Value],
     os: &str,
     arch: &str,
+    include_prerelease: bool,
 ) -> Option<&'a serde_json::Value> {
     let mut best: Option<&serde_json::Value> = None;
     for r in releases {
         let tag = r["tag_name"].as_str().unwrap_or("");
-        // 非版本号占位 tag（如 "latest"）跳过
-        if tag.trim_start_matches('v').split('.').count() < 2 {
+        // 版本号必须完整可解析（占位 tag "latest"、预发布 tag "v1.0.601-rc.1"）。
+        // 预发布再按配置过滤：默认只推正式版，`include_prerelease=true` 才允许 rc。
+        let Some((_, _, _, pre)) = parse_semver(tag) else {
+            continue;
+        };
+        if pre.is_some() && !include_prerelease {
             continue;
         }
         // 平台/形态过滤：该 release 必须带本平台可安装的 CLI 便携包
@@ -804,7 +826,9 @@ fn pick_latest_installable_release<'a>(
         // 这里要判断「新 tag 比当前 best 更新」，所以 (tag, best_tag)。
         let is_better = match best {
             None => true,
-            Some(b) => compare_versions_simple(tag, b["tag_name"].as_str().unwrap_or("")),
+            // 用 semver 口径比较：`compare_versions_simple` 会把 "1.0.0-rc.5" 的
+            // patch 段解析成 "0-rc" 后丢弃，再拿末尾 5 当 patch → 误判为更新。
+            Some(b) => is_newer_version(tag, b["tag_name"].as_str().unwrap_or("")),
         };
         if is_better {
             best = Some(r);
@@ -862,7 +886,7 @@ pub async fn check_for_updates_with_url(
         return Ok(None);
     }
 
-    if compare_versions_simple(latest_version, current_version) {
+    if is_newer_version(latest_version, current_version) {
         Ok(Some(info))
     } else {
         Ok(None)
@@ -930,7 +954,7 @@ pub enum AutoInstallOutcome {
 pub async fn check_and_auto_install(
     current_version: &str,
 ) -> anyhow::Result<Option<AutoInstallOutcome>> {
-    let Some(release) = check_for_updates(current_version).await? else {
+    let Some(release) = check_for_updates(current_version, false).await? else {
         return Ok(None);
     };
     match stage_pending_update(&release).await {
@@ -2300,11 +2324,11 @@ mod tests {
             }),
         ];
 
-        let win = pick_latest_installable_release(&releases, "windows", "x86_64")
+        let win = pick_latest_installable_release(&releases, "windows", "x86_64", false)
             .expect("Windows 应看到 1.0.600");
         assert_eq!(win["tag_name"].as_str().unwrap(), "v1.0.600");
 
-        let mac = pick_latest_installable_release(&releases, "macos", "aarch64")
+        let mac = pick_latest_installable_release(&releases, "macos", "aarch64", false)
             .expect("macOS 应回退到 1.0.598");
         assert_eq!(
             mac["tag_name"].as_str().unwrap(),
@@ -2313,7 +2337,7 @@ mod tests {
         );
 
         assert!(
-            pick_latest_installable_release(&releases, "linux", "x86_64").is_none(),
+            pick_latest_installable_release(&releases, "linux", "x86_64", false).is_none(),
             "没有任何 Linux 包时不得提示可升级"
         );
     }
@@ -2331,7 +2355,7 @@ mod tests {
                 "assets": [{"name": "SinoCode_CLI_1.0.598_macos.tar.gz", "browser_download_url": "https://x/b"}]
             }),
         ];
-        let best = pick_latest_installable_release(&releases, "macos", "x86_64").unwrap();
+        let best = pick_latest_installable_release(&releases, "macos", "x86_64", false).unwrap();
         assert_eq!(best["tag_name"].as_str().unwrap(), "v1.0.600");
     }
 
@@ -2530,8 +2554,8 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.430", "created_at": "2026-10-05T15:32:30+08:00", "assets": assets("1.0.430")}),
             serde_json::json!({"tag_name": "v1.0.431", "created_at": "2026-10-05T20:40:22+08:00", "assets": assets("1.0.431")}),
         ];
-        let latest =
-            pick_latest_installable_release(&releases, "windows", "x86_64").expect("应有 release");
+        let latest = pick_latest_installable_release(&releases, "windows", "x86_64", false)
+            .expect("应有 release");
         assert_eq!(latest["tag_name"].as_str().unwrap(), "v1.0.431");
 
         // 乱序 + 三版本
@@ -2541,7 +2565,8 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.430", "assets": assets("1.0.430")}),
         ];
         assert_eq!(
-            pick_latest_installable_release(&mixed, "windows", "x86_64").unwrap()["tag_name"]
+            pick_latest_installable_release(&mixed, "windows", "x86_64", false).unwrap()
+                ["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.431"
@@ -2559,13 +2584,55 @@ mod tests {
             serde_json::json!({"tag_name": "v1.0.432", "assets": assets("1.0.432")}),
         ];
         assert_eq!(
-            pick_latest_installable_release(&with_placeholder, "windows", "x86_64").unwrap()
+            pick_latest_installable_release(&with_placeholder, "windows", "x86_64", false).unwrap()
                 ["tag_name"]
                 .as_str()
                 .unwrap(),
             "v1.0.432"
         );
-        assert!(pick_latest_installable_release(&[], "windows", "x86_64").is_none());
+        assert!(pick_latest_installable_release(&[], "windows", "x86_64", false).is_none());
+    }
+
+    /// 空 GITHUB_TOKEN 不得屏蔽有效的 GITHUB_PAT（CI 常注入空变量）。
+    #[test]
+    fn test_pick_github_token_empty_token_falls_back_to_pat() {
+        assert_eq!(
+            pick_github_token(Some(String::new()), Some("pat".into())),
+            "pat"
+        );
+        assert_eq!(
+            pick_github_token(Some("  ".into()), Some("pat".into())),
+            "pat"
+        );
+        assert_eq!(
+            pick_github_token(Some("tok".into()), Some("pat".into())),
+            "tok"
+        );
+        assert_eq!(pick_github_token(None, None), "");
+    }
+
+    /// 回归（2026-12-13 审计）：预发布 tag 默认不得作为更新候选；同版本 rc
+    /// 也绝不能压过正式版（旧实现 `compare_versions_simple` 把 "1.0.0-rc.5"
+    /// 解析成 [1,0,5]，误判为比 1.0.0 新）。
+    #[test]
+    fn test_pick_latest_installable_release_skips_prerelease_by_default() {
+        let assets = |v: &str| {
+            vec![serde_json::json!({
+                "name": format!("SinoCode_CLI_{v}_win64.zip"),
+                "browser_download_url": "https://x/zip"
+            })]
+        };
+        let releases: Vec<serde_json::Value> = vec![
+            serde_json::json!({"tag_name": "v1.0.601-rc.1", "assets": assets("1.0.601-rc.1")}),
+            serde_json::json!({"tag_name": "v1.0.600", "assets": assets("1.0.600")}),
+        ];
+        let best = pick_latest_installable_release(&releases, "windows", "x86_64", false)
+            .expect("应有正式版候选");
+        assert_eq!(best["tag_name"].as_str().unwrap(), "v1.0.600");
+        let best_pre = pick_latest_installable_release(&releases, "windows", "x86_64", true)
+            .expect("显式开启预发布时应选 rc");
+        assert_eq!(best_pre["tag_name"].as_str().unwrap(), "v1.0.601-rc.1");
+        assert!(!is_newer_version("1.0.0-rc.5", "1.0.0"));
     }
 
     /// 翻页 URL 必须显式携带 page 与 per_page=100（旧 CLI 固定 per_page=20
@@ -3013,7 +3080,7 @@ mod tests {
             "tag_name": "v1.0.601",
             "assets": [{"name": "sinocode-windows-amd64.exe.zip", "browser_download_url": "https://github.com/601", "size": 2}],
         }));
-        let best = pick_latest_installable_release(&merged, "windows", "x86_64")
+        let best = pick_latest_installable_release(&merged, "windows", "x86_64", false)
             .expect("应有可安装 release");
         assert_eq!(best["tag_name"], "v1.0.601");
     }
@@ -3028,8 +3095,8 @@ mod tests {
                 {"name": "sinocode-windows-amd64.exe.zip", "browser_download_url": "https://github.com/zip", "size": 2},
             ],
         })];
-        let best =
-            pick_latest_installable_release(&gh, "windows", "x86_64").expect("应识别 GitHub 资产");
+        let best = pick_latest_installable_release(&gh, "windows", "x86_64", false)
+            .expect("应识别 GitHub 资产");
         let info = ReleaseInfo {
             version: best["tag_name"]
                 .as_str()

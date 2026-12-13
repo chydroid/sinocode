@@ -734,6 +734,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   // 组件挂载状态与定时器引用，防止卸载后 setState 导致内存泄漏
   const mountedRef = useRef(true);
   const savedKeyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 渠道 webhook 字段的防抖保存定时器：逐字键入时避免每次按键都打 set_config
+  // （后端校验要求 https，中间态必被拒；旧实现失败还被静默吞掉）。
+  const channelsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (channelsSaveTimerRef.current) clearTimeout(channelsSaveTimerRef.current);
+    },
+    []
+  );
 
   // Load config
   useEffect(() => {
@@ -4549,8 +4559,28 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               <MessageChannelsSettingsSection
                 config={config}
                 onFieldChange={(key, value) => {
-                  void invoke("set_config", { key, value: String(value) });
+                  // 本地即时更新保证输入框可逐字键入；持久化失败必须提示（2026-12-13
+                  // 审计：旧实现 `void invoke(...)` 无 catch，webhook 校验失败时
+                  // UI 仍显示已填，重启后配置为空、通知静默失效）。
                   setConfig((prev) => prev ? { ...prev, [key]: value } : prev);
+                  const strValue = String(value);
+                  const save = () => {
+                    void invoke("set_config", { key, value: strValue }).catch((err) => {
+                      toast("error", `保存配置 ${key} 失败: ${err}`, 4000);
+                    });
+                  };
+                  // webhook 是逐字输入的 URL，防抖 400ms 再落盘，避免中间态
+                  // （"h"、"https:/"）触发一连串失败提示。
+                  const isWebhook =
+                    key === "dingtalk_webhook" ||
+                    key === "wecom_webhook" ||
+                    key === "clawbot_webhook";
+                  if (isWebhook) {
+                    if (channelsSaveTimerRef.current) clearTimeout(channelsSaveTimerRef.current);
+                    channelsSaveTimerRef.current = setTimeout(save, 400);
+                  } else {
+                    save();
+                  }
                 }}
                 onSave={async () => {
                   // 字段已通过 onFieldChange → set_config 即时持久化，保留接口供测试按钮等待。

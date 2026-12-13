@@ -371,7 +371,9 @@ $contracts = @(
     @{
         # 版本选择必须按「本平台可安装」过滤（2026-11-18 用户指出）：
         # 只有 Windows 包的新版本不能提示给 macOS，反之亦然。
-        id = 'update-cli-platform-filter'; needle = 'pick_latest_installable_release(&releases, target_os(), target_arch())'; minFiles = 1
+        # 2026-12-13：签名新增 include_prerelease（默认 false，不推预发布），
+        # 平台过滤语义不变，needle 同步为四参数生产调用。
+        id = 'update-cli-platform-filter'; needle = 'pick_latest_installable_release(&releases, target_os(), target_arch(), include_prerelease)'; minFiles = 1
         note = 'CLI/TUI 侧 check_for_updates 必须用平台过滤后的 release 选择；退回只按版本号挑最高会把装不上的版本提示给异平台用户'
     },
     @{

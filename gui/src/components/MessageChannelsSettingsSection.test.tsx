@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import QRCode from "qrcode";
 import MessageChannelsSettingsSection from "./MessageChannelsSettingsSection";
@@ -174,5 +175,40 @@ describe("渠道连接状态实时同步", () => {
 
     listenMock.mockReset();
     listenMock.mockResolvedValue(() => Promise.resolve());
+  });
+});
+
+describe("单渠道断开", () => {
+  it("点击「断开连接」只传当前渠道，不再无参全断", async () => {
+    const invokeMock = vi.mocked(invoke);
+    mockInvoke((cmd) => {
+      if (cmd === "message_channel_status") return Promise.resolve({ dingtalk: true });
+      if (cmd === "get_config") return Promise.resolve({ language: "zh-CN" });
+      return Promise.resolve(undefined);
+    });
+    invokeMock.mockClear();
+
+    render(
+      <I18nProvider>
+        <MessageChannelsSettingsSection
+          config={null}
+          onFieldChange={() => {}}
+          onSave={() => Promise.resolve()}
+        />
+      </I18nProvider>
+    );
+    fireEvent.click(screen.getAllByText("配置")[2]); // 钉钉
+    fireEvent.click(await screen.findByText("断开连接"));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("message_channel_disconnect", {
+        channel: "dingtalk",
+      });
+    });
+    // 回归：不得再出现无参全断调用（会连企微 / ClawBot 一起断开）
+    const withoutArgs = invokeMock.mock.calls.some(
+      ([cmd, args]) => cmd === "message_channel_disconnect" && args === undefined
+    );
+    expect(withoutArgs).toBe(false);
   });
 });

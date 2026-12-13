@@ -1,3 +1,39 @@
+## [1.0.653] — 2026-12-13
+
+### 修复：代码审计确认的 10 个缺陷（更新双源 / 后台作业 / 脚本 API / 渠道与 hooks）
+
+审计记录与逐条证据见 `docs/bug-audit-2026-12-13.md`。全部为经复核确认的 bug，
+每项配能证明旧行为错误的回归测试；存疑/设计取舍项只记录、零行为变更。
+
+**检查更新（GUI + CLI）**：
+- Gitee API 与 `tags.atom` 兜底双失败时不再提前返回：记录失败后继续查 GitHub，
+  仅两源皆空才报错（`update.rs::check_update`）。
+- 预发布/占位 tag 不再占位：GUI `pick_latest_installable_release` 跳过不可解析 tag；
+  CLI `check_for_updates` 新增 `include_prerelease`（默认 false），三处比较改用
+  `is_newer_version`，`1.0.0-rc.5` 不再被误判为高于 `1.0.0`。
+- 空 `GITHUB_TOKEN` 视同未设置，正确回退 `GITHUB_PAT`（CLI/GUI 双侧 `pick_github_token`）。
+
+**渠道**：
+- 「断开连接」改为单渠道：新增 `ConnectorManager::disconnect_channel`，
+  `message_channel_disconnect(Option<String>)` 无参仍全断（向后兼容）。
+- 渠道保存 `set_config` 失败不再静默吞错：补 toast 提示；webhook 三键 400ms 防抖。
+
+**后台作业（sinocode-tools）**：
+- `job_kill` 成功后句柄按「已结束」保留 60s，终止前输出仍可 `job_output` 读取；
+  回收失败/5s 超时改为返回 `Err`，不再谎报「已终止」。
+- 脚本 API `tools.result(-1)` / `tools.result_json(-1)` 不再被 `max(0)` 静默钳到
+  第 0 个结果，与正索引越界一致明确报错。
+
+**GUI hooks**：
+- `config-reloaded` 监听在 `await` 期间卸载时立即注销，不再永久泄漏。
+- `session_stats` 的 `cache_read_input_tokens` 补进事件映射，后端权威缓存命中值可生效。
+
+**验证**：tools `cargo check --all-targets` + clippy 零告警；CLI clippy 零告警；
+`bridge_tests` 越界用例（含新负索引断言）、`test_kill_background_retains_handle_and_output`、
+GUI update 16 条、channel_connectors 8 条全绿；`useAgent.test.tsx` 2 条、
+`MessageChannelsSettingsSection.test.tsx` 8 条通过；`npm run typecheck` 通过；
+`check-wiring.ps1` 177 条 0 失败（零引用 28 项，基线 28）。
+
 ## [1.0.652] — 2026-12-12
 
 ### 新增 DSH 插件命令兼容层：终端 / 聊天输入框直接 `dsh plugin add` 安装

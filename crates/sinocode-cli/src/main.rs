@@ -602,7 +602,7 @@ async fn main_inner() -> anyhow::Result<()> {
     // ── 检查更新 ──
     if cli.check_update || cli.auto_update {
         let current_version = env!("CARGO_PKG_VERSION");
-        match updater::check_for_updates(current_version).await {
+        match updater::check_for_updates(current_version, false).await {
             Ok(Some(release)) => {
                 println!("发现新版本: {}", release.version);
                 println!("标签: {}", release.tag);

@@ -482,7 +482,11 @@ export default function MessageChannelsSettingsSection({ config, onFieldChange, 
             <button
               type="button"
               onClick={() => {
-                void invoke("message_channel_disconnect").then(() => refreshStatus());
+                // 只断当前面板对应的渠道：无参调用会 disconnect_all，
+                // 把其它已连接的渠道一并 abort（2026-12-13 审计修复）。
+                void invoke("message_channel_disconnect", {
+                  channel: webhookChannel.id,
+                }).then(() => refreshStatus());
               }}
               className="px-3 py-1.5 text-xs rounded border border-border text-text-secondary hover:text-text"
             >

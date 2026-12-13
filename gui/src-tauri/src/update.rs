@@ -214,8 +214,10 @@ pub fn pick_latest_installable_release<'a>(
     let mut best: Option<&serde_json::Value> = None;
     for r in releases {
         let tag = r["tag_name"].as_str().unwrap_or("");
-        // 取不到 tag_name（或明显是 "latest" 之类非版本号的占位 tag）的跳过
-        if tag.trim_start_matches('v').split('.').count() < 2 {
+        // 版本号必须完整可解析：占位 tag（"latest"）与预发布 tag（"v1.0.601-rc.1"）
+        // 一律跳过。预发布 tag 在 `is_newer` 里解析失败恒返回 false，一旦它先
+        // 占住 best，后续正式版就永远无法替换 → 正式版更新被永久隐身。
+        if parse_version(tag).is_none() {
             continue;
         }
         if !release_has_gui_installer(r, os) {
@@ -328,8 +330,20 @@ async fn fetch_all_releases(
 /// `GITHUB_PAT`。两者都是可选：缺省则匿名只读（公开仓库可读，限 60 次/小时）。
 /// 只用于提升限流额度，客户端对 GitHub 全程只读。
 fn github_token() -> String {
-    std::env::var("GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GITHUB_PAT"))
+    pick_github_token(
+        std::env::var("GITHUB_TOKEN").ok(),
+        std::env::var("GITHUB_PAT").ok(),
+    )
+}
+
+/// 选择 GitHub 只读 token：**空串视同未设置**。
+///
+/// CI/容器常注入空的 `GITHUB_TOKEN`；`env::var` 对此返回 `Ok("")`，
+/// 旧实现直接收下 → 有效 `GITHUB_PAT` 被忽略、走匿名限流。
+fn pick_github_token(token: Option<String>, pat: Option<String>) -> String {
+    token
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| pat.filter(|p| !p.trim().is_empty()))
         .unwrap_or_default()
 }
 
@@ -511,18 +525,25 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
+    // Gitee 双通道都失败时**不能提前返回**：GitHub 源可能可达且已发布更高版本。
+    // 「任一源失败不影响另一源」必须在两侧都成立（CLI `updater.rs` 同场景即如此）。
+    // 失败原因留到「两源都没有结果」时再报，保留可操作的中文提示。
+    let mut gitee_failure: Option<String> = None;
     let mut releases = match fetch_all_releases(&client, &token).await {
         Ok(v) => v,
         Err(e) => {
             // API 不可用（匿名限流 / 网络故障）：改走 tags.atom + SHA256SUMS 兜底。
             // 旧实现直接返回 Err → GUI 只在手动检查时弹「检查更新失败」，
             // 自动更新流程静默跳过；没有 GITEE_TOKEN 的用户永远收不到更新。
-            fetch_releases_via_atom(&client)
-                .await
-                .map_err(|fallback_err| {
-                    // 不再把 "HTTP 403" 原文甩给用户：说明是限流 + 给出可操作建议
-                    format!("更新检查失败（Gitee 接口不可用：{e}；匿名兜底也失败：{fallback_err}）。可稍后重试，或设置 GITEE_TOKEN 环境变量后重启")
-                })?
+            match fetch_releases_via_atom(&client).await {
+                Ok(v) => v,
+                Err(fallback_err) => {
+                    gitee_failure = Some(format!(
+                        "Gitee 接口不可用：{e}；匿名兜底也失败：{fallback_err}"
+                    ));
+                    Vec::new()
+                }
+            }
         }
     };
 
@@ -534,6 +555,13 @@ pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, St
     }
 
     if releases.is_empty() {
+        // Gitee 双通道都失败且 GitHub 也没有可用 release：此时才报错。
+        if let Some(reason) = gitee_failure {
+            // 不再把 "HTTP 403" 原文甩给用户：说明是限流 + 给出可操作建议
+            return Err(format!(
+                "更新检查失败（{reason}）。可稍后重试，或设置 GITEE_TOKEN 环境变量后重启"
+            ));
+        }
         // 走到这里说明 Gitee 上确实没有任何带 release 附件的版本（API 返回空，
         // 或匿名兜底没拉到任何 SHA256SUMS）。注意与另一种情况区分：releases
         // 非空但都不带本平台安装器（macOS/Linux 首版前是常态）由下方
@@ -1636,6 +1664,43 @@ mod tests {
 
         // 空列表
         assert!(pick_latest_installable_release(&[], "windows").is_none());
+    }
+
+    /// 空 GITHUB_TOKEN 不得屏蔽有效的 GITHUB_PAT（CI 常注入空变量）。
+    #[test]
+    fn test_pick_github_token_empty_token_falls_back_to_pat() {
+        assert_eq!(
+            pick_github_token(Some(String::new()), Some("pat".into())),
+            "pat"
+        );
+        assert_eq!(
+            pick_github_token(Some("  ".into()), Some("pat".into())),
+            "pat"
+        );
+        assert_eq!(
+            pick_github_token(Some("tok".into()), Some("pat".into())),
+            "tok"
+        );
+        assert_eq!(pick_github_token(None, None), "");
+    }
+
+    /// 回归（2026-12-13 审计）：预发布 tag 排在正式版前面时不得被选成 best。
+    ///
+    /// 旧实现 `None => true` 先收下 `v1.0.601-rc.1`，随后 `is_newer` 对解析
+    /// 失败的 tag 恒 false → 正式版 v1.0.600 永远替换不了它；已装 v1.0.599 的
+    /// 用户最终被告知「已是最新」，正式版更新被永久隐身。
+    #[test]
+    fn test_pick_skips_prerelease_tags() {
+        let setup = |v: &str| {
+            serde_json::json!({
+                "tag_name": format!("v1.0.{v}"),
+                "assets": [{"name": format!("SinoCode_1.0.{v}_x64-setup.exe")}]
+            })
+        };
+        let releases: Vec<serde_json::Value> = vec![setup("601-rc.1"), setup("600")];
+        let (_, tag, available) = decide_update_for_os("1.0.599", &releases, "windows").unwrap();
+        assert_eq!(tag, "v1.0.600", "预发布 tag 不得压制正式版");
+        assert!(available);
     }
 
     /// 核心回归（用户 2026-11-18 指出）：新版本只发 Windows 安装包时，

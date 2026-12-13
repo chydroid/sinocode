@@ -274,6 +274,10 @@ export function useAgent() {
           // 实时透传本轮缓存命中 token：后端 inference_complete 已带 cache_read_tokens，
           // 逐字段映射漏掉会使本会话缓存命中统计恒为 0。
           cache_read_tokens: agentEvent.data?.cache_read_tokens,
+          // 2026-12-13 审计：session_stats 分支读的是 `cache_read_input_tokens`（后端
+          // SessionStats 的权威累计字段），映射表漏透传会让该分支恒为 dead code，
+          // 会话级缓存命中率永远停在前端估算值。
+          cache_read_input_tokens: agentEvent.data?.cache_read_input_tokens,
           cost_usd: agentEvent.data?.cost_usd,
           context_usage_ratio: agentEvent.data?.context_usage_ratio,
           context_capacity: agentEvent.data?.context_capacity,
@@ -579,6 +583,12 @@ export function useAgent() {
           if (!mounted || !isMountedRef.current) return;
           loadMaxIterFromConfig();
         });
+        // 2026-12-13 审计：卸载发生在 await 期间时 cleanup 里 unlisten 仍为 null，
+        // 监听器随后 resolve 却无人注销 → 永久泄漏。resolve 后补挂载检查。
+        if (!mounted) {
+          unlisten();
+          unlisten = null;
+        }
       } catch {}
     })();
     return () => {

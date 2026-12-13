@@ -896,16 +896,37 @@ impl ToolExecutor {
         // R15-DEEP-034: 错误需记录日志，否则僵尸进程/回收失败无法感知
         // R15-DEEP-035: 添加 5 秒超时，防止进程不响应 terminate_tree 时永久挂起
         match tokio::time::timeout(Duration::from_secs(5), handle.child.wait()).await {
-            Ok(Ok(_status)) => {}
+            Ok(Ok(status)) => {
+                // 2026-12-13 审计：终止成功后按「已结束」重新插回表，与自然结束
+                // 路径一致走 60s 输出保留期；旧实现直接 drop 句柄，kill 前的
+                // 输出永久丢失，job_output/check 立刻报「不存在」。
+                handle.finished = true;
+                handle.finished_at = Some(Instant::now());
+                handle.exit_code = status.code();
+                self.background_processes.lock().await.insert(id, handle);
+                Ok(format!("已终止后台进程 {}", id))
+            }
             Ok(Err(e)) => {
+                // 2026-12-13 审计：回收失败时进程状态未知，不能谎报「已终止」。
+                // 句柄插回表里，用户仍可 job_list/job_output 追踪真实状态。
                 warn!("等待后台进程 {} 退出失败（可能是已被外部回收）: {}", id, e);
+                self.background_processes.lock().await.insert(id, handle);
+                Err(ToolError::Internal(format!(
+                    "已向后台进程 {} 发送终止信号，但回收失败（{}），无法确认进程是否已退出；\
+                     请用 job_output/check_command 复查，必要时重试终止。",
+                    id, e
+                )))
             }
             Err(_) => {
-                warn!("等待后台进程 {} 退出超时（5秒），进程可能已被强制终止", id);
+                // 同上：5 秒内未确认退出，进程可能仍存活，必须如实返回失败。
+                self.background_processes.lock().await.insert(id, handle);
+                Err(ToolError::Internal(format!(
+                    "已向后台进程 {} 发送终止信号，但 5 秒内未确认退出；\
+                     进程可能仍在运行，请用 job_output/check_command 复查后再决定是否重试。",
+                    id
+                )))
             }
         }
-
-        Ok(format!("已终止后台进程 {}", id))
     }
 
     /// 从后台进程表中移除已完成的进程记录（不终止进程）

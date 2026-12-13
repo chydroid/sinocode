@@ -2991,3 +2991,57 @@ fn test_identity_distinguishes_semantic_params() {
     // ⑥ 完全相同的调用 → 同键（Doom Loop 仍能抓真空转）
     assert_eq!(h(&r1), normalized_target_hash("read_file", &r1.clone(), wd));
 }
+
+/// 回归（2026-12-13 审计）：kill 成功后句柄必须按「已结束」保留，
+/// 终止前的输出在 60s 保留期内仍可通过 check/job_output 读取。
+///
+/// 旧实现：running 分支先 `processes.remove(&id)`，终止后不插回、句柄被 drop，
+/// 被终止作业的输出永久丢失，`job_output(id)` 立即报「不存在」。
+#[tokio::test]
+async fn test_kill_background_retains_handle_and_output() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    // 长命令走后台：循环无限，靠末尾 kill 清理
+    let result = executor
+        .execute(
+            "run_command",
+            &serde_json::json!({
+                "command": "while true; do echo tick; sleep 1; done",
+                "run_in_background": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "后台启动应成功: {result:?}");
+    let content = result.content.unwrap();
+    let id: u64 = content
+        .split("ID: ")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .unwrap_or("0")
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    assert!(id > 0, "未拿到后台作业 ID: {content}");
+
+    // 给进程一点时间进入循环、产生输出
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let killed = executor.kill_background_process(id).await;
+    assert!(killed.is_ok(), "终止应成功: {killed:?}");
+
+    // 旧实现这里会报「后台进程不存在」
+    let info = executor
+        .check_background_process(id)
+        .await
+        .expect("被终止的作业在 60s 保留期内仍应可查询");
+    assert!(!info.running, "终止后 running 必须为 false");
+
+    let out = executor
+        .execute("job_output", &serde_json::json!({ "id": id }))
+        .await
+        .expect("终止后应仍能读取输出");
+    assert!(out.success, "终止后 job_output 应成功: {:?}", out.content);
+}

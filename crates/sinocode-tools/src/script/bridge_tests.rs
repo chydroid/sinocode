@@ -220,6 +220,11 @@ fn out_of_range_result_is_rejected() {
     let mut scope = scope_with(&tools, &sink);
     let err = run_raw(&engine, &mut scope, r#"tools.result(5)"#).expect_err("越界索引必须报错");
     assert!(err.to_string().contains("索引越界"), "实际: {}", err);
+
+    // 2026-12-13 审计：负索引旧实现被 `i.max(0)` 钳到第 0 个结果，
+    // 静默返回错误数据而非报错。
+    let neg = run_raw(&engine, &mut scope, "tools.result(-1)").expect_err("负索引必须报错");
+    assert!(neg.to_string().contains("索引越界"), "实际: {}", neg);
 }
 
 // ============================================================================
@@ -753,6 +758,10 @@ fn result_json_out_of_range_is_rejected() {
     let mut scope = scope_with(&tools, &sink);
     let err = run_raw(&engine, &mut scope, "tools.result_json(7)").unwrap_err();
     assert!(err.to_string().contains("索引越界"), "实际: {err}");
+
+    // 2026-12-13 审计：负索引同样不得静默返回第 0 个结果。
+    let neg = run_raw(&engine, &mut scope, "tools.result_json(-1)").unwrap_err();
+    assert!(neg.to_string().contains("索引越界"), "实际: {neg}");
 }
 
 #[test]

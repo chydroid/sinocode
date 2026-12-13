@@ -50,10 +50,21 @@ pub(crate) async fn message_channel_connect(
     result.map(|_| format!("{channel} 已连接"))
 }
 
+/// 断开消息渠道连接。
+///
+/// - `channel = Some("dingtalk" | "wecom" | "clawbot")`：只断该渠道（渠道详情
+///   面板的「断开连接」按钮走这条路径）；
+/// - `None`：断开全部渠道（保留给全局操作，前端目前不传）。
 #[tauri::command]
-pub(crate) async fn message_channel_disconnect() -> Result<(), String> {
-    crate::channel_connectors::manager().disconnect_all().await;
-    Ok(())
+pub(crate) async fn message_channel_disconnect(channel: Option<String>) -> Result<(), String> {
+    let mgr = crate::channel_connectors::manager();
+    match channel {
+        Some(ch) => mgr.disconnect_channel(&ch).await,
+        None => {
+            mgr.disconnect_all().await;
+            Ok(())
+        }
+    }
 }
 
 #[tauri::command]
