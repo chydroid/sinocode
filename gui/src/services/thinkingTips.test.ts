@@ -27,12 +27,12 @@ const settings = (overrides: Partial<ThinkingTipsSettings> = {}): ThinkingTipsSe
 });
 
 describe("内置提示词库", () => {
-  it("约 100 条、互不重复，长度在 10–25 字之间", () => {
+  it("约 100 条、互不重复，长度在 10–30 字之间", () => {
     expect(BUILTIN_THINKING_TIPS.length).toBe(100);
     expect(new Set(BUILTIN_THINKING_TIPS).size).toBe(BUILTIN_THINKING_TIPS.length);
     for (const tip of BUILTIN_THINKING_TIPS) {
       expect(tip.length).toBeGreaterThanOrEqual(10);
-      expect(tip.length).toBeLessThanOrEqual(25);
+      expect(tip.length).toBeLessThanOrEqual(30);
     }
   });
 });

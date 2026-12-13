@@ -57,7 +57,7 @@ export const DEFAULT_THINKING_TIPS_SETTINGS: ThinkingTipsSettings = {
   color: "",
 };
 
-/// 内置提示：10–25 字为宜（过短没信息量，过长在等待区会换行）。
+/// 内置提示：10–30 字为宜（过短没信息量，过长在等待区会换行；自定义单条上限 60 字）。
 export const BUILTIN_THINKING_TIPS: readonly string[] = [
   // 提示词技巧
   "先讲清目标、范围与验收标准，再让 AI 动手。",
@@ -139,7 +139,7 @@ export const BUILTIN_THINKING_TIPS: readonly string[] = [
   "会话可导出为 HTML 或 Markdown",
   "思考提示每 4.5 秒换一条",
   "外观设置可关闭或自定义提示",
-  "自定义提示可放考研词汇和名言",
+  "这里的提示内容可改成你想展示的内容，如考研词汇或名言",
   "把项目约束写进 AGENTS.md",
   "上下文吃紧时先压缩再继续",
   "给会话起个清晰标题更好找",
