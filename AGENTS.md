@@ -83,15 +83,14 @@ cd gui && npx playwright install chromium && npm run test:e2e
     且含 `SHA256SUMS.txt`（不符时会打印实际资产名，便于定位哪个 build job 挂了）。
     镜像/CI 异步常有延迟，404 或附件不符只 Warn 不判发布失败；确认不需要时可
     `-SkipGitHubCheck` 跳过。-WhatIf 下不核对。
-  - **多 Agent 共享工作树发布必须带 `-OnlyPaths`**（2026-12-12 起）：`publish.ps1` 的
-    待提交清单来自 `Get-ChangedPaths`（全量 `git status --porcelain`），不加参数会把
-    同事**未提交**的改动一起 commit 并打上 tag，质量门的 rustfmt 检查也会扫到别人的
-    `.rs`。给了 `-OnlyPaths a,b` 就只提交白名单路径 + 版本同步的确定性产物
-    （`Cargo.toml` / `Cargo.lock` / `gui/package.json` / `gui/package-lock.json` /
-    `gui/src-tauri/tauri.conf.json` / `README*.md`——这些漏提交会让 tag 版本号自相矛盾、
-    CI `cargo metadata --locked` 直接 101）；被排除文件会 Warn 列出并保持未提交。
-    **`CHANGELOG.md` 不在自动名单内**（并行发布时的共享文件），必须显式列入。
-    用法示例：`pwsh scripts/publish.ps1 -Version X.Y.Z -OnlyPaths CHANGELOG.md,scripts/publish.ps1`。
+  - **发布新版本时提交工作树全部改动，不论作者**（2026-12-13 起，维护者确认，取代
+    2026-12-12 的「必须带 `-OnlyPaths`」默认）：`publish.ps1` 的待提交清单来自
+    `Get-ChangedPaths`（全量 `git status --porcelain`），**默认不带 `-OnlyPaths`**，
+    把所有人未提交的改动一起 commit 并打上 tag；发版前用 `-WhatIf` 核对完整清单即可。
+    `-OnlyPaths a,b` 仍保留为可选收窄手段（只提交白名单 + 版本同步确定性产物
+    `Cargo.toml` / `Cargo.lock` / `gui/package.json` / `gui/package-lock.json` /
+    `gui/src-tauri/tauri.conf.json` / `README*.md`），但**不再是默认要求**；
+    用了它时 `CHANGELOG.md` 不在自动名单内，须显式列入。
 - **检查更新双源（2026-12-12 起）**：CLI `crates/sinocode-cli/src/updater.rs::check_for_updates`
   与 GUI `gui/src-tauri/src/update.rs::check_update` 先查 Gitee（现有逻辑，含匿名限流时的
   `tags.atom` 兜底），再查 GitHub `api.github.com/repos/chydroid/sinocode/releases`。
@@ -103,7 +102,7 @@ cd gui && npx playwright install chromium && npm run test:e2e
 ## 4. Git 与文件安全
 
 - 提交格式：`<type>: <description>`（`feat/fix/refactor/docs/chore/test`）。
-- 多个 Agent 可能并行改同一工作树：**只提交本次自己改的文件**，`git add <path1> <path2>`；禁止 `git add -A` / `git add .`；提交前 `git status` 复核。
+- 多个 Agent 可能并行改同一工作树：**日常提交只提交本次自己改的文件**，`git add <path1> <path2>`；禁止 `git add -A` / `git add .`；提交前 `git status` 复核。**例外：发布新版本时提交全部改动、不论作者**（见 §3，由 `publish.ps1` 默认全量提交）。
 - **同一文件混有他人未提交改动时**：`git add <file>` 会把整个工作区版本入索引、带走同事改动。正确做法是用基线重建索引版本：
   ```bash
   git show HEAD:<file> > .tmp && <用脚本插入自己的改动> \
