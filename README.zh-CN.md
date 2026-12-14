@@ -13,7 +13,24 @@
   <a href="README.md">English documentation</a>
 </p>
 
-🟢 **Stable** | 当前版本 `1.0.654`
+🟢 **Stable** | 当前版本 `1.0.655`
+
+## 为什么选择 SinoCode
+
+**一个自包含二进制 —— 不是 Electron、不内嵌 Chromium。** 2026-12-14 在 Windows x64 上 `cargo build --release` 实测：
+
+| 产物 | 体积 | 说明 |
+| --- | --- | --- |
+| `sinocode.exe` | **30.5 MiB** | 完整 CLI：TUI + REPL + Headless + RPC + MCP Server |
+| `sino.exe` | 0.3 MiB | 短别名启动器 |
+| GUI 主程序 | 44.6 MiB | Tauri 外壳，复用系统 WebView2 |
+| Rust 源码 | 约 41.1 万行 | 10 个 workspace crate |
+| 测试 | 5,636 个 `#[test]` + 832 个前端用例 | 单元 / 集成 / e2e |
+
+- **安装小、启动快**：完整 CLI 就是一个约 30MB 的可执行文件，启动只是普通进程拉起；主流 Electron 桌面 AI 应用安装包普遍 150–600MB，每次启动还要付 Chromium 冷启动成本。
+- **占用内存小**：CLI 不内嵌任何浏览器内核；GUI 复用 Windows 自带的 WebView2，而不是自带一份 Chromium。
+- **能力全在进程内**：模型适配、工具执行、沙箱、会话存储、MCP 客户端/服务端与 Agent Loop 全在一个二进制里，没有需要单独安装或看护的 sidecar。
+- **小而深**：41 万行 Rust、5,636 个测试，配合严格的接线契约门禁（`check-wiring.ps1`，177 条）与可复现依赖校验，让大表面积也能保持诚实。
 
 ## 主要特性
 

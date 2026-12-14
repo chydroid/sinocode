@@ -272,11 +272,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── 初始化沙箱守卫 ──
-    let sandbox_config = SandboxConfig {
+    // 与 CLI/GUI 同口径（`sinocode-cli::runtime::build_sandbox_guard`）：审批策略与
+    // allowed_paths 必须一起装配，否则 server 侧走默认审批策略、且项目根未放行，
+    // 与其它宿主行为分裂。
+    let mut sandbox_config = SandboxConfig {
         network_enabled: config.sandbox.network_enabled,
         strict_mode: config.sandbox.strict_mode,
+        approval_policy: config.sandbox.approval_policy,
         ..Default::default()
     };
+    sandbox_config.allowed_paths = vec![std::path::PathBuf::from(
+        if project_root.is_empty() || project_root == "." {
+            "."
+        } else {
+            &project_root
+        },
+    )];
     let mut sandbox_guard = SandboxGuard::new(sandbox_config);
     // 加载持久化审批规则（`~/.sinocode/approval_rules.json`），使"始终允许"的命令重启后仍生效
     sandbox_guard
@@ -360,11 +371,19 @@ async fn main() -> anyhow::Result<()> {
                     }
 
                     // 3. 重建 sandbox_guard
-                    let new_sandbox_config = SandboxConfig {
+                    let mut new_sandbox_config = SandboxConfig {
                         network_enabled: new_config.sandbox.network_enabled,
                         strict_mode: new_config.sandbox.strict_mode,
+                        approval_policy: new_config.sandbox.approval_policy,
                         ..Default::default()
                     };
+                    new_sandbox_config.allowed_paths = vec![std::path::PathBuf::from(
+                        if project_root.is_empty() || project_root == "." {
+                            "."
+                        } else {
+                            &project_root
+                        },
+                    )];
                     {
                         let mut guard = app_state_for_reload.sandbox_guard.write().await;
                         // 审计日志：替换守卫会连同旧 logger 的待写队列一起丢弃，先落盘。

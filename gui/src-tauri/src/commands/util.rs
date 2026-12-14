@@ -101,11 +101,12 @@ pub(crate) async fn validate_path_within_root(
                     path
                 ));
             }
-            Ok(parent_canonical.join(
+            let resolved = parent_canonical.join(
                 target
                     .file_name()
                     .ok_or_else(|| format!("无效的文件名: {}", path))?,
-            ))
+            );
+            guard_write_target(resolved, &root_canonical, path).await
         }
     } else {
         // 相对路径：基于 project_root 解析
@@ -130,11 +131,34 @@ pub(crate) async fn validate_path_within_root(
                     path
                 ));
             }
-            Ok(parent_canonical.join(
+            let resolved = parent_canonical.join(
                 target_abs
                     .file_name()
                     .ok_or_else(|| format!("无效的文件名: {}", path))?,
-            ))
+            );
+            guard_write_target(resolved, &root_canonical, path).await
         }
     }
+}
+
+/// 写入操作的最终落点校验：目标已存在时（含符号链接），其真实路径也必须在
+/// 项目根内。
+///
+/// 只 canonicalize 父目录时，根内一个指向根外的符号链接会让随后的写/创建
+/// 沿链接落到根外（`validate_path_within_root(..., must_exist=false)` 的洞）。
+/// 目标不存在（新建）时 `canonicalize` 返回 Err，跳过即可（父目录已验证）。
+async fn guard_write_target(
+    resolved: std::path::PathBuf,
+    root_canonical: &std::path::Path,
+    path: &str,
+) -> Result<std::path::PathBuf, String> {
+    if let Ok(real) = tokio::fs::canonicalize(&resolved).await {
+        if !real.starts_with(root_canonical) {
+            return Err(format!(
+                "路径 '{}' 经由符号链接逃逸了项目根目录（安全限制）",
+                path
+            ));
+        }
+    }
+    Ok(resolved)
 }

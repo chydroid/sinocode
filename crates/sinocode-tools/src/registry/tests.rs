@@ -49,6 +49,45 @@ fn simple_tool(name: &str, deferred: bool) -> Tool {
     }
 }
 
+/// v1.0.655：活跃表已有同名工具时，延迟注册必须报冲突。
+/// 旧实现先读延迟池、再调 `contains()`（另取 tools 读锁），两锁之间留有无锁
+/// 窗口；本用例锁定「单锁窗口」下的确定性行为。
+#[test]
+fn register_deferred_rejects_name_already_active() {
+    let registry = ToolRegistry::new();
+    registry
+        .register(simple_tool("dup", false))
+        .expect("活跃注册应成功");
+    assert!(
+        registry
+            .register_deferred(simple_tool("dup", true))
+            .is_err(),
+        "活跃表已有同名工具时，延迟注册必须报冲突，不得覆盖"
+    );
+}
+
+/// v1.0.655：延迟工具装载是原子的——首次返回定义，随后返回 None，且只进入
+/// 活跃表一次（分类索引不重复登记）。
+#[test]
+fn take_deferred_activates_exactly_once() {
+    let registry = ToolRegistry::new();
+    registry
+        .register_deferred(simple_tool("once", true))
+        .unwrap();
+    let loaded = registry.take_deferred("once").expect("首次装载应返回定义");
+    assert_eq!(loaded.name, "once");
+    assert!(
+        registry.take_deferred("once").is_none(),
+        "再次装载必须返回 None（已在活跃表）"
+    );
+    assert!(registry.contains("once"), "装载后应进入活跃表");
+    assert_eq!(
+        registry.all().iter().filter(|t| t.name == "once").count(),
+        1,
+        "装载后活跃表中同名工具只能有一个"
+    );
+}
+
 /// v1.0.454：Tier1「延迟工具索引」段在整个会话期间字节恒定。
 ///
 /// 此前工具装载后离开延迟池 → 索引少一行 → Tier1（请求最前端）字节变化 →

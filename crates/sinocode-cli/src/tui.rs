@@ -446,6 +446,10 @@ struct ChatCacheKey {
     queued: (usize, usize),
     /// 本端插话回显摘要：(条数, 总长)——插话气泡在对话区可见，变动要触发重建
     interjections: (usize, usize),
+    /// 本地命令记录摘要：(条数, 命令+输出总长)。`!` / `!!` 的记录渲染在对话区，
+    /// 但内容变化不经 `messages`（`!!` 永不进请求），漏列会导致 `!!` 结果变
+    /// 了而缓存键不变、对话区画的是上一轮的旧输出。
+    local_commands: (usize, usize),
     /// 主题（明暗）——换主题要重建行（着色在构建期固化进 CachedRow）
     theme_light: bool,
     /// diff 全量开关（Ctrl+O）：卡片 diff 折叠态由它决定，漏列会让切换后
@@ -1460,6 +1464,7 @@ impl App {
                     turn_summary: None,
                     queued: (0, 0),
                     interjections: (0, 0),
+                    local_commands: (0, 0),
                     theme_light: false,
                     // 与 App 自身的初始态同源（上方字段初始化处）：并发会话
                     // 为 Ctrl+O diff 全量开关与思考动画帧补的键位维度
@@ -4018,6 +4023,13 @@ impl App {
             }),
             queued: self.queue_signature(),
             interjections: self.interjection_signature(),
+            local_commands: (
+                self.local_commands.len(),
+                self.local_commands
+                    .iter()
+                    .map(|r| r.command.len() + r.output.len())
+                    .sum(),
+            ),
             theme_light: self.theme == theme::Theme::light(),
             diff_full: self.diff_full,
             animation_frame: self.animation_frame,
@@ -6700,12 +6712,18 @@ impl TerminalGuard {
     /// 必需命令塞进同一个 `execute!(...)?`（v1.0.567 启动崩溃修复）。
     fn init() -> anyhow::Result<Self> {
         enable_raw_mode()?;
-        execute!(
+        // `execute!` 失败时 `Self` 尚未构造、`Drop` 不会执行：必须在此主动
+        // 回滚 raw mode。否则 CLI 带着错误退出后终端留在 raw mode（无回显、
+        // 无行缓冲），用户只能手敲 `reset` 恢复（v1.0.567 类启动崩溃的同类问题）。
+        if let Err(e) = execute!(
             io::stdout(),
             EnterAlternateScreen,
             EnableBracketedPaste,
             EnableMouseCapture,
-        )?;
+        ) {
+            let _ = disable_raw_mode();
+            return Err(e.into());
+        }
         push_keyboard_enhancement();
         // 输入光标：设成细竖线/插入光标（DECSCUSR best-effort，见上方常量注释）
         push_thin_cursor();

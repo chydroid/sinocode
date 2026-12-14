@@ -520,6 +520,11 @@ pub(crate) async fn copy_entry(
         .map_err(|e| format!("获取源文件信息失败: {}", e))?;
 
     if meta.is_dir() {
+        // 拒绝把目录复制进自身或子目录：`copy a → a/sub` 会边写边遍历出
+        // 新目录，无限递归直到磁盘写满（前端只拦了 src == dest 的相等情形）。
+        if validated_dest.starts_with(&validated_src) {
+            return Err("不能把目录复制到它自身或子目录内".to_string());
+        }
         // 递归复制目录
         tokio::task::spawn_blocking(move || {
             copy_dir_recursive(

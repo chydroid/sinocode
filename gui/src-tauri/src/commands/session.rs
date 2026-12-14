@@ -276,7 +276,12 @@ pub(crate) async fn delete_session(
         let current_sid = state.current_session_id.read().await.clone();
         if current_sid.as_deref() == Some(&id) {
             let handle_guard = state.agent_handle.read().await;
-            if handle_guard.is_some() {
+            // 自然完成后句柄残留、is_some() 恒真：按 is_finished() 判断是否真在运行。
+            if handle_guard
+                .as_ref()
+                .map(|h| !h.inner().is_finished())
+                .unwrap_or(false)
+            {
                 return Err("无法删除正在运行推理的会话，请先停止任务".to_string());
             }
             // 清除当前会话 ID
@@ -616,7 +621,16 @@ pub(crate) async fn switch_session(
     state: tauri::State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), String> {
-    if state.agent_handle.read().await.is_some() {
+    // 句柄在自然完成后不会清空（只在 stop_inference / 新消息开轮时 take），
+    // 只看 is_some() 会把「已结束」长期误判为「运行中」而拒绝切换。与 chat.rs
+    // 渠道忙判定同口径：按 is_finished() 判断任务是否真的还在跑。
+    let running = {
+        let h = state.agent_handle.read().await;
+        h.as_ref()
+            .map(|h| !h.inner().is_finished())
+            .unwrap_or(false)
+    };
+    if running {
         return Err("Agent 正在运行，无法切换会话".to_string());
     }
     let old_sid = state.current_session_id.read().await.clone();

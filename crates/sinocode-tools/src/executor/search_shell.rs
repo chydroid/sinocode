@@ -567,11 +567,11 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32) -> bool {
     let re = DANGER_RE.get_or_init(|| {
         match regex::Regex::new(
             r"(?xi)
-            \|\s*(sh|bash|zsh)\b          # 管道到 shell（任意空格）
+            \|\s*(?:(?:sudo|doas|env|nohup|command|exec|setsid)\s+)*(sh|bash|zsh)\b  # 管道到 shell（含 sudo/env 包装）
             | \|/bin/(sh|bash)             # 管道到 /bin/sh
             | \|/usr/bin/(sh|bash)         # 管道到 /usr/bin/sh
             | base64\s+.*\|\s*(sh|bash)    # base64 解码后管道到 shell
-            | (curl|wget)\b.*\|\s*(sh|bash) # curl/wget 管道到 shell（RCE）
+            | (curl|wget)\b.*\|\s*(?:(?:sudo|doas|env|nohup|command|exec|setsid)\s+)*(sh|bash|zsh)\b # curl/wget 管道到 shell（含 sudo 包装）
             | \|\s*env\s+(sh|bash)         # env sh/bash
             | \binvoke-webrequest\b.*\|\s*iex # PowerShell 下载并执行
             | \biwr\b.*\|\s*iex            # iwr 别名下载并执行

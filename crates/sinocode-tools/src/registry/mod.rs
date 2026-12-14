@@ -244,23 +244,22 @@ impl ToolRegistry {
     /// 会自动路由到这里，两者等价。
     pub fn register_deferred(&self, mut tool: Tool) -> ToolResult<()> {
         tool.deferred = true;
-        if self
-            .deferred
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&tool.name)
-            || self.contains(&tool.name)
-        {
-            return Err(ToolError::NameConflict(format!(
-                "工具 '{}' 已经注册",
-                tool.name
-            )));
-        }
         let name = tool.name.clone();
-        self.deferred
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.clone(), tool);
+        // 单锁窗口：延迟池查重 + 活跃表查重 + 插入全部在 deferred 写锁内完成。
+        // 旧实现先读 deferred、再调 `contains()`（另取 tools 读锁），两锁之间的
+        // 无锁窗口里并发注册同名工具可双双通过检查、后写者静默覆盖前者。
+        {
+            let mut deferred = self.deferred.write().unwrap_or_else(|e| e.into_inner());
+            let in_active = self
+                .tools
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&name);
+            if deferred.contains_key(&name) || in_active {
+                return Err(ToolError::NameConflict(format!("工具 '{}' 已经注册", name)));
+            }
+            deferred.insert(name.clone(), tool);
+        }
         tracing::debug!("注册延迟工具: {}", name);
         Ok(())
     }
@@ -270,30 +269,28 @@ impl ToolRegistry {
     /// 返回装载后的工具定义（重复装载返回 `None`，表示已在活跃表中）。
     /// 装载成功后 `deferred_generation` +1，agent 侧据此同步工具清单。
     pub fn take_deferred(&self, name: &str) -> Option<Tool> {
-        // 已在活跃表 → 无需装载
-        if self.contains(name) {
-            return None;
-        }
-        let tool = {
+        // 单锁窗口：活跃表查重 + 延迟池摘除 + 移入活跃表 + 分类索引登记一次性
+        // 完成。旧实现「先 contains()、再 remove、再 insert」之间留有窗口：与
+        // 并发 `register()` 交错时新工具会被延迟版覆盖、分类索引也会重复登记。
+        let mut tool = {
             let mut deferred = self.deferred.write().unwrap_or_else(|e| e.into_inner());
-            deferred.remove(name)?
+            let mut tools = self.tools.write().unwrap_or_else(|e| e.into_inner());
+            if tools.contains_key(name) {
+                return None;
+            }
+            let mut tool = deferred.remove(name)?;
+            tool.deferred = false;
+            tools.insert(tool.name.clone(), tool.clone());
+            self.category_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(tool.category.clone())
+                .or_default()
+                .push(tool.name.clone());
+            tool
         };
         let name = tool.name.clone();
-        let category = tool.category.clone();
-
-        // 移入活跃表（不再带 deferred 标记）
-        let mut activated = tool;
-        activated.deferred = false;
-        self.tools
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.clone(), activated.clone());
-        self.category_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(category)
-            .or_default()
-            .push(name.clone());
+        tool.deferred = false;
 
         self.deferred_generation.fetch_add(1, Ordering::SeqCst);
         self.bump_tool_list_generation();
@@ -303,7 +300,7 @@ impl ToolRegistry {
         // v1.0.454：登记进「已装载延迟工具」名单，Tier1 索引段保留该行（字节稳定）。
         self.mark_activated_deferred(&name);
         tracing::info!("延迟工具 '{}' 已装载，进入模型工具清单", name);
-        Some(activated)
+        Some(tool)
     }
 
     /// 工具当前是否停在延迟池里

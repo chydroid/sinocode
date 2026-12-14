@@ -13,7 +13,24 @@
   <a href="README.zh-CN.md">中文文档</a>
 </p>
 
-🟢 **Stable** | Current version `1.0.654`
+🟢 **Stable** | Current version `1.0.655`
+
+## Why SinoCode
+
+**One self-contained binary — no Electron, no bundled Chromium.** Measured on Windows x64 on 2026-12-14 with `cargo build --release`:
+
+| Artifact | Size | What it is |
+| --- | --- | --- |
+| `sinocode.exe` | **30.5 MiB** | The whole CLI: TUI + REPL + headless + RPC + MCP server |
+| `sino.exe` | 0.3 MiB | Short-alias launcher |
+| GUI executable | 44.6 MiB | Tauri shell that reuses the OS WebView2 |
+| Rust source | ~411k lines | 10 workspace crates |
+| Tests | 5,636 `#[test]` + 832 frontend cases | Unit / integration / e2e |
+
+- **Small install, fast start.** The full CLI is a single ~30 MB executable that starts as an ordinary process spawn. Electron-based AI desktop apps typically ship 150–600 MB installers and pay a Chromium boot on every launch.
+- **Low memory.** The CLI embeds no browser engine; the GUI reuses the WebView2 that ships with Windows instead of bundling Chromium.
+- **Everything in-process.** Providers, tool executor, sandbox, session store, MCP client/server and the agent loop live in one binary — there are no sidecar services to install or supervise.
+- **Small but deep.** 411k lines of Rust with 5,636 tests, enforced by a strict wiring-contract gate (`check-wiring.ps1`, 177 contracts) and reproducible-dependency checks, keep a large surface honest.
 
 ## Key features
 

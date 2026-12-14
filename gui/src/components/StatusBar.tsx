@@ -199,6 +199,10 @@ export default function StatusBar({
             toggleTheme();
           }
         });
+        // 卸载发生在 await 期间时，cleanup 里的 unlisten 仍为 null；监听一旦
+        // 完成就必须在此立即注销，否则回调虽被 active 挡住，Tauri 侧监听器
+        // 却永久残留（每次挂载/卸载累积一个）。
+        if (!active) unlisten();
       } catch {
         // 监听失败静默（非关键路径）
       }

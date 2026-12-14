@@ -2020,6 +2020,9 @@ export function finalizeFinishedTurn(
   }
 ): ChatDisplayItem[] {
   let out = items;
+  // 兜底清除「正在压缩上下文...」临时提示：压缩被中止/未产出摘要时该行会一直
+  // 挂着（pushCompactionItem 只在摘要到达时清），本轮结束必须收掉。
+  clearCompactionProgress(out);
   const endedByInterrupt = opts?.interrupted === true;
 
   const lastUserIdx = [...out.keys()].reverse().find((i) => out[i].type === "user");

@@ -34,6 +34,35 @@ const IGNORED_DIRS: &[&str] = &[
     ".terraform",
 ];
 
+/// 生成与目标文件同目录的唯一临时文件名（pid + 纳秒时间戳）。
+///
+/// 旧实现用 `<name>.<ext>.tmp` 固定名：两个请求并发写同一文件时会共用同一个
+/// 临时文件——后写者覆盖前者内容、先完成者 rename 成功后，另一方的 rename 报
+/// 文件不存在（用户侧表现为「写入失败」），且中途崩溃可能留下半截内容。
+fn unique_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // 进程内自增序号兜底同纳秒碰撞；pid 兜底跨进程，nanos 兜底跨进程重启。
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sinocode");
+    let mut tmp = path.to_path_buf();
+    tmp.set_file_name(format!(
+        ".{}.{}.{}.{}.tmp",
+        name,
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    tmp
+}
+
 /// 文件读取查询参数
 #[derive(Debug, Deserialize)]
 pub struct ReadFileQuery {
@@ -333,12 +362,7 @@ pub async fn write_file(
     }
 
     // R12-F8: 使用 tmp + rename 原子写入，防止崩溃导致半截文件
-    let temp_path = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("sinocode")
-    ));
+    let temp_path = unique_temp_path(&path);
     tokio::fs::write(&temp_path, &req.content)
         .await
         .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
@@ -406,12 +430,7 @@ pub async fn edit_file(
     let new_content = content.replacen(&req.old_str, &req.new_str, 1);
 
     // R12-F8: 使用 tmp + rename 原子写入，防止编辑过程中崩溃导致源文件损坏
-    let temp_path = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("sinocode")
-    ));
+    let temp_path = unique_temp_path(&path);
     tokio::fs::write(&temp_path, &new_content)
         .await
         .map_err(|e| ApiError::file_write_failed(e.to_string()))?;
@@ -521,6 +540,24 @@ fn build_file_tree(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// v1.0.655：同一目标的两次临时文件名必须不同（并发写同一文件时不再共用
+    /// 一个 `.tmp` 互相覆盖），且必须与目标同目录（保证 rename 原子）。
+    #[test]
+    fn unique_temp_path_is_unique_and_colocated() {
+        let p = PathBuf::from("dir/file.rs");
+        let a = unique_temp_path(&p);
+        let b = unique_temp_path(&p);
+        assert_ne!(a, b, "同一目标的两次临时名不得相同");
+        assert_eq!(a.parent(), p.parent(), "临时文件必须与目标同目录");
+        assert!(
+            a.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&std::process::id().to_string()),
+            "临时名应含 pid 以区分进程"
+        );
+    }
 
     /// TC-2.1: project_root 为已存在目录时不应误拒合法相对路径
     /// 这是 Round 2 发现的 P1 bug：Path::starts_with 按组件比较，
