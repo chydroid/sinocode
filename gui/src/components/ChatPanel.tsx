@@ -156,6 +156,28 @@ interface ChatSession {
   isLoading: boolean;
 }
 
+/// 会话的 Ctx（上下文占用）：后端最后一次 inference_complete 的权威值
+type SessionContextUsage = { ratio: number; capacity: number | null };
+
+/// 从事件流取该会话最后一个 inference_complete 的上下文占用。
+/// Ctx 是会话级状态：切回旧会话必须恢复它自己最后一次推理的真实占用，
+/// 而不是沿用/清零别的会话的值。
+export function lastContextUsageFromEvents(
+  events: readonly AgentStreamEvent[] | undefined
+): SessionContextUsage | null {
+  if (!events) return null;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e.type === "inference_complete" && typeof e.context_usage_ratio === "number") {
+      return {
+        ratio: e.context_usage_ratio,
+        capacity: typeof e.context_capacity === "number" ? e.context_capacity : null,
+      };
+    }
+  }
+  return null;
+}
+
 
 export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onModelChange, reasoningPreviewLen, collapseCompletedProcessEnabled = false }: ChatPanelProps) {
   // 思考过程折叠预览字符数：优先使用配置值，否则使用默认值
@@ -276,6 +298,37 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   const [virtuosoEpoch, setVirtuosoEpoch] = useState(0);
   // 每个会话存储的原始事件流（用于回放）
   const sessionEventsRef = useRef<Map<string, AgentStreamEvent[]>>(new Map());
+  // 每个会话的 Ctx 占用（按标签 id 索引）：Ctx 是会话级状态，切换标签时必须
+  // 恢复该会话自己的值，只有从未产生过推理的新会话才是 0%。
+  // 此前切标签调用 clearEvents() 直接把 Ctx 清零且不恢复，用户切回旧会话
+  // 看到 Ctx 0%，在同一会话里长时间工作就彻底失去上下文占用的参考。
+  const sessionContextRef = useRef<Map<string, SessionContextUsage>>(new Map());
+  // 记录/覆盖某个会话的 Ctx（来源：最后一次 inference_complete 或旧会话的消息估算）
+  const rememberSessionContext = useCallback(
+    (sessionId: string, usage: SessionContextUsage) => {
+      sessionContextRef.current.set(sessionId, usage);
+    },
+    []
+  );
+  // 切换当前显示的 Ctx：有记录就恢复该会话的值，无记录（真正的新会话）才归零
+  const applySessionContext = useCallback(
+    (sessionId: string) => {
+      const saved = sessionContextRef.current.get(sessionId);
+      agent.setContextUsage(saved ? saved.ratio : 0);
+      if (saved?.capacity != null) agent.setContextCapacity(saved.capacity);
+    },
+    [agent]
+  );
+  // 标签/会话切换后显示该会话自己的 Ctx（含关闭标签后自动切到相邻会话、
+  // 启动时批量恢复多个标签等所有改 activeSessionId 的路径）。没有 Ctx 记录的
+  // 才是真正的新会话，此时归零。
+  useEffect(() => {
+    const saved = sessionContextRef.current.get(activeSessionId);
+    agent.setContextUsage(saved ? saved.ratio : 0);
+    if (saved?.capacity != null) agent.setContextCapacity(saved.capacity);
+    // agent 的 setter 为稳定引用；这里只跟随会话切换。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId]);
   // 回放定时器引用
   const replayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 对话历史下拉（第二行）：加载的会话历史列表与打开状态
@@ -1602,6 +1655,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           }]);
           setActiveSessionId("default");
           agentRef.current.clearEvents();
+          // 换了项目等于换了会话集合：旧的会话级 Ctx 全部作废，当前空白会话从 0% 开始。
+          sessionContextRef.current.clear();
+          agentRef.current.setContextUsage(0);
+          agentRef.current.setContextCapacity(null);
           processedEventCountRef.current = 0;
           runningSessionIdRef.current = null;
           defaultTabBackendSessionIdRef.current = null;
@@ -1757,15 +1814,28 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // done/error 事件，isRunning 会永远停在 true（spinner 永转、输入被锁）。
       // 载入历史即代表当前回合已被放弃，这里同步复位运行态。
       agent.resetRunning();
-      // 恢复会话的 tokenCount 和 contextUsage
-      // 后端 get_session 返回 tokenCount 字段，用于恢复该会话的 Tokens 和 Ctx 使用率
+      // 恢复会话的 tokenCount（Tokens 展示）
       if (session.tokenCount !== undefined) {
         agent.setTokenCount(session.tokenCount);
-        // 同时恢复 contextUsage（Ctx 使用率）
-        const capacity = agent.contextCapacity ?? 300000;
-        if (capacity > 0) {
-          agent.setContextUsage(Math.min(1, session.tokenCount / capacity));
+      }
+      // 恢复该会话自己的 Ctx：优先取持久化事件流里最后一次 inference_complete
+      // 的后端权威占用（压缩/长会话下比消息估算准确）；旧会话没有该字段时，
+      // 才退回按消息 tokenCount / 容量估算。恢复后写入会话级缓存，
+      // 之后切走再切回都显示同一个值。
+      {
+        const fromEvents = lastContextUsageFromEvents(events);
+        if (fromEvents) {
+          rememberSessionContext(session.id, fromEvents);
+        } else if (session.tokenCount !== undefined && session.tokenCount > 0) {
+          const capacity = agent.contextCapacity ?? 300000;
+          if (capacity > 0) {
+            rememberSessionContext(session.id, {
+              ratio: Math.min(1, session.tokenCount / capacity),
+              capacity,
+            });
+          }
         }
+        applySessionContext(session.id);
       }
       // 从历史事件恢复任务步骤（任务进度清单数据源）：
       // 会话持久化时 task_steps 事件已入库，取最后一个恢复步骤清单与完成数
@@ -1802,14 +1872,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           if (latestLoadSessionIdRef.current !== session.id) return;
           if (!isMountedRef.current) return;
 
-          // v1.0.159: 使用后端返回的 tokenCount 更新前端状态
-          // 确保切换会话时 Tokens 和 Ctx 正确恢复
+          // v1.0.159: 使用后端返回的 tokenCount 更新前端状态（Tokens 展示）。
+          // Ctx 不再用 tokenCount 覆盖：那只是整段历史的累计估算，会把上面从
+          // inference_complete 恢复的真实上下文占用改成一个偏大的近似值。
           if (resumeResult?.tokenCount !== undefined && resumeResult.tokenCount > 0) {
             agent.setTokenCount(resumeResult.tokenCount);
-            const capacity = agent.contextCapacity ?? 300000;
-            if (capacity > 0) {
-              agent.setContextUsage(Math.min(1, resumeResult.tokenCount / capacity));
-            }
           }
 
           // R21-FIX-004: 恢复 iterationCount 到状态栏
@@ -1940,8 +2007,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             })
             .map(({ session }) => session)
         );
-        // 启动时仍停在旧的活动标签（最后活跃会话），不因恢复顺序漂移
-        if (currentId) setActiveSessionId(currentId);
+        // 启动时仍停在旧的活动标签（最后活跃会话），不因恢复顺序漂移。
+        // 批量恢复时每个标签都会短暂成为 active，Ctx 会被最后一个恢复的标签覆盖；
+        // 这里把 Ctx 显式切回真正的活动标签（同一次批处理里 setActiveSessionId
+        // 可能不产生新的提交，不能只依赖 [activeSessionId] 的 effect 兜底）。
+        if (currentId) {
+          setActiveSessionId(currentId);
+          applySessionContext(currentId);
+        }
       } finally {
         // 恢复结束（含无数据/失败）后才允许持久化，否则会把刚读到的列表清空
         openSessionsRestoredRef.current = true;
@@ -2154,6 +2227,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         ? mergedCached.slice(-MAX_CACHED_EVENTS)
         : mergedCached
     );
+
+    // 记下本会话最新的 Ctx（含后台运行、用户已切走的情况）：切回该标签时按它恢复。
+    const ctxUpdate = lastContextUsageFromEvents(newEvents);
+    if (ctxUpdate) {
+      rememberSessionContext(targetSessionId, ctxUpdate);
+      // 运行中切到别的标签时，后台会话的推理不能改写当前标签的 Ctx：
+      // useAgent 会把最新 ratio 写进共享状态，这里按当前标签自己的记录覆盖回去。
+      if (targetSessionId !== activeSessionId) {
+        const activeCtx = sessionContextRef.current.get(activeSessionId);
+        agent.setContextUsage(activeCtx ? activeCtx.ratio : 0);
+        if (activeCtx?.capacity != null) agent.setContextCapacity(activeCtx.capacity);
+      }
+    }
 
     setSessions((prev) =>
       prev.map((session) => {
@@ -3296,6 +3382,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     };
     setSessions((prev) => [...prev, newSession]);
     setActiveSessionId(newSession.id);
+    // 真正的新会话 Ctx 从 0% 开始（clearEvents 不再负责清零 Ctx）。
+    sessionContextRef.current.delete(newSession.id);
+    applySessionContext(newSession.id);
     agent.clearEvents();
     processedEventCountRef.current = 0;
     runningSessionIdRef.current = null;
@@ -3431,6 +3520,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // 草稿同样删掉并立即落盘：标签关闭后重启再把那段文字恢复出来是错的
     // （对应的会话已经不存在，用户会以为草稿被丢到了别的对话里）。
     sessionEventsRef.current.delete(sessionId);
+    sessionContextRef.current.delete(sessionId);
     inputDraftsRef.current.delete(sessionId);
     saveInputDraft(inputDraftsRef.current, sessionId, "");
     flushInputDrafts();
@@ -3933,6 +4023,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             onContextMenu={(e) => handleTabContextMenu(e, session)}
             {...accessibleClick(() => {
               setActiveSessionId(session.id);
+              // 先把 Ctx 切到目标会话自己的值（无记录的真正新会话才归零），
+              // 不能等事件流刷新：非运行态切换不会重新 get_session。
+              applySessionContext(session.id);
               if (!agent.isRunning) {
                 // 同步后端「当前会话」指针：send_message / 历史镜像 / 审批通道
                 // 都以它为准，不同步会把切换后发的消息写进上一个会话。

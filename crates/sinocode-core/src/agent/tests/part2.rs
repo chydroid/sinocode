@@ -7310,6 +7310,110 @@ impl ModelProvider for TokenIdStreamProvider {
     }
 }
 
+/// 中途重试回归：第一次尝试产出半截 tool_call arguments 后连接重置，
+/// 重试请求只带正文、不带 tool_call，模型会从头重发完整调用。旧实现把
+/// 上一次的半截 arguments 与新尝试的完整 JSON 拼接（`{"path":` +
+/// `{"path":"a.txt"}`），供应商直接执行损坏的参数。
+struct MidStreamRetryToolCallProvider {
+    attempts: std::sync::atomic::AtomicUsize,
+    config: ProviderConfig,
+}
+
+impl MidStreamRetryToolCallProvider {
+    fn new() -> Self {
+        Self {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            config: ProviderConfig::openai("mock-key"),
+        }
+    }
+
+    fn chunk(arguments: &str, finish_reason: Option<&str>) -> ChatStreamChunk {
+        ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "retry-tool".to_string(),
+            model: "mock".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: None,
+                    tool_calls: Some(vec![sinocode_models::types::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_1".to_string()),
+                        name: Some("read_file".to_string()),
+                        arguments: Some(arguments.to_string()),
+                    }]),
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: finish_reason.map(|s| s.to_string()),
+            }],
+            usage: None,
+            thinking_signature: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for MidStreamRetryToolCallProvider {
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(sinocode_models::error::ModelError::UnsupportedFeature(
+            "仅流式".to_string(),
+        ))
+    }
+
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let attempt = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt == 0 {
+            // 第一次：参数被截断后连接重置（可重试）
+            Ok(Box::new(futures::stream::iter(vec![
+                Ok(Self::chunk("{\"path\":", None)),
+                Err(sinocode_models::error::ModelError::ApiError(
+                    "connection reset by peer".to_string(),
+                )),
+            ])))
+        } else {
+            // 重试：模型从头重发完整参数并正常结束
+            Ok(Box::new(futures::stream::iter(vec![Ok(Self::chunk(
+                "{\"path\":\"a.txt\"}",
+                Some("tool_calls"),
+            ))])))
+        }
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_retry_does_not_corrupt_tool_call_arguments() {
+    let mut agent = create_test_agent(MidStreamRetryToolCallProvider::new());
+    let request = ChatRequest::new("mock-model", vec![ChatMessage::user("读取 a.txt")]);
+    let result = agent
+        .infer_stream(request)
+        .await
+        .expect("有部分工具调用时不应整体失败");
+    assert_eq!(result.tool_calls.len(), 1, "应保留重试后重发的唯一工具调用");
+    let raw = &result.tool_calls[0].function.arguments;
+    let args: serde_json::Value = serde_json::from_str(raw)
+        .unwrap_or_else(|e| panic!("重试后 arguments 必须是合法 JSON: {e} / {raw:?}"));
+    assert_eq!(args["path"], "a.txt");
+}
+
 /// 主循环路径：token id 在内容块、usage 在收尾块时必须跨 chunk 合并落盘。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]

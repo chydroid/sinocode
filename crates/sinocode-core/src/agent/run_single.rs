@@ -1133,6 +1133,18 @@ impl AgentLoop {
                         attempts,
                         MID_STREAM_MAX_RETRIES
                     );
+                    // 重试请求只携带已输出的正文（assistant 续写），不携带上一次
+                    // 尝试的 tool_call：模型会从头重发完整调用。若保留半截
+                    // arguments，下一次尝试的完整 JSON 会被追加到残余后，拼出
+                    // 损坏参数（如 `{"a":` + `{"a":1}`）直接交给工具执行。
+                    // 未完成的工具调用不能跨尝试累积，这里整体丢弃。
+                    if !accumulated_tool_calls.is_empty() {
+                        warn!(
+                            "重试前丢弃上一次尝试的 {} 个未完成工具调用",
+                            accumulated_tool_calls.len()
+                        );
+                        accumulated_tool_calls.clear();
+                    }
                     // TT-004: token_capture 声明在每次尝试的循环体内，continue
                     // 回到循环头即自动重建——上一次尝试的捕获已落盘，不会串轮。
                     continue;

@@ -1093,3 +1093,45 @@ fn sse_event_bytes_survive_split_utf8() {
     let decoded = String::from_utf8_lossy(&event);
     assert!(decoded.contains("中文😀"), "跨 chunk 字符被拆坏: {decoded}");
 }
+
+/// HTTP JSON 响应必须校验 JSON-RPC id：错配/缺失不能被当成本次结果。
+#[test]
+fn http_json_response_id_must_match() {
+    let matching = serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}});
+    assert!(super::validate_jsonrpc_response_id(&matching, 7).is_ok());
+    let mismatch = serde_json::json!({"jsonrpc": "2.0", "id": 8, "result": {}});
+    assert!(super::validate_jsonrpc_response_id(&mismatch, 7).is_err());
+    let missing = serde_json::json!({"jsonrpc": "2.0", "result": {}});
+    assert!(super::validate_jsonrpc_response_id(&missing, 7).is_err());
+    // 通知带 method 无 id，不属于本次响应，放行交给调用方处理
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed"
+    });
+    assert!(super::validate_jsonrpc_response_id(&notification, 7).is_ok());
+}
+
+/// HTTP 通知的非 2xx 必须报错：4xx 拒绝 initialized 不能算握手成功。
+#[test]
+fn http_notification_non_success_status_is_error() {
+    assert!(super::ensure_notification_accepted(
+        "notifications/initialized",
+        reqwest::StatusCode::BAD_REQUEST,
+        "bad"
+    )
+    .is_err());
+    assert!(super::ensure_notification_accepted(
+        "notifications/initialized",
+        reqwest::StatusCode::ACCEPTED,
+        ""
+    )
+    .is_ok());
+}
+
+/// 传输层超时必须覆盖执行器默认 MCP 预算，且控制面请求更短。
+#[test]
+fn http_timeouts_are_layered() {
+    // 编译期校验：常量关系错配无需等运行时才暴露。
+    const { assert!(super::HTTP_TRANSPORT_TIMEOUT_SECS >= 120) };
+    const { assert!(super::HTTP_CONTROL_TIMEOUT_SECS < super::HTTP_TRANSPORT_TIMEOUT_SECS) };
+}

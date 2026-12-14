@@ -628,8 +628,10 @@ export function useAgent() {
     setOutputTokenCount(0);
     setCacheReadTokenCount(0);
     setCost(0);
-    setContextUsage(0);
-    setContextCapacity(null);
+    // Ctx（contextUsage/contextCapacity）不在每轮发送时归零：它是**会话级**占用，
+    // 同一会话续聊时必须保留上一轮结束时的值，只由会话切换/新建会话负责切换。
+    // 此前这里清零，用户在同一会话里每发一句话 Ctx 就先掉到 0%，直到首次
+    // inference_complete 才恢复，状态栏读数失去参考意义。
     setCurrentIteration(0);
     // 从配置读取用户设置的最大迭代次数，而非硬编码 50
     loadMaxIterFromConfig();
@@ -723,8 +725,8 @@ export function useAgent() {
     setOutputTokenCount(0);
     setCacheReadTokenCount(0);
     setCost(0);
-    setContextUsage(0);
-    setContextCapacity(null);
+    // 同上：Ctx 是会话级状态，不随事件列表清空而归零。切换到无 Ctx 记录的新会话时，
+    // 由 ChatPanel 的会话切换逻辑显式置 0；切回旧会话时由它恢复该会话自己的值。
     setCurrentIteration(0);
     loadMaxIterFromConfig();
     setModelName("");

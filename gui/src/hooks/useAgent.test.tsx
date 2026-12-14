@@ -71,4 +71,70 @@ describe("useAgent 事件监听", () => {
 
     expect(result.current.cacheReadTokenCount).toBe(4321);
   });
+
+  it("同一会话续聊不得把 Ctx 归零（会话级占用跨轮保留）", async () => {
+    const handlers: Record<string, (e: { payload: unknown }) => void> = {};
+    const listenMock = listen as unknown as ReturnType<typeof vi.fn>;
+    listenMock.mockImplementation((event: string, handler: (e: { payload: unknown }) => void) => {
+      handlers[event] = handler;
+      return Promise.resolve(() => Promise.resolve());
+    });
+    mockInvoke(async (cmd: string) => {
+      if (cmd === "send_message") return "sess-1";
+      return undefined;
+    });
+
+    const { result } = renderHook(() => useAgent());
+
+    await act(async () => {
+      handlers["agent-event"]({
+        payload: {
+          event_type: "inference_complete",
+          session_id: "sess-1",
+          data: { context_usage_ratio: 0.42, context_capacity: 200000 },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(result.current.contextUsage).toBeCloseTo(0.42);
+    expect(result.current.contextCapacity).toBe(200000);
+
+    // 同一会话里继续发下一条消息：Ctx 必须保留上一轮结束时的值。
+    // 旧实现在 sendMessage 里 setContextUsage(0)，用户每发一句话状态栏就掉到 0%。
+    await act(async () => {
+      await result.current.sendMessage("继续");
+    });
+
+    expect(result.current.contextUsage).toBeCloseTo(0.42);
+    expect(result.current.contextCapacity).toBe(200000);
+  });
+
+  it("清空事件列表不得把 Ctx 归零", async () => {
+    const handlers: Record<string, (e: { payload: unknown }) => void> = {};
+    const listenMock = listen as unknown as ReturnType<typeof vi.fn>;
+    listenMock.mockImplementation((event: string, handler: (e: { payload: unknown }) => void) => {
+      handlers[event] = handler;
+      return Promise.resolve(() => Promise.resolve());
+    });
+    mockInvoke(async () => undefined);
+
+    const { result } = renderHook(() => useAgent());
+    await act(async () => {
+      handlers["agent-event"]({
+        payload: {
+          event_type: "inference_complete",
+          session_id: "sess-1",
+          data: { context_usage_ratio: 0.58, context_capacity: 150000 },
+        },
+      });
+      await Promise.resolve();
+    });
+
+    act(() => {
+      result.current.clearEvents();
+    });
+
+    // 旧实现 clearEvents 里 setContextUsage(0)：切标签/队列发送都会误清 Ctx。
+    expect(result.current.contextUsage).toBeCloseTo(0.58);
+  });
 });

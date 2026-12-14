@@ -840,6 +840,12 @@ impl StdioMcpClient {
         self.stdin = None;
         self.abort_reader();
         self.tools.clear();
+        // 超时/取消路径会在外层 select 完成前丢弃调用 future：这里兜底清空
+        // 请求注册表并关闭 router，避免 pending_requests 与在途 oneshot 泄漏。
+        self.pending_requests.write().await.clear();
+        self.router
+            .mark_closed("MCP 服务器已停止".to_string())
+            .await;
         Ok(())
     }
 
@@ -1399,6 +1405,53 @@ fn validate_mcp_url(url: &str, allow_internal: bool) -> ToolResult<()> {
     Ok(())
 }
 
+/// HTTP 客户端兜底总超时（秒）。必须高于执行器默认 MCP 预算（120s），
+/// 否则慢工具/长 SSE 流会在 60s 被传输层截断，走不到执行器的超时处理。
+const HTTP_TRANSPORT_TIMEOUT_SECS: u64 = 300;
+/// 控制面请求（initialize / tools-list 等）的每次请求超时。
+const HTTP_CONTROL_TIMEOUT_SECS: u64 = 60;
+/// TCP 连接超时。
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// 校验 HTTP JSON 响应确实是本次请求的响应。
+///
+/// 通知（带 `method`）没有 id，由调用方先行处理；其余响应必须有 id 且
+/// 与请求 id 匹配，否则说明服务端错配（复用连接/多路复用 bug），不能把
+/// 别的请求的 result 当成自己的。
+fn validate_jsonrpc_response_id(data: &serde_json::Value, expected: u64) -> ToolResult<()> {
+    if data.get("method").is_some() {
+        return Ok(());
+    }
+    match data.get("id") {
+        Some(resp_id) if jsonrpc_id_matches(resp_id, expected) => Ok(()),
+        Some(resp_id) => Err(ToolError::Internal(format!(
+            "MCP HTTP 响应 id 不匹配: 期望 {}，实际 {}",
+            expected, resp_id
+        ))),
+        None => Err(ToolError::Internal(format!(
+            "MCP HTTP 响应缺少 id: {}",
+            data
+        ))),
+    }
+}
+
+/// 校验 HTTP 通知被服务器接受（2xx）；MCP HTTP 传输要求 202 Accepted。
+fn ensure_notification_accepted(
+    method: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> ToolResult<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(ToolError::Internal(format!(
+        "MCP 服务器拒绝 HTTP 通知 {}: HTTP {} - {}",
+        method,
+        status,
+        body.chars().take(200).collect::<String>()
+    )))
+}
+
 impl McpHttpClient {
     /// 内部构造器：allow_internal=true 时放行用户显式配置的内网/回环地址
     fn build(
@@ -1408,13 +1461,13 @@ impl McpHttpClient {
     ) -> ToolResult<Self> {
         validate_mcp_url(&server_url, allow_internal)?;
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(HTTP_TRANSPORT_TIMEOUT_SECS))
+            .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
             .build()
             .unwrap_or_else(|_| {
                 reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(60))
-                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(HTTP_TRANSPORT_TIMEOUT_SECS))
+                    .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new())
             });
@@ -1511,7 +1564,15 @@ impl McpHttpClient {
             .post(&self.server_url)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
-            .json(&request);
+            .json(&request)
+            // tools/call 可能长跑（SSE 流式）：传输层用 300s 兜底，语义超时由
+            // 执行器（默认 120s）控制；控制面请求保持 60s，避免服务器无响应时
+            // 握手/刷新长期挂起。
+            .timeout(if method == "tools/call" {
+                std::time::Duration::from_secs(HTTP_TRANSPORT_TIMEOUT_SECS)
+            } else {
+                std::time::Duration::from_secs(HTTP_CONTROL_TIMEOUT_SECS)
+            });
 
         // 添加会话 ID
         if let Some(ref session_id) = self.session_id {
@@ -1578,6 +1639,11 @@ impl McpHttpClient {
             if let Some(notif_method) = data.get("method").and_then(|m| m.as_str()) {
                 self.tool_list_generation.observe_notification(notif_method);
             }
+
+            // JSON 路径同样必须校验 id：SSE 路径已在 handle_sse_event 中按
+            // expected_id 过滤，HTTP JSON 路径旧实现直接取 result，服务端
+            // 错配 id（或多路复用场景）时会把别的请求结果当成自己的。
+            validate_jsonrpc_response_id(&data, id)?;
 
             if let Some(error) = data.get("error") {
                 let msg = error
@@ -1731,10 +1797,15 @@ impl McpHttpClient {
             builder = builder.header(key.as_str(), value.as_str());
         }
 
-        builder
+        let response = builder
             .send()
             .await
             .map_err(|e| ToolError::Internal(format!("发送 HTTP 通知失败: {}", e)))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            ensure_notification_accepted(method, status, &body)?;
+        }
 
         tracing::debug!("MCP HTTP 发送通知: method={}", method);
         Ok(())

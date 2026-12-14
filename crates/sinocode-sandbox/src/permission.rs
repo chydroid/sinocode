@@ -688,8 +688,9 @@ fn is_root_deletion(normalized: &str, regions: Option<&[(usize, usize)]>) -> boo
                     return true;
                 }
             }
-            // rm -rf / （根目录本身）
-            if t == "/" {
+            // rm -rf / 及其等价的根目录写法：`/*`、`/.`、`/..` 在 shell
+            // 展开后同样覆盖整盘（旧实现只认字面 `/`）。
+            if matches!(t, "/" | "/*" | "/." | "/..") {
                 return true;
             }
         }
@@ -1137,6 +1138,20 @@ fn once_grant_key(operation: &OperationType, target: &str) -> String {
 /// 此前实现未规范化 protected，导致 `.ssh/` 与路径组件 `.ssh`（无斜杠）字符串不等，
 /// 三种策略均不匹配，`/home/user/.ssh/id_rsa` 被错误放行。
 /// 修复：统一去除 protected 尾部斜杠后再比较。
+#[cfg(windows)]
+fn windows_path_key(text: &str) -> String {
+    // Win32 会剥离组件末尾的点和空格；`::$DATA` 指向同一文件的默认数据流。
+    text.strip_suffix(":$DATA")
+        .unwrap_or(text)
+        .trim_end_matches(['.', ' ', ':'])
+        .to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn windows_os_key(name: &std::ffi::OsStr) -> Option<String> {
+    name.to_str().map(windows_path_key)
+}
+
 fn path_matches_protected(path: &Path, protected: &str) -> bool {
     // 规范化 protected：去除尾部斜杠（目录标记），统一为名称比较
     // 例如 ".ssh/" → ".ssh"，".aws/" → ".aws"
@@ -1145,10 +1160,13 @@ fn path_matches_protected(path: &Path, protected: &str) -> bool {
         return false;
     }
 
-    // Windows 文件系统大小写不敏感：`.SSH\id_rsa` 与 `.ssh/id_rsa` 指向同一文件，
-    // 受保护目录必须忽略大小写比较，否则大小写变体可绕过。非 Windows 保持精确比较。
+    // Windows 文件系统大小写不敏感：`.SSH\id_rsa` 与 `.ssh/id_rsa` 指向同一文件；
+    // Win32 还会忽略组件末尾的点和空格，`::$DATA` 指向默认数据流。受保护路径
+    // 必须按规范化后的名称比较，否则大小写/尾点/ADS 变体可绕过。非 Windows 保持精确比较。
     #[cfg(windows)]
-    let name_eq = |a: &std::ffi::OsStr, b: &str| a.eq_ignore_ascii_case(std::ffi::OsStr::new(b));
+    let name_eq = |a: &std::ffi::OsStr, b: &str| {
+        windows_os_key(a).as_deref() == Some(windows_path_key(b).as_str())
+    };
     #[cfg(not(windows))]
     let name_eq = |a: &std::ffi::OsStr, b: &str| a == std::ffi::OsStr::new(b);
 
@@ -1171,15 +1189,70 @@ fn path_matches_protected(path: &Path, protected: &str) -> bool {
         }
     }
 
-    // 策略 3：路径后缀匹配（protected 含分隔符时，作为路径后缀）
+    // 策略 3：路径后缀匹配（protected 含分隔符时，作为路径后缀）。
+    // 逐组件比较并复用 name_eq：`Path::ends_with` 在 Windows 上区分大小写，
+    // `.GIT/CONFIG` 会绕过 `.git/config` 保护。
     if protected_normalized.contains('/') || protected_normalized.contains('\\') {
-        let protected_path = Path::new(protected_normalized);
-        if path.ends_with(protected_path) {
-            return true;
+        let protected_parts: Vec<&str> = protected_normalized
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        let path_parts: Vec<&std::ffi::OsStr> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        if !protected_parts.is_empty() && protected_parts.len() <= path_parts.len() {
+            let suffix = &path_parts[path_parts.len() - protected_parts.len()..];
+            if suffix
+                .iter()
+                .zip(protected_parts.iter())
+                .all(|(a, b)| name_eq(a, b))
+            {
+                return true;
+            }
         }
     }
 
     false
+}
+
+#[cfg(test)]
+mod protected_path_tests {
+    use super::*;
+
+    #[test]
+    fn protected_suffix_matches_multi_component_path() {
+        assert!(path_matches_protected(
+            std::path::Path::new("D:/proj/.git/config"),
+            ".git/config"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_path_variants_are_normalized() {
+        use std::path::Path;
+        assert!(path_matches_protected(
+            Path::new(r"D:\proj\.GIT\CONFIG"),
+            ".git/config"
+        ));
+        assert!(path_matches_protected(Path::new(r"D:\proj\.env."), ".env"));
+        assert!(path_matches_protected(Path::new(r"D:\proj\.env "), ".env"));
+        assert!(path_matches_protected(
+            Path::new(r"D:\proj\.env::$DATA"),
+            ".env"
+        ));
+    }
+
+    #[test]
+    fn rm_rf_root_variants_are_catastrophic() {
+        for cmd in ["rm -rf /", "rm -rf /*", "rm -rf /.", "rm -rf /.."] {
+            assert!(is_catastrophic_command(cmd), "{cmd} 应判定为灾难性");
+        }
+    }
 }
 
 /// 持久化的审批规则（跨会话生效）

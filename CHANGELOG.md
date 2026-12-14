@@ -1,3 +1,55 @@
+## [1.0.657] — 2026-12-14
+
+### 第三轮审计：9 项确认缺陷落地（详见 docs/bug-audit-2026-12-14-r3.md）
+
+**推理正确性**
+- **中途重试拼接半截工具参数（Provider-1，高）**：`run_single.rs::infer_stream`
+  流式中断重试时把上一次尝试的 `tool_call.arguments` 与新尝试的完整 JSON 直接
+  `push_str` 拼接（重试请求不携带 tool_call，模型从头重发完整调用），产出
+  `{"path":` + `{"path":"a.txt"}` 这类损坏参数并直接执行；现于重试前整体丢弃
+  未完成工具调用。
+- **MCP 取消不通知 + 注册表泄漏（MCP-1，高）**：执行器外层 `biased select!` 首位
+  监听取消会 drop 调用的 future，内层 `notifications/cancelled` 与
+  `pending_requests`/`router` 清理永不执行；改为只 race 超时、取消交内层处理，
+  `stop()` 兜底清 pending 并 `mark_closed`。
+
+**安全（沙箱 / 白名单）**
+- **白名单 `..` 越界（F1，高）**：`normalize_allow_path` 只做分隔符/大小写归一，
+  `D:/proj/../secret/.env` 以字符串前缀命中 `D:/proj/**` 被放行；改为词法消解
+  `.`/`..` 后比较。
+- **Windows 受保护路径变体绕过（F2/F3，中）**：`path_matches_protected` 策略 3 用
+  `Path::ends_with`（Windows 区分大小写），`.GIT/CONFIG` 绕过 `.git/config`；尾点/
+  尾空格/`::$DATA` 变体（`.env.` / `.env ` / `.env::$DATA`）绕过 `.env`。改为逐组件
+  规范化比较（小写 + 去尾点空格 + 剥 ADS 默认流）。
+- **`rm -rf /*` 未判灾难（F4，中）**：根判定只认字面 `/`，`/*`、`/.`、`/..` 漏判；
+  扩为四种等价写法。
+
+**MCP HTTP 传输**
+- **响应 id 不校验（MCP-2，中）**：JSON 路径直接取 `result`（SSE 路径已按
+  `expected_id` 过滤）；补 `validate_jsonrpc_response_id`。
+- **通知忽略 HTTP 状态（MCP-3，中）**：`send_notification` 丢弃响应，4xx 拒绝
+  `notifications/initialized` 仍报握手成功；非 2xx 直接报错。
+- **HTTP 超时低于执行器预算（S1，中）**：reqwest 总超时 60s < 执行器 MCP 预算
+  120s，60–120s 慢工具必被传输层截断；客户端兜底 300s，`tools/call` 300s，控制面
+  请求 60s，连接 10s。
+
+**回归测试**：`mid_stream_retry_does_not_corrupt_tool_call_arguments`（core）、
+`race_mcp_call_polls_inner_future_on_cancellation`（tools）、
+`allowlist_normalization_resolves_parent_dir`（tools）、
+`http_json_response_id_must_match` / `http_notification_non_success_status_is_error` /
+`http_timeouts_are_layered`（tools）、
+`protected_suffix_matches_multi_component_path` /
+`windows_protected_path_variants_are_normalized` / `rm_rf_root_variants_are_catastrophic`
+（sandbox）。
+
+**验证**：tools 847 / sandbox 126 / core agent 725 全绿；`cargo fmt --all -- --check`
+通过；`pwsh ./scripts/preflight.ps1` 全绿（宿主与 Linux cfg clippy、
+`extension-wasm`、`cargo metadata --locked`、接线/文档/体积/工作流棘轮）；GUI
+`npm run typecheck` + 840 vitest 全绿。
+
+**定性未改动**：取消吞成 Ok、usage 只取末次、MCP 反向请求/S​SE 解析边界、代次求和
+比较、router 冷却、沙箱包装词带选项等候选未逐行复核，见审计文档第二节。
+
 ## [1.0.656] — 2026-12-14
 
 ### 审查第二轮：存疑项全部复核定性，7 组确认缺陷落地（详见 docs/bug-audit-2026-12-14.md §五）

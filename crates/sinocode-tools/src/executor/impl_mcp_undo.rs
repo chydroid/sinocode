@@ -268,59 +268,42 @@ impl ToolExecutor {
                     }
                 }
 
-                // M6 加固：三分支 select!（取消/超时/完成）
+                // M6 加固：两分支 select!（超时/完成）
                 //
-                // 此前用 `tokio::time::timeout(60s, client.call_tool(...))` 仅处理超时，
-                // 无法响应 ToolContext.cancellation_token 的取消信号。
-                // 改造为三分支 select!：
-                // - 取消分支（biased 优先）：用户主动取消，立即返回，不调用 mark_unhealthy
-                //   （取消是用户行为，不是 server 错误；notifications/cancelled 已在
-                //   call_tool_with_cancel 内部发送给 server）
-                // - 超时分支：server 60 秒无响应，mark_unhealthy + stop + spawn 重启
-                // - 完成分支：正常处理 Ok/Err 结果
+                // 取消不由这里监听：call_tool_with_cancel 内部已监听同一个外部
+                // cancellation_token，取消时向 server 发送 notifications/cancelled、
+                // 返回 Err(ToolError::Cancelled) 并执行统一清理（pending_requests /
+                // router 注册表）。
                 //
-                // 使用 CallOutcome 枚举避免借用冲突：
-                // select! 完成后 client 借用才释放，可在 match 中安全访问 client
-                // Done 载荷 Box 化：Cancelled/Timeout 为单元变体，而
+                // 旧实现把「取消」放在外层 biased select! 的第一位：取消就绪时外层
+                // 先返回，整个 call_tool_with_cancel future 被 drop，内部取消分支
+                // 根本不会执行——notifications/cancelled 发不出去，pending_requests
+                // 与 router 注册表各泄漏一条。取消交给内层统一处理后，通知与清理
+                // 才与契约一致。
+                //
+                // - 超时分支：server 无响应，mark_unhealthy + stop + spawn 重启
+                // - 完成分支：正常处理 Ok/Err（含内层返回的 Cancelled）
+                //
+                // 使用 McpCallOutcome 枚举避免借用冲突：
+                // select! 完成后 client 借用才释放，可在 match 中安全访问 client。
+                // Done 载荷 Box 化：Timeout 为单元变体，而
                 // ToolResult<ToolExecutionResult> 体积大，Box 使枚举整体保持小尺寸
                 // （clippy large_enum_variant）。
-                enum CallOutcome {
-                    Cancelled,
-                    Timeout,
-                    Done(Box<ToolResult<ToolExecutionResult>>),
-                }
-
                 let call_start = std::time::Instant::now();
                 let mcp_timeout = std::time::Duration::from_secs(mcp_timeout_secs);
-                let outcome = tokio::select! {
-                    biased;
-                    _ = self.context.cancellation_token.cancelled() => CallOutcome::Cancelled,
-                    _ = tokio::time::sleep(mcp_timeout) => CallOutcome::Timeout,
-                    r = client.call_tool_with_cancel(
+                let outcome = race_mcp_call(
+                    client.call_tool_with_cancel(
                         &actual_tool_name,
                         args.clone(),
                         Some(&self.context.cancellation_token),
-                    ) => CallOutcome::Done(Box::new(r)),
-                };
+                    ),
+                    mcp_timeout,
+                )
+                .await;
                 let call_elapsed = call_start.elapsed();
 
                 match outcome {
-                    CallOutcome::Cancelled => {
-                        warn!(
-                            "execute_mcp_tool: 工具 '{}' 调用被用户取消（服务器 '{}'，耗时 {:?}）",
-                            actual_tool_name, server_name, call_elapsed
-                        );
-                        // 不调用 mark_unhealthy（取消是用户行为，不是 server 错误）
-                        // notifications/cancelled 已在 call_tool_with_cancel 内部发送
-                        return Err(ToolError::ExecutionFailed {
-                            tool: tool_name.to_string(),
-                            message: format!(
-                                "MCP 工具调用被用户取消 (服务器: '{}', 工具: '{}')",
-                                server_name, actual_tool_name
-                            ),
-                        });
-                    }
-                    CallOutcome::Timeout => {
+                    McpCallOutcome::Timeout => {
                         warn!(
                             "execute_mcp_tool: 工具 '{}' 调用超时（{}秒），服务器 '{}' 无响应，标记不健康并终止进程树",
                             actual_tool_name, mcp_timeout_secs, server_name
@@ -387,13 +370,29 @@ impl ToolExecutor {
                             ),
                         });
                     }
-                    CallOutcome::Done(call_result) => match *call_result {
+                    McpCallOutcome::Done(call_result) => match *call_result {
                         Ok(result) => {
                             debug!(
                                 "execute_mcp_tool: 工具 '{}' 调用成功，耗时 {:?}",
                                 actual_tool_name, call_elapsed
                             );
                             return Ok(result);
+                        }
+                        Err(ToolError::Cancelled) => {
+                            warn!(
+                                "execute_mcp_tool: 工具 '{}' 调用被用户取消（服务器 '{}'，耗时 {:?}）",
+                                actual_tool_name, server_name, call_elapsed
+                            );
+                            // 不调用 mark_unhealthy（取消是用户行为，不是 server 错误）；
+                            // notifications/cancelled 与 pending_requests/router 清理
+                            // 由 call_tool_with_cancel 内部完成。
+                            return Err(ToolError::ExecutionFailed {
+                                tool: tool_name.to_string(),
+                                message: format!(
+                                    "MCP 工具调用被用户取消 (服务器: '{}', 工具: '{}')",
+                                    server_name, actual_tool_name
+                                ),
+                            });
                         }
                         Err(e) => {
                             warn!(
@@ -1386,4 +1385,68 @@ async fn write_encoded_for_undo(
         .await
         .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
     Ok(lossless)
+}
+
+/// MCP 调用 race 结果。
+///
+/// 取消不单独建模：外部取消由 `call_tool_with_cancel` 内部处理并返回
+/// `Err(ToolError::Cancelled)`，最终归入 `Done`。
+enum McpCallOutcome {
+    Timeout,
+    Done(Box<ToolResult<ToolExecutionResult>>),
+}
+
+/// 等待 MCP 调用完成，超时返回 `Timeout`。
+///
+/// 刻意不监听取消令牌：调用 future 内部已监听同一个令牌，取消时必须让它被
+/// poll 并自然返回，才能执行 `notifications/cancelled` 与注册表清理。
+/// 旧实现把取消分支放在 `biased` 首位，取消就绪时 future 被 drop，内部清理
+/// 永远不执行。
+async fn race_mcp_call<F>(call: F, timeout: std::time::Duration) -> McpCallOutcome
+where
+    F: std::future::Future<Output = ToolResult<ToolExecutionResult>>,
+{
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep(timeout) => McpCallOutcome::Timeout,
+        r = call => McpCallOutcome::Done(Box::new(r)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// 回归：外部取消就绪时，调用 future 必须被 poll 并执行内部收尾。
+    ///
+    /// 旧实现在外层 `biased` select! 首位监听取消令牌：取消就绪即返回，
+    /// `call_tool_with_cancel` future 被 drop，内部的 `notifications/cancelled`
+    /// 与 `pending_requests` / router 清理都不会执行。这里用「取消后置位」的
+    /// 模拟 future 钉死该时序。
+    #[tokio::test]
+    async fn race_mcp_call_polls_inner_future_on_cancellation() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let cleaned = std::sync::Arc::new(AtomicBool::new(false));
+        let cleaned_inner = cleaned.clone();
+        let call = async move {
+            cancel.cancelled().await;
+            cleaned_inner.store(true, Ordering::SeqCst);
+            Err::<ToolExecutionResult, _>(ToolError::Cancelled)
+        };
+
+        let outcome = race_mcp_call(call, std::time::Duration::from_secs(5)).await;
+
+        match outcome {
+            McpCallOutcome::Done(result) => {
+                assert!(matches!(*result, Err(ToolError::Cancelled)));
+            }
+            McpCallOutcome::Timeout => panic!("已取消的调用不应超时"),
+        }
+        assert!(
+            cleaned.load(Ordering::SeqCst),
+            "取消就绪时调用 future 必须被 poll；旧 biased-select 会直接 drop，导致取消通知与清理不执行"
+        );
+    }
 }

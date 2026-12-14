@@ -1596,10 +1596,48 @@ impl Default for ToolContext {
     }
 }
 
+#[cfg(test)]
+mod allowlist_normalize_tests {
+    use super::ToolContext;
+
+    #[test]
+    fn allowlist_normalization_resolves_parent_dir() {
+        // 白名单命中必须基于真实目标：`..` 未消解时 `D:/proj/../secret/.env`
+        // 会以字符串前缀命中 `D:/proj/**`，实际访问却在白名单外。
+        assert_eq!(
+            ToolContext::normalize_allow_path("D:/proj/../secret/.env"),
+            "d:/secret/.env"
+        );
+        assert_eq!(
+            ToolContext::normalize_allow_path("D:\\proj\\sub\\..\\file.txt"),
+            "d:/proj/file.txt"
+        );
+    }
+}
+
 impl ToolContext {
-    /// v1.0.437：把路径规约为可比形式（统一分隔符、去尾部分隔符、转小写）。
+    /// v1.0.437：把路径规约为可比形式（统一分隔符、消解 `.`/`..`、去尾部分隔符、转小写）。
+    ///
+    /// 必须词法消解 `..`：否则 `D:/proj/../secret/.env` 会因字符串前缀命中
+    /// 白名单 `D:/proj/**` 而被放行，实际访问的却是白名单外的目标。
     fn normalize_allow_path(p: &str) -> String {
-        p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+        use std::path::Component;
+        let unified = p.replace('\\', "/");
+        let mut normalized = std::path::PathBuf::new();
+        for component in std::path::Path::new(&unified).components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
     }
 
     /// v1.0.437：判断路径白名单模式是否命中给定路径。
