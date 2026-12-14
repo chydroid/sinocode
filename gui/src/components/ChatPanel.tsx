@@ -1923,6 +1923,25 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             // 会话可能已被删除，忽略
           }
         }
+        if (cancelled) return;
+
+        // 恢复标签顺序：localStorage 里保存的 openIds 顺序就是用户关闭前的标签顺序。
+        // 当前会话（loadedSession，通常是最近活跃的最后一个标签）由上面的 effect
+        // 先加载，如果把其余标签依次 append，它就会被挤到 D2，最新的会话看起来
+        // 反而比 D1 还旧。这里按保存列表重排一次，未保存的新标签保持相对顺序排尾。
+        const rank = new Map(openIds.map((id, idx) => [id, idx]));
+        setSessions((prev) =>
+          prev
+            .map((session, idx) => ({ session, idx }))
+            .sort((a, b) => {
+              const ra = rank.get(a.session.id) ?? Number.MAX_SAFE_INTEGER;
+              const rb = rank.get(b.session.id) ?? Number.MAX_SAFE_INTEGER;
+              return ra === rb ? a.idx - b.idx : ra - rb;
+            })
+            .map(({ session }) => session)
+        );
+        // 启动时仍停在旧的活动标签（最后活跃会话），不因恢复顺序漂移
+        if (currentId) setActiveSessionId(currentId);
       } finally {
         // 恢复结束（含无数据/失败）后才允许持久化，否则会把刚读到的列表清空
         openSessionsRestoredRef.current = true;
@@ -2791,6 +2810,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       flushLockRef.current = false;
     }
   }, [agent, selectedModel]);
+
+  // 卸载时清理队列等待空闲的轮询定时器：waitIdle 的 setInterval 只在 idle 命中
+  // 时自清，组件在 Agent 仍忙时卸载会残留定时器，进而对已卸载组件 setState/误发消息。
+  useEffect(() => {
+    return () => {
+      if (flushTimerRef.current !== null) {
+        window.clearInterval(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // 监听 Agent 运行态翻转：true→false（任务结束）时自动发送队列；
   // false→true（新任务开始）时清理上一轮残留的 received/failed 项。

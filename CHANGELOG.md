@@ -1,3 +1,47 @@
+## [1.0.656] — 2026-12-14
+
+### 审查第二轮：存疑项全部复核定性，7 组确认缺陷落地（详见 docs/bug-audit-2026-12-14.md §五）
+
+**正确性**
+- **SSE 工具结果缺工具名（A5）**：`sinocode-server` `SseAdapter` 改存
+  `(call_id, tool_name)` 队列，`ToolCallResult`/`ToolExecuted` 从 Started 反查工具名
+  （照 CLI `engine_adapter` 口径，不改 core 事件契约），SDK 客户端可把结果关联到工具。
+- **`dsh plugin --profile` 吞子命令（cli-D）**：`--profile` 仅消费「纯值」（非 `-`
+  开头、非 `add`），`--profile add <src>` 不再把 add 当 profile 名而丢失安装意图。
+- **GUI 同名并行工具丢卡/误标（GUI#10）**：`chatTransformers` started 去重由
+  tool_name 改按 call_id（空 id 退回 name+running）；finished 配对除 type 外增校验
+  call_id，splice 移位后 toolIdx 指向别卡不再误标。
+- **GUI 队列定时器泄漏（GUI#11）**：`ChatPanel` 卸载 useEffect 清理 `flushTimerRef`
+  轮询定时器，Agent 忙时卸载不再对已卸载组件 setState/误发消息。
+
+**安全与健壮性（GUI 文件系统）**
+- **遍历跟随符号链接（fs-3，DoS）**：`fs.rs` 4 处遍历（项目文件列表/文件搜索/内容
+  搜索/符号搜索）改用不跟随链接的 `entry.file_type()`，符号链接环不再无限递归/栈
+  溢出，指向根外的链接不再泄露外部文件。
+- **内容搜索无大小上限（fs-4，DoS）**：`grep_content` 增 `GREP_MAX_FILE_BYTES=2MiB`
+  上限，超大文件跳过，避免 OOM/卡死 spawn_blocking。
+- **rename 移走符号链接目标（fs-5）**：新增 `validate_rename_source`（canonicalize
+  父目录 + 保留最后一段 + symlink_metadata 判存在），rename 作用于链接本身而非目标。
+
+**定性但未改动（零行为变更）**
+- `openai.rs` 非流式无 STREAM_TIMEOUT：**设计如此**——非流式响应体由
+  `BODY_READ_TIMEOUT_SECS` 包裹（openai.rs:523-525 注释与 :684/:1014/:1037 实现），
+  无无限挂起面。
+- `context/mod.rs` 压缩不响应 cancel_token：真缺陷但低危（有超时兜底，取消仅延迟
+  非挂起）；最优解（run_loop 压缩 await 外包 select 监听取消）触及 agent 压缩路径，
+  需独立全量回归，独立立项。
+
+**回归测试**：新增 `tool_call_result_recovers_tool_name_from_started`（server）、
+`profile_does_not_swallow_subcommand_or_option`（plugins）、
+`walk_does_not_follow_dir_symlink_loop` / `grep_skips_oversized_files`（gui fs）、
+`rename_source_tests` 4 条（gui util）、前端 vitest 2 条（同名并行各建一卡 /
+finished 校验 call_id）。
+
+**验证**：靶向 `cargo test` 全绿——plugins dsh 17 / server adapter_tests 11（含 A5
+反查）/ gui rename_source+walk_and_grep 6（符号链接用例本机真实执行通过）；
+`check-wiring.ps1` 177 条 0 失败、零引用 28=28；前端 `npm run typecheck` +
+`npm run test`（836 通过 / 1 跳过）通过。
+
 ## [1.0.655] — 2026-12-14
 
 ### 审查修复：11 组确认缺陷落地，各配回归测试（详见 docs/bug-audit-2026-12-14.md）

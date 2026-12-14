@@ -924,10 +924,13 @@ export function rebuildDisplayItemsFromEvents(
           });
           break;
         }
-        const hasRunningSameTool = items.some(
-          (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
-        );
-        if (!hasRunningSameTool) {
+        // 与实时路径同口径：按 call_id 去重，避免同名并行工具丢卡（见上）。
+        const hasDuplicate = callId
+          ? items.some((it) => it.type === "tool_call" && it.call_id === callId)
+          : items.some(
+              (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
+            );
+        if (!hasDuplicate) {
           items.push({
             type: "tool_call",
             call_id: callId,
@@ -1573,10 +1576,15 @@ export function appendEvents(
           toolIdx.set(callId, previewIdx);
           break;
         }
-        const hasRunningSameTool = newItems.some(
-          (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
-        );
-        if (!hasRunningSameTool) {
+        // 去重按 call_id 而非 tool_name：同名工具并行调用各有独立 call_id，
+        // 按 name 去重会丢掉第二张卡，其 finished 经 name 回退串到第一张卡。
+        // call_id 为空时退回 name+running 去重（流式重发兜底）。
+        const hasDuplicate = callId
+          ? newItems.some((it) => it.type === "tool_call" && it.call_id === callId)
+          : newItems.some(
+              (it) => it.type === "tool_call" && it.tool_name === toolName && it.status === "running"
+            );
+        if (!hasDuplicate) {
           toolIdx.set(callId, newItems.length);
           newItems.push({
             type: "tool_call",
@@ -1613,7 +1621,14 @@ export function appendEvents(
           break;
         }
         const idx = toolIdx.get(finishedCallId);
-        if (idx !== undefined && newItems[idx]?.type === "tool_call") {
+        const indexedItem = idx !== undefined ? newItems[idx] : undefined;
+        // 除 type 外还须校验 call_id：splice 移位后 toolIdx 可能指向别的卡片，
+        // 只查 type 会把结果挂到错误的工具卡上。
+        if (
+          idx !== undefined &&
+          indexedItem?.type === "tool_call" &&
+          (indexedItem as ToolCallDisplayItem).call_id === finishedCallId
+        ) {
           newItems[idx] = clearSubagentAction({
             ...newItems[idx],
             status: event.success ? "success" : "error",

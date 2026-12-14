@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::commands::util::{get_project_root, validate_path_within_root};
+use crate::commands::util::{get_project_root, validate_path_within_root, validate_rename_source};
 use crate::dto::*;
 use crate::state::PreviewServerHandle;
 use crate::{decode_file_content, AppState};
@@ -136,9 +136,14 @@ pub(crate) fn walk_project_files(
         if name.starts_with('.') || ignored.contains(&name) {
             continue;
         }
-        if path.is_dir() {
+        // DirEntry::file_type 不跟随符号链接（path.is_dir() 会）：符号链接环可致
+        // 无限递归/栈溢出，指向根外的链接会把外部文件泄露进列表（fs-3）。
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
             walk_project_files(base, &path, results, max);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Ok(rel) = path.strip_prefix(base) {
                 results.push(ProjectFile {
                     path: rel.to_string_lossy().replace('\\', "/"),
@@ -495,7 +500,9 @@ pub(crate) async fn rename_file(
     new_path: String,
 ) -> Result<(), String> {
     let project_root = get_project_root(&state).await;
-    let validated_old = validate_path_within_root(&old_path, &project_root, true).await?;
+    // fs-5：rename 源保留最后一段不解析（不跟随符号链接），使 rename 作用于
+    // 链接本身而非其目标；全量 canonicalize 会把目标实体移走。
+    let validated_old = validate_rename_source(&old_path, &project_root).await?;
     let validated_new = validate_path_within_root(&new_path, &project_root, false).await?;
     tokio::fs::rename(&validated_old, &validated_new)
         .await
@@ -743,7 +750,8 @@ pub(crate) async fn search_files(
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_dir() {
+                    // file_type 不跟随符号链接，避免链接环与越根遍历（fs-3）。
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         if name.starts_with('.')
                             || name == "node_modules"
@@ -755,7 +763,7 @@ pub(crate) async fn search_files(
                             continue;
                         }
                         walk_dir(&path, pattern, results);
-                    } else if path.is_file() {
+                    } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         if name.to_lowercase().contains(pattern) {
                             results.push(path.to_string_lossy().to_string());
@@ -772,6 +780,17 @@ pub(crate) async fn search_files(
     .map_err(|e| format!("搜索任务失败: {}", e))?;
 
     Ok(results)
+}
+
+/// fs-4：内容搜索的单文件大小上限。超过则跳过，避免把超大文件整体读入内存
+/// 导致 OOM 或长时间占用 spawn_blocking 线程（2 MiB 覆盖绝大多数源码/文本文件）。
+const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// fs-4：判断文件是否超出内容搜索大小上限（元数据不可读时保守跳过）。
+fn exceeds_grep_size_limit(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() > GREP_MAX_FILE_BYTES)
+        .unwrap_or(true)
 }
 
 /// 搜索文件内容
@@ -795,7 +814,8 @@ pub(crate) async fn grep_content(
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_dir() {
+                    // file_type 不跟随符号链接，避免链接环与越根遍历（fs-3）。
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         if name.starts_with('.')
                             || name == "node_modules"
@@ -807,7 +827,11 @@ pub(crate) async fn grep_content(
                             continue;
                         }
                         walk_dir(&path, pattern, results);
-                    } else if path.is_file() {
+                    } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        // fs-4：跳过超大文件，避免整文件读入内存致 OOM/卡死。
+                        if exceeds_grep_size_limit(&path) {
+                            continue;
+                        }
                         if let Ok(content) = std::fs::read(&path).map(|b| decode_file_content(&b)) {
                             for (line_num, line) in content.lines().enumerate() {
                                 if line.contains(pattern) {
@@ -998,7 +1022,8 @@ pub(crate) async fn search_symbols(
                     break;
                 }
                 let p = entry.path();
-                if p.is_dir() {
+                // file_type 不跟随符号链接，避免链接环与越根遍历（fs-3）。
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     if name.starts_with('.')
                         || matches!(
@@ -1009,7 +1034,7 @@ pub(crate) async fn search_symbols(
                         continue;
                     }
                     walk(&p, root, query, out, files_visited);
-                } else if p.is_file() {
+                } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     let ext = p
                         .extension()
                         .and_then(|e| e.to_str())
@@ -1197,6 +1222,60 @@ mod project_prompt_tests {
             loaded.contains("PROJECT_PROMPT_MARKER_9F3C"),
             "保存的项目提示词必须被 core 指令加载器识别: {loaded}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod walk_and_grep_tests {
+    use super::{exceeds_grep_size_limit, walk_project_files, GREP_MAX_FILE_BYTES};
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-walk-grep-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
+
+    /// fs-3：目录符号链接环不得导致重复/无限遍历（walk 用不跟随链接的 file_type）。
+    /// Windows 建符号链接需开发者模式/特权，失败则跳过（Linux CI 会真实执行）。
+    #[test]
+    fn walk_does_not_follow_dir_symlink_loop() {
+        let root = temp_root("loop");
+        std::fs::write(root.join("real.txt"), "x").unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let link = sub.join("loop");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_dir(&root, &link);
+        #[cfg(not(windows))]
+        let created = std::os::unix::fs::symlink(&root, &link);
+        if created.is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let mut results = Vec::new();
+        walk_project_files(&root, &root, &mut results, 1000);
+        let real_count = results.iter().filter(|f| f.name == "real.txt").count();
+        assert_eq!(real_count, 1, "符号链接环不应导致重复/无限遍历");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// fs-4：超过大小上限的文件必须跳过（稀疏文件，避免真实写 2 MiB）。
+    #[test]
+    fn grep_skips_oversized_files() {
+        let root = temp_root("size");
+        let big = root.join("big.txt");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(GREP_MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(exceeds_grep_size_limit(&big), "超限文件应跳过");
+        let small = root.join("small.txt");
+        std::fs::write(&small, "hello").unwrap();
+        assert!(!exceeds_grep_size_limit(&small), "小文件不应跳过");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

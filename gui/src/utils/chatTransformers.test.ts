@@ -792,6 +792,43 @@ describe("appendEvents", () => {
     expect((r.items[1] as ToolCallDisplayItem).tool_args).toBe('{"q');
   });
 
+  // 2026-12-14（存疑项复核）：同名工具并行调用各有独立 call_id，去重必须按
+  // call_id 而非 tool_name，否则第二张卡被丢弃、其 finished 经 name 回退串到第一张卡。
+  it("同名工具并行调用（不同 call_id）各建一卡，finished 按 call_id 精确配对", () => {
+    const toolIdx = new Map<string, number>();
+    const r1 = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "tool_call_started", call_id: "c1", tool_name: "read_file", tool_args: { path: "a" } }),
+      makeEvent({ type: "tool_call_started", call_id: "c2", tool_name: "read_file", tool_args: { path: "b" } }),
+    ]);
+    expect(r1.items).toHaveLength(2);
+    expect((r1.items[0] as ToolCallDisplayItem).call_id).toBe("c1");
+    expect((r1.items[1] as ToolCallDisplayItem).call_id).toBe("c2");
+
+    const r2 = appendEvents(r1.items, r1.streaming, toolIdx, [
+      makeEvent({ type: "tool_call_finished", call_id: "c2", tool_name: "read_file", success: true }),
+    ]);
+    expect((r2.items[0] as ToolCallDisplayItem).status).toBe("running");
+    expect((r2.items[1] as ToolCallDisplayItem).status).toBe("success");
+  });
+
+  // 2026-12-14：finished 配对除 type 外还须校验 call_id。splice 移位后 toolIdx
+  // 可能残留指向别卡的索引，只查 type 会把结果挂到错误的工具卡上。
+  it("finished 配对校验 call_id：toolIdx 指向错误卡片时不串卡", () => {
+    const toolIdx = new Map<string, number>();
+    const r1 = appendEvents([], null, toolIdx, [
+      makeEvent({ type: "tool_call_started", call_id: "c1", tool_name: "read_file", tool_args: {} }),
+      makeEvent({ type: "tool_call_started", call_id: "c2", tool_name: "write_file", tool_args: {} }),
+    ]);
+    // 模拟索引残留错误：c2 指向 c1 的卡（index 0）。
+    toolIdx.set("c2", 0);
+    const r2 = appendEvents(r1.items, r1.streaming, toolIdx, [
+      makeEvent({ type: "tool_call_finished", call_id: "c2", tool_name: "write_file", success: true }),
+    ]);
+    // c1（read_file）不应被误标；c2（write_file）才是成功者。
+    expect((r2.items[0] as ToolCallDisplayItem).status).toBe("running");
+    expect((r2.items[1] as ToolCallDisplayItem).status).toBe("success");
+  });
+
   // R-插话-004：插话乐观气泡（无 timestamp）+ 注入点 User 事件回执 → 就地合并为一条
   it("插话乐观气泡（无 timestamp）与 User 事件回执就地合并，不产生重复气泡", () => {
     const optimistic: ChatDisplayItem[] = [

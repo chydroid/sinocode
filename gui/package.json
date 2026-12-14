@@ -1,6 +1,6 @@
 {
   "name": "sinocode-gui",
-  "version": "1.0.655",
+  "version": "1.0.656",
   "type": "module",
   "scripts": {
     "dev": "vite",

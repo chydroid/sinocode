@@ -60,10 +60,18 @@ pub fn parse_dsh_command(input: &str) -> Option<DshCommand> {
     while i < rest.len() {
         let t = rest[i];
         if t == "--profile" {
-            if let Some(v) = rest.get(i + 1) {
-                profile = Some((*v).to_string());
+            // 仅当下一个 token 是「纯值」时才消费：缺值、或下一个 token 是子命令
+            // （add）/另一个选项时，视为 --profile 缺值，不吞掉后续 token。否则
+            // `--profile add <src>` 会把 add 当 profile 名，丢失安装意图（cli-D）。
+            match rest.get(i + 1) {
+                Some(v) if !v.starts_with('-') && !v.eq_ignore_ascii_case("add") => {
+                    profile = Some((*v).to_string());
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
             }
-            i += 2;
             continue;
         }
         if let Some(v) = t.strip_prefix("--profile=") {
@@ -477,6 +485,32 @@ mod tests {
         assert_eq!(
             parse_dsh_command("dsh plugin add"),
             Some(DshCommand::MissingSource)
+        );
+    }
+
+    /// cli-D：`--profile` 不得把子命令/选项吞成自己的值。
+    #[test]
+    fn profile_does_not_swallow_subcommand_or_option() {
+        // --profile 后紧跟 add：add 是子命令而非 profile 值，应正常解析为 add。
+        assert_eq!(
+            parse_dsh_command("dsh plugin --profile add github:a/b"),
+            Some(DshCommand::Add {
+                profile: None,
+                source: "github:a/b".to_string(),
+            })
+        );
+        // --profile 后紧跟另一个选项：不吞掉该选项。
+        assert_eq!(
+            parse_dsh_command("dsh plugin --profile --profile=web add github:a/b"),
+            Some(DshCommand::Add {
+                profile: Some("web".to_string()),
+                source: "github:a/b".to_string(),
+            })
+        );
+        // --profile 结尾缺值：不越界，返回 Usage。
+        assert_eq!(
+            parse_dsh_command("dsh plugin --profile"),
+            Some(DshCommand::Usage)
         );
     }
 

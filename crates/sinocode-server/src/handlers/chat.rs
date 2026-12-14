@@ -437,7 +437,8 @@ pub async fn get_messages(
 /// 没有该事件，才用 FIFO 队列兜底。
 #[derive(Default)]
 struct SseAdapter {
-    pending_call_ids: std::collections::VecDeque<String>,
+    /// (call_id, tool_name)：core 的 ToolCallResult 不带工具名，从 Started 配对反查。
+    pending_calls: std::collections::VecDeque<(String, String)>,
 }
 
 impl SseAdapter {
@@ -451,7 +452,8 @@ impl SseAdapter {
                 tool_name,
                 arguments,
             } => {
-                self.pending_call_ids.push_back(call_id.clone());
+                self.pending_calls
+                    .push_back((call_id.clone(), tool_name.clone()));
                 vec![SseEvent::ToolCall {
                     call_id,
                     tool_name,
@@ -467,10 +469,18 @@ impl SseAdapter {
                 success,
                 ..
             } => {
-                self.pending_call_ids.retain(|id| id != &call_id);
+                // core 的 Result 事件不带工具名：从 Started 配对反查（与 CLI
+                // engine_adapter 同口径），避免 wire 上 tool_name 恒为空串。
+                let tool_name = self
+                    .pending_calls
+                    .iter()
+                    .find(|(id, _)| id == &call_id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_default();
+                self.pending_calls.retain(|(id, _)| id != &call_id);
                 vec![SseEvent::ToolResult {
                     call_id,
-                    tool_name: String::new(),
+                    tool_name,
                     success,
                     content,
                 }]
@@ -484,12 +494,24 @@ impl SseAdapter {
             } => {
                 // 事件自带 id（异步回填/run_single）时直接采用；占位阶段已把
                 // Started 消费掉，回填若仍靠 FIFO 只会得到空串。
-                let call_id = match call_id.filter(|id| !id.is_empty()) {
+                let (call_id, fallback_name) = match call_id.filter(|id| !id.is_empty()) {
                     Some(id) => {
-                        self.pending_call_ids.retain(|x| x != &id);
-                        id
+                        let name = self
+                            .pending_calls
+                            .iter()
+                            .find(|(x, _)| x == &id)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_default();
+                        self.pending_calls.retain(|(x, _)| x != &id);
+                        (id, name)
                     }
-                    None => self.pending_call_ids.pop_front().unwrap_or_default(),
+                    None => self.pending_calls.pop_front().unwrap_or_default(),
+                };
+                // 占位/回填路径事件自带 name 可能为空，用配对反查值兜底。
+                let tool_name = if tool_name.is_empty() {
+                    fallback_name
+                } else {
+                    tool_name
                 };
                 vec![SseEvent::ToolResult {
                     call_id,
@@ -755,7 +777,29 @@ mod adapter_tests {
             matches!(&out[0], SseEvent::ToolResult { call_id, content, .. }
             if call_id == "c1" && content == "正文")
         );
-        assert!(adapter.pending_call_ids.is_empty(), "配对后应清掉队列");
+        assert!(adapter.pending_calls.is_empty(), "配对后应清掉队列");
+    }
+
+    /// A5：ToolCallResult 不带工具名，适配器须从 Started 配对反查填充，
+    /// 否则 wire 上 tool_name 恒为空串，SDK 客户端无法把结果关联到工具。
+    #[test]
+    fn tool_call_result_recovers_tool_name_from_started() {
+        let mut adapter = SseAdapter::default();
+        adapter.map(E::ToolCallStarted {
+            call_id: "c1".into(),
+            tool_name: "read_file".into(),
+            arguments: "{}".into(),
+        });
+        let out = adapter.map(E::ToolCallResult {
+            call_id: "c1".into(),
+            content: "正文".into(),
+            success: true,
+            duration_ms: 2,
+        });
+        assert!(
+            matches!(&out[0], SseEvent::ToolResult { tool_name, .. } if tool_name == "read_file"),
+            "ToolResult 应反查出工具名，而非空串"
+        );
     }
 
     #[test]

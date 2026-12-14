@@ -162,3 +162,130 @@ async fn guard_write_target(
     }
     Ok(resolved)
 }
+
+/// 重命名源路径校验：canonicalize 父目录并校验在根内，但**保留最后一段不解析**
+/// （不跟随符号链接），使 `rename` 作用于链接本身而非其目标。
+///
+/// `validate_path_within_root(..., must_exist=true)` 的全量 canonicalize 会把符号
+/// 链接解析成目标真实路径，导致 rename 移走目标实体（fs-5）。源须存在（链接本身
+/// 也算存在，用 `symlink_metadata` 判定，不跟随链接）。
+pub(crate) async fn validate_rename_source(
+    path: &str,
+    project_root: &str,
+) -> Result<std::path::PathBuf, String> {
+    let root_canonical = tokio::fs::canonicalize(project_root)
+        .await
+        .map_err(|e| format!("无法解析项目根目录: {}", e))?;
+    let target = std::path::Path::new(path);
+    for component in target.components() {
+        if let std::path::Component::ParentDir = component {
+            return Err(format!("路径包含 '..' 组件，疑似路径遍历: {}", path));
+        }
+    }
+    let target_abs = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        root_canonical.join(target)
+    };
+    let parent = target_abs.parent().unwrap_or(&root_canonical);
+    let parent_canonical = tokio::fs::canonicalize(parent)
+        .await
+        .map_err(|e| format!("父目录不存在或无法访问: {}", e))?;
+    if !parent_canonical.starts_with(&root_canonical) {
+        return Err(format!(
+            "路径 '{}' 的父目录逃逸了项目根目录（安全限制）",
+            path
+        ));
+    }
+    let resolved = parent_canonical.join(
+        target_abs
+            .file_name()
+            .ok_or_else(|| format!("无效的文件名: {}", path))?,
+    );
+    // symlink_metadata 不跟随链接：链接本身也算存在；不存在则报错。
+    tokio::fs::symlink_metadata(&resolved)
+        .await
+        .map_err(|e| format!("路径不存在或无法访问: {}", e))?;
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod rename_source_tests {
+    use super::validate_rename_source;
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-rename-src-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
+
+    #[tokio::test]
+    async fn rejects_parent_dir_traversal() {
+        let root = temp_root("traversal");
+        let err = validate_rename_source("../escape.txt", root.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains(".."), "应拒绝 '..' 遍历: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_root_source() {
+        let root = temp_root("outroot");
+        let outside =
+            std::env::temp_dir().join(format!("sinocode-rename-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("f.txt"), "x").unwrap();
+        let err = validate_rename_source(
+            outside.join("f.txt").to_str().unwrap(),
+            root.to_str().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("逃逸"), "应拒绝根外源: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn rejects_nonexistent_source() {
+        let root = temp_root("missing");
+        let err = validate_rename_source("nope.txt", root.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains("不存在"), "不存在的源应报错: {err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// fs-5：rename 源必须保留链接本身（最后一段不解析），否则 rename 会移走
+    /// 目标实体。Windows 建符号链接需特权，失败则跳过（Linux CI 会真实执行）。
+    #[tokio::test]
+    async fn preserves_symlink_itself_not_target() {
+        let root = temp_root("symlink");
+        std::fs::write(root.join("target.txt"), "real").unwrap();
+        let link = root.join("link.txt");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(root.join("target.txt"), &link);
+        #[cfg(not(windows))]
+        let created = std::os::unix::fs::symlink(root.join("target.txt"), &link);
+        if created.is_err() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let got = validate_rename_source("link.txt", root.to_str().unwrap())
+            .await
+            .expect("链接本身应通过校验");
+        assert_eq!(got.file_name().unwrap(), "link.txt", "不应解析成目标文件名");
+        assert!(
+            std::fs::symlink_metadata(&got)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "返回路径应仍是符号链接本身"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
