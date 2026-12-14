@@ -24,7 +24,7 @@ const READ_TOOLS: &[&str] = &["read_file"];
 /// 注：本项目 `delete_file` 别名映射到 run_command 执行，无法从工具名可靠
 /// 识别删除操作，故不列入（宁漏不臆造）。
 const MODIFIED_TOOLS: &[&str] = &[
-    "write_file",
+    "edit_file",
     "edit_file",
     "apply_patch",
     "create_file",
@@ -248,7 +248,7 @@ mod tests {
                 vec![
                     tool_call("read_file", r#"{"path":"src/a.rs"}"#),
                     tool_call("read_file", r#"{"file_path":"src/b.rs"}"#),
-                    tool_call("write_file", r#"{"file_path":"src/c.rs","content":"x"}"#),
+                    tool_call("edit_file", r#"{"file_path":"src/c.rs","content":"x"}"#),
                     tool_call("edit_file", r#"{"file_path":"src/d.rs","old_str":"1"}"#),
                     tool_call("apply_patch", r#"{"path":"src/e.patch"}"#),
                     // 非文件工具 / 无路径参数：忽略

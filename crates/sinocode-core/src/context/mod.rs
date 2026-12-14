@@ -1515,7 +1515,7 @@ impl ContextManager {
                                                 read_files.push(p);
                                             }
                                         }
-                                        "write_file" | "edit_file" | "apply_patch"
+                                        "edit_file" | "apply_patch"
                                             if !modified_files.contains(&p) =>
                                         {
                                             modified_files.push(p);
@@ -1560,7 +1560,7 @@ impl ContextManager {
                                                         read_files.push(p);
                                                     }
                                                 }
-                                                "write_file" | "edit_file" | "apply_patch"
+                                                "edit_file" | "apply_patch"
                                                     if !modified_files.contains(&p) =>
                                                 {
                                                     modified_files.push(p);

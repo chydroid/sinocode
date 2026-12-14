@@ -239,7 +239,7 @@ async fn boundary_write_file_huge_content() {
 
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "huge.txt",
                 "content": &content

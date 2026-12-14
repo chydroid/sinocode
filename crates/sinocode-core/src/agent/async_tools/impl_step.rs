@@ -1502,7 +1502,7 @@ impl AgentLoop {
         //   - 整体降为 O(M*T)，常数因子从 24 降到 ~1
         use std::collections::HashSet;
         let file_tool_names: HashSet<&str> = [
-            "write_file",
+            "edit_file",
             "edit_file",
             "multi_edit",
             "read_file",

@@ -4516,6 +4516,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                       typedItem.type === "tool_call" ? callId : ""
                     )}
                     onToggleExpand={toggleToolExpand}
+                    expandedToolIds={
+                      typedItem.type === "process_collapse" ? expandedTools : undefined
+                    }
                     onApproval={handleApproval}
                     isRunning={agent.isRunning}
                     onRetry={typedItem.type === "error" ? () => handleRetry(index) : undefined}

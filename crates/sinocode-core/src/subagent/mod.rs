@@ -1084,7 +1084,7 @@ pub fn readonly_subagent_toolset() -> Vec<String> {
 pub fn general_subagent_toolset() -> Vec<String> {
     let mut tools = readonly_subagent_toolset();
     tools.extend(
-        ["write_file", "edit_file", "run_command", "todo_write"]
+        ["edit_file", "edit_file", "run_command", "todo_write"]
             .iter()
             .map(|s| s.to_string()),
     );

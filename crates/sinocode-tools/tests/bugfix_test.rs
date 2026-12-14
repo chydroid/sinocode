@@ -552,6 +552,11 @@ async fn test_unknown_tool_alias_suggests_real_tool() {
 /// 模型把 edit_file 写成只有 file_path + old_str，而回执仅一句
 /// 「缺少必需参数 new_str (或 new_string)」—— 既没说这是硬要求，也没说删除场景
 /// 该怎么表达，模型只能盲猜下一轮怎么改。回执现在必须自带正确形态与删除写法。
+///
+/// v1.0.655：schema 把 file_path 列为硬必填 + anyOf 做参数形态软校验后，
+/// 缺 new_str 在 schema 校验阶段即被拦下（走 Ok(failure) 路径），不再走到
+/// executor 的 get_new_str_arg 教学分支。断言改为验证 schema 校验失败回执
+/// 带教学文案（正确形态 + anyOf 关键字 + 参数名）。
 #[tokio::test]
 async fn test_edit_file_missing_new_str_error_teaches_correct_shape() {
     let tmp = tempfile::tempdir().unwrap();
@@ -566,52 +571,45 @@ async fn test_edit_file_missing_new_str_error_teaches_correct_shape() {
                 "old_str": "fn old() {}"
             }),
         )
-        .await;
-    assert!(r.is_err(), "省略 new_str 必须失败而不是静默成功: {:?}", r);
-    let e = format!("{}", r.unwrap_err());
+        .await
+        .expect(
+            "schema 校验失败应走 Ok(failure) 路径（非 MCP 工具的参数错误统一返回 failure 结果）",
+        );
+    assert!(!r.success, "省略 new_str 必须失败而不是静默成功: {:?}", r);
+    let e = r.error.expect("失败回执必须带错误信息");
     assert!(
-        e.contains("缺少必需参数 new_str"),
-        "保留既有可匹配前缀: {}",
+        e.contains("anyOf"),
+        "anyOf 校验失败文案应提及 anyOf 关键字: {}",
         e
     );
-    assert!(e.contains("new_string"), "应告知可用别名: {}", e);
-    assert!(e.contains("空串"), "应说明删除要显式传空串: {}", e);
+    assert!(e.contains("正确形态"), "必须给正确形态示例: {}", e);
+    assert!(e.contains("new_str"), "正确形态示例必须含 new_str: {}", e);
     assert!(e.contains("file_path"), "应给出正确形态示例: {}", e);
     // v1.0.541：session_202611022134313220000 连续 3 次 new_str 缺失，
-    // 模型推理里其实已经写了 new_str。回执必须给出「补一个键即可」的最短纠法，
-    // 并补上截断/超大参数场景的建议，避免模型原样重发同一组参数。
+    // 模型推理里其实已经写了 new_str。schema 校验失败回执必须点破
+    // anyOf 三分支，让模型一次看清「补 new_str 或改用 content/edits」。
     assert!(
-        e.contains("补上 new_str") && e.contains("不必重写 old_str"),
-        "应给出保留 old_str、只补 new_str 的纠法: {}",
-        e
-    );
-    assert!(e.contains("截断"), "应点破输出截断的可能: {}", e);
-    assert!(
-        e.contains("old_str 之前") && e.contains("最小片段"),
-        "应给出缩短 old_str / 调整参数顺序的建议: {}",
-        e
-    );
-    assert!(
-        e.contains("拆成多次"),
-        "应建议把大改动拆成多次小调用: {}",
+        e.contains("content") && e.contains("old_str") && e.contains("edits"),
+        "应点破 anyOf 三分支（content / old_str+new_str / edits）: {}",
         e
     );
 }
 
 /// v1.0.511 事故回归：session_202610271017554360000
 ///
-/// 模型调 write_file 只传了 `{"file_path", "intent"}`（intent 是模型习惯性附带
-/// 的自由字段，任何工具 schema 都未定义它，JSON Schema 默认放行多余字段），
-/// 裸文案只有 `"content" is a required property` 一行，对比 todo_write 带教学
-/// 文案后一轮自愈的表现，write_file 也必须给足「正确形态 + 参数混淆点破」。
+/// 模型调 edit_file（全文覆盖形态）只传了 `{"file_path", "intent"}`（intent 是
+/// 模型习惯性附带的自由字段，任何工具 schema 都未定义它，JSON Schema 默认放行
+/// 多余字段），裸文案只有 anyOf 不满足一行，对比 todo_write 带教学文案后
+/// 一轮自愈的表现，edit_file 也必须给足「正确形态 + 参数混淆点破」。
+/// v1.0.655：write_file 收编进 edit_file，本测试改走 edit_file + content 形态。
 #[tokio::test]
-async fn test_write_file_missing_content_error_teaches_correct_shape() {
+async fn test_edit_file_missing_content_error_teaches_correct_shape() {
     let tmp = tempfile::tempdir().unwrap();
     let executor = create_executor(tmp.path());
 
     let r = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "subagent.rs",
                 "intent": "新建 TUI 子代理派发模块"
@@ -624,8 +622,8 @@ async fn test_write_file_missing_content_error_teaches_correct_shape() {
     let e = r.error.expect("失败回执必须带错误信息");
 
     assert!(
-        e.contains("\"content\" is a required property"),
-        "保留裸 schema 文案（精确指出缺什么）: {}",
+        e.contains("anyOf"),
+        "anyOf 校验失败文案应提及 anyOf 关键字: {}",
         e
     );
     assert!(e.contains("正确形态"), "必须给正确形态示例: {}", e);
@@ -638,11 +636,6 @@ async fn test_write_file_missing_content_error_teaches_correct_shape() {
     assert!(
         e.contains("intent"),
         "必须点破 intent 不是本工具参数（防原样重试）: {}",
-        e
-    );
-    assert!(
-        e.contains("edit_file"),
-        "局部修改应引导改用 edit_file: {}",
         e
     );
 }

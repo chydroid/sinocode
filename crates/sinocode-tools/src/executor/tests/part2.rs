@@ -762,16 +762,16 @@ async fn test_doom_loop_allows_only_background_related_readonly_polling() {
     // 反向边界①：写入类工具不因后台进程存活而豁免，仍按阈值拦截。
     let write = serde_json::json!({"file_path": "a.txt", "content": "x"});
     assert!(executor
-        .check_doom_loop("write_file", &write)
+        .check_doom_loop("edit_file", &write)
         .await
         .is_none());
     assert!(executor
-        .check_doom_loop("write_file", &write)
+        .check_doom_loop("edit_file", &write)
         .await
         .is_none());
     assert!(
         executor
-            .check_doom_loop("write_file", &write)
+            .check_doom_loop("edit_file", &write)
             .await
             .is_some(),
         "写入类死循环不得被后台进程豁免"
@@ -1175,7 +1175,7 @@ async fn test_undo_write_file_new() {
     // 写入新文件
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "new.txt", "content": "new content"}),
         )
         .await
@@ -1205,7 +1205,7 @@ async fn test_undo_write_file_overwrite() {
     // 覆盖写入
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "existing.txt", "content": "new content"}),
         )
         .await
@@ -1278,7 +1278,7 @@ async fn test_undo_write_file_restores_gbk_bytes_without_deleting() {
     let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "gbk.txt", "content": "replaced\n"}),
         )
         .await
@@ -1306,7 +1306,7 @@ async fn test_undo_write_file_restores_bom() {
     let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "bom.txt", "content": "z\n"}),
         )
         .await
@@ -1447,7 +1447,7 @@ async fn test_undo_stack_size() {
     // 执行两次写操作
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "a.txt", "content": "a"}),
         )
         .await
@@ -1456,7 +1456,7 @@ async fn test_undo_stack_size() {
 
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "b.txt", "content": "b"}),
         )
         .await
@@ -1481,7 +1481,7 @@ async fn test_undo_multiple_operations() {
     // 1. 写入文件
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "multi.txt", "content": "line1\nline2\nline3"}),
         )
         .await
@@ -2808,7 +2808,7 @@ async fn test_clone_isolated_separates_doom_loop_history() {
         .lock()
         .await
         .push_back(super::super::RecentCall {
-            tool_name: "write_file".to_string(),
+            tool_name: "edit_file".to_string(),
             args_hash: 12345u64,
             at: std::time::Instant::now(),
             result_fingerprint: None,
@@ -2970,8 +2970,8 @@ fn test_identity_distinguishes_semantic_params() {
     let w1 = serde_json::json!({"file_path": "out.txt", "content": "aaa"});
     let w2 = serde_json::json!({"file_path": "out.txt", "content": "bbb"});
     assert_ne!(
-        normalized_target_hash("write_file", &w1, wd),
-        normalized_target_hash("write_file", &w2, wd)
+        normalized_target_hash("edit_file", &w1, wd),
+        normalized_target_hash("edit_file", &w2, wd)
     );
 
     // ⑤ run_command：不同命令不同；空白/首尾换行差异收敛

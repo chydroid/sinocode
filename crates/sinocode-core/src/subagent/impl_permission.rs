@@ -130,11 +130,13 @@ impl SubagentManager {
     /// 判断工具是否为文件修改类工具
     ///
     /// v1.0.388：先经 `resolve_tool_name` 规范化（别名/旧名 → 现存工具名），
-    /// 再与当前注册表中的 4 个写工具比较，单一事实源，不再维护死名长列表。
+    /// 再与当前注册表中的写工具比较，单一事实源，不再维护死名长列表。
     pub(super) fn is_file_modifying_tool(tool_name: &str) -> bool {
         matches!(
             sinocode_tools::types::resolve_tool_name(tool_name),
-            "write_file" | "edit_file" | "delete_file" | "move_file"
+            // v1.0.655：write_file 收编进 edit_file，resolve_tool_name 归一后
+            // 只会看到 edit_file；delete_file/move_file 归一到 run_command。
+            "edit_file" | "delete_file" | "move_file"
         )
     }
 

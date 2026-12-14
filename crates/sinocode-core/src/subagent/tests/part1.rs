@@ -599,7 +599,7 @@ fn test_filter_tools_with_allowlist() {
     let tool_names: Vec<&str> = tools.iter().map(|t| t.function.name.as_str()).collect();
     assert!(tool_names.contains(&"read_file"));
     assert!(tool_names.contains(&"search_files"));
-    assert!(!tool_names.contains(&"write_file"));
+    assert!(!tool_names.contains(&"edit_file"));
     assert!(!tool_names.contains(&"run_command"));
 }
 
@@ -639,7 +639,7 @@ fn test_check_permission_readonly() {
 
     // 只读代理不允许中风险及以上工具
     assert!(manager
-        .check_permission(&config, "write_file", &empty_args)
+        .check_permission(&config, "edit_file", &empty_args)
         .is_err());
     assert!(manager
         .check_permission(&config, "run_command", &empty_args)
@@ -671,7 +671,7 @@ fn test_check_permission_restricted() {
     assert!(manager
         .check_permission(
             &config,
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "/src/main.rs"})
         )
         .is_ok());
@@ -680,7 +680,7 @@ fn test_check_permission_restricted() {
     assert!(manager
         .check_permission(
             &config,
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "/etc/config.toml"})
         )
         .is_err());
@@ -707,7 +707,7 @@ fn test_check_permission_full_access() {
         .check_permission(&config, "read_file", &empty_args)
         .is_ok());
     assert!(manager
-        .check_permission(&config, "write_file", &empty_args)
+        .check_permission(&config, "edit_file", &empty_args)
         .is_ok());
     assert!(manager
         .check_permission(&config, "run_command", &empty_args)
@@ -726,7 +726,7 @@ fn test_check_tool_allowed() {
     };
 
     assert!(manager.check_tool_allowed(&config, "read_file").is_ok());
-    assert!(manager.check_tool_allowed(&config, "write_file").is_err());
+    assert!(manager.check_tool_allowed(&config, "edit_file").is_err());
 }
 
 /// 回归（2026-11-30 会话）：允许列表存规范名 `run_command`，模型输出别名
@@ -744,7 +744,7 @@ fn test_check_tool_allowed_accepts_canonical_alias() {
     assert!(manager.check_tool_allowed(&config, "execute").is_ok());
     assert!(manager.check_tool_allowed(&config, "bash").is_ok());
     assert!(
-        manager.check_tool_allowed(&config, "write_file").is_err(),
+        manager.check_tool_allowed(&config, "edit_file").is_err(),
         "别名归一不得放宽真正的越权调用"
     );
 }
@@ -760,7 +760,7 @@ fn test_check_tool_allowed_no_list() {
 
     // 没有允许列表时所有工具都允许
     assert!(manager.check_tool_allowed(&config, "read_file").is_ok());
-    assert!(manager.check_tool_allowed(&config, "write_file").is_ok());
+    assert!(manager.check_tool_allowed(&config, "edit_file").is_ok());
     assert!(manager.check_tool_allowed(&config, "run_command").is_ok());
 }
 

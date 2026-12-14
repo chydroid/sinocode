@@ -739,8 +739,8 @@ mod tests {
         let sink = move |e: &HeadlessEvent| {
             seen2.lock().unwrap().push(e.clone());
         };
-        tx.send(started("c1", "write_file")).await.unwrap();
-        tx.send(finished("c1", "write_file", false, Some("用户拒绝")))
+        tx.send(started("c1", "edit_file")).await.unwrap();
+        tx.send(finished("c1", "edit_file", false, Some("用户拒绝")))
             .await
             .unwrap();
         drop(tx);
@@ -757,7 +757,7 @@ mod tests {
         assert!(matches!(
             completes[0],
             HeadlessEvent::ToolCallComplete { tool, success: false, output, .. }
-                if tool == "write_file" && output == "用户拒绝"
+                if tool == "edit_file" && output == "用户拒绝"
         ));
     }
 }

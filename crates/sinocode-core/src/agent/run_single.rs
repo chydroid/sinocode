@@ -800,6 +800,9 @@ impl AgentLoop {
             std::collections::HashMap::new();
         let mut total_tokens = 0u64;
         let mut attempts = 0u32;
+        // P2: mid-stream 重试的每次尝试都被 API 真实计费，账单口径跨尝试累加。
+        // 此前只保留最后一次尝试的 usage，重试轮的用量全部漏记（少计费）。
+        let mut accumulated_usage: Option<sinocode_models::types::Usage> = None;
 
         loop {
             // 每次尝试独立捕获流式末块的完整 token 用量（OpenAI 兼容接口多在末块携带 usage）
@@ -1030,6 +1033,10 @@ impl AgentLoop {
             }
             // §9-1：循环退出（正常结束/取消/错误）后冲刷剩余缓冲，确保正文不丢
             flush_token(&mut token_buffer, &mut last_token_flush);
+            // P3: 零 chunk 退出（空流 EOF / 取消 / 错误）时同样终止 30s ⏳ 提示任务，
+            // 否则任务泄漏到本轮结束后才打印「正在继续重试」误导用户（对已完成的
+            // 尝试而言）。（已 abort 的 handle 重复 abort 是 no-op）
+            waiting_notice.abort();
 
             // TT-004: 本次尝试的真实 token 捕获落盘（含 mid-stream retry 的每次
             // 尝试；引擎无数据时零开销）。校验告警显式落盘，不静默丢弃。
@@ -1051,7 +1058,28 @@ impl AgentLoop {
 
             // 记下本次推理的真实 token 用量供 run 循环统计（累计 input/output 与 /cost）
             // 优先 API usage 总数，接口未返回时回退到字符估算
-            let usage_total = last_usage
+            // P2: 先把本次尝试的 usage 并入跨尝试累计（账单口径——mid-stream 重试
+            // 每次尝试都被 API 真实计费），再取总量。
+            if let Some(ref u) = last_usage {
+                match accumulated_usage.as_mut() {
+                    Some(acc) => {
+                        acc.prompt_tokens = acc.prompt_tokens.saturating_add(u.prompt_tokens);
+                        acc.completion_tokens =
+                            acc.completion_tokens.saturating_add(u.completion_tokens);
+                        acc.total_tokens = acc.total_tokens.saturating_add(u.total_tokens);
+                        acc.cache_read_input_tokens = acc
+                            .cache_read_input_tokens
+                            .saturating_add(u.cache_read_input_tokens);
+                        acc.cache_creation_input_tokens = acc
+                            .cache_creation_input_tokens
+                            .saturating_add(u.cache_creation_input_tokens);
+                        acc.cache_fields_reported =
+                            acc.cache_fields_reported || u.cache_fields_reported;
+                    }
+                    None => accumulated_usage = Some(u.clone()),
+                }
+            }
+            let usage_total = accumulated_usage
                 .as_ref()
                 .map(|u| (u.prompt_tokens + u.completion_tokens) as u64);
             // P1-2：用真实 usage 校准 token 估算（tokPerChar 自适应）
@@ -1086,7 +1114,21 @@ impl AgentLoop {
                     cache_ttl,
                 );
             }
-            self.last_inference_usage = last_usage;
+            self.last_inference_usage = last_usage.clone();
+            // P2: 跨尝试累加 usage（mid-stream 重试每次尝试都被 API 真实计费，
+            // 账单口径必须累加；last_inference_usage 只留最后一次供锚点用）。
+            if let Some(ref u) = last_usage {
+                accumulated_usage = Some(match accumulated_usage {
+                    None => u.clone(),
+                    Some(mut acc) => {
+                        acc.prompt_tokens += u.prompt_tokens;
+                        acc.completion_tokens += u.completion_tokens;
+                        acc.cache_read_input_tokens += u.cache_read_input_tokens;
+                        acc.cache_creation_input_tokens += u.cache_creation_input_tokens;
+                        acc
+                    }
+                });
+            }
 
             // 根据错误类型决定是否重试
             if let Some(err) = stream_error {

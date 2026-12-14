@@ -41,7 +41,7 @@ async fn boundary_empty_content_write() {
 
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "empty.txt",
                 "content": ""
@@ -65,7 +65,7 @@ async fn boundary_very_long_content() {
     let content = "a".repeat(100_000);
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "long.txt",
                 "content": &content
@@ -94,7 +94,7 @@ async fn boundary_null_char_in_filename() {
 
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "file\0.txt",
                 "content": "content"
@@ -123,8 +123,8 @@ async fn boundary_edit_no_match() {
             "edit_file",
             &serde_json::json!({
                 "file_path": "edit.txt",
-                "old_string": "not_exist",
-                "new_string": "replaced"
+                "old_str": "not_exist",
+                "new_str": "replaced"
             }),
         )
         .await;
@@ -194,7 +194,7 @@ async fn boundary_json_injection_content() {
     let content = r#"{"key": "value", "nested": {"x": 1}}"#;
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "json.txt",
                 "content": content
@@ -224,7 +224,7 @@ async fn boundary_xss_content_preserved() {
     let content = "<script>alert('xss')</script>";
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "xss.txt",
                 "content": content

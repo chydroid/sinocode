@@ -60,7 +60,7 @@ pub async fn run_case(case: &EvalCase) -> anyhow::Result<CaseOutcome> {
         max_iterations: case.turns.len() + 2,
         auto_approve_low_risk: true,
         permission_mode: "full".to_string(),
-        trusted_tools: ["read_file", "write_file", "edit_file", "list_files"]
+        trusted_tools: ["read_file", "edit_file", "edit_file", "list_files"]
             .into_iter()
             .map(str::to_string)
             .collect::<HashSet<_>>(),

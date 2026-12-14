@@ -34,7 +34,7 @@ async fn integration_file_crud_workflow() {
     // Create
     let write_res = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "workflow.txt",
                 "content": "hello world"
@@ -111,7 +111,7 @@ async fn integration_directory_workflow() {
 
     let write_res = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "src/components/App.tsx",
                 "content": "export function App() { return <div>Hello</div>; }"
@@ -179,7 +179,7 @@ async fn integration_git_workflow() {
     // 写入文件
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "feature.rs",
                 "content": "fn main() { println!(\"hello\"); }"
@@ -259,7 +259,7 @@ async fn integration_project_analysis_workflow() {
     ] {
         executor
             .execute(
-                "write_file",
+                "edit_file",
                 &serde_json::json!({"file_path": path, "content": content}),
             )
             .await
@@ -334,7 +334,7 @@ async fn integration_error_recovery_workflow() {
     // 创建文件
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "recover.txt",
                 "content": "old content"
@@ -393,7 +393,7 @@ async fn integration_code_to_file_workflow() {
 
     executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "result.txt",
                 "content": format!("计算结果: {}", py_output)
@@ -422,7 +422,7 @@ async fn integration_concurrent_mixed_workflow() {
     for i in 0..10 {
         executor
             .execute(
-                "write_file",
+                "edit_file",
                 &serde_json::json!({
                     "file_path": format!("file_{}.txt", i),
                     "content": format!("content {}", i)
@@ -477,7 +477,7 @@ async fn integration_large_project_workflow() {
     for i in 0..50 {
         executor
             .execute(
-                "write_file",
+                "edit_file",
                 &serde_json::json!({
                     "file_path": format!("modules/module_{}.rs", i),
                     "content": format!("pub fn func_{}() {{}}", i)

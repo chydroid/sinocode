@@ -23,7 +23,7 @@ async fn compat_chinese_filename() {
 
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "中文文件.txt",
                 "content": "中文内容"
@@ -55,7 +55,7 @@ async fn compat_emoji_filename() {
 
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "file_emoji_.txt",
                 "content": "emoji content"
@@ -86,7 +86,7 @@ async fn compat_space_filename() {
 
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "file with spaces.txt",
                 "content": "space content"

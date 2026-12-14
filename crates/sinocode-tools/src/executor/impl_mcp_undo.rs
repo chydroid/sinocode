@@ -582,18 +582,18 @@ impl ToolExecutor {
                 let hint = if context.shell_kind() == ShellKind::PowerShell {
                     "[环境纠错] 当前为 Windows + PowerShell 环境：上述报错通常来自使用了 bash/Unix 语法（ls/mv/cp/rm/cat）。\
                      请改用 PowerShell（Get-ChildItem / Move-Item / Copy-Item / Remove-Item / Set-Content），\
-                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 PowerShell 命令。"
+                     文件内容修改用 edit_file 专用工具；删除/移动/复制文件目录直接用上述 PowerShell 命令。"
                 } else {
                     "[环境纠错] 当前为 Windows + Git Bash 环境：上述报错通常来自使用了 PowerShell 专有语法（Get-ChildItem / Set-Content / $null 等）。\
                      请改用 POSIX 语法（ls / mv / cp / rm / grep / find），\
-                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 POSIX 命令。"
+                     文件内容修改用 edit_file 专用工具；删除/移动/复制文件目录直接用上述 POSIX 命令。"
                 };
                 format!("{}\n{}", result_content, hint)
             } else {
                 format!(
                     "{}\n[环境纠错] 当前为 POSIX/Linux/macOS 环境：上述报错通常来自 shell 语法混用。\
                      请改用标准 POSIX 命令（ls / mv / cp / rm / grep / find），\
-                     文件内容修改用 write_file / edit_file 专用工具；删除/移动/复制文件目录直接用上述 POSIX 命令。",
+                     文件内容修改用 edit_file 专用工具；删除/移动/复制文件目录直接用上述 POSIX 命令。",
                     result_content
                 )
             }
@@ -611,35 +611,38 @@ impl ToolExecutor {
     /// 捕获撤销操作（在执行写操作前调用）
     ///
     /// 根据工具名称和参数，构造对应的撤销操作并压入撤销栈。
-    /// 仅对可逆的写操作生效（edit_file, write_file）。
+    /// 仅对可逆的写操作生效（edit_file；v1.0.655 起 write_file 收编进 edit_file，
+    /// 全文覆盖/新建语义保留为 content 参数形态，按参数形态分流到不同撤销变体）。
     /// v1.0.405 专项清理：delete_file/create_directory/move_file/copy_file 的捕获臂
     /// 随对应工具下线移除——这些工具名在 execute() 入口已被
     /// resolve_tool_name 改写到 run_command（不可逆，不入撤销栈）。
     pub(super) async fn capture_undo_action(&self, tool_name: &str, args: &serde_json::Value) {
         let action = match tool_name {
             "edit_file" => {
+                // v1.0.655：按参数形态分流——有 content 走 WriteFile 变体（字节快照），
+                // 有 old_str/new_str 走 EditFile 变体（反向替换）。
+                let has_content = args.get("content").is_some();
                 let file_path = args.get("file_path").and_then(|v| v.as_str());
-                let old_str = args.get("old_str").and_then(|v| v.as_str());
-                let new_str = args.get("new_str").and_then(|v| v.as_str());
-                match (file_path, old_str, new_str) {
-                    (Some(fp), Some(old), Some(new)) => Some(UndoAction::EditFile {
-                        file_path: fp.to_string(),
-                        old_str: old.to_string(),
-                        new_str: new.to_string(),
-                    }),
-                    _ => None,
-                }
-            }
-            "write_file" => {
-                let file_path = args.get("file_path").and_then(|v| v.as_str());
-                if let Some(fp) = file_path {
+                if has_content {
+                    let Some(fp) = file_path else {
+                        return;
+                    };
                     let original_bytes = self.read_file_for_undo(fp).await;
                     Some(UndoAction::WriteFile {
                         file_path: fp.to_string(),
                         original_bytes,
                     })
                 } else {
-                    None
+                    let old_str = args.get("old_str").and_then(|v| v.as_str());
+                    let new_str = args.get("new_str").and_then(|v| v.as_str());
+                    match (file_path, old_str, new_str) {
+                        (Some(fp), Some(old), Some(new)) => Some(UndoAction::EditFile {
+                            file_path: fp.to_string(),
+                            old_str: old.to_string(),
+                            new_str: new.to_string(),
+                        }),
+                        _ => None,
+                    }
                 }
             }
             _ => None,

@@ -872,7 +872,7 @@ pub fn create_builtin_skills() -> Vec<Skill> {
                 .to_string(),
             recommended_model: None,
             recommended_temperature: Some(0.3),
-            disabled_tools: vec!["write_file".to_string(), "edit_file".to_string()],
+            disabled_tools: vec!["edit_file".to_string(), "edit_file".to_string()],
             enabled_tools: vec![],
             params: vec![SkillParam {
                 name: "focus".to_string(),

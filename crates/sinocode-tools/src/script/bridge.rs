@@ -196,6 +196,13 @@ impl ScriptTools {
         if catalog.iter().any(|e| e.name == name) {
             return name.to_string();
         }
+        // v1.0.655：write_file 收编进 edit_file。脚本里写 "write_file" 时，
+        // 通过 resolve_tool_name 的别名映射改写到 edit_file（若 catalog 里有
+        // edit_file）。其他旧别名（create_file/new_file/...）同理。
+        let canonical = crate::types::resolve_tool_name(name);
+        if canonical != name && catalog.iter().any(|e| e.name == canonical) {
+            return canonical.to_string();
+        }
         let needle = normalize_tool_name(name);
         if needle.is_empty() {
             return name.to_string();

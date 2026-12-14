@@ -114,10 +114,11 @@ fn invoke_read(path: &str) -> String {
     format!(r#"tools.invoke("read_file", "{{\"path\":\"{}\"}}")"#, path)
 }
 
-/// 构造 `tools.invoke("write_file", ...)` 的脚本片段
+/// 构造 `tools.invoke("edit_file", ...)` 的脚本片段
+/// v1.0.655：write_file 收编进 edit_file，全文覆盖/新建用 content 参数形态。
 fn invoke_write(path: &str, content: &str) -> String {
     format!(
-        r#"tools.invoke("write_file", "{{\"file_path\":\"{}\",\"content\":\"{}\"}}")"#,
+        r#"tools.invoke("edit_file", "{{\"file_path\":\"{}\",\"content\":\"{}\"}}")"#,
         path, content
     )
 }

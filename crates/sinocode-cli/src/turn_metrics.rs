@@ -24,7 +24,7 @@ use std::time::Duration;
 
 /// 写文件类工具白名单（与 TUI 卡片 diff 解析、`extract_file_path` 同口径）
 fn is_write_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file")
+    matches!(name, "edit_file")
 }
 
 /// 从工具参数 JSON 提取目标文件路径（`file_path` 优先，回退 `path`）
@@ -250,10 +250,10 @@ mod tests {
     fn path_falls_back_to_result_text_when_args_truncated() {
         let mut c = TurnFileChanges::default();
         // 参数截断成非法 JSON：Started 提取不到路径，结果文本兜底
-        c.on_call_started("c1", "write_file", r#"{"file_path":"src/b.rs","cont"#);
+        c.on_call_started("c1", "edit_file", r#"{"file_path":"src/b.rs","cont"#);
         c.on_call_finished(
             "c1",
-            "write_file",
+            "edit_file",
             true,
             "成功写入文件: src/b.rs\n变更统计: 新增 3 行, 删除 0 行",
         );
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn anonymous_result_uses_paired_tool_name() {
         let mut c = TurnFileChanges::default();
-        c.on_call_started("w1", "write_file", r#"{"file_path":"src/a.rs"}"#);
+        c.on_call_started("w1", "edit_file", r#"{"file_path":"src/a.rs"}"#);
         c.on_call_finished("w1", "", true, RESULT);
         assert_eq!(c.files_changed(), 1, "配对到 write_file 的匿名正文应计入");
         assert_eq!(c.line_stats(), (7, 1));
@@ -330,10 +330,10 @@ mod tests {
         assert_eq!(c.line_stats(), (7, 1), "双发不得把行数计两遍");
 
         // 异步路径：只有 ToolExecuted（无 Result），FIFO 消费写工具配对
-        c.on_call_started("w2", "write_file", r#"{"file_path":"src/b.rs"}"#);
+        c.on_call_started("w2", "edit_file", r#"{"file_path":"src/b.rs"}"#);
         c.on_call_finished(
             "",
-            "write_file",
+            "edit_file",
             true,
             "成功写入文件: src/b.rs\n变更统计: 新增 3 行, 删除 0 行",
         );
@@ -342,7 +342,7 @@ mod tests {
         // 再来一条同调用的重复 Executed：无配对可消费，跳过
         c.on_call_finished(
             "",
-            "write_file",
+            "edit_file",
             true,
             "成功写入文件: src/b.rs\n变更统计: 新增 3 行, 删除 0 行",
         );

@@ -236,10 +236,15 @@ impl AgentLoop {
         const PATH: &[&str] = &["file_path", "path", "file"];
         const OLD_STR: &[&str] = &["old_str", "old_string"];
         const NEW_STR: &[&str] = &["new_str", "new_string"];
+        const CONTENT: &[&str] = &["content", "text", "body", "value"];
         match tool_name {
-            "read_file" | "read_file_lines" | "write_file" => Some(vec![PATH]),
+            "read_file" | "read_file_lines" => Some(vec![PATH]),
             "run_command" => Some(vec![&["command"]]),
-            "edit_file" => Some(vec![PATH, OLD_STR, NEW_STR]),
+            // v1.0.655：write_file 收编进 edit_file，全文覆盖/新建语义保留为
+            // content 参数形态。required_params 按工具名查表（非按参数形态），
+            // 缺参守卫列「该工具所有可能的必需参数组」，模型传了 content
+            // 或 old_str/new_str 任一即满足，缺参时由执行器教学报错兜底。
+            "edit_file" => Some(vec![PATH, CONTENT, OLD_STR, NEW_STR]),
             "search_files" => Some(vec![&[
                 "content",
                 "grep",

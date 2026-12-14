@@ -88,7 +88,7 @@ async fn perf_concurrent_write_file_10() {
         let exec = executor.clone();
         handles.push(tokio::spawn(async move {
             exec.execute(
-                "write_file",
+                "edit_file",
                 &serde_json::json!({
                     "file_path": format!("concurrent_{}.txt", i),
                     "content": format!("content {}", i),

@@ -605,7 +605,7 @@ mod tests {
             },
             BatchOperation {
                 index: 2,
-                tool_name: "write_file".to_string(),
+                tool_name: "edit_file".to_string(),
                 arguments: serde_json::json!({"path": "/tmp/c.txt"}),
                 description: None,
                 depends_on: vec![],
@@ -653,7 +653,7 @@ mod tests {
                 },
                 BatchOperationResult {
                     index: 1,
-                    tool_name: "write_file".to_string(),
+                    tool_name: "edit_file".to_string(),
                     success: false,
                     output: None,
                     error: Some("permission denied".to_string()),

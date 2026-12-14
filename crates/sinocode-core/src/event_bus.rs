@@ -390,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn test_no_subscriber_no_panic() {
         // 无订阅者时发布不应 panic
-        publish_tool_completed("test_session", "call_1", "write_file", true, 100);
+        publish_tool_completed("test_session", "call_1", "edit_file", true, 100);
     }
 
     #[tokio::test]

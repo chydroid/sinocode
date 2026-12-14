@@ -349,7 +349,7 @@ mod tests {
 
         let rules = PermissionRules {
             allow: vec!["read_file".to_string()],
-            deny: vec!["write_file".to_string()],
+            deny: vec!["edit_file".to_string()],
             ask: vec!["run_command".to_string()],
         };
         save_permission_rules_to(&path, &rules).unwrap();

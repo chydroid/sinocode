@@ -93,7 +93,7 @@ pub(super) fn match_tool_and_execute<'a>(
         // 合并到同一 observation，省一个 round-trip（编辑后常需跑测试/构建）。
         match result {
             Ok(mut res) if res.success => {
-                if matches!(tool_name, "edit_file" | "write_file" | "apply_patch")
+                if matches!(tool_name, "edit_file" | "apply_patch")
                     && args.get("then_run").is_some()
                 {
                     if let Some(then_result) = run_then_run(args, context, executor).await {
@@ -337,7 +337,6 @@ pub(super) fn match_tool_and_execute_inner<'a>(
             // ③ task/ask_user 由 AgentLoop 元工具层直接处理，不经过本分发。
             "read_file" => execute_read_file(args, context).await,
             "read_tool_result" => execute_read_tool_result(args, context).await,
-            "write_file" => execute_write_file(args, context).await,
             "edit_file" => execute_edit_file(args, context).await,
             "search_files" => execute_search_files(args, context).await,
             "run_command" => execute_run_command(args, context, executor).await,

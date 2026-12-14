@@ -846,9 +846,10 @@ fn non_file_tool_result_does_not_parse_diff() {
 #[test]
 fn write_file_without_diff_section_leaves_card_diff_empty() {
     let mut app = test_app();
+    // v1.0.655：write_file 收编进 edit_file，工具名改为 edit_file + content 参数形态。
     app.handle_app_event(card_event_start(
         "t1:0",
-        "write_file",
+        "edit_file",
         r#"{"file_path": "/tmp/b.rs", "content": "fn main() {}"}"#,
     ));
     app.handle_app_event(card_event_result(
@@ -2552,7 +2553,7 @@ fn session_command_only_covers_command_tools() {
     let cmd_args = serde_json::json!({"command": "ls -la"});
     assert_eq!(session_command("run_command", &cmd_args), Some("ls -la"));
     assert_eq!(session_command("bash", &cmd_args), Some("ls -la"));
-    assert_eq!(session_command("write_file", &cmd_args), None);
+    assert_eq!(session_command("edit_file", &cmd_args), None);
     assert_eq!(
         session_command("run_command", &serde_json::json!({"path": "a.txt"})),
         None,

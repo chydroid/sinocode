@@ -336,7 +336,7 @@ pub fn count_by_severity(findings: &[SecretFinding], min_severity: Severity) -> 
 /// 参数值是 JSON 字符串，密钥模式（如 AKIA...、sk-...）会被正则匹配捕获。
 ///
 /// # 参数
-/// - `tool_name`: 工具名称（如 "run_command"、"write_file"）
+/// - `tool_name`: 工具名称（如 "run_command"、"edit_file"）
 /// - `args`: 工具参数（JSON Value）
 ///
 /// # 返回
@@ -606,7 +606,7 @@ mod tests {
         let args = serde_json::json!({
             "content": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA..."
         });
-        let findings = scan_tool_arguments("write_file", &args);
+        let findings = scan_tool_arguments("edit_file", &args);
         assert!(findings
             .iter()
             .any(|f| f.secret_type == SecretType::PrivateKey));

@@ -25,17 +25,18 @@ pub(super) fn arg_shape_hint(tool_name: &str) -> Option<&'static str> {
             "正确形态: {\"todos\": [{\"content\": \"任务描述\", \"status\": \"pending\", \"priority\": \"high\"}], \"merge\": false}\n\
              注意: content / status / priority 必须写在 todos 数组的【元素对象】里，不能直接放在最外层。",
         ),
-        "write_file" => Some(
-            "正确形态: {\"file_path\": \"...\", \"content\": \"完整文件内容\"}\n\
-             注意: 本工具只接受 file_path / content / then_run 三个参数，\
+        "edit_file" => Some(
+            "正确形态（查找替换）: {\"file_path\": \"...\", \"old_str\": \"旧片段\", \"new_str\": \"新片段\"}\n\
+             正确形态（新建/全文覆盖）: {\"file_path\": \"...\", \"content\": \"完整文件内容\"}\n\
+             注意: 本工具只接受 file_path / content / old_str / new_str / edits / start_line / replace_all / then_run 参数，\
              你额外传入的 intent（等字段）不是任何工具定义的参数，会被忽略——\
-             「这次调用要做什么」写在正文里即可，不需要 intent 字段。\
-             若只想修改文件的局部内容，请改用 edit_file（old_str/new_str），不要整体覆盖。",
+             「这次调用要做什么」写在正文里即可，不需要 intent 字段。\n\
+             content 与 old_str/new_str/edits 互斥：全文覆盖只填 content，查找替换只填 old_str/new_str 或 edits[]。",
         ),
         "run_command" => Some(
             "正确形态: {\"command\": \"...\", \"cwd\": \"...\", \"timeout_ms\": 600000}\n\
              注意: 不要传 intent/reason 等描述字段（会被自动忽略）；\
-             多行脚本先 write_file 成脚本文件再执行（Windows 默认 Git Bash 用 .sh，PowerShell 模式用 .ps1），不要嵌套同壳调用。",
+             多行脚本先 edit_file（content 形态）写成脚本文件再执行（Windows 默认 Git Bash 用 .sh，PowerShell 模式用 .ps1），不要嵌套同壳调用。",
         ),
         _ => None,
     }

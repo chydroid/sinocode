@@ -37,7 +37,7 @@
 - **多模型适配**：OpenAI / Anthropic / DeepSeek / 通义千问 / 智谱 / 文心 / MiMo / Ollama / LM Studio / 自定义 OpenAI & Anthropic 端点；支持国内模型开箱即用。
 - **Agent Loop 状态机**：分层上下文压缩、检查点/回退、超时熔断、自动重试与指数退避；工具完成后的检查/审计/封顶统一走单一共享实现（`finalize_tool_call`），串行与并行路径不再有两套逻辑
 - **`script` 沙箱脚本**：在受限沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文——N 次调用的模型可见 token 从 O(N × 输出大小) 降为 O(1)，大输出不再先灌满上下文再被截断
-- **工具系统**：6 个核心内置工具（`read_file` / `edit_file` / `search_files` / `run_command` / `run_subagents_parallel` / `todo_write`）每轮携带完整 schema；另有 32 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / `list_directory` / 会话历史 / 记忆 / 子代理控制 / `goal_*` 目标 / `job_*` 后台作业 / `terminal_*` 终端 / `worktree_*` 工作树 / `ask_user` / `read_attachment` / MCP 资源）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`write_file` 已收编为 `edit_file` 的别名（全文覆盖用 `content` 参数）；`sinocode tools` 列出常驻工具集
+- **工具系统**：6 个核心内置工具（`read_file` / `edit_file` / `search_files` / `run_command` / `run_subagents_parallel` / `todo_write`）每轮携带完整 schema；另有 32 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / `list_directory` / 会话历史 / 记忆 / 子代理控制 / `goal_*` 目标 / `job_*` 后台作业 / `terminal_*` 终端 / `worktree_*` 工作树 / `ask_user` / `read_attachment` / MCP 资源）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`edit_file` 已收编为 `edit_file` 的别名（全文覆盖用 `content` 参数；`edit_file` 调用经 `resolve_tool_name` 自动归一到 `edit_file`）；`sinocode tools` 列出常驻工具集
 - **@ 引用上下文**：`@file:path` / `@folder:dir` / `@symbol:name` / `@docs:keyword` / `@url:url` / `@skill:name`，进入上下文前自动展开
 - **精确 Token 计数**：词级别 BPE 模拟，ASCII 按词分组、CJK 每字符 1.5 token
 - **图片卸载**：请求只内联最近 4 张 / 2MB 图片，旧图自动移出上下文并存入内容寻址附件仓库（占位符带 id，可用 `read_attachment` 取回原图），含图长会话不再被旧图撑爆 token
@@ -106,7 +106,7 @@ if tools.result(a).contains("重要") {
   显式注入的白名单函数。
 - `tools.invoke` 回调的是**与模型直调相同的执行入口**，权限判定、路径沙箱、命令
   白名单照常生效。但**审批条不在脚本内**：若某工具按当前权限模式需要用户确认
-  （如 `strict` 模式或关掉「低风险自动放行」时的 `write_file`），脚本内会**直接
+  （如 `strict` 模式或关掉「低风险自动放行」时的 `edit_file`），脚本内会**直接
   拒绝**并提示改在主对话中发起该工具，不会不审批就执行。
 - 脚本**不能递归调用自身**（会导致资源上限失效）。该限制由白名单与
   按调用链计数的深度计数器**双重**保障。

@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn test_append_db_reopen_preserves_seq() {
         let _lock = setup().0;
-        record_tool_call("s-append", "write_file", 5, false, "boom");
+        record_tool_call("s-append", "edit_file", 5, false, "boom");
         // 重置（模拟新进程）
         reset_writers();
         record_tool_call("s-append", "read_file", 3, true, "");

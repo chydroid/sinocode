@@ -339,10 +339,10 @@ mod tests {
         let rt = runtime_for(SecurityMode::Enforce, dir.path().to_path_buf());
         let journal = rt.journal_path();
         let args = json!({ "path": journal.to_string_lossy(), "content": "" });
-        let reason = self_protection_reason("write_file", &args, &journal);
+        let reason = self_protection_reason("edit_file", &args, &journal);
         assert!(reason.is_some());
 
-        let decision = rt.assess("write_file", &args, None, &[], reason);
+        let decision = rt.assess("edit_file", &args, None, &[], reason);
         assert!(matches!(decision, GateDecision::Block(_)));
     }
 
@@ -354,7 +354,7 @@ mod tests {
         assert!(self_protection_reason("read_file", &read_args, &journal).is_none());
 
         let other = json!({ "path": "src/main.rs", "content": "fn main() {}" });
-        assert!(self_protection_reason("write_file", &other, &journal).is_none());
+        assert!(self_protection_reason("edit_file", &other, &journal).is_none());
     }
 
     /// P3：证据日志摘要必须按档位计数，且只回传规则 id（不带 arguments 原文）。
@@ -364,7 +364,7 @@ mod tests {
         // LogOnly：self-protection 降级为 Flagged（只记不拦）
         let log_only = runtime_for(SecurityMode::LogOnly, dir.path().to_path_buf());
         log_only.assess(
-            "write_file",
+            "edit_file",
             &json!({ "path": log_only.journal_path().to_string_lossy(), "content": "" }),
             Some("s-2"),
             &[],
@@ -374,7 +374,7 @@ mod tests {
         // 注意两个 runtime 共用同一份日志文件，摘要因此同时覆盖两档。
         let enforce = runtime_for(SecurityMode::Enforce, dir.path().to_path_buf());
         enforce.assess(
-            "write_file",
+            "edit_file",
             &json!({ "path": enforce.journal_path().to_string_lossy(), "content": "" }),
             Some("s-3"),
             &[],
@@ -408,7 +408,7 @@ mod tests {
         // 最近 N 条按时间正序：最后一条是 Enforce 那次 Blocked
         let last = summary.recent.last().expect("应有 recent 明细");
         assert_eq!(last.verdict, "blocked");
-        assert_eq!(last.tool, "write_file");
+        assert_eq!(last.tool, "edit_file");
         assert_eq!(last.session_id.as_deref(), Some("s-3"));
         // 敏感原文不外泄：JournalEntry 结构里根本没有 arguments 字段，
         // 序列化后也不该出现被判定参数里的路径正文
@@ -426,7 +426,7 @@ mod tests {
         let rt = runtime_for(SecurityMode::LogOnly, dir.path().to_path_buf());
         for _ in 0..3 {
             rt.assess(
-                "write_file",
+                "edit_file",
                 &json!({ "path": rt.journal_path().to_string_lossy() }),
                 None,
                 &[],

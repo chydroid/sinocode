@@ -509,7 +509,7 @@ fn extract_file_path(name: &str, args: &str) -> Option<String> {
 /// 这里只做「写文件类工具才解析」的白名单过滤与类型转换：别的工具结果里
 /// 即使有 +/- 开头的行也不碰——避免误读。
 fn extract_change_diff(name: &str, content: &str) -> Vec<DiffLine> {
-    if !matches!(name, "write_file" | "edit_file") {
+    if !matches!(name, "edit_file") {
         return Vec::new();
     }
     sinocode_tools::diff_view::parse_change_diff_section(content)
@@ -533,7 +533,7 @@ fn extract_change_diff(name: &str, content: &str) -> Vec<DiffLine> {
 /// diff 段本身有 30 行截断预算，数它得到的不是真实改动量，故统计走独立一行。
 /// 旧结果（本版本之前产生的）没有该行，回退到按 diff 行数估算。
 fn extract_change_stats(name: &str, content: &str, diff: &[DiffLine]) -> Option<(usize, usize)> {
-    if !matches!(name, "write_file" | "edit_file") {
+    if !matches!(name, "edit_file") {
         return None;
     }
     if let Some(stats) = sinocode_tools::diff_view::parse_change_stats(content) {
@@ -5410,7 +5410,7 @@ impl App {
                     tc.completed = true;
                     tc.success = success;
                     // §9.20：写文件类工具的结果挂变更 diff 段（先解析再 move）
-                    if matches!(tc.name.as_str(), "write_file" | "edit_file") {
+                    if matches!(tc.name.as_str(), "edit_file") {
                         tc.diff = extract_change_diff(&tc.name, &content);
                         // §9.22：卡片头的增删计数
                         tc.diff_stats = extract_change_stats(&tc.name, &content, &tc.diff);

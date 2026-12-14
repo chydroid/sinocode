@@ -105,7 +105,7 @@ async fn test_write_and_read_roundtrip() {
     // 写入文件
     let write_result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "roundtrip.txt",
                 "content": "hello world"
@@ -261,7 +261,7 @@ fn test_all_builtin_tools_registered() {
     for expected in [
         "read_file",
         "read_tool_result",
-        "write_file",
+        "edit_file",
         "edit_file",
         "search_files",
         "list_directory",
@@ -471,7 +471,7 @@ async fn test_plan_mode_blocks_write() {
     // 在 Plan Mode 下执行写操作应被拒绝
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "test.txt",
                 "content": "data"
@@ -490,7 +490,7 @@ async fn test_write_file_creates_parent_dirs() {
 
     let result = executor
         .execute(
-            "write_file",
+            "edit_file",
             &serde_json::json!({
                 "file_path": "sub/dir/output.txt",
                 "content": "nested"
@@ -632,7 +632,7 @@ fn test_parallelizable_flags() {
 
     // 写入工具应标记为不可并发
     // v1.0.492 起 write_file 曾移入延迟池；v1.0.647 提回核心集，直接校验
-    assert!(!registry.is_parallelizable("write_file"));
+    assert!(!registry.is_parallelizable("edit_file"));
     assert!(!registry.is_parallelizable("edit_file"));
     assert!(!registry.is_parallelizable("delete_file"));
 }

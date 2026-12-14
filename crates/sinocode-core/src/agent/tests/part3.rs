@@ -16,7 +16,7 @@ fn identical_bad_args_call() -> (ToolCall, serde_json::Value) {
         id: "call_write_file_0".to_string(),
         call_type: "function".to_string(),
         function: FunctionCall {
-            name: "write_file".to_string(),
+            name: "edit_file".to_string(),
             arguments: r#"{"file_path":"D:/develop/sinocode/performance-analysis.md"}"#.to_string(),
         },
     };
@@ -123,7 +123,7 @@ async fn test_identical_bad_args_repeats_hit_mistake_limit() {
     let read_args: serde_json::Value = serde_json::from_str(&read_tc.function.arguments).unwrap();
 
     for i in 1..=IDENTICAL_FAILURE_HARD_STOP {
-        let failure = ToolExecutionResult::failure("write_file", BAD_ARGS_ERR);
+        let failure = ToolExecutionResult::failure("edit_file", BAD_ARGS_ERR);
         let outcome = agent.finalize_tool_call(&tc, &args, Ok(failure)).await;
 
         // 穿插一次**别的方法**的成功：旧机制在此清零，新机制必须保留计数；
@@ -176,7 +176,7 @@ async fn test_identical_bad_args_repeats_hit_mistake_limit() {
 
     // 断路器只认真正不可恢复的错误：空转重发停的是本轮，不该把 write_file 拉黑
     assert_eq!(agent.state.circuit_breaker.failure_count(), 0);
-    crate::tool_cooldown::force_reset("write_file");
+    crate::tool_cooldown::force_reset("edit_file");
 }
 
 // =======================================================================

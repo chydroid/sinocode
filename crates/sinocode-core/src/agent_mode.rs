@@ -192,7 +192,7 @@ impl AgentMode {
             Self::Compose => {
                 let mut set = HashSet::new();
                 set.insert("read_file");
-                set.insert("write_file");
+                // v1.0.655：write_file 收编进 edit_file，白名单只保留 edit_file 一条。
                 set.insert("edit_file");
                 set.insert("list_directory");
                 set.insert("search_files");
@@ -212,7 +212,7 @@ impl AgentMode {
             Self::Debug => {
                 let mut set = HashSet::new();
                 set.insert("read_file");
-                set.insert("write_file");
+                // v1.0.655：write_file 收编进 edit_file，白名单只保留 edit_file 一条。
                 set.insert("edit_file");
                 set.insert("list_directory");
                 set.insert("search_files");
@@ -523,7 +523,8 @@ mod tests {
         assert!(whitelist.contains("read_file"));
         assert!(whitelist.contains("search_files"));
         assert!(whitelist.contains("list_directory"));
-        assert!(!whitelist.contains("write_file"));
+        // v1.0.655：write_file 收编进 edit_file，Plan 白名单本就不含 edit_file。
+        assert!(!whitelist.contains("edit_file"));
         assert!(!whitelist.contains("run_command"));
     }
 
@@ -534,21 +535,22 @@ mod tests {
         assert!(whitelist.contains("search_files"));
         assert!(whitelist.contains("run_command"));
         assert!(whitelist.contains("read_file"));
-        assert!(!whitelist.contains("write_file"));
+        // v1.0.655：write_file 收编进 edit_file，Review 白名单本就不含 edit_file。
+        assert!(!whitelist.contains("edit_file"));
     }
 
     #[test]
     fn test_is_tool_allowed_build_allows_all() {
         let mode = AgentMode::Build;
         assert!(mode.is_tool_allowed("anything"));
-        assert!(mode.is_tool_allowed("write_file"));
+        assert!(mode.is_tool_allowed("edit_file"));
     }
 
     #[test]
     fn test_is_tool_allowed_plan_restricted() {
         let mode = AgentMode::Plan;
         assert!(mode.is_tool_allowed("read_file"));
-        assert!(!mode.is_tool_allowed("write_file"));
+        assert!(!mode.is_tool_allowed("edit_file"));
         assert!(!mode.is_tool_allowed("run_command"));
     }
 

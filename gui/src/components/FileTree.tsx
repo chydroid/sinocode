@@ -548,7 +548,7 @@ export default function FileTree() {
           const toolName = typeof data?.tool_name === "string" ? data.tool_name : "";
           const isFileOp =
             event_type === "tool_call_finished" &&
-            ["write_file", "edit_file", "create_dir", "delete_file", "move_file", "copy_file"].includes(toolName);
+            ["edit_file", "create_dir", "delete_file", "move_file", "copy_file"].includes(toolName);
           if (isFileOp) {
             // 防抖：多个文件操作连续发生时只刷新一次
             if (autoRefreshTimerRef.current) {
@@ -654,7 +654,7 @@ export default function FileTree() {
         ? `${newItemDialog.parentPath.replace(/[/\\]+$/, "")}/${newItemName.trim()}`
         : newItemName.trim();
       if (newItemDialog.type === "file") {
-        await invoke("write_file", { path: fullPath, content: "" });
+        await invoke("edit_file", { path: fullPath, content: "" });
       } else {
         await invoke("create_dir", { path: fullPath });
       }

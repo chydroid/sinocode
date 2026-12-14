@@ -50,7 +50,7 @@ async fn plan_on_abc_all_read_only() {
     b.plan_mode = true;
 
     assert!(
-        !AgentMode::Plan.is_tool_allowed("write_file"),
+        !AgentMode::Plan.is_tool_allowed("edit_file"),
         "Plan 白名单须拦写"
     );
     assert!(
@@ -61,7 +61,7 @@ async fn plan_on_abc_all_read_only() {
     let tmp = tempfile::tempdir().unwrap();
     let executor = executor_for(b.plan_mode, tmp.path());
     let write = executor
-        .execute("write_file", &write_args("probe.txt"))
+        .execute("edit_file", &write_args("probe.txt"))
         .await;
     assert!(
         write.is_err(),
@@ -71,7 +71,7 @@ async fn plan_on_abc_all_read_only() {
     // 一致性契约：C 的拦截结论与 A(Plan) 对同一工具的结论一致。
     assert_eq!(
         write.is_err(),
-        !AgentMode::Plan.is_tool_allowed("write_file"),
+        !AgentMode::Plan.is_tool_allowed("edit_file"),
         "A 与 C 对 write_file 的判定必须一致"
     );
 }
@@ -83,21 +83,21 @@ async fn plan_off_abc_all_writable() {
     assert!(!b.plan_mode, "B 机制默认关闭计划模式");
 
     assert!(
-        AgentMode::Build.is_tool_allowed("write_file"),
+        AgentMode::Build.is_tool_allowed("edit_file"),
         "Build 白名单须放行写"
     );
 
     let tmp = tempfile::tempdir().unwrap();
     let executor = executor_for(b.plan_mode, tmp.path());
     let write = executor
-        .execute("write_file", &write_args("probe.txt"))
+        .execute("edit_file", &write_args("probe.txt"))
         .await;
     let result = write.expect("plan=false 时 C 机制不应拦下 write_file");
     assert!(result.success, "plan=false 时写工具应真正执行成功");
 
     assert_eq!(
         result.success,
-        AgentMode::Build.is_tool_allowed("write_file"),
+        AgentMode::Build.is_tool_allowed("edit_file"),
         "A 与 C 对 write_file 的判定必须一致"
     );
 }
@@ -120,12 +120,12 @@ async fn c_switch_is_live_on_shared_arc() {
     let executor = ToolExecutor::new(registry, context);
 
     let first = executor
-        .execute("write_file", &write_args("a.txt"))
+        .execute("edit_file", &write_args("a.txt"))
         .await
         .unwrap();
     assert!(first.success, "初始 plan=false 应放行写");
 
     *shared.write().unwrap() = true; // 模拟设置页写入 / TUI 切换
-    let second = executor.execute("write_file", &write_args("b.txt")).await;
+    let second = executor.execute("edit_file", &write_args("b.txt")).await;
     assert!(second.is_err(), "热切换到 plan=true 后 C 应立即按新值拦写");
 }

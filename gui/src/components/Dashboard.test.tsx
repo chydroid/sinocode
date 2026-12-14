@@ -197,8 +197,8 @@ describe("Dashboard 组件", () => {
           blocked: 1,
           recent: [
             { time: 1.0, tool: "run_command", verdict: "suspicious", signals: ["curl_pipe_shell"], session_id: "s1" },
-            { time: 2.0, tool: "write_file", verdict: "flagged", signals: [], session_id: "s2" },
-            { time: 3.0, tool: "write_file", verdict: "blocked", signals: ["self_protection"], session_id: "s3" },
+            { time: 2.0, tool: "edit_file", verdict: "flagged", signals: [], session_id: "s2" },
+            { time: 3.0, tool: "edit_file", verdict: "blocked", signals: ["self_protection"], session_id: "s3" },
           ],
         });
       }

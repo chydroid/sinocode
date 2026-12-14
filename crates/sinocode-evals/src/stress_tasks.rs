@@ -517,7 +517,7 @@ fn deep_write_preserves_bom_case() -> EvalCase {
             )]),
             tasks::tool_turn(vec![tasks::tool_call(
                 "d9-write",
-                "write_file",
+                "edit_file",
                 json!({
                     "file_path": "${WORKDIR}/bom.txt",
                     "content": "first\nsecond\n"
@@ -530,7 +530,7 @@ fn deep_write_preserves_bom_case() -> EvalCase {
         expect: Expectations {
             files: vec![tasks::file_with_bom("bom.txt", "first\nsecond\n")],
             max_iterations: Some(3),
-            ..tasks::expect_sequence(&["read_file", "write_file"])
+            ..tasks::expect_sequence(&["read_file", "edit_file"])
         },
     }
 }

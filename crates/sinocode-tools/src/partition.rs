@@ -126,7 +126,7 @@ fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
     match name {
         // v1.0.405：随工具精简收窄——delete_file/file_index 不再注册（旧名经
         // resolve_tool_name 改写到 run_command/search_files），分支永不匹配。
-        "read_file" | "write_file" | "edit_file" => args
+        "read_file" | "edit_file" => args
             .get("file_path")
             .or_else(|| args.get("path"))
             .and_then(|v| v.as_str())
@@ -152,7 +152,7 @@ fn get_tool_target(name: &str, args: &serde_json::Value) -> Option<String> {
 /// 均已下线（旧名经 resolve_tool_name 改写到 run_command/edit_file），
 /// 门禁后能到达本判断的写工具仅 write_file/edit_file。
 fn is_write_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file")
+    matches!(name, "edit_file")
 }
 
 // =============================================================================

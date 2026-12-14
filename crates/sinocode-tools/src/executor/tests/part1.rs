@@ -158,7 +158,7 @@ fn full_permission_allows_outside_sandbox_path_for_read_and_write() {
         r.err()
     );
 
-    // 写侧同走 resolve_path（execute_write_file / execute_edit_file 都调它）
+    // 写侧同走 resolve_path（execute_edit_file_full_content / execute_edit_file 都调它）
     let r2 = resolve_path(&p, &ctx);
     assert!(r2.is_ok(), "全权模式下沙箱外路径必须放行（写）");
 
@@ -846,7 +846,8 @@ fn test_sanitize_strips_html_tag_tail() {
 #[test]
 fn test_sanitize_strips_quotes_and_backticks() {
     assert_eq!(sanitize_tool_name("read_file`"), "read_file");
-    assert_eq!(sanitize_tool_name("write_file\""), "write_file");
+    // v1.0.655：write_file 经 sanitize 后由 resolve_tool_name 改写到 edit_file。
+    assert_eq!(sanitize_tool_name("write_file\""), "edit_file");
     assert_eq!(sanitize_tool_name("search_files'"), "search_files");
 }
 
@@ -886,7 +887,7 @@ fn test_levenshtein_basic() {
 fn test_suggest_tool_names_near_miss() {
     let candidates = vec![
         "read_file".to_string(),
-        "write_file".to_string(),
+        "edit_file".to_string(),
         "list_files".to_string(),
         "search".to_string(),
     ];
@@ -1338,7 +1339,9 @@ async fn test_edit_file_missing_path_error_is_self_teaching() {
     let registry = Arc::new(ToolRegistry::default());
     let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
 
-    // 还原真实失败现场：模型给了 old_str / new_str，唯独漏了 file_path
+    // 还原真实失败现场：模型给了 old_str / new_str，唯独漏了 file_path。
+    // v1.0.655 起 schema 把 file_path 列为硬必填，缺路径在 schema 校验阶段
+    // 即被拦下（带教学文案），不再走到 executor 的 get_path_arg 教学分支。
     let result = executor
         .execute(
             "edit_file",
@@ -1348,28 +1351,21 @@ async fn test_edit_file_missing_path_error_is_self_teaching() {
                 "new_str": "新片段"
             }),
         )
-        .await;
+        .await
+        .expect(
+            "schema 校验失败应走 Ok(failure) 路径（非 MCP 工具的参数错误统一返回 failure 结果）",
+        );
 
-    let err = result.unwrap_err().to_string();
+    // 参数校验失败被包成 ToolExecutionResult::failure（带教学文案），不是 Err。
+    let err = result.error.clone().unwrap_or_default();
     assert!(
-        err.contains("缺少必需的路径参数"),
-        "保留旧断言前缀: {}",
+        err.contains("正确形态"),
+        "schema 校验失败时应带教学文案: {}",
         err
     );
-    assert!(
-        err.contains("[edit_file]"),
-        "错误应带工具名而非空 []: {}",
-        err
-    );
-    assert!(err.contains("正确形态"), "应含 canonical 形态示例: {}", err);
     assert!(
         err.contains("file_path"),
         "形态示例应点名 file_path: {}",
-        err
-    );
-    assert!(
-        err.contains("只差目标文件路径"),
-        "应点破「已给 old_str/new_str、只缺路径」: {}",
         err
     );
 }

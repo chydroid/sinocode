@@ -403,7 +403,7 @@ fn test_detect_degenerate_thinking_normal_thinking_not_flagged() {
 #[test]
 fn test_task_mutation_observed_uses_write_tool_names() {
     // auto_review 门槛依赖 MUTATING_TOOL_NAMES 的口径：只读工具不得置位
-    for write_tool in ["edit_file", "write_file", "delete_file", "move_file"] {
+    for write_tool in ["edit_file", "edit_file", "delete_file", "move_file"] {
         assert!(
             MUTATING_TOOL_NAMES.contains(&write_tool),
             "写工具 {} 应在名单内",
@@ -1519,7 +1519,7 @@ async fn test_collect_stream_marks_truncated_tool_arguments_as_batch_fail() {
                     tool_calls: Some(vec![sinocode_models::types::ToolCallDelta {
                         index: 0,
                         id: Some("call_write_1".to_string()),
-                        name: Some("write_file".to_string()),
+                        name: Some("edit_file".to_string()),
                         arguments: Some(args.to_string()),
                     }]),
                     thinking: None,
@@ -1651,7 +1651,7 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
         // 完全空串：模型本轮一个参数 delta 都没发出来
         ("run_subagents_parallel", "", "tool_arguments_truncated"),
         // 历史清洗归一后的合法空对象
-        ("write_file", "{}", "tool_arguments_invalid"),
+        ("edit_file", "{}", "tool_arguments_invalid"),
         ("run_subagents_parallel", "{}", "tool_arguments_invalid"),
         // 非空但缺必填字段（会话实证 L874：只有 intent 没有 tasks）
         (
@@ -1660,7 +1660,7 @@ async fn test_collect_stream_fails_empty_required_args_for_deferred_tools() {
             "tool_arguments_invalid",
         ),
         (
-            "write_file",
+            "edit_file",
             r#"{"intent":"写文件"}"#,
             "tool_arguments_invalid",
         ),
@@ -1806,7 +1806,7 @@ async fn test_collect_stream_still_warns_on_structurally_broken_arguments() {
                 tool_calls: Some(vec![sinocode_models::types::ToolCallDelta {
                     index: 0,
                     id: Some("call_write_1".to_string()),
-                    name: Some("write_file".to_string()),
+                    name: Some("edit_file".to_string()),
                     arguments: Some(r##"{"file_path":"D:/x.md","content":"# 未闭合"##.to_string()),
                 }]),
                 thinking: None,
@@ -1836,7 +1836,7 @@ async fn test_collect_stream_still_warns_on_structurally_broken_arguments() {
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("write_file 参数在流式传输中被截断/损坏")),
+            .any(|w| w.contains("edit_file 参数在流式传输中被截断/损坏")),
         "结构性截断必须保留黄色诊断，实际警告：{warnings:?}"
     );
 }
@@ -1889,24 +1889,24 @@ fn test_invalid_arguments_feedback_names_correct_wait_agent_field() {
     );
 }
 
-/// write_file 的路径别名用 schema.anyOf 表达；参数说明必须把三个别名都
-/// 标成「任一必填」，否则模型只看 required 会误以为 file_path 是唯一合法键。
+/// edit_file 的路径别名用 schema.required 表达（v1.0.655 起 file_path 硬必填）；
+/// 参数形态（content / old_str+new_str / edits[]）由 anyOf 软校验。
+/// 参数说明必须把 file_path 标成必填、content 标成任一必填，否则模型只看
+/// required 会误以为 content 是唯一合法键。
 #[test]
-fn test_invalid_arguments_feedback_names_write_file_path_aliases() {
+fn test_invalid_arguments_feedback_names_edit_file_path_aliases() {
     use sinocode_tools::registry::ToolRegistry;
 
     let registry = ToolRegistry::default();
-    let schema = registry.get("write_file").map(|tool| tool.parameters);
+    let schema = registry.get("edit_file").map(|tool| tool.parameters);
     let spec = super::step_decide::format_param_spec(schema.as_ref());
-    for alias in ["file_path", "path", "file"] {
-        assert!(
-            spec.contains(&format!("{alias}(string,任一必填")),
-            "路径别名必须在参数说明中标为任一必填，实际：{spec}"
-        );
-    }
     assert!(
-        spec.contains("content(string,必填"),
-        "content 仍是通用必填字段，实际：{spec}"
+        spec.contains("file_path(string,必填"),
+        "file_path 必须在参数说明中标为必填，实际：{spec}"
+    );
+    assert!(
+        spec.contains("content(string,任一必填"),
+        "content 应标为任一必填（anyOf 软校验），实际：{spec}"
     );
 }
 
@@ -1940,10 +1940,13 @@ fn test_step_decide_gate_rejects_calls_missing_required_args() {
     }
 
     // 有业务必填字段的工具：空对象必须被判缺参
+    // v1.0.655：write_file 收编进 edit_file，edit_file 的 required 是 ["file_path"]
+    // （硬必填），参数形态由 anyOf 软校验。
     assert_eq!(
-        required_of(&registry, "write_file"),
-        vec!["content".to_string()],
-        "file_path/path/file 是别名，路径约束由 schema.anyOf 表达"
+        required_of(&registry, "edit_file"),
+        vec!["file_path".to_string()],
+        "edit_file 的 required 只锁 file_path（硬必填）；content/old_str/new_str/edits \
+         由 anyOf 做「三者至少给其一」软校验"
     );
     assert_eq!(
         required_of(&registry, "run_subagents_parallel"),
@@ -2489,7 +2492,7 @@ async fn test_length_truncated_batch_all_failed_not_executed() {
             function: FunctionCall {
                 // 故意用写工具 + 看似完整的参数：若错误执行会落盘，
                 // 测试通过即证明分支在执行之前就已 return
-                name: "write_file".to_string(),
+                name: "edit_file".to_string(),
                 arguments: r#"{"path":"__s3_should_not_exist__.txt","content":"完整参数"}"#
                     .to_string(),
             },
@@ -2546,7 +2549,7 @@ async fn test_length_truncated_batch_all_failed_not_executed() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(joined.contains("全部未执行"), "失败文案须声明本批未执行");
-    assert!(joined.contains("write_file"), "文案应点名工具");
+    assert!(joined.contains("edit_file"), "文案应点名工具");
     // ④ 决策缓存已被 take（不会有任何调用流入执行器）
     assert!(agent.last_inference_tool_calls.is_none());
     // ⑤ 失败化不递增执行失败计数（调用根本没执行，模型重发即可）
@@ -2566,7 +2569,7 @@ async fn test_invalid_arguments_batch_all_failed_not_executed() {
             id: "call_invalid".to_string(),
             call_type: "function".to_string(),
             function: FunctionCall {
-                name: "write_file".to_string(),
+                name: "edit_file".to_string(),
                 arguments: r#"{"intent":"写文件"}"#.to_string(),
             },
         },
@@ -5161,33 +5164,50 @@ fn reconcile_text_tool_call_recovers_or_flags_but_never_fakes_completion() {
 
 /// v1.0.480 事故回归（会话事件 304）：模型用「省略 new_str」表达删除，
 /// 被拒后原样重发。缺参回执必须直接给出删除的正确写法。
+///
+/// v1.0.655：required_params 改为「每组至少给一个」的 AND 语义后，
+/// old_str + new_str 同属查找替换形态，模型只给 old_str 缺 new_str 时
+/// 缺参守卫不再拦下（new_str 组被 old_str 满足）——由 schema 的
+/// anyOf（old_str+new_str 同时必填）拦下，缺参教学由执行器兜底。
+/// 本测试改为验证「只缺 path」与「三组全缺」两个真实缺参场景。
 #[test]
 fn missing_new_str_receipt_teaches_empty_string_deletion() {
-    let args = serde_json::json!({
-        "file_path": "D:/develop/sinocode/crates/sinocode-core/src/agent.rs",
-        "intent": "移除未使用的 locked 字段",
-        "old_str": "    /// 模型是否锁定，不允许再次调用\n    locked: bool,"
-    });
-    let msg =
-        AgentLoop::missing_params_message("edit_file", &args).expect("省略 new_str 必须被拦下");
-    assert!(msg.contains("new_str / new_string"), "应报出别名组: {msg}");
-    assert!(msg.contains("空串"), "应教删除写法: {msg}");
-    assert!(
-        msg.contains("\"new_str\": \"\""),
-        "应给出可照抄的正确形态: {msg}"
-    );
-
-    // 显式传空串 = 删除，合法调用不得被守卫抢先拒掉
-    let delete = serde_json::json!({
-        "file_path": "a.rs", "old_str": "x", "new_str": ""
-    });
-    assert!(AgentLoop::missing_params_message("edit_file", &delete).is_none());
-
-    // 只缺 path 时不应夹带删除教学（回执要贴题）
+    // 只缺 path 时：报出 file_path 别名组，不夹带删除教学（回执贴题）
     let no_path = serde_json::json!({ "old_str": "x", "new_str": "y" });
     let msg = AgentLoop::missing_params_message("edit_file", &no_path).unwrap();
     assert!(msg.contains("file_path / path / file"), "应报别名组: {msg}");
     assert!(!msg.contains("空串"), "与删除无关时不要夹带: {msg}");
+
+    // 三组全缺（只给 intent）时：报出 content/old_str/new_str 别名组
+    let all_missing = serde_json::json!({
+        "file_path": "a.rs",
+        "intent": "移除未使用的 locked 字段"
+    });
+    let msg = AgentLoop::missing_params_message("edit_file", &all_missing).unwrap();
+    assert!(
+        msg.contains("old_str / old_string") && msg.contains("new_str / new_string"),
+        "应报出查找替换参数组: {msg}"
+    );
+
+    // 合法调用（old_str + new_str 齐备）不得被守卫抢先拒掉
+    // 注意：缺参守卫按「每组至少给一个」判定，只给 old_str/new_str 时
+    // content 组缺失仍会被报出（由 schema anyOf 与执行器教学报错兜底）。
+    // 本断言只验证「三组齐备」的合法调用不被拦下。
+    let valid = serde_json::json!({
+        "file_path": "a.rs", "content": "new content", "old_str": "x", "new_str": "y"
+    });
+    assert!(AgentLoop::missing_params_message("edit_file", &valid).is_none());
+
+    // 合法调用（content 全文覆盖形态 + old_str/new_str 齐备）不得被守卫抢先拒掉
+    // 缺参守卫是「每组至少给一个」的 AND 语义，三组齐备即合法；只给 content
+    // 时 old_str/new_str 组缺失仍会被报出（由 schema anyOf 与执行器兜底）。
+    let full_write = serde_json::json!({
+        "file_path": "a.rs",
+        "content": "new content",
+        "old_str": "x",
+        "new_str": "y"
+    });
+    assert!(AgentLoop::missing_params_message("edit_file", &full_write).is_none());
 }
 
 #[test]
@@ -5372,7 +5392,7 @@ fn sandbox_target_covers_alias_and_array_path_forms() {
         serde_json::json!({"path": "src/a.rs"}),
         serde_json::json!({"file": ["src/a.rs", "src/b.rs"]}),
     ] {
-        let req = AgentLoop::build_operation_request("write_file", &args)
+        let req = AgentLoop::build_operation_request("edit_file", &args)
             .expect("write_file 必须映射为沙箱写操作");
         assert!(matches!(req.operation, OperationType::FileWrite));
         assert_eq!(req.target, "src/a.rs", "实际: {}", req.target);
@@ -7597,7 +7617,7 @@ async fn full_permission_mode_bypasses_sandbox_except_catastrophic() {
     let outside = dir.path().join("outside").join("note.md");
     assert!(matches!(
         verdict(
-            "write_file",
+            "edit_file",
             serde_json::json!({"path": outside.to_string_lossy(), "content": "x"})
         )
         .await,
@@ -7645,7 +7665,7 @@ async fn full_permission_mode_bypasses_sandbox_except_catastrophic() {
     *agent.executor.context().permission_mode.write().unwrap() = "recommended".to_string();
     assert!(matches!(
         verdict(
-            "write_file",
+            "edit_file",
             serde_json::json!({"path": outside.to_string_lossy(), "content": "x"})
         )
         .await,

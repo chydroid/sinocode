@@ -1129,10 +1129,14 @@ pub fn resolve_tool_name(name: &str) -> &str {
     match name {
         // 文件系统工具
         "Read" | "read" | "file_read" | "read_file_lines" | "read_lines" => "read_file",
-        "Write" | "write" | "file_write" | "create_file" | "new_file" | "make_file" => "write_file",
+        // v1.0.655：write_file 收编进 edit_file（统一写文件工具）。
+        // 原 write_file 的全文覆盖/新建语义保留为 edit_file 的 content 参数形态；
+        // 此处把 write_file 及其全部旧别名改写到 edit_file，历史会话回放、
+        // permissions.json、插件 matcher 里的 write_file 条目继续生效。
         "Edit" | "edit" | "file_edit" | "apply_patch" | "patch" | "multi_edit"
         | "multi_file_edit" | "insert_at_line" | "replace_lines" | "hash_edit"
-        | "hashline_edit" => "edit_file",
+        | "hashline_edit" | "Write" | "write" | "file_write" | "write_file" | "create_file"
+        | "new_file" | "make_file" => "edit_file",
         // v1.0.405：delete_file / move_file 不再注册（文件删除/移动统一走 run_command，
         // 与 copy_file/git_* 同口径）；模型输出习惯旧名时改写到 run_command，
         // 缺 command 参数时的报错会引导模型改出正确的 shell 命令。
@@ -1188,8 +1192,18 @@ fn tool_aliases(tool_name: &str) -> Vec<&str> {
     let mut aliases = vec![tool_name];
     match tool_name {
         "read_file" => aliases.extend_from_slice(&["Read", "read"]),
-        "write_file" => aliases.extend_from_slice(&["Write", "write"]),
-        "edit_file" => aliases.extend_from_slice(&["Edit", "edit"]),
+        // v1.0.655：write_file 收编进 edit_file，全部旧别名归一到 edit_file。
+        "edit_file" => aliases.extend_from_slice(&[
+            "Edit",
+            "edit",
+            "Write",
+            "write",
+            "write_file",
+            "create_file",
+            "new_file",
+            "make_file",
+            "file_write",
+        ]),
         "run_command" => aliases.extend_from_slice(&[
             "Bash", "bash", "Command", "command", "shell", "exec", "execute",
         ]),
@@ -2043,7 +2057,8 @@ mod tests {
     fn test_permission_rules_deny() {
         let mut rules = PermissionRules::new();
         rules.deny.push("Write".to_string());
-        let decision = rules.check("write_file", &serde_json::json!({"file_path": "test.txt"}));
+        // v1.0.655：write_file 收编进 edit_file，权限检查在归一后的工具名上进行。
+        let decision = rules.check("edit_file", &serde_json::json!({"file_path": "test.txt"}));
         assert_eq!(decision, PermissionDecision::Deny);
     }
 
@@ -2080,20 +2095,17 @@ mod tests {
         rules.deny.push("Write(.env)".to_string());
         rules.deny.push("Write(.env.*)".to_string());
 
-        // .env 文件被拒绝
-        let decision = rules.check("write_file", &serde_json::json!({"file_path": ".env"}));
+        // .env 文件被拒绝（v1.0.655：权限检查在归一后的工具名 edit_file 上进行）
+        let decision = rules.check("edit_file", &serde_json::json!({"file_path": ".env"}));
         assert_eq!(decision, PermissionDecision::Deny);
 
         // .env.local 文件被拒绝
-        let decision = rules.check(
-            "write_file",
-            &serde_json::json!({"file_path": ".env.local"}),
-        );
+        let decision = rules.check("edit_file", &serde_json::json!({"file_path": ".env.local"}));
         assert_eq!(decision, PermissionDecision::Deny);
 
         // 其他文件不受影响
         let decision = rules.check(
-            "write_file",
+            "edit_file",
             &serde_json::json!({"file_path": "src/main.rs"}),
         );
         assert_eq!(decision, PermissionDecision::Default);
@@ -2230,10 +2242,10 @@ mod tests {
     #[test]
     fn test_resolve_tool_name_keeps_canonical_and_mcp() {
         // 工具名原样返回：v1.0.439 起为 11 个核心 + 按需 3 个（会话 2 + 子代理 1）。
+        // v1.0.655：write_file 收编进 edit_file，清单里不再有 write_file。
         // 后台命令三工具已移除（改用 OS 命令），故不在本清单内。
         for name in [
             "read_file",
-            "write_file",
             "edit_file",
             "search_files",
             "list_directory",
@@ -2293,7 +2305,8 @@ mod tests {
         }
         assert_eq!(resolve_tool_name("Read"), "read_file");
         assert_eq!(resolve_tool_name("read_file_lines"), "read_file");
-        assert_eq!(resolve_tool_name("create_file"), "write_file");
+        // v1.0.655：write_file 收编进 edit_file，create_file 等旧别名改指 edit_file。
+        assert_eq!(resolve_tool_name("create_file"), "edit_file");
         // v1.0.405：delete_file/move_file 不再注册，旧名统一改写到 run_command
         assert_eq!(resolve_tool_name("remove_file"), "run_command");
         assert_eq!(resolve_tool_name("list_files"), "list_directory");

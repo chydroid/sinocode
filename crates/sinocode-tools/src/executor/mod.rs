@@ -562,7 +562,7 @@ pub struct ToolExecutor {
     /// 未来若要把写工具标记为可并发（`parallelizable(true)`），
     /// 本队列即是其安全前提，且已按文件隔离，无需再改。
     ///
-    /// 死锁安全性：`execute_write_file` / `execute_edit_file` 的签名里**没有**
+    /// 死锁安全性：`execute_edit_file_full_content` / `execute_edit_file` 的签名里**没有**
     /// executor 参数，无法重入 `execute()`；`run_command` 虽持有 executor，
     /// 但 `extract_affected_files` 对它返回空（路径无法静态确定），故不会取锁。
     file_queue: Arc<crate::file_mutation_queue::FileMutationQueue>,
@@ -907,7 +907,10 @@ pub use args_truncate::{
     truncate_output_smart_v2, TruncationResult, TRUNCATE_BODY_BYTES, TRUNCATE_DEFAULT_MAX_BYTES,
     TRUNCATE_DEFAULT_MAX_LINES,
 };
-pub use list_grep::{normalize_goal_tool_args, normalize_todo_write_args, normalize_tool_args};
+pub use list_grep::{
+    normalize_edit_file_write_args, normalize_goal_tool_args, normalize_todo_write_args,
+    normalize_tool_args,
+};
 pub use misc_tools::fetch_url_for_context;
 pub use read_file::SCRIPT_SCAN_MAX_LINES;
 pub use search_shell::{

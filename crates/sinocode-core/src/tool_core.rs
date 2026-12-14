@@ -1276,7 +1276,7 @@ mod tests {
                 .build(),
         );
         discoverer.register(
-            EnhancedToolMetadata::builder("write_file", "写入文件")
+            EnhancedToolMetadata::builder("edit_file", "写入文件")
                 .category(ToolCategory::FileSystem)
                 .permission(ToolPermission::WriteFile)
                 .build(),

@@ -370,7 +370,7 @@ mod tests {
             .unwrap();
         log.record("r1", "read_file", fnv1a64("z"), ReplayPolicy::Safe)
             .unwrap();
-        log.record("wdone", "write_file", fnv1a64("q"), ReplayPolicy::Never)
+        log.record("wdone", "edit_file", fnv1a64("q"), ReplayPolicy::Never)
             .unwrap();
         log.mark_done("wdone").unwrap(); // 已完成的不应被回收
 

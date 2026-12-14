@@ -13,7 +13,8 @@ impl ToolExecutor {
     /// run_command/edit_file，且这些工具不再注册，枚举它们永不可达；
     /// 此处只保留 registry 门禁后实际可达的写工具。
     pub(super) fn is_write_operation(tool_name: &str) -> bool {
-        matches!(tool_name, "write_file" | "edit_file" | "run_command")
+        // v1.0.655：write_file 收编进 edit_file，归一后只会看到 edit_file。
+        matches!(tool_name, "edit_file" | "run_command")
     }
 
     /// 计算工具结果缓存键
@@ -168,11 +169,12 @@ impl ToolExecutor {
     /// v1.0.405：随工具精简收窄——delete_file/move_file/copy_file/create_directory/
     /// apply_patch/hash_edit/multi_file_edit 及行级编辑族旧名的提取臂已删除：
     /// 这些工具不再注册，旧名在 execute() 入口经 resolve_tool_name 改写，
-    /// 分支永不匹配。门禁后可达的写工具中仅 write_file/edit_file 能静态确定
-    /// 受影响文件；run_command 可能影响任意文件，无法从参数确定（返回空）。
+    /// 分支永不匹配。门禁后可达的写工具中仅 edit_file 能静态确定
+    /// 受影响文件（v1.0.655 write_file 收编进 edit_file）；run_command
+    /// 可能影响任意文件，无法从参数确定（返回空）。
     pub(super) fn extract_affected_files(tool_name: &str, args: &serde_json::Value) -> Vec<String> {
         match tool_name {
-            "write_file" | "edit_file" => args
+            "edit_file" => args
                 .get("file_path")
                 .and_then(|v| v.as_str())
                 .map(|s| vec![s.to_string()])

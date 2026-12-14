@@ -2190,9 +2190,9 @@ impl AgentLoop {
             // 会话/状态查询（只读）：幂等
             "session_list" | "session_info" | "get_session" => true,
             // 有副作用的工具：非幂等
-            "write_file" | "create_file" | "edit_file" | "delete_file" | "remove_file"
-            | "move_file" | "rename_file" | "copy_file" | "hash_edit" | "hashline_edit"
-            | "patch" | "apply_patch" => false,
+            "edit_file" | "create_file" | "delete_file" | "remove_file" | "move_file"
+            | "rename_file" | "copy_file" | "hash_edit" | "hashline_edit" | "patch"
+            | "apply_patch" => false,
             // 命令执行：非幂等（命令可能已部分执行）
             "bash" | "run_command" | "shell" | "exec" => false,
             // 子代理/任务：非幂等（可能已产生副作用）
@@ -2217,9 +2217,8 @@ impl AgentLoop {
     pub(super) fn is_file_write_tool(tool_name: &str) -> bool {
         matches!(
             tool_name,
-            "write_file"
+            "edit_file"
                 | "create_file"
-                | "edit_file"
                 | "delete_file"
                 | "remove_file"
                 | "rename_file"
@@ -2248,7 +2247,7 @@ impl AgentLoop {
     ) -> Vec<String> {
         let raw_files: Vec<String> = match tool_name {
             // 单文件写操作：file_path 或 path 参数
-            "write_file" | "create_file" | "edit_file" | "delete_file" | "remove_file" => args
+            "edit_file" | "create_file" | "delete_file" | "remove_file" => args
                 .get("file_path")
                 .or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())
@@ -2383,8 +2382,7 @@ impl AgentLoop {
     pub(super) fn is_file_edit_tool(&self, tool_name: &str) -> bool {
         matches!(
             tool_name,
-            "write_file"
-                | "edit_file"
+            "edit_file"
                 | "hash_edit"
                 | "apply_patch"
                 | "create_file"

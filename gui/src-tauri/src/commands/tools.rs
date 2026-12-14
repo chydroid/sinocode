@@ -75,6 +75,9 @@ pub(crate) fn map_tool_to_operation(tool_name: &str, args: &serde_json::Value) -
             (OperationType::FileRead, RiskLevel::Low)
         }
         // 写类工具
+        // v1.0.655：write_file 收编进 edit_file，保留 write_file 作为历史别名匹配
+        // （resolve_tool_name 归一后只会看到 edit_file，此处保留 write_file 仅为
+        // 防御性兜底——若某条路径漏归一，仍能被本 match 捕获）。
         "write_file" | "edit_file" | "notebook_edit" | "create_file" | "append_file"
         | "move_file" | "copy_file" | "rename_file" | "mkdir" | "mkdir_p" => {
             (OperationType::FileWrite, RiskLevel::Medium)

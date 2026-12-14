@@ -837,7 +837,8 @@ impl AgentLoop {
                 .to_string()
         };
         let (operation, target, risk) = match tool_name {
-            "write_file" | "edit_file" | "multi_edit" => {
+            // v1.0.655：write_file 收编进 edit_file，只保留 edit_file 匹配。
+            "edit_file" | "multi_edit" => {
                 let target = path_arg();
                 (OperationType::FileWrite, target, SandboxRiskLevel::Medium)
             }
@@ -982,7 +983,8 @@ impl AgentLoop {
 
         match tool_name {
             // 工具使用 file_path 参数
-            "write_file" | "edit_file" | "delete_file" => {
+            // v1.0.655：write_file 收编进 edit_file，只保留 edit_file 匹配。
+            "edit_file" | "delete_file" => {
                 let file_path = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
                 if should_block(file_path, full_permission) {
                     return Some(deny(file_path));

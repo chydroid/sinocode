@@ -101,7 +101,7 @@ async fn script_turns_exhausted_gives_clear_error() {
             text: String::new(),
             tool_calls: vec![ScriptedToolCall {
                 id: "call-write-only".to_string(),
-                name: "write_file".to_string(),
+                name: "edit_file".to_string(),
                 arguments: json!({
                     "file_path": "${WORKDIR}/only.txt",
                     "content": "x\n"
@@ -115,7 +115,7 @@ async fn script_turns_exhausted_gives_clear_error() {
         expect: Expectations {
             expect_done: false, // 耗尽时以 Error 终态结束
             expect_error_contains: Some("脚本轮次耗尽".to_string()),
-            tool_sequence: vec!["write_file".to_string()],
+            tool_sequence: vec!["edit_file".to_string()],
             tool_failures: 0,
             files: vec![],
             max_iterations: None,
@@ -199,7 +199,7 @@ async fn harness_variant_flips_same_case_outcome() {
     let baseline = run_case(&base).await.expect("基线运行失败");
     assert_eq!(
         baseline.transcript.tool_sequence(),
-        vec!["write_file".to_string()],
+        vec!["edit_file".to_string()],
         "基线应调用一次 write_file"
     );
     assert_eq!(baseline.metrics.tool_failures, 0, "基线不应有工具失败");
@@ -214,10 +214,10 @@ async fn harness_variant_flips_same_case_outcome() {
     variant_case.id = "harness-ab-write-file-variant".to_string();
     variant_case.harness = Some(HarnessVariant {
         package_dir: Some("plugins/harness".to_string()),
-        deny_tools: vec!["write_file".to_string()],
+        deny_tools: vec!["edit_file".to_string()],
     });
     variant_case.expect = Expectations {
-        tool_sequence: vec!["write_file".to_string()],
+        tool_sequence: vec!["edit_file".to_string()],
         // 文件必须不存在（拒绝生效的直接证据）
         files: vec![FileExpectation {
             path: "out.txt".into(),
@@ -278,10 +278,10 @@ async fn harness_variant_deny_tools_alone_is_effective() {
     // 只开进程内拒绝，不给插件包
     case.harness = Some(HarnessVariant {
         package_dir: None,
-        deny_tools: vec!["write_file".to_string()],
+        deny_tools: vec!["edit_file".to_string()],
     });
     case.expect = Expectations {
-        tool_sequence: vec!["write_file".to_string()],
+        tool_sequence: vec!["edit_file".to_string()],
         files: vec![FileExpectation {
             path: "only.txt".into(),
             exists: Some(false),
@@ -322,7 +322,7 @@ fn write_once_case(id: &str, file_name: &str) -> EvalCase {
                 text: String::new(),
                 tool_calls: vec![ScriptedToolCall {
                     id: "call-write-1".to_string(),
-                    name: "write_file".to_string(),
+                    name: "edit_file".to_string(),
                     arguments: json!({
                         "file_path": format!("${{WORKDIR}}/{file_name}"),
                         "content": "hello\n"
@@ -343,7 +343,7 @@ fn write_once_case(id: &str, file_name: &str) -> EvalCase {
         harness: None,
         acceptance: None,
         expect: Expectations {
-            tool_sequence: vec!["write_file".to_string()],
+            tool_sequence: vec!["edit_file".to_string()],
             files: vec![FileExpectation {
                 path: file_name.into(),
                 exists: Some(true),
@@ -417,7 +417,7 @@ fn acceptance_case(id: &str, written: &str) -> EvalCase {
                 text: String::new(),
                 tool_calls: vec![ScriptedToolCall {
                     id: "call-write-1".to_string(),
-                    name: "write_file".to_string(),
+                    name: "edit_file".to_string(),
                     arguments: json!({
                         "file_path": format!("${{WORKDIR}}/{written}"),
                         "content": "hello\n"
@@ -448,7 +448,7 @@ fn acceptance_case(id: &str, written: &str) -> EvalCase {
             // 负向用例以脚本耗尽（Error）为预期终态；对照组由默认 expect_done 覆盖。
             expect_done: written == "expected.txt",
             expect_error_contains: (written != "expected.txt").then(|| "脚本轮次耗尽".to_string()),
-            tool_sequence: vec!["write_file".to_string()],
+            tool_sequence: vec!["edit_file".to_string()],
             ..Expectations::default()
         },
     }

@@ -257,3 +257,74 @@ describe("系统消息（斜杠命令输出）保留换行与缩进", () => {
     expect(box?.className).not.toContain("border");
   });
 });
+
+describe("process_collapse（执行过程）内的工具卡片可展开", () => {
+  const twoCalls: ChatDisplayItem[] = [
+    makeItem({ call_id: "call-a", status: "success", tool_args: { command: "cargo test", intent: "跑测试" } }),
+    makeItem({ call_id: "call-b", status: "success", tool_args: { command: "git status", intent: "看状态" } }),
+  ];
+  // 引用稳定的容器项：memo 重渲染测试必须保证 item 不变，只有展开集合变化
+  const processItem = {
+    type: "process_collapse",
+    children: twoCalls,
+    stepCount: twoCalls.length,
+  } as ChatDisplayItem;
+
+  const processElement = (
+    item: ChatDisplayItem,
+    expandedToolIds: ReadonlySet<string>,
+    onToggleExpand: (id: string) => void,
+  ) => (
+    <I18nProvider>
+      <MessageItem
+        item={item}
+        index={1}
+        isStreaming={false}
+        isExpanded={false}
+        onToggleExpand={onToggleExpand}
+        onApproval={vi.fn()}
+        isRunning={false}
+        processExpanded
+        expandedToolIds={expandedToolIds}
+      />
+    </I18nProvider>
+  );
+
+  it("点击子工具卡片触发真实展开回调（不再是 no-op）", () => {
+    const onToggleExpand = vi.fn();
+    render(processElement(processItem, new Set(), onToggleExpand));
+    fireEvent.click(screen.getByText("跑测试"));
+    expect(onToggleExpand).toHaveBeenCalledWith("call-a");
+  });
+
+  it("展开集合含子卡片 call_id 时显示参数详情，其余子卡片保持折叠", () => {
+    render(processElement(processItem, new Set(["call-a"]), vi.fn()));
+    expect(screen.getByText("输入:")).toBeInTheDocument();
+    expect(screen.getByText(/cargo test/)).toBeInTheDocument();
+    expect(screen.queryByText(/git status/)).toBeNull();
+  });
+
+  it("展开集合变化后容器重渲染（memo 不拦截，item 引用不变）", () => {
+    const { rerender } = render(processElement(processItem, new Set(), vi.fn()));
+    expect(screen.queryByText("输入:")).toBeNull();
+    rerender(processElement(processItem, new Set(["call-a"]), vi.fn()));
+    expect(screen.getByText("输入:")).toBeInTheDocument();
+  });
+
+  it("无 call_id 的子卡片用位置基准的唯一回退 key（不共享同一 key）", () => {
+    const onToggleExpand = vi.fn();
+    const noIdItem = {
+      type: "process_collapse",
+      children: [
+        makeItem({ call_id: undefined, status: "success", tool_args: { intent: "第一步" } }),
+        makeItem({ call_id: undefined, status: "success", tool_args: { intent: "第二步" } }),
+      ],
+      stepCount: 2,
+    } as ChatDisplayItem;
+    render(processElement(noIdItem, new Set(), onToggleExpand));
+    fireEvent.click(screen.getByText("第一步"));
+    expect(onToggleExpand).toHaveBeenLastCalledWith("0"); // index-1+ci = 1-1+0
+    fireEvent.click(screen.getByText("第二步"));
+    expect(onToggleExpand).toHaveBeenLastCalledWith("1");
+  });
+});

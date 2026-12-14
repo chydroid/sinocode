@@ -2553,13 +2553,14 @@ fn normalize_todo_write_leaves_unrecognized_args_alone() {
     }
 }
 
-/// 2026-10-21 会话回归：`write_file` 缺 `content` 时兼容 edit_file 风格的别名
+/// 2026-10-21 会话回归：`edit_file`（全文覆盖形态）缺 `content` 时兼容别名
 ///
-/// 实测模型刚用过 `edit_file`（`new_str`），切到 `write_file` 时沿用该字段，
+/// 实测模型刚用过查找替换形态（`new_str`），切到全文覆盖时沿用该字段，
 /// 被 `"content" is a required property` 拦下导致收尾轮次中断。
+/// v1.0.655：write_file 收编进 edit_file，归一函数改名为 normalize_edit_file_write_args。
 #[test]
-fn normalize_write_file_accepts_edit_style_aliases() {
-    let v = super::normalize_write_file_args(&serde_json::json!({
+fn normalize_edit_file_write_accepts_aliases() {
+    let v = super::normalize_edit_file_write_args(&serde_json::json!({
         "file_path": "a.txt",
         "new_str": "hello"
     }))
@@ -2567,7 +2568,7 @@ fn normalize_write_file_accepts_edit_style_aliases() {
     assert_eq!(v.get("content").and_then(|x| x.as_str()), Some("hello"));
     assert_eq!(v.get("file_path").and_then(|x| x.as_str()), Some("a.txt"));
 
-    let v = super::normalize_write_file_args(&serde_json::json!({
+    let v = super::normalize_edit_file_write_args(&serde_json::json!({
         "file_path": "a.txt",
         "text": "world"
     }))
@@ -2611,20 +2612,34 @@ fn normalize_edit_file_unwraps_stringified_edits_array() {
 
 /// 已含 content（或别名值为空）时不得改写
 #[test]
-fn normalize_write_file_is_idempotent_and_safe() {
+fn normalize_edit_file_write_is_idempotent_and_safe() {
     let canonical = serde_json::json!({"file_path": "a.txt", "content": "x"});
-    assert!(super::normalize_write_file_args(&canonical).is_none());
-    let only_path = super::normalize_write_file_args(&serde_json::json!({"file_path": "a.txt"}))
-        .expect("只给 file_path 应归一为创建空文件");
+    assert!(super::normalize_edit_file_write_args(&canonical).is_none());
+    let only_path =
+        super::normalize_edit_file_write_args(&serde_json::json!({"file_path": "a.txt"}))
+            .expect("只给 file_path 应归一为创建空文件");
     assert_eq!(
         only_path.get("content").and_then(|x| x.as_str()),
         Some(""),
         "空内容必须显式写入，不能再让核心层前置闸门拦截"
     );
     // v1.0.511 事故形态：正文被写进未知字段 intent 时不得静默建空文件，
-    // 必须交回 schema 的 required: [content] 让带正确形态的教学文案生效。
+    // 必须交回 schema 的 anyOf 让带正确形态的教学文案生效。
     let mistaken = serde_json::json!({"file_path": "a.txt", "intent": "新建 TUI 子代理模块"});
-    assert!(super::normalize_write_file_args(&mistaken).is_none());
+    assert!(super::normalize_edit_file_write_args(&mistaken).is_none());
+    // 查找替换形态（含 old_str/new_str）不介入 content 归一；含 new_str 别名时
+    // 也保留原样，避免把查找替换语义误判成全文覆盖。
+    let edit_form = serde_json::json!({"file_path": "a.txt", "old_str": "x", "new_str": "y"});
+    assert!(super::normalize_edit_file_write_args(&edit_form).is_none());
+    // 仅 new_str 别名（无 old_str）时按 content 归一——这是原 write_file 场景：
+    // 模型沿用查找替换字段名但意图是全文覆盖。
+    let only_new_str = serde_json::json!({"file_path": "a.txt", "new_str": "hello"});
+    let normalized = super::normalize_edit_file_write_args(&only_new_str)
+        .expect("仅 new_str 别名（无 old_str）应归一为 content");
+    assert_eq!(
+        normalized.get("content").and_then(|x| x.as_str()),
+        Some("hello")
+    );
 }
 
 /// 统一归一入口必须在执行器 schema 校验前修好历史失败形态。
@@ -2633,8 +2648,12 @@ async fn normalize_tool_args_accepts_session_failure_shapes() {
     let ex = todo_write_executor();
     let path = "empty-normalized-test.md";
     let _ = std::fs::remove_file(path);
+    // v1.0.655：write_file 收编进 edit_file，全文覆盖形态改走 edit_file + content。
+    // 只传 file_path（缺 content）时，归一函数把 content="" 注入，schema 的
+    // anyOf 才能命中 content 分支——否则 anyOf 三分支（content / old_str+new_str
+    // / edits）都不满足，直接校验失败。这是「创建空文件」语义的无损推断。
     let write = ex
-        .execute("write_file", &serde_json::json!({"file_path": path}))
+        .execute("edit_file", &serde_json::json!({"file_path": path}))
         .await
         .unwrap();
     let file_was_created = std::path::Path::new(path).exists();

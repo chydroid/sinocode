@@ -237,7 +237,7 @@ describe("computeFileEditWarnings", () => {
 
   it("同一文件第三次编辑 → priorEditCount=2", () => {
     const items = [
-      editCall("c1", "write_file", { path: "f.ts" }),
+      editCall("c1", "edit_file", { path: "f.ts" }),
       editCall("c2", "edit_file", { path: "f.ts" }),
       editCall("c3", "delete_file", { file_path: "f.ts" }),
     ];
@@ -622,7 +622,7 @@ describe("rebuildDisplayItemsFromEvents", () => {
 
   it("approval_required 事件转换为 approval item", () => {
     const tools = [
-      { tool_name: "write_file", risk_level: "high", args: "{}" },
+      { tool_name: "edit_file", risk_level: "high", args: "{}" },
     ];
     const items = rebuildDisplayItemsFromEvents([
       makeEvent({ type: "approval_required", tools }),
@@ -726,7 +726,7 @@ describe("appendEvents", () => {
         type: "tool_call_delta",
         index: 0,
         id: "call_1",
-        name: "write_file",
+        name: "edit_file",
         arguments: '{"path":',
       }),
     ]);
@@ -735,7 +735,7 @@ describe("appendEvents", () => {
       expect.objectContaining({
         type: "tool_call",
         call_id: "call_1",
-        tool_name: "write_file",
+        tool_name: "edit_file",
         tool_args: '{"path":',
         status: "running",
         streamingArgs: true,
@@ -756,7 +756,7 @@ describe("appendEvents", () => {
         type: "tool_call_delta",
         index: 0,
         id: "call_1",
-        name: "write_file",
+        name: "edit_file",
         arguments: '{"path":',
       }),
     ]);
@@ -764,7 +764,7 @@ describe("appendEvents", () => {
       makeEvent({
         type: "tool_call_started",
         call_id: "call_1",
-        tool_name: "write_file",
+        tool_name: "edit_file",
         tool_args: { path: "a.txt", content: "hi" },
       }),
     ]);
@@ -775,7 +775,7 @@ describe("appendEvents", () => {
     expect(toolIdx.get("call_1")).toBe(0);
 
     const r3 = appendEvents(r2.items, r2.streaming, toolIdx, [
-      makeEvent({ type: "tool_call_finished", call_id: "call_1", tool_name: "write_file", success: true }),
+      makeEvent({ type: "tool_call_finished", call_id: "call_1", tool_name: "edit_file", success: true }),
     ]);
     expect((r3.items[0] as ToolCallDisplayItem).status).toBe("success");
   });
@@ -817,12 +817,12 @@ describe("appendEvents", () => {
     const toolIdx = new Map<string, number>();
     const r1 = appendEvents([], null, toolIdx, [
       makeEvent({ type: "tool_call_started", call_id: "c1", tool_name: "read_file", tool_args: {} }),
-      makeEvent({ type: "tool_call_started", call_id: "c2", tool_name: "write_file", tool_args: {} }),
+      makeEvent({ type: "tool_call_started", call_id: "c2", tool_name: "edit_file", tool_args: {} }),
     ]);
     // 模拟索引残留错误：c2 指向 c1 的卡（index 0）。
     toolIdx.set("c2", 0);
     const r2 = appendEvents(r1.items, r1.streaming, toolIdx, [
-      makeEvent({ type: "tool_call_finished", call_id: "c2", tool_name: "write_file", success: true }),
+      makeEvent({ type: "tool_call_finished", call_id: "c2", tool_name: "edit_file", success: true }),
     ]);
     // c1（read_file）不应被误标；c2（write_file）才是成功者。
     expect((r2.items[0] as ToolCallDisplayItem).status).toBe("running");
@@ -1618,8 +1618,8 @@ describe("appendEvents", () => {
     const modelOutput = "前三个阶段已全部完成。下面是项目总结：\n\n<summary-start>\n\n## 任务完成\n\n功能已实现\n\n</summary-end>";
     const result = appendEvents([], null, new Map(), [
       makeEvent({ type: "user", content: "做三个阶段" }),
-      makeEvent({ type: "tool_call_started", tool_name: "write_file", call_id: "c1" }),
-      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "write_file", success: true }),
+      makeEvent({ type: "tool_call_started", tool_name: "edit_file", call_id: "c1" }),
+      makeEvent({ type: "tool_call_finished", call_id: "c1", tool_name: "edit_file", success: true }),
       makeEvent({ type: "token", content: modelOutput }),
       makeEvent({ type: "done" }),
     ]);
@@ -2338,7 +2338,7 @@ describe("finalizeFinishedTurn 防误报（v1.0.313）", () => {
       {
         type: "tool_call",
         call_id: "delta-0",
-        tool_name: "write_file",
+        tool_name: "edit_file",
         tool_args: '{"path":"a',
         status: "running",
         streamIndex: 0,

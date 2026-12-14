@@ -287,7 +287,7 @@ pub fn render_applied_change_diff(tool_name: &str, result: &str) -> Option<Strin
         parse_change_diff_section, parse_change_stats, parse_target_path, ChangeKind,
     };
 
-    if !matches!(tool_name, "write_file" | "edit_file") {
+    if !matches!(tool_name, "edit_file") {
         return None;
     }
     let lines = parse_change_diff_section(result);
@@ -297,11 +297,9 @@ pub fn render_applied_change_diff(tool_name: &str, result: &str) -> Option<Strin
     }
 
     let target = parse_target_path(result).unwrap_or_else(|| "(未知目标)".to_string());
-    let verb = if tool_name == "write_file" {
-        "Write"
-    } else {
-        "Update"
-    };
+    // v1.0.655：write_file 收编进 edit_file，统一用 "Update" 动词
+    // （原 write_file 用 "Write"、edit_file 用 "Update"，合并后不再区分）。
+    let verb = "Update";
     let (added, removed) = stats.unwrap_or_else(|| {
         let added = lines.iter().filter(|l| l.kind == ChangeKind::Added).count();
         let removed = lines
@@ -489,10 +487,11 @@ mod tests {
     #[test]
     fn test_render_applied_change_diff_write_file_new_file() {
         let result = "成功写入文件: /tmp/new.txt\n变更统计: 新增 2 行, 删除 0 行\n\n--- 变更 diff ---\n     1+ hello\n     2+ world";
-        let out = render_applied_change_diff("write_file", result).expect("应渲染变更");
+        let out = render_applied_change_diff("edit_file", result).expect("应渲染变更");
+        // v1.0.655：write_file 收编进 edit_file，统一用 Update 动词。
         assert!(
-            out.contains("Write(/tmp/new.txt)"),
-            "写新文件用 Write 动词: {out}"
+            out.contains("Update(/tmp/new.txt)"),
+            "合并后统一用 Update 动词: {out}"
         );
         let plain = strip_ansi_for_width(&out);
         assert!(plain.contains("新增 2 行, 删除 0 行"), "{plain}");

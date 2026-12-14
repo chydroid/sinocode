@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn test_tool_call_record_signature_truncation() {
         let long_args = "a".repeat(100);
-        let record = ToolCallRecord::new("write_file", &long_args);
+        let record = ToolCallRecord::new("edit_file", &long_args);
         let sig = record.signature();
         // 签名应截断参数摘要
         assert!(sig.len() < 100);
@@ -509,8 +509,8 @@ mod tests {
     fn test_analyze_finds_repeated_pattern() {
         let engine = DistillEngine::with_defaults();
         let sessions = vec![
-            make_sequence("s1", &["read_file", "edit_file", "write_file"]),
-            make_sequence("s2", &["read_file", "edit_file", "write_file"]),
+            make_sequence("s1", &["read_file", "edit_file", "edit_file"]),
+            make_sequence("s2", &["read_file", "edit_file", "edit_file"]),
         ];
 
         let patterns = engine.analyze(&sessions);
@@ -555,8 +555,8 @@ mod tests {
     fn test_analyze_deduplication() {
         let engine = DistillEngine::with_defaults();
         let sessions = vec![
-            make_sequence("s1", &["read_file", "edit_file", "write_file"]),
-            make_sequence("s2", &["read_file", "edit_file", "write_file"]),
+            make_sequence("s1", &["read_file", "edit_file", "edit_file"]),
+            make_sequence("s2", &["read_file", "edit_file", "edit_file"]),
         ];
 
         let patterns = engine.analyze(&sessions);
@@ -639,7 +639,7 @@ mod tests {
             tool_sequence: vec![
                 "read_file".to_string(),
                 "edit_file".to_string(),
-                "write_file".to_string(),
+                "edit_file".to_string(),
             ],
             occurrence_count: 3,
             source_sessions: vec!["s1".to_string(), "s2".to_string(), "s3".to_string()],
@@ -731,9 +731,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let engine = DistillEngine::with_defaults();
         let sessions = vec![
-            make_sequence("s1", &["read_file", "edit_file", "write_file"]),
-            make_sequence("s2", &["read_file", "edit_file", "write_file"]),
-            make_sequence("s3", &["read_file", "edit_file", "write_file"]),
+            make_sequence("s1", &["read_file", "edit_file", "edit_file"]),
+            make_sequence("s2", &["read_file", "edit_file", "edit_file"]),
+            make_sequence("s3", &["read_file", "edit_file", "edit_file"]),
         ];
 
         let skills = engine.distill_and_save(&sessions, tmp.path()).unwrap();

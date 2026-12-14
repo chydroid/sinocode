@@ -695,7 +695,7 @@ fn test_settings_format_parsing() {
                 "name": "auto-format",
                 "type": "command",
                 "command": "npx prettier --write",
-                "matcher": "write_file"
+                "matcher": "edit_file"
             }
         ]
     });
@@ -1599,7 +1599,7 @@ fn test_match_tool_name_claude_aliases() {
     // claude-security 的 matcher 是 Claude Code 工具名，宿主工具名不同
     assert!(manager.match_tool_name("Bash", "run_command"));
     assert!(manager.match_tool_name("Read", "read_file"));
-    assert!(manager.match_tool_name("Write", "write_file"));
+    assert!(manager.match_tool_name("Write", "edit_file"));
     assert!(manager.match_tool_name("Edit|Write|MultiEdit", "edit_file"));
     assert!(manager.match_tool_name("Task", "run_subagents_parallel"));
     assert!(!manager.match_tool_name("Bash", "read_file"));

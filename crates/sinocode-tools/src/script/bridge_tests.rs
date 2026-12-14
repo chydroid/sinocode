@@ -421,12 +421,12 @@ fn nonexistent_tool_is_rejected() {
 #[tokio::test]
 async fn caller_allowlist_blocks_tools_outside_subagent_scope() {
     // 用生产注册表（ToolRegistry::default() 已内置全部内置工具），
-    // 确保 write_file 等工具**确实存在于注册表** —— 否则「被拒」可能只是
+    // 确保 edit_file 等工具**确实存在于注册表** —— 否则「被拒」可能只是
     // 因为工具不存在，测不出白名单是否真的生效。
     let registry = Arc::new(ToolRegistry::default());
     assert!(
-        registry.get("write_file").is_some(),
-        "前提：write_file 应在生产注册表中"
+        registry.get("edit_file").is_some(),
+        "前提：edit_file 应在生产注册表中（v1.0.655 write_file 收编后）"
     );
     let ex = Arc::new(ToolExecutor::new(registry, Default::default()));
 
@@ -439,16 +439,13 @@ async fn caller_allowlist_blocks_tools_outside_subagent_scope() {
                 "白名单内的只读工具应放行"
             );
             assert!(
-                !is_tool_allowed(&ex, "write_file"),
-                "只读子代理不得借 script 调 write_file（v1.0.437 权限提升修复）"
+                !is_tool_allowed(&ex, "edit_file"),
+                "只读子代理不得借 script 调 edit_file（v1.0.437 权限提升修复，\
+                 v1.0.655 write_file 收编后统一走 edit_file）"
             );
             assert!(
                 !is_tool_allowed(&ex, "run_command"),
                 "只读子代理不得借 script 调 run_command"
-            );
-            assert!(
-                !is_tool_allowed(&ex, "edit_file"),
-                "只读子代理不得借 script 调 edit_file"
             );
         },
     )
@@ -531,7 +528,7 @@ async fn concurrent_callers_do_not_share_one_allowlist() {
             for _ in 0..50 {
                 tokio::task::yield_now().await;
                 assert!(
-                    !is_tool_allowed(&readonly_ex, "write_file"),
+                    !is_tool_allowed(&readonly_ex, "edit_file"),
                     "只读子代理的隔离不得被兄弟代理覆盖"
                 );
             }
@@ -545,7 +542,7 @@ async fn concurrent_callers_do_not_share_one_allowlist() {
             for _ in 0..50 {
                 tokio::task::yield_now().await;
                 assert!(
-                    is_tool_allowed(&general_ex, "write_file"),
+                    is_tool_allowed(&general_ex, "edit_file"),
                     "通用子代理不该被兄弟代理的白名单收窄"
                 );
             }

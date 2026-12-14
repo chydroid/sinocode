@@ -801,32 +801,28 @@ impl ReplSession {
                                         .or_else(|| args_value.get("path"))
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("(未知路径)");
-                                    let old_str = args_value.get("old_str")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
-                                    let new_str = args_value.get("new_str")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
-                                    diff_preview::print_diff_preview(
-                                        &diff_preview::render_edit_diff(path, old_str, new_str)
-                                    );
-                                }
-                                "write_file" => {
-                                    let path = args_value.get("file_path")
-                                        .or_else(|| args_value.get("path"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("(未知路径)");
-                                    let new_content = args_value.get("content")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
-                                    let old_content = diff_preview::read_file_content(path);
-                                    diff_preview::print_diff_preview(
-                                        &diff_preview::render_write_diff(
-                                            path,
-                                            old_content.as_deref(),
-                                            new_content,
-                                        )
-                                    );
+                                    // v1.0.655：write_file 收编进 edit_file，按参数形态分流：
+                                    // 有 content 走全文覆盖 diff，有 old_str/new_str 走查找替换 diff。
+                                    if let Some(new_content) = args_value.get("content").and_then(|v| v.as_str()) {
+                                        let old_content = diff_preview::read_file_content(path);
+                                        diff_preview::print_diff_preview(
+                                            &diff_preview::render_write_diff(
+                                                path,
+                                                old_content.as_deref(),
+                                                new_content,
+                                            )
+                                        );
+                                    } else {
+                                        let old_str = args_value.get("old_str")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let new_str = args_value.get("new_str")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        diff_preview::print_diff_preview(
+                                            &diff_preview::render_edit_diff(path, old_str, new_str)
+                                        );
+                                    }
                                 }
                                 "delete_file" => {
                                     if let Some(path) = args_value.get("file_path").or_else(|| args_value.get("path")).and_then(|v| v.as_str()) {
@@ -1713,7 +1709,7 @@ mod turn_summary_tests {
         );
         events
             .files
-            .on_call_started("c3", "write_file", r#"{"file_path":"src/b.rs"}"#);
+            .on_call_started("c3", "edit_file", r#"{"file_path":"src/b.rs"}"#);
         events.files.on_call_finished(
             "c3",
             "",

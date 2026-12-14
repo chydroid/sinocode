@@ -534,32 +534,34 @@ fn subagent_control_deferred_hints_include_required_field_names() {
     );
 }
 
-/// 回归 session_202611292108397500000：write_file 的 file_path 描述写「必填」
-/// 但 schema.required 只有 content，缺参回执因此把 file_path 标成可选，直接
-/// 误导模型。执行器同时接受 file_path/path/file，schema 必须用 anyOf 表达
-/// 路径别名约束，不能把 file_path 硬塞进 required。
+/// v1.0.655：write_file 收编进 edit_file，原 write_file 的路径别名约束测试
+/// 改挂在 edit_file 上。edit_file 的 schema.required 是 ["file_path"]（硬必填），
+/// 路径别名 file_path/path/file 由 anyOf 的「三者至少给其一」软校验覆盖——
+/// 缺路径时 schema 校验直接拦下，缺 content/old_str/new_str/edits 时 anyOf
+/// 拦下，执行器教学报错兜底。
 #[test]
-fn write_file_schema_declares_path_aliases_without_forcing_file_path() {
+fn edit_file_schema_declares_path_aliases() {
     let registry = ToolRegistry::default();
     let schema = registry
-        .get("write_file")
-        .expect("write_file 应已注册（v1.0.647 起在核心集）")
+        .get("edit_file")
+        .expect("edit_file 应已注册（核心集）")
         .parameters;
     let required = schema
         .get("required")
         .and_then(|value| value.as_array())
-        .expect("write_file schema 应有 required 数组");
+        .expect("edit_file schema 应有 required 数组");
     let required: Vec<&str> = required.iter().filter_map(|value| value.as_str()).collect();
     assert_eq!(
         required,
-        vec!["content"],
-        "write_file 的通用 required 只能放所有别名共享的字段"
+        vec!["file_path"],
+        "edit_file 的 required 只锁 file_path（硬必填）；content/old_str/new_str/edits \
+         由 anyOf 做「三者至少给其一」软校验"
     );
 
     let any_of = schema
         .get("anyOf")
         .and_then(|value| value.as_array())
-        .expect("write_file schema 应用 anyOf 声明路径别名");
+        .expect("edit_file schema 应用 anyOf 声明参数形态");
     let alternatives: Vec<Vec<&str>> = any_of
         .iter()
         .map(|alternative| {
@@ -574,8 +576,12 @@ fn write_file_schema_declares_path_aliases_without_forcing_file_path() {
         .collect();
     assert_eq!(
         alternatives,
-        vec![vec!["file_path"], vec!["path"], vec!["file"]],
-        "write_file 的路径别名必须全部可通过 schema 校验"
+        vec![
+            vec!["content"],
+            vec!["old_str", "new_str"],
+            vec!["edits"]
+        ],
+        "edit_file 的 anyOf 三分支：content（全文覆盖）/ old_str+new_str（单编辑）/ edits[]（批量）"
     );
 }
 
@@ -682,14 +688,15 @@ fn deferred_tools_section_is_byte_stable_and_compact() {
             name
         );
     }
-    // v1.0.647：run_subagents_parallel / write_file 提回核心集，不得回到延迟索引
-    for name in ["run_subagents_parallel", "write_file"] {
-        assert!(
-            !section.contains(&format!("- {}:", name)),
-            "{} 在核心集常驻，不应出现在延迟索引：\n{section}",
-            name
-        );
-    }
+    // v1.0.655：write_file 收编进 edit_file，核心集不再有 write_file。
+    // 只验证 run_subagents_parallel 仍在核心集（edit_file 是核心集，但
+    // 延迟索引断言的是「不应出现在延迟池」，edit_file 本就不在延迟池）。
+    let name = "run_subagents_parallel";
+    assert!(
+        !section.contains(&format!("- {}:", name)),
+        "{} 在核心集常驻，不应出现在延迟索引：\n{section}",
+        name
+    );
     // 索引只留"什么时候用"，不得把 script 的完整 rhai API 清单搬进来
     // （那只比完整 schema 短一点，等于白做延迟加载）
     for api in [
@@ -718,9 +725,10 @@ fn deferred_index_keeps_parameter_shape_for_subagent_tool() {
     registry.register_builtin_tools().unwrap();
     let section = registry.deferred_tools_section();
     // 核心集工具不应再出现在延迟索引（它们有常驻 schema，索引是冗余）
+    // v1.0.655：write_file 收编进 edit_file，核心集不再有 write_file 条目。
     assert!(
         !section.contains("- run_subagents_parallel") && !section.contains("- write_file"),
-        "run_subagents_parallel / write_file 应在核心集常驻，不应回到延迟索引：\n{}",
+        "run_subagents_parallel 应在核心集常驻，write_file 已收编进 edit_file：\n{}",
         section
     );
     // 仍留在延迟池的带参数形状工具，短句「何时用」限定不被截断

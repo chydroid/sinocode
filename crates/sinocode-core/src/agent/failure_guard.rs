@@ -61,9 +61,15 @@ impl AgentLoop {
         let file_path = outer_path.or_else(|| item_path(0))?;
 
         // 收集 old_string 锚点
+        // v1.0.655：write_file 收编进 edit_file，全文覆盖形态（content 参数）
+        // 不参与锚点熔断（无锚点），只有查找替换形态（old_str/edits）才收集。
         let mut old_strings: Vec<String> = Vec::new();
         match tool_name {
             "edit_file" => {
+                // 全文覆盖形态：有 content 参数时跳过锚点收集（返回 None，不参与熔断）
+                if args.get("content").is_some() {
+                    return None;
+                }
                 let old = args
                     .get("old_string")
                     .or_else(|| args.get("old_str"))
@@ -429,7 +435,8 @@ impl AgentLoop {
             return None;
         }
         match tool_name {
-            "write_file" | "edit_file" | "multi_edit" | "multi_file_edit" | "move_file" => {
+            // v1.0.655：write_file 收编进 edit_file，匹配列表只保留 edit_file。
+            "edit_file" | "multi_edit" | "multi_file_edit" | "move_file" => {
                 let canonical = serde_json::to_string(args).unwrap_or_default();
                 Some(format!("{}\u{0}{}", tool_name, canonical))
             }
@@ -511,14 +518,21 @@ impl AgentLoop {
         // R9-IMPROVE-008 (AGENT-007): 补齐 is_tool_idempotent 中列为只读的工具
         // （view/view_file/find/file_tree/resolve_uri/view_uri），此前这些工具的
         // 读取活动未被记录到 file_activity，导致 /files 命令和审计数据不完整。
+        // v1.0.655：write_file 收编进 edit_file，按参数形态区分 Write/Edit——
+        // 有 content 参数视为 Write（全文覆盖/新建），有 old_str/edits 视为 Edit。
         let kind = match tool_name {
             "read_file" | "grep" | "glob" | "ls" | "list_files" | "search_files"
             | "search_content" | "view" | "view_file" | "find" | "file_tree" | "resolve_uri"
             | "view_uri" => FileActivityKind::Read,
-            "write_file" | "create_file" => FileActivityKind::Write,
-            "edit_file" | "multi_edit" | "hash_edit" | "hashline_edit" | "apply_patch"
-            | "patch" | "insert_at_line" | "replace_lines" | "syntax_aware_edit" => {
-                FileActivityKind::Edit
+            "edit_file" | "create_file" | "multi_edit" | "hash_edit" | "hashline_edit"
+            | "apply_patch" | "patch" | "insert_at_line" | "replace_lines"
+            | "syntax_aware_edit" => {
+                // 参数形态分流：有 content → Write（全文覆盖/新建），否则 → Edit（查找替换）
+                if tool_name == "edit_file" && args.get("content").is_some() {
+                    FileActivityKind::Write
+                } else {
+                    FileActivityKind::Edit
+                }
             }
             "delete_file" | "remove_file" => FileActivityKind::Delete,
             "rename_file" => FileActivityKind::Rename,
@@ -530,8 +544,8 @@ impl AgentLoop {
         // 提取文件路径（复用 extract_affected_files 的逻辑，但这里需要原始路径）
         let paths: Vec<String> = match tool_name {
             // 单文件操作：file_path 或 path 参数
-            "write_file" | "create_file" | "edit_file" | "delete_file" | "remove_file"
-            | "read_file" => args
+            // v1.0.655：write_file 收编进 edit_file，create_file 旧别名保留匹配。
+            "edit_file" | "create_file" | "delete_file" | "remove_file" | "read_file" => args
                 .get("file_path")
                 .or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())

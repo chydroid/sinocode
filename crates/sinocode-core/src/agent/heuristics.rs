@@ -931,7 +931,7 @@ fn is_readonly_git(tokens: &[&str]) -> bool {
 /// v1.0.388：仅保留当前注册表中真实存在的写工具
 /// （multi_edit/apply_patch/insert_at_line/create_directory 均已删除）。
 pub(super) const MUTATING_TOOL_NAMES: &[&str] =
-    &["edit_file", "write_file", "delete_file", "move_file"];
+    &["edit_file", "edit_file", "delete_file", "move_file"];
 
 /// v1.0.389：退化思考流熔断阈值——累计思考字符串长度下限。
 ///

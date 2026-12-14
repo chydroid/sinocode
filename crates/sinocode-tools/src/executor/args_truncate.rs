@@ -49,10 +49,7 @@ pub(super) fn get_path_arg<'a>(args: &'a serde_json::Value, tool: &str) -> ToolR
 pub(super) fn path_missing_message(args: &serde_json::Value, tool: &str) -> String {
     let example = match tool {
         "edit_file" => {
-            "{\"file_path\": \"E:/project/src/main.rs\", \"old_str\": \"旧片段（逐字精确）\", \"new_str\": \"新片段\"}"
-        }
-        "write_file" => {
-            "{\"file_path\": \"E:/project/src/main.rs\", \"content\": \"完整文件内容\"}"
+            "{\"file_path\": \"E:/project/src/main.rs\", \"old_str\": \"旧片段（逐字精确）\", \"new_str\": \"新片段\"}（查找替换）或 {\"file_path\": \"E:/project/src/main.rs\", \"content\": \"完整文件内容\"}（新建/全文覆盖）"
         }
         "read_file" => {
             "{\"file_path\": \"E:/project/src/main.rs\", \"offset\": 0, \"limit\": 2000}"
@@ -92,7 +89,7 @@ pub(super) fn get_old_str_arg<'a>(args: &'a serde_json::Value, tool: &str) -> To
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArguments {
             tool: tool.to_string(),
-            message: "缺少必需参数 old_str (或 old_string)。edit 类工具需要 old_str 来定位要替换的旧内容；请提供准确复制的旧片段。若你想整体覆写/创建文件内容，应改用 write_file(file_path=..., content=...)".to_string(),
+            message: "缺少必需参数 old_str (或 old_string)。查找替换需要 old_str 来定位要替换的旧内容；请提供准确复制的旧片段。若你想整体覆写/创建文件内容，应改用 edit_file(file_path=..., content=...)".to_string(),
         })
 }
 
@@ -1103,10 +1100,12 @@ pub fn suggest_tool_names(requested: &str, candidates: &[String]) -> Vec<String>
     // v1.0.405：delete_file/move_file 不再注册，删除/移动旧名与习惯名统一指向
     // run_command（与 copy_file 同口径）。
     const ALIASES: &[(&str, &str)] = &[
-        ("create_file", "write_file"),
-        ("create", "write_file"),
-        ("new_file", "write_file"),
-        ("make_file", "write_file"),
+        // v1.0.655：write_file 收编进 edit_file，全部旧别名改指 edit_file。
+        ("create_file", "edit_file"),
+        ("create", "edit_file"),
+        ("new_file", "edit_file"),
+        ("make_file", "edit_file"),
+        ("write_file", "edit_file"),
         ("create_folder", "run_command"),
         ("create_dir", "run_command"),
         ("new_folder", "run_command"),

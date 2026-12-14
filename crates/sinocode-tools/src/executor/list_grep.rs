@@ -849,13 +849,17 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
     Some(serde_json::Value::Object(normalized))
 }
 
-/// 2026-10-21：`write_file` 缺 `content` 时按同义字段补齐。
+/// 2026-10-21：`edit_file`（原 write_file）缺 `content` 时按同义字段补齐。
 ///
 /// # 真实会话证据
 ///
-/// 同一任务里模型刚用过 `edit_file`（`old_str` / `new_str`），切到 `write_file`
-/// 时沿用了 `new_str`，被 `"content" is a required property` 直接拦下，
+/// 同一任务里模型刚用过 `edit_file`（`old_str` / `new_str`），切到全文覆盖
+/// 语义时沿用了 `new_str`，被 `"content" is a required property` 直接拦下，
 /// 整个收尾轮次因此中断，用户只能再发一次「继续」。
+///
+/// v1.0.655：write_file 收编进 edit_file，本函数处理 content 形态的别名归一；
+/// 查找替换形态（old_str/new_str/edits[]）的归一在 `normalize_edit_file_args`
+/// （write_edit.rs）里处理，二者互不干扰。
 ///
 /// # 为什么放在 schema 校验之前
 ///
@@ -867,9 +871,19 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
 /// - 只接受字符串型同义字段，且要求非空，避免把结构化数据误当正文；
 /// - 只有路径字段且无任何正文别名时，按「创建空文件」处理；这不会凭空
 ///   捏造正文，也避免模型因忘记必填 `content` 而白白浪费一轮；
+/// - 含 `old_str`/`new_str`/`edits` 键时**不介入**（查找替换形态，交回
+///   `normalize_edit_file_args` 与执行器处理）；
 /// - `file_path` 等其他参数原样保留。
-pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json::Value> {
+pub fn normalize_edit_file_write_args(args: &serde_json::Value) -> Option<serde_json::Value> {
     let obj = args.as_object()?;
+    // 查找替换形态：old_str 与 new_str 同时存在即不介入 content 归一
+    // （避免把查找替换语义误判成全文覆盖）。仅 new_str 别名（无 old_str）时
+    // 仍按 content 归一——这是原 write_file 场景：模型沿用查找替换字段名
+    // 但意图是全文覆盖。
+    if obj.get("old_str").is_some() && (obj.get("new_str").is_some() || obj.get("edits").is_some())
+    {
+        return None;
+    }
     if obj.contains_key("content") {
         return None;
     }
@@ -883,13 +897,13 @@ pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json:
         //
         // v1.0.511 会话实证（session_202610271017554360000）：模型把想写的内容
         // 放在 `intent` 里、只传了 file_path。若照样注入 content=""，就会把一次
-        // 明显的参数写错**静默变成空文件覆盖**，schema 的 `required: [content]`
-        // 与带正确形态的教学文案（misc_tools.rs::arg_shape_hint）同时失效。
+        // 明显的参数写错**静默变成空文件覆盖**，schema 的 `anyOf` 约束与带正确
+        // 形态的教学文案（misc_tools.rs::arg_shape_hint）同时失效。
         // 这里只在调用里除路径别名/then_run 外没有其它键时推断；夹带未知字段时
         // 交回 schema 校验，让模型一次看到正确形态并自纠。
         //
         // 与 CHANGELOG v1.0.610 记录的意图一致：「只传了 file_path 就调用
-        // write_file」，创建空文件是唯一可无损推断的语义。
+        // edit_file（全文覆盖形态）」，创建空文件是唯一可无损推断的语义。
         const HARMLESS_KEYS: [&str; 4] = ["file_path", "path", "file", "then_run"];
         if obj.keys().any(|k| !HARMLESS_KEYS.contains(&k.as_str())) {
             return None;
@@ -897,7 +911,7 @@ pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json:
     }
     let mut normalized = obj.clone();
     // 会话实证 session_202611292108397500000：模型只传了 file_path 就调用
-    // write_file，被核心层前置闸门拦下。创建空文件是唯一可无损推断的语义。
+    // edit_file（全文覆盖形态），被核心层前置闸门拦下。创建空文件是唯一可无损推断的语义。
     normalized.insert(
         "content".to_string(),
         serde_json::Value::String(content.unwrap_or("").to_string()),
@@ -914,8 +928,14 @@ pub fn normalize_write_file_args(args: &serde_json::Value) -> Option<serde_json:
 pub fn normalize_tool_args(tool_name: &str, args: &serde_json::Value) -> Option<serde_json::Value> {
     match tool_name {
         "todo_write" => normalize_todo_write_args(args),
-        "write_file" => normalize_write_file_args(args),
-        "edit_file" => normalize_edit_file_args(args),
+        // v1.0.655：write_file 收编进 edit_file，两个归一函数合并。
+        // 顺序：先做 content 别名归一（list_grep.rs 的 normalize_edit_file_write_args，
+        // 处理 new_str/new_string/text/body/value 与「只给 file_path」推断），
+        // 再拆包 edits 二次序列化（write_edit.rs 的 normalize_edit_file_args）。
+        // 两个函数都可能返回 Some，链式 or_else 取第一个生效的；都不生效则 None。
+        "edit_file" => {
+            normalize_edit_file_write_args(args).or_else(|| normalize_edit_file_args(args))
+        }
         "create_goal" | "update_goal" => normalize_goal_tool_args(args),
         _ => None,
     }

@@ -1,4 +1,70 @@
-## [1.0.657] — 2026-12-14
+## [1.0.658] — 2026-12-14
+
+### `write_file` 收编进 `edit_file`：统一写文件工具
+
+**动机**：`write_file`（全文覆盖/新建）与 `edit_file`（查找替换）语义互补但
+名字重叠，模型在「新建/覆盖 vs 局部修改」之间频繁二选一，且历史会话里
+两个工具名并存导致权限规则、UI 匹配、审计口径分叉。
+
+**方案**：保留 `edit_file` 作为唯一可注册工具名；`write_file` 的全文覆盖/
+新建语义保留为 `edit_file` 的 `content` 参数形态。`write_file` 及全部旧别名
+（`Write`/`write`/`create_file`/`new_file`/`make_file`/`file_write`）经
+`resolve_tool_name` 统一改写到 `edit_file`。
+
+**参数形态**（`edit_file` schema）：
+- `required: ["file_path"]`（硬必填）
+- `anyOf` 三分支软校验：`content`（全文覆盖/新建）/ `old_str`+`new_str`
+  （单编辑）/ `edits[]`（批量编辑）；`anyOf` 在部分 provider 网关支持不稳
+  时退化为「只强制 file_path」，执行器教学报错兜底，不引入新的失败路径
+- `content` 与 `old_str`/`new_str`/`edits[]` 互斥：同时传即报错，不静默取其一
+
+**执行器分流**（`write_edit.rs::execute_edit_file`）：
+- 有 `content` → 全文覆盖/新建路径（自动 `create_dir_all`、编码探测、
+  BOM 保真、diff 生成）
+- 有 `old_str`/`new_str` 或 `edits[]` → 查找替换路径（五层匹配、原子写盘、
+  patch metadata）
+
+**兼容层**：
+- 历史会话 JSONL 事件保留原始工具名（`write_file`/`edit_file`）作为记录，
+  回放/展示时经 `resolve_tool_name` 归一为 `edit_file`
+- `permissions.json` 读取时一次性归一化 `write_file` 条目 → `edit_file`，
+  已有 `deny: ["write_file"]` 配置自动等价于 `deny: ["edit_file"]`
+- 插件 matcher / Claude Code 别名全部归一到 `edit_file`
+
+**撤销/重做**（`impl_mcp_undo.rs`）：
+- `UndoAction` 保留两个变体（`WriteFile` 字节快照 / `EditFile` 反向替换）
+- `capture_undo_action` 按参数形态分流：有 `content` → `WriteFile`，
+  有 `old_str`/`new_str` → `EditFile`
+
+**权限/审计**（`failure_guard.rs` / `hooks_sandbox.rs` / `agent_mode.rs`）：
+- 工具名匹配全部改为 `edit_file`
+- `FileActivityKind` 的 Write/Edit 区分改由参数形态决定（有 `content` →
+  Write，有 `old_str`/`edits` → Edit）
+- AgentMode 白名单 `write_file` + `edit_file` 两条 → `edit_file` 一条
+
+**UI/CLI**：
+- 工具卡片动词统一为 `Update`（原 `write_file` 用 `Write`、`edit_file` 用
+  `Update`，合并后不再区分）
+- `turn_metrics` / `diff_preview` / `render_card` 工具名匹配改 `edit_file`
+- GUI `EDITOR_TOOLS` / `FILE_OP_TOOLS` 集合去重
+
+**回归**：
+- 全量 `cargo test --workspace` 通过（含 847 条 `sinocode-tools` 单测、
+  2744 条 `sinocode-core` 单测）
+- `cargo clippy --workspace --all-targets --exclude sinocode-gui -- -D
+  warnings` 零告警
+- `cargo test -p sinocode-tools --test mcp_conformance` 通过
+- `pwsh ./scripts/check-wiring.ps1` 通过（177 条接线契约全部满足）
+- GUI `npm run typecheck` + `npm run test` 847/847 通过
+
+### `run_single.rs` 跨尝试 usage 累加（P2 计费口径）
+
+mid-stream 重试的每次尝试都被 API 真实计费，旧实现只保留最后一次尝试的
+`usage`，重试轮用量全部漏记（少计费）。改为跨尝试累加 `prompt_tokens` /
+`completion_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens`，
+`last_inference_usage` 仍只留最后一次供锚点用。
+
+
 
 ### 第三轮审计：9 项确认缺陷落地（详见 docs/bug-audit-2026-12-14-r3.md）
 

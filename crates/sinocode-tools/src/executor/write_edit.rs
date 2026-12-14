@@ -4,17 +4,22 @@
 
 use super::*;
 
-/// 执行 write_file：写入文件内容
+/// 执行 write_file 的**全文覆盖/新建**路径（v1.0.655 起并入 edit_file）。
 ///
 /// 参数: file_path (必须), content (必须)
-pub(super) async fn execute_write_file(
+///
+/// 本函数原为独立的 `write_file` 工具实现；v1.0.655 把 `write_file` 收编进
+/// `edit_file` 后，成为 `execute_edit_file` 的参数形态分流里「有 content」
+/// 分支的执行体。工具名统一为 `edit_file`，回执与错误信息里的工具名
+/// 也随之归一。
+pub(super) async fn execute_edit_file_full_content(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
-    let file_path = get_path_arg(args, "write_file")?;
+    let file_path = get_path_arg(args, "edit_file")?;
     let content = get_string_arg(args, "content").map_err(|_| ToolError::InvalidArguments {
-        tool: "write_file".to_string(),
-        message: "缺少必需参数 content".to_string(),
+        tool: "edit_file".to_string(),
+        message: "缺少必需参数 content（全文覆盖/新建路径）".to_string(),
     })?;
 
     let full_path = resolve_path(file_path, context)?;
@@ -34,7 +39,7 @@ pub(super) async fn execute_write_file(
         if let Ok(meta) = tokio::fs::metadata(parent).await {
             if !meta.is_dir() {
                 return Err(ToolError::ExecutionFailed {
-                    tool: "write_file".to_string(),
+                    tool: "edit_file".to_string(),
                     message: format!(
                         "无法创建目录：路径 '{}' 已存在但它是一个**文件**，不是目录。\
                          请改用其他目录名（如{}_probe），或先删除/重命名该文件。",
@@ -50,7 +55,7 @@ pub(super) async fn execute_write_file(
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| ToolError::ExecutionFailed {
-                tool: "write_file".to_string(),
+                tool: "edit_file".to_string(),
                 message: format!("创建目录 失败: {}", io_error_reason(&e)),
             })?;
     }
@@ -80,7 +85,7 @@ pub(super) async fn execute_write_file(
     crate::atomic_write_file(&full_path, &bytes)
         .await
         // v1.0.437：权限不足转 PermissionDenied → 触发用户授权对话框
-        .map_err(|e| file_io_error("write_file", "写入文件", &full_path.to_string_lossy(), &e))?;
+        .map_err(|e| file_io_error("edit_file", "写入文件", &full_path.to_string_lossy(), &e))?;
 
     // 写入成功：更新文件内容指纹，避免后续 multi_edit 误报过期
     record_file_fingerprint(context, &full_path, content);
@@ -117,7 +122,7 @@ pub(super) async fn execute_write_file(
     if let Some(note) = path_visibility_note(&full_path) {
         receipt.push_str(&note);
     }
-    Ok(ToolExecutionResult::success("write_file", receipt))
+    Ok(ToolExecutionResult::success("edit_file", receipt))
 }
 
 /// 写入用户不易找到的目录（如 AppData）时，附实际落点与桌面路径。
@@ -168,7 +173,7 @@ const DIFF_PREVIOUS_CONTENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// `edits` 写成 `"[{\"old_str\":...}]"` 字符串，JSON Schema 直接报
 /// `/edits: "..." is not of type "array"`，连 `parse_edit_requests` 都走不到。
 /// 裸校验文案只说「不是数组」不说「你多包了一层引号」，模型据此反复重发。
-/// 与 `normalize_write_file_args` / `normalize_todo_write_args` 同口径：在
+/// 与 `normalize_edit_file_write_args` / `normalize_todo_write_args` 同口径：在
 /// `execute_inner` 顶部的参数归一阶段就地拆包，不改变其它参数。
 /// 只接受**能解析成数组**的字符串；其它形态原样交给 schema 报错。
 pub fn normalize_edit_file_args(args: &serde_json::Value) -> Option<serde_json::Value> {
@@ -224,10 +229,18 @@ async fn read_previous_for_write(
     }
 }
 
-/// edit_file：查找替换，支持单编辑（old_str/new_str）与批量编辑（edits[]）。
+/// edit_file：写文件统一入口（v1.0.655 合并 write_file 后）。
 ///
-/// 匹配优先级：① 逐字精确 ② 行尾容忍（LF/CRLF） ③ NFKC 模糊（全角字符/智能标点/
-/// 行尾空白） ④ 整行空白容忍（区分大小写，保留命中行原缩进）。
+/// 参数形态分流：
+/// - 有 `content` → 全文覆盖/新建路径（原 write_file 语义，自动 create_dir_all、
+///   编码探测、BOM 保真、diff 生成）
+/// - 有 `old_str`/`new_str` 或 `edits[]` → 查找替换路径（五层匹配、原子写盘、
+///   patch metadata）
+/// - 两者都传 → 报错（不静默取其一）
+/// - 两者都未传 → 报错（教学正确形态）
+///
+/// 查找替换匹配优先级：① 逐字精确 ② 行尾容忍（LF/CRLF） ③ NFKC 模糊（全角字符/智能标点/
+/// 行尾空白） ④ 整行空白容忍（区分大小写，保留命中行原缩进） ⑤ 字符级近似。
 ///
 /// 批量语义对齐 Pi：所有编辑都对**原始内容**匹配（不是增量），每条必须唯一
 /// （或显式 replace_all）、彼此不重叠；全部校验通过后才一次性原子写盘，
@@ -237,6 +250,25 @@ pub(super) async fn execute_edit_file(
     args: &serde_json::Value,
     context: &ToolContext,
 ) -> ToolResult<ToolExecutionResult> {
+    // v1.0.655：参数形态分流。write_file 收编后，content 与 old_str/new_str/edits
+    // 在同一工具下并存，按形态路由到各自执行体；两者混用即报错，不静默取其一。
+    let has_content = args.get("content").is_some();
+    let has_edit = args.get("old_str").is_some()
+        || args.get("new_str").is_some()
+        || args.get("edits").is_some();
+    if has_content && has_edit {
+        return Err(ToolError::InvalidArguments {
+            tool: "edit_file".to_string(),
+            message: "不要同时传 content 与 old_str/new_str/edits：全文覆盖/新建只填 \
+                      content（完整文件内容），查找替换只填 old_str + new_str（单编辑）\
+                      或 edits[]（批量）。两者语义互斥，混用会导致结果不可预期。"
+                .to_string(),
+        });
+    }
+    if has_content {
+        return execute_edit_file_full_content(args, context).await;
+    }
+
     let file_path = get_path_arg(args, "edit_file")?;
     let requests = match parse_edit_requests(args) {
         Ok(v) => v,

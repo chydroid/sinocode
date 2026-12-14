@@ -1375,7 +1375,7 @@ impl DelegationBuilder {
             system_prompt: "你是专业的测试生成代理。请为指定代码生成全面的单元测试和集成测试，覆盖边界情况和错误路径。".to_string(),
             allowed_tools: vec![
                 "read_file".to_string(),
-                "write_file".to_string(),
+                "edit_file".to_string(),
                 "execute_command".to_string(),
                 "search_code".to_string(),
             ],
@@ -1703,7 +1703,7 @@ mod tests {
             PlanStep {
                 index: 1,
                 description: "步骤2".to_string(),
-                tools: vec!["write_file".to_string()],
+                tools: vec!["edit_file".to_string()],
                 expected_result: "写入成功".to_string(),
                 dependencies: vec![0],
                 status: PlanStepStatus::Pending,
@@ -1823,7 +1823,7 @@ mod tests {
         assert!(!improvements.reflection.should_change_strategy());
 
         // 模拟工具执行失败
-        improvements.after_tool_execution("write_file", false, "permission denied", 1, 3);
+        improvements.after_tool_execution("edit_file", false, "permission denied", 1, 3);
 
         let prompt = improvements.to_prompt_text();
         assert!(!prompt.is_empty());

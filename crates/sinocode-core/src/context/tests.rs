@@ -3291,7 +3291,7 @@ async fn test_compact_with_llm_carries_tools() {
     messages.push(ChatMessage::user("任务：执行测试"));
     messages.push(ChatMessage::assistant("z".repeat(4_000)));
 
-    let tools = vec![tool_def("read_file"), tool_def("write_file")];
+    let tools = vec![tool_def("read_file"), tool_def("edit_file")];
     let (ok, _usage) = ctx
         .compact_with_llm(&messages, provider.as_ref(), "test-model", "", Some(&tools))
         .await

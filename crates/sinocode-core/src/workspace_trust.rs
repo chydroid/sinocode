@@ -127,7 +127,7 @@ impl Default for TrustPolicy {
                 "modify_system".to_string(),
             ],
             untrusted_confirm_actions: vec![
-                "write_file".to_string(),
+                "edit_file".to_string(),
                 "delete_file".to_string(),
                 "git_push".to_string(),
                 "git_commit".to_string(),
@@ -821,7 +821,7 @@ mod tests {
         let path = Path::new("/tmp/test-confirm");
 
         manager.untrust_workspace(path);
-        let result = manager.check_action(path, "write_file");
+        let result = manager.check_action(path, "edit_file");
         assert!(!result.allowed);
         assert!(result.requires_confirmation);
     }

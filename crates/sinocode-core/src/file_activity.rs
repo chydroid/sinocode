@@ -481,7 +481,7 @@ mod tests {
             "s1",
             "/b.rs",
             FileActivityKind::Write,
-            "write_file",
+            "edit_file",
         ));
 
         let stats_a = activity.file_stats.get("/a.rs").unwrap();
@@ -538,7 +538,7 @@ mod tests {
             "s1",
             "/c.rs",
             FileActivityKind::Write,
-            "write_file",
+            "edit_file",
         ));
 
         let recent = activity.recently_modified(2);
@@ -602,7 +602,7 @@ mod tests {
             "test_global_fa",
             "/test2.rs",
             FileActivityKind::Write,
-            "write_file",
+            "edit_file",
             500,
         );
 
@@ -675,7 +675,7 @@ mod tests {
     fn test_modifying_ops_count() {
         remove_session("test_moc");
         touch("test_moc", "/a.rs", FileActivityKind::Read, "read_file");
-        touch("test_moc", "/b.rs", FileActivityKind::Write, "write_file");
+        touch("test_moc", "/b.rs", FileActivityKind::Write, "edit_file");
         touch("test_moc", "/c.rs", FileActivityKind::Edit, "edit_file");
         touch("test_moc", "/d.rs", FileActivityKind::Delete, "delete_file");
 
@@ -715,7 +715,7 @@ mod tests {
             "s1",
             "/tmp_gen.py",
             FileActivityKind::Write,
-            "write_file",
+            "edit_file",
         ));
         // 用完后删除
         activity.record(make_record(

@@ -128,7 +128,6 @@ pub const CORE_BUILTIN_TOOLS: &[&str] = &[
     "run_subagents_parallel",
     "search_files",
     "todo_write",
-    "write_file",
 ];
 
 /// 内置工具冻结盘点：延迟池（不进模型可见清单，按名调用时自动装载）。
@@ -1321,10 +1320,17 @@ impl ToolRegistry {
             .with_deferred(),
         )?;
 
+        // v1.0.655：write_file 收编进 edit_file（统一写文件工具）。
+        // 原 write_file 的全文覆盖/新建语义保留为 edit_file 的 content 参数形态；
+        // write_file 作为别名经 resolve_tool_name 改写到 edit_file，历史会话回放、
+        // permissions.json、插件 matcher 里的 write_file 条目继续生效。
+        // session_202612111714464680002 的占位循环修复：写文件是审计/修复工作流
+        // 的刚需路径，必须常驻核心集（edit_file 本身即在核心集，合并后语义不变）。
+
         self.register(
             Tool::new(
-                "write_file",
-                "创建或覆盖写入整个文件。",
+                "edit_file",
+                "写文件：新建、全文覆盖、或查找替换（局部编辑）。",
                 ToolCategory::FileSystem,
                 RiskLevel::Medium,
             )
@@ -1335,42 +1341,10 @@ impl ToolRegistry {
                     "file_path": {"type": "string", "description": "文件绝对路径；file_path/path/file 任一即可"},
                     "path": {"type": "string", "description": "file_path 的别名"},
                     "file": {"type": "string", "description": "file_path 的别名"},
-                    "content": {"type": "string", "description": "完整文件内容"},
-                    "then_run": {"type": "object", "description": "写后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
-                },
-                "required": ["content"],
-                "anyOf": [
-                    {"required": ["file_path"]},
-                    {"required": ["path"]},
-                    {"required": ["file"]}
-                ]
-            }))
-            .with_usage_guidelines([
-                "覆盖前先 read_file 确认现有内容，防止误删"
-            ])
-            .with_system_prompt_snippet("创建新文件或整体覆盖写入（改局部优先 edit_file）")
-            // v1.0.492 曾移入延迟池（新建文件低频）；v1.0.647 提回核心集：
-            // session_202612111714464680002 实证——heredoc/printf 写文档被沙箱
-            // 灾难性守卫误杀后，模型想改用 write_file，但它不在模型可见工具
-            // 清单里（延迟池不进 tools 数组），只能连续 5+ 轮 echo 占位、始终
-            // 无法真正调用。写文件是审计/修复工作流的刚需路径，必须常驻。
-        )?;
-
-        self.register(
-            Tool::new(
-                "edit_file",
-                "编辑文件（查找替换，仅改匹配段落）。",
-                ToolCategory::FileSystem,
-                RiskLevel::Medium,
-            )
-            .with_parallelizable(false) // 写入，需串行
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "file_path": {"type": "string", "description": "绝对路径（必填）"},
+                    "content": {"type": "string", "description": "【新建/全文覆盖】完整文件内容（与 old_str/new_str/edits 互斥）"},
                     "edits": {
                         "type": "array",
-                        "description": "批量编辑（与 old_str/new_str 二选一）：多条对原文件匹配、唯一不重叠，全部校验通过后原子写入；同文件多处不相邻改动优先用本参数",
+                        "description": "【批量查找替换】与 old_str/new_str 二选一：多条对原文件匹配、唯一不重叠，全部校验通过后原子写入；同文件多处不相邻改动优先用本参数",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1382,29 +1356,33 @@ impl ToolRegistry {
                             "required": ["old_str", "new_str"]
                         }
                     },
-                    "old_str": {"type": "string", "description": "单编辑旧内容（与 edits 二选一；必填、逐字唯一）"},
-                    "new_str": {"type": "string", "description": "单编辑新内容（与 edits 二选一；必填，删除传空串 \"\"）"},
+                    "old_str": {"type": "string", "description": "【查找替换】单编辑旧内容（与 edits 二选一；逐字唯一）"},
+                    "new_str": {"type": "string", "description": "【查找替换】单编辑新内容（与 edits 二选一；删除传空串 \"\"）"},
                     "start_line": {"type": "integer", "description": "1-based 行号（多匹配时缩范围）"},
                     "replace_all": {"type": "boolean", "description": "替换所有匹配（默认 false）"},
-                    "then_run": {"type": "object", "description": "替换后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
+                    "then_run": {"type": "object", "description": "写后立即执行的命令（可选）", "properties": {"command": {"type": "string", "description": "命令"}, "timeout_ms": {"type": "integer", "description": "超时毫秒"}}}
                 },
-                // required 置空：缺失参数时由 executor 给出清晰错误（带正确形态示例，
-                // 比 provider 的 schema 校验回执更能让模型一次改对）。
-                // v1.0.480：但描述里必须写清「必填」——实测事故里模型只传
-                // file_path + old_str 就发 edit_file，因为原描述把 new_str 写成
-                // 「新内容」这种看不出必需与否的中性说法，而 executor 硬要它。
-                // 描述与真实约束不一致，正是「调用工具前必须先准备好必要参数」这条
-                // 铁律反复失守的成因之一：提示词里的规则被 schema 里的相反信号抵消了。
-                "required": []
+                // required 只锁 file_path：content 与 old_str/new_str/edits 是三种
+                // 互斥形态，由 anyOf 做「三者至少给其一」的软校验，执行器侧再做
+                // 完整校验并给教学报错（冲突/缺参各给正确形态示例）。
+                // anyOf 在部分 provider 网关支持不稳时退化为「只强制 file_path」，
+                // 不引入新的失败路径——执行器教学报错兜底。
+                "required": ["file_path"],
+                "anyOf": [
+                    {"required": ["content"]},
+                    {"required": ["old_str", "new_str"]},
+                    {"required": ["edits"]}
+                ]
             }))
-            // v1.0.414 S5：对标 Pi edit 指南（精确/最小唯一/对原文件匹配）
             .with_usage_guidelines([
+                "新建/全文覆盖用 content（完整文件内容）；局部修改用 old_str + new_str 或 edits[]，二者与 content 互斥",
                 "多处不相邻改动用一次 edits[]，勿发多次；每条对**原文件**匹配、唯一且不重叠，相邻/重叠合并成一条",
                 "old_str 逐字一致（缩进/空白/换行），唯一前提下尽量短；失配先重读文件，勿猜空白",
                 "单编辑用 old_str + new_str，批量只填 edits[]，两形态不混用",
                 "匹配依次尝试精确/LF-CRLF/NFKC 模糊/空白容忍/字符级近似（结果标注 [近似匹配]），命中后用 diff 确认",
                 "0 匹配时提示给出「可直接使用的 old_str」代码块：逐字复制，勿凭记忆重写",
-                "删除内容传 new_str 空串，不要省略"
+                "删除内容传 new_str 空串，不要省略",
+                "全文覆盖前先 read_file 确认现有内容，防止误删"
             ]),
         )?;
 

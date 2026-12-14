@@ -200,8 +200,8 @@ const UNICODE_HIGHLIGHT_OPTIONS: editor.IUnicodeHighlightOptions = {
 };
 
 // 需要触发 diff 预览的编辑工具集合
+// v1.0.655：write_file 收编进 edit_file，去重。
 const EDIT_TOOLS = new Set([
-  "write_file",
   "edit_file",
   "multi_edit",
   "multi_file_edit",
@@ -1053,7 +1053,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
     if (!currentTab) return false;
     isSavingRef.current = true;
     try {
-      await invoke("write_file", { path: currentTab.path, content: currentTab.content });
+      await invoke("edit_file", { path: currentTab.path, content: currentTab.content });
 
       // 自动格式化（如果启用）
       let autoFormat = false;
@@ -1066,7 +1066,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
           if (formatted && formatted !== currentTab.content) {
             const fmtPath = currentTab.path;
             setTabs(prev => prev.map(t => t.path === fmtPath ? { ...t, content: formatted, originalContent: formatted } : t));
-            await invoke("write_file", { path: fmtPath, content: formatted });
+            await invoke("edit_file", { path: fmtPath, content: formatted });
             toast("success", "已保存并格式化");
           } else {
             setTabs(prev => prev.map(t => t.path === path ? { ...t, originalContent: t.content } : t));
@@ -1338,7 +1338,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
 
       // 保存到磁盘
       try {
-        await invoke("write_file", { path: tab.path, content: tab.content });
+        await invoke("edit_file", { path: tab.path, content: tab.content });
       } catch (err) {
         console.error("保存文件失败:", err);
         toast("error", `保存文件失败: ${err}`);

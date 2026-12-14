@@ -576,7 +576,7 @@ fn test_render_extension_dynamic_resources() {
 fn test_detect_ghost_mcp_servers() {
     let registry_names = vec![
         "read_file".to_string(),
-        "write_file".to_string(),
+        "edit_file".to_string(),
         // 内置 github 服务器：静态注册、始终存在，不应被清理
         "mcp__builtin_github__list_repos".to_string(),
         // 活跃外部服务器：有客户端连接，不应被清理
@@ -1179,7 +1179,7 @@ fn test_build_mutation_stall_reminder_is_actionable() {
     assert!(msg.contains("612"));
     assert!(msg.contains("18"));
     assert!(msg.contains("edit_file"));
-    assert!(msg.contains("write_file"));
+    assert!(msg.contains("edit_file"));
     assert!(msg.contains("不要重复读取"));
 }
 
@@ -2085,7 +2085,7 @@ fn test_write_tools_are_never_parallelizable() {
     // 注意：write_file 自 v1.0.492 起位于**延迟池**，不在活跃表内；用 get()
     // （它会回退到延迟池）取到工具本体，直接校验其 parallelizable 标记。
     // 调度侧对未装载/延迟工具一律按不可并发处理，不变量保持。
-    for name in ["write_file", "edit_file"] {
+    for name in ["edit_file", "edit_file"] {
         let tool = registry
             .get(name)
             .unwrap_or_else(|| panic!(
@@ -2696,10 +2696,10 @@ fn test_success_signature_for_write_and_shell() {
     let agent = create_test_agent(MockProvider::new());
     // 写工具（同参）→ Some，且两次相同参数得到相同签名
     let a = agent
-        .success_repeat_signature("write_file", &write_args("a.rs"))
+        .success_repeat_signature("edit_file", &write_args("a.rs"))
         .unwrap();
     let b = agent
-        .success_repeat_signature("write_file", &write_args("a.rs"))
+        .success_repeat_signature("edit_file", &write_args("a.rs"))
         .unwrap();
     assert_eq!(a, b);
 
@@ -2719,23 +2719,15 @@ fn test_success_signature_for_write_and_shell() {
 fn test_write_success_fuse_blocks_after_threshold() {
     let mut agent = create_test_agent(MockProvider::new());
     let args = write_args("a.rs");
-    assert!(agent
-        .check_write_success_fuse("write_file", &args)
-        .is_none());
-    agent.record_write_success("write_file", &args);
-    assert!(agent
-        .check_write_success_fuse("write_file", &args)
-        .is_none());
-    agent.record_write_success("write_file", &args);
-    assert!(agent
-        .check_write_success_fuse("write_file", &args)
-        .is_none());
+    assert!(agent.check_write_success_fuse("edit_file", &args).is_none());
+    agent.record_write_success("edit_file", &args);
+    assert!(agent.check_write_success_fuse("edit_file", &args).is_none());
+    agent.record_write_success("edit_file", &args);
+    assert!(agent.check_write_success_fuse("edit_file", &args).is_none());
     // 第三次成功达到阈值？阈值=3，检查发生在第4次（count>=3 时拦截）
-    agent.record_write_success("write_file", &args);
+    agent.record_write_success("edit_file", &args);
     assert!(
-        agent
-            .check_write_success_fuse("write_file", &args)
-            .is_some(),
+        agent.check_write_success_fuse("edit_file", &args).is_some(),
         "同参成功达阈值后应拦截"
     );
 }
@@ -2744,12 +2736,10 @@ fn test_write_success_fuse_blocks_after_threshold() {
 fn test_write_success_fuse_resets_per_turn() {
     let mut agent = create_test_agent(MockProvider::new());
     let args = write_args("a.rs");
-    agent.record_write_success("write_file", &args);
-    agent.record_write_success("write_file", &args);
+    agent.record_write_success("edit_file", &args);
+    agent.record_write_success("edit_file", &args);
     agent.write_success_records.clear();
-    assert!(agent
-        .check_write_success_fuse("write_file", &args)
-        .is_none());
+    assert!(agent.check_write_success_fuse("edit_file", &args).is_none());
 }
 
 #[test]
@@ -2778,7 +2768,7 @@ fn test_write_fuse_cleared_on_path_mutation() {
 
     // 同文件 write_file 成功后清除该路径的（非状态类）熔断记录
     let write_args = serde_json::json!({"file_path": "src/main.rs", "content": "..."});
-    agent.clear_write_failures_after_mutation("write_file", &write_args);
+    agent.clear_write_failures_after_mutation("edit_file", &write_args);
     assert_eq!(
         agent.write_failure_records.len(),
         0,
@@ -2799,7 +2789,7 @@ fn test_write_fuse_state_recheck_record_kept_until_recheck() {
     assert!(rec.state_recheck, "old_string_not_found 应标记为需复核");
     // 同路径写成功不应清除状态复核记录（交由阻塞前复核决定）
     let write_args = serde_json::json!({"file_path": "a.rs", "content": "..."});
-    agent.clear_write_failures_after_mutation("write_file", &write_args);
+    agent.clear_write_failures_after_mutation("edit_file", &write_args);
     assert_eq!(agent.write_failure_records.len(), 1, "状态复核记录应保留");
 }
 
@@ -2852,7 +2842,7 @@ fn test_pending_mutation_cleared_on_same_target_success() {
     );
     assert!(agent.unresolved_mutation_reason().is_some());
     agent.clear_pending_failed_mutations(
-        "write_file",
+        "edit_file",
         &serde_json::json!({"file_path": "src/tui.rs", "content": "x"}),
     );
     assert!(
@@ -2957,7 +2947,7 @@ async fn test_goal_gate_allows_impossible_with_unresolved_mutation() {
     agent.state.iteration = 3;
     agent.state.tool_call_count = 5;
     agent.record_pending_failed_mutation(
-        "write_file",
+        "edit_file",
         &serde_json::json!({"file_path": "a.rs", "content": "x"}),
         "permission denied",
     );
@@ -4491,7 +4481,7 @@ fn test_is_tool_idempotent() {
     assert!(AgentLoop::is_tool_idempotent("read_tool_result"));
 
     // 有副作用的工具：非幂等
-    assert!(!AgentLoop::is_tool_idempotent("write_file"));
+    assert!(!AgentLoop::is_tool_idempotent("edit_file"));
     assert!(!AgentLoop::is_tool_idempotent("edit_file"));
     assert!(!AgentLoop::is_tool_idempotent("delete_file"));
     assert!(!AgentLoop::is_tool_idempotent("hash_edit"));
@@ -5273,7 +5263,7 @@ async fn test_goal_gate_blocks_plan_only_stop_without_mutation() {
                 hint.contains("【Goal Gate】"),
                 "提示应带 Goal Gate 前缀: {hint}"
             );
-            assert!(hint.contains("edit_file") || hint.contains("write_file"));
+            assert!(hint.contains("edit_file") || hint.contains("edit_file"));
         }
         other => panic!("期望 NeedsMoreWork，得到 {:?}", other),
     }
@@ -6186,7 +6176,7 @@ fn test_progress_summary_includes_key_files() {
         id: "tc1".to_string(),
         call_type: "function".to_string(),
         function: FunctionCall {
-            name: "write_file".to_string(),
+            name: "edit_file".to_string(),
             arguments: r#"{"path": "src/main.py", "content": "print('hello')"}"#.to_string(),
         },
     };
@@ -6197,7 +6187,8 @@ fn test_progress_summary_includes_key_files() {
 
     let summary = agent.generate_progress_summary();
     assert!(summary.contains("关键文件"));
-    assert!(summary.contains("write_file: src/main.py"));
+    // v1.0.655：write_file 收编进 edit_file，进度摘要里工具名归一为 edit_file。
+    assert!(summary.contains("edit_file: src/main.py"));
 }
 
 /// 测试进度摘要生成：包含已完成的工作

@@ -99,7 +99,7 @@ pub fn create_then_read_case() -> EvalCase {
                 text: String::new(),
                 tool_calls: vec![ScriptedToolCall {
                     id: "call-write-1".to_string(),
-                    name: "write_file".to_string(),
+                    name: "edit_file".to_string(),
                     arguments: json!({
                         "file_path": "${WORKDIR}/hello.txt",
                         "content": "hello evals\n"
@@ -132,7 +132,7 @@ pub fn create_then_read_case() -> EvalCase {
         expect: Expectations {
             expect_done: true,
             expect_error_contains: None,
-            tool_sequence: vec!["write_file".to_string(), "read_file".to_string()],
+            tool_sequence: vec!["edit_file".to_string(), "read_file".to_string()],
             tool_failures: 0,
             files: vec![FileExpectation {
                 path: "hello.txt".into(),
@@ -172,7 +172,7 @@ pub fn tool_failure_recovery_case() -> EvalCase {
                 text: String::new(),
                 tool_calls: vec![ScriptedToolCall {
                     id: "call-write-recover".to_string(),
-                    name: "write_file".to_string(),
+                    name: "edit_file".to_string(),
                     arguments: json!({
                         "file_path": "${WORKDIR}/notes.txt",
                         "content": "recovered\n"
@@ -193,7 +193,7 @@ pub fn tool_failure_recovery_case() -> EvalCase {
         expect: Expectations {
             expect_done: true,
             expect_error_contains: None,
-            tool_sequence: vec!["read_file".to_string(), "write_file".to_string()],
+            tool_sequence: vec!["read_file".to_string(), "edit_file".to_string()],
             tool_failures: 1,
             files: vec![FileExpectation {
                 path: "notes.txt".into(),
@@ -363,7 +363,7 @@ pub fn create_nested_file_case() -> EvalCase {
         turns: vec![
             tool_turn(vec![tool_call(
                 "call-write-nested",
-                "write_file",
+                "edit_file",
                 json!({
                     "file_path": "${WORKDIR}/nested/deep/out.txt",
                     "content": "nested ok\n"
@@ -376,7 +376,7 @@ pub fn create_nested_file_case() -> EvalCase {
         expect: Expectations {
             files: vec![file_equals("nested/deep/out.txt", "nested ok\n")],
             max_iterations: Some(2),
-            ..expect_sequence(&["write_file"])
+            ..expect_sequence(&["edit_file"])
         },
     }
 }
@@ -401,7 +401,7 @@ pub fn edit_missing_then_write_case() -> EvalCase {
             )]),
             tool_turn(vec![tool_call(
                 "call-write-missing",
-                "write_file",
+                "edit_file",
                 json!({
                     "file_path": "${WORKDIR}/missing.txt",
                     "content": "created\n"
@@ -415,7 +415,7 @@ pub fn edit_missing_then_write_case() -> EvalCase {
             tool_failures: 1,
             files: vec![file_equals("missing.txt", "created\n")],
             max_iterations: Some(3),
-            ..expect_sequence(&["edit_file", "write_file"])
+            ..expect_sequence(&["edit_file", "edit_file"])
         },
     }
 }
@@ -507,7 +507,7 @@ pub fn overwrite_existing_case() -> EvalCase {
         turns: vec![
             tool_turn(vec![tool_call(
                 "call-overwrite",
-                "write_file",
+                "edit_file",
                 json!({
                     "file_path": "${WORKDIR}/notes.txt",
                     "content": "replaced\n"
@@ -520,7 +520,7 @@ pub fn overwrite_existing_case() -> EvalCase {
         expect: Expectations {
             files: vec![file_equals("notes.txt", "replaced\n")],
             max_iterations: Some(2),
-            ..expect_sequence(&["write_file"])
+            ..expect_sequence(&["edit_file"])
         },
     }
 }

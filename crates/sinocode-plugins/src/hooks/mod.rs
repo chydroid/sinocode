@@ -1966,8 +1966,9 @@ fn canonical_tool_name(name: &str) -> Option<&'static str> {
             Some("run_command")
         }
         "read" | "read_file" | "readfile" => Some("read_file"),
-        "write" | "write_file" | "writefile" => Some("write_file"),
-        "edit" | "multi_edit" | "multiedit" | "replace_in_file" | "edit_file" => Some("edit_file"),
+        // v1.0.655：write_file 收编进 edit_file，全部旧别名归一到 edit_file。
+        "write" | "write_file" | "writefile" | "edit" | "edit_file" | "multi_edit"
+        | "multiedit" | "replace_in_file" => Some("edit_file"),
         "grep" | "glob" | "search_files" | "search_content" => Some("search_files"),
         "task" | "agent" | "run_subagent" | "run_subagents_parallel" => {
             Some("run_subagents_parallel")

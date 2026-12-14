@@ -294,11 +294,8 @@ fn push_change_diff(
     // 内容高亮按目标文件扩展名选语言；跨行状态（块注释/三引号）在段内延续
     let lang = lang_from_path(&target);
     let mut hl_state = HlState::default();
-    let verb = if card.name == "write_file" {
-        "Write"
-    } else {
-        "Update"
-    };
+    // v1.0.655：write_file 收编进 edit_file，统一用 "Update" 动词。
+    let verb = "Update";
     rows.push(CachedRow::of(vec![
         (Style::default().fg(theme.muted), " ⏺ ".to_string()),
         (
@@ -727,7 +724,7 @@ mod tests {
     /// 2026-11-16 用户反馈：diff 块结束后要有一个空行与后续内容隔开
     #[test]
     fn diff_block_ends_with_blank_row() {
-        let mut c = card("write_file", r#"{"file_path": "/tmp/a.rs"}"#);
+        let mut c = card("edit_file", r#"{"file_path": "/tmp/a.rs"}"#);
         c.completed = true;
         c.success = true;
         c.result_full = "成功写入文件: /tmp/a.rs".to_string();

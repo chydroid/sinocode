@@ -89,6 +89,10 @@ interface MessageItemProps {
   processExpanded?: boolean;
   /// v1.0.343：process_collapse 容器展开/折叠回调
   onToggleProcessExpand?: (id: string) => void;
+  /// process_collapse 子项中工具卡片的展开状态集合（ChatPanel 的 expandedTools）。
+  /// 仅 process_collapse 容器传入；其余项为 undefined，避免任意工具展开/折叠
+  /// 触发全部消息项重渲染。
+  expandedToolIds?: ReadonlySet<string>;
 }
 
 /// R20-FE-004: 可折叠的助手消息内容 — 长文本默认折叠，只显示首尾摘要
@@ -334,7 +338,7 @@ function useElapsedSeconds(
 }
 
 export const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, permissionResolved = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, permissionResolved = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand, expandedToolIds }: MessageItemProps) => {
     const { t } = useI18n();
     // v1.0.436：工具卡片的「已用 Ns」。**必须在组件顶层调用**——
     // 工具卡片的 JSX 位于 `if (item.type === "tool_call")` 分支内，
@@ -763,20 +767,27 @@ export const MessageItem = memo(
             </button>
             {processExpanded ? (
               <div className="pl-4 border-l-2 border-border/40 mt-1 space-y-1">
-                {item.children.map((child, ci) => (
-                  <div key={getItemId(child, index - 1 + ci)} className="px-2 py-1">
-                    <MessageItem
-                      item={child}
-                      index={-1}
-                      isStreaming={false}
-                      isExpanded={false}
-                      onToggleExpand={() => {}}
-                      onApproval={() => {}}
-                      isRunning={false}
-                      reasoningPreviewLen={reasoningPreviewLen}
-                    />
-                  </div>
-                ))}
+                {item.children.map((child, ci) => {
+                  // 子项 index 与 key 同基准（index-1+ci）：无 call_id 的工具卡片
+                  // 回退展开 key 必须唯一且跨展开/折叠稳定，不能写死 -1（所有子项同 key）。
+                  const childIndex = index - 1 + ci;
+                  const childToggleId =
+                    child.type === "tool_call" ? child.call_id || String(childIndex) : "";
+                  return (
+                    <div key={getItemId(child, childIndex)} className="px-2 py-1">
+                      <MessageItem
+                        item={child}
+                        index={childIndex}
+                        isStreaming={false}
+                        isExpanded={expandedToolIds?.has(childToggleId) ?? false}
+                        onToggleExpand={onToggleExpand}
+                        onApproval={() => {}}
+                        isRunning={false}
+                        reasoningPreviewLen={reasoningPreviewLen}
+                      />
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               <div className="relative h-12 overflow-hidden mt-1 ml-4 border-l-2 border-border/40 pl-2">
@@ -925,5 +936,8 @@ export const MessageItem = memo(
     // v1.0.402：必须比较 processExpanded，否则点击「执行过程（N 步）」后
     // expandedProcessIds 虽已更新，但 item/index 等其余 props 未变 → memo
     // 拦截重渲染，折叠条永远展不开/收不起（手动展开/折叠失效）。
-    prevProps.processExpanded === nextProps.processExpanded
+    prevProps.processExpanded === nextProps.processExpanded &&
+    // 必须比较 expandedToolIds：process_collapse 子项工具卡片的展开状态由它传入，
+    // 不比较则点击子卡片后容器被 memo 拦截，子项永远展不开（同 v1.0.402 教训）。
+    prevProps.expandedToolIds === nextProps.expandedToolIds
 );
