@@ -214,6 +214,12 @@ const en: TranslationDict = {
   "chat.stop_in_tab_tooltip": "Current session is generating, click to stop",
   "chat.tab_menu.stop": "Stop Generation",
   "chat.tab_menu.stop_tooltip": "Stop the current session's generation task",
+  "chat.tab_menu.archive": "Archive This Conversation",
+  "chat.tab_menu.archive_left": "Archive All Conversations to the Left ({count})",
+  "chat.archive.done": "Archived {count} conversation(s); reopen them from History",
+  "chat.archive.failed": "Archive failed",
+  "chat.archive.none": "No archivable conversations on the left",
+  "chat.history.archived": "Archived",
 
   // Approval
   "chat.approval.title": "Operations requiring approval:",

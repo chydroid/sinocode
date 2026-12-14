@@ -23,6 +23,7 @@ import {
   FiServer,
   FiMenu,
   FiFolder,
+  FiArchive,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
 import { toast } from "./Toast";
@@ -3509,6 +3510,121 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     };
   }, []);
 
+  // ── 会话归档（标签右键菜单）──────────────────────────────────────────────
+  // TAB 对应的后端会话 id：默认空白标签（id="default"）在后端首条消息时才生成
+  // 真实 id，归档/切换都必须用它，否则归档不到任何会话。
+  const backendSessionIdOf = (session: ChatSession): string | null =>
+    session.id === "default" ? defaultTabBackendSessionIdRef.current : session.id;
+
+  // 是否正在跑 LLM：runningSessionIdRef 记录发送时所属标签；极端情况下回退到当前标签。
+  const isTabRunning = (sessionId: string): boolean => {
+    if (!agent.isRunning) return false;
+    const runningId = runningSessionIdRef.current ?? activeSessionId;
+    return runningId === sessionId;
+  };
+
+  /**
+   * 归档并关闭若干标签。
+   *
+   * 归档只写后端的 archived 标记（不删除会话），随后把标签从界面移除：
+   * 归档的对话仍出现在对话历史里，点开即可重新加载。正在运行推理的标签
+   * 会被跳过（菜单项本身也已隐藏）。
+   */
+  const handleArchiveTabs = async (targets: ChatSession[]) => {
+    const archivable = targets.filter(
+      (s) => !isTabRunning(s.id) && backendSessionIdOf(s)
+    );
+    if (archivable.length === 0) {
+      toast("info", t("chat.archive.none"));
+      return;
+    }
+
+    const archivedIds: string[] = [];
+    for (const tab of archivable) {
+      const backendId = backendSessionIdOf(tab);
+      if (!backendId) continue;
+      try {
+        await invoke("archive_session", { sessionId: backendId, archived: true });
+        archivedIds.push(tab.id);
+      } catch (e) {
+        console.error("归档会话失败:", e);
+        toast("error", `${t("chat.archive.failed")}: ${e}`);
+      }
+    }
+    if (archivedIds.length === 0) return;
+
+    const doneSet = new Set(archivedIds);
+    // 清理被关闭标签的缓存与草稿（与关闭标签同口径）
+    for (const id of archivedIds) {
+      sessionEventsRef.current.delete(id);
+      sessionContextRef.current.delete(id);
+      inputDraftsRef.current.delete(id);
+      saveInputDraft(inputDraftsRef.current, id, "");
+    }
+    flushInputDrafts();
+
+    const remaining = sessions.filter((s) => !doneSet.has(s.id));
+    if (remaining.length === 0) {
+      // 全部标签都被归档：补一个空白会话，避免界面没有可用标签。
+      // 运行中的标签不会被归档，正常情况下这里已无 Agent 在跑；
+      // 仍按 isRunning 兜底，绝不在任务运行时抢占会话。
+      if (!agent.isRunning) {
+        try {
+          const backendId = await invoke<string>("new_session");
+          const fresh: ChatSession = {
+            id: backendId,
+            title: t("chat.new_session"),
+            displayItems: [],
+            streamingAssistant: null,
+            isLoading: false,
+          };
+          setSessions([fresh]);
+          setActiveSessionId(fresh.id);
+          agent.clearEvents();
+          processedEventCountRef.current = 0;
+          runningSessionIdRef.current = null;
+          toolCallIndexRef.current = new Map();
+          setToolCallDecisions(new Map());
+        } catch (e) {
+          console.error("归档后新建会话失败:", e);
+          toast("error", `${t("chat.session.create_failed")}: ${e}`);
+        }
+      }
+    } else {
+      setSessions(remaining);
+      if (doneSet.has(activeSessionId)) {
+        // 优先切到被归档标签左侧最近的剩余标签，没有则取右侧最近的一个
+        // （都按原标签顺序取「相邻」的，而不是列表末尾）。
+        const firstArchivedIdx = sessions.findIndex((s) => doneSet.has(s.id));
+        const leftNeighbor =
+          firstArchivedIdx > 0
+            ? [...sessions.slice(0, firstArchivedIdx)]
+                .reverse()
+                .find((s) => !doneSet.has(s.id))
+            : undefined;
+        const next =
+          leftNeighbor ??
+          sessions.slice(firstArchivedIdx + 1).find((s) => !doneSet.has(s.id)) ??
+          remaining[0];
+        setActiveSessionId(next.id);
+        applySessionContext(next.id);
+        if (!agent.isRunning) {
+          void invoke("switch_session", { sessionId: next.id }).catch((e) => {
+            console.warn("切换后端会话失败:", e);
+          });
+        }
+        agent.clearEvents();
+        const cached = sessionEventsRef.current.get(next.id);
+        if (cached) restoreTaskStepsFromEvents(cached);
+        processedEventCountRef.current = 0;
+        runningSessionIdRef.current = null;
+        toolCallIndexRef.current = new Map();
+      }
+    }
+
+    toast("success", t("chat.archive.done", { count: archivedIds.length }));
+  };
+
   // 关闭会话
   const handleCloseSession = (sessionId: string) => {
     if (sessions.length <= 1) return;
@@ -4089,8 +4205,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           )}
       </div>
 
-      {/* 会话标签右键菜单（导出会话 + 停止生成） */}
-      {tabContextMenu && (
+      {/* 会话标签右键菜单（导出会话 + 归档 + 停止生成） */}
+      {tabContextMenu && (() => {
+        const target = tabContextMenu.session;
+        const targetIdx = sessions.findIndex((s) => s.id === target.id);
+        const leftTabs = targetIdx > 0 ? sessions.slice(0, targetIdx) : [];
+        // 运行中的对话不能归档，菜单项也不显示（左侧批量只统计可归档的）
+        const targetArchivable = !isTabRunning(target.id) && !!backendSessionIdOf(target);
+        const archivableLeft = leftTabs.filter(
+          (s) => !isTabRunning(s.id) && backendSessionIdOf(s)
+        );
+        return (
         <>
           {/* 点击遮罩关闭菜单 */}
           <div
@@ -4102,11 +4227,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             }}
           />
           <div
-            className="fixed z-[41] min-w-[190px] rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating py-1.5"
+            className="fixed z-[41] min-w-[220px] rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating py-1.5"
             style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
           >
             <div className="px-3 py-1.5 text-xs text-text-tertiary border-b border-border">
-              {t("chat.export.title").replace("{title}", tabContextMenu.session.title || "D")}
+              {t("chat.export.title").replace("{title}", target.title || "D")}
             </div>
             {/* 停止生成选项 - 只要 agent 正在运行就显示（不限定 activeSessionId）*/}
             {agent.isRunning && (
@@ -4122,10 +4247,36 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 {t("chat.tab_menu.stop")}
               </button>
             )}
+            {targetArchivable && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTabContextMenu(null);
+                  void handleArchiveTabs([target]);
+                }}
+                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
+              >
+                <FiArchive className="w-4 h-4 text-accent" />
+                {t("chat.tab_menu.archive")}
+              </button>
+            )}
+            {archivableLeft.length > 0 && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTabContextMenu(null);
+                  void handleArchiveTabs(archivableLeft);
+                }}
+                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
+              >
+                <FiArchive className="w-4 h-4 text-accent" />
+                {t("chat.tab_menu.archive_left", { count: archivableLeft.length })}
+              </button>
+            )}
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                handleExportTab(tabContextMenu.session, "html");
+                handleExportTab(target, "html");
               }}
               className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
             >
@@ -4135,7 +4286,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                handleExportTab(tabContextMenu.session, "markdown");
+                handleExportTab(target, "markdown");
               }}
               className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
             >
@@ -4144,7 +4295,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             </button>
           </div>
         </>
-      )}
+        );
+      })()}
 
       {/* 第二行：当前对话名 + 右侧历史下拉箭头 */}
       <div className="flex items-center justify-between gap-2 pl-4 pr-2.5 py-2 border-b border-divider bg-surface/55">
@@ -4199,7 +4351,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                           meta.id === activeSessionId ? "bg-surface-active" : ""
                         }`}
                       >
-                        <span className="text-xs text-text truncate">{meta.title || t("chat.new_session")}</span>
+                        <span className="text-xs text-text truncate">
+                          {meta.title || t("chat.new_session")}
+                          {meta.archived && (
+                            <span className="ml-1 rounded bg-surface-active px-1 text-2xs text-text-tertiary">
+                              {t("chat.history.archived")}
+                            </span>
+                          )}
+                        </span>
                         <span className="text-2xs text-text-tertiary">
                           {meta.messageCount} {t("chat.history.messages")} · {formatHistoryTime(meta.updatedAt)}
                         </span>

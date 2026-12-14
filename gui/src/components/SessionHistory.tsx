@@ -21,6 +21,24 @@ import { useSessions } from "../hooks/useSessions";
 import { ConfirmDialog } from "./ConfirmDialog";
 import type { SessionMetadata, SessionDetail } from "../types";
 
+/// 后端会话状态（Rust Debug 名，如 `Running`/`Completed`）→ 历史面板展示语义。
+/// 归档是独立标记（后端 SessionStatus 没有 Archived），由 `SessionMetadata.archived`
+/// 单独表达，不能靠 status 字符串判断，否则「已归档」筛选是死的。
+function sessionStatusKind(status: string): "active" | "completed" | "other" {
+  switch (status) {
+    case "active":
+    case "Running":
+    case "WaitingForUser":
+    case "WaitingForApproval":
+      return "active";
+    case "completed":
+    case "Completed":
+      return "completed";
+    default:
+      return "other";
+  }
+}
+
 interface SessionHistoryProps {
   onSelectSession: (session: SessionDetail) => void;
   onClose: () => void;
@@ -353,8 +371,15 @@ export default function SessionHistory({
         }
         // 模型筛选
         if (modelFilter !== "all" && s.model !== modelFilter) return false;
-        // 状态筛选
-        if (statusFilter !== "all" && s.status !== statusFilter) return false;
+        // 状态筛选：归档按 archived 标记匹配（SessionStatus 枚举没有 archived），
+        // 活跃/已完成按归一化后的状态语义匹配。
+        if (statusFilter === "archived") {
+          if (!s.archived) return false;
+        } else if (statusFilter === "active" || statusFilter === "completed") {
+          if (s.archived || sessionStatusKind(s.status) !== statusFilter) return false;
+        } else if (statusFilter !== "all" && s.status !== statusFilter) {
+          return false;
+        }
         return true;
       }),
     [displayList, dateRange, modelFilter, statusFilter]
@@ -535,7 +560,9 @@ export default function SessionHistory({
   };
 
   // 渲染单个会话条目
-  const renderSessionItem = (session: SessionMetadata) => (
+  const renderSessionItem = (session: SessionMetadata) => {
+    const statusKind = sessionStatusKind(session.status);
+    return (
     <div key={session.id}>
       <div
         className="px-3 py-2 border-b border-border/50 hover:bg-surface-hover/50 cursor-pointer transition-colors"
@@ -588,18 +615,22 @@ export default function SessionHistory({
           </div>
           <span
             className={`text-2xs px-1.5 py-0.5 rounded ${
-              session.status === "active"
+              session.archived
+                ? "bg-surface-active text-text-tertiary"
+                : statusKind === "active"
                 ? "bg-success/15 text-success"
-                : session.status === "completed"
+                : statusKind === "completed"
                 ? "bg-info/15 text-info"
                 : "bg-surface-active text-text-tertiary"
             }`}
           >
-            {session.status === "active"
+            {session.archived
+              ? "已归档"
+              : statusKind === "active"
               ? "活跃"
-              : session.status === "completed"
+              : statusKind === "completed"
               ? "已完成"
-              : "已归档"}
+              : session.status}
           </span>
         </div>
       </div>
@@ -693,7 +724,8 @@ export default function SessionHistory({
         </div>
       )}
     </div>
-  );
+    );
+  };
 
   return (
     <div className="flex flex-col h-full">

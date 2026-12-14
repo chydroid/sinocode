@@ -2057,3 +2057,89 @@ async fn test_p4_jsonl_import_without_meta_projects_active_path_only() {
         "非 meta 导入不恢复条目树（活动路径线性导入）"
     );
 }
+
+// =============================================================================
+// 归档标记（sidecar）回归：GUI 标签右键「归档本对话」依赖它持久化
+// =============================================================================
+
+/// 归档标记必须落盘到独立 sidecar，且跨 SessionStore 实例可见（重开应用后仍已归档）
+#[tokio::test]
+async fn archive_flag_persists_across_store_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let session = create_test_session();
+    let session_id = session.id().to_string();
+    store.save(&session, &create_test_messages()).await.unwrap();
+
+    // 初始无归档
+    assert!(store.archived_ids().await.unwrap().is_empty());
+
+    store.set_session_archived(&session_id, true).await.unwrap();
+    assert!(store.archived_ids().await.unwrap().contains(&session_id));
+
+    // 新实例（模拟重开应用）仍能读到归档标记
+    let reopened = SessionStore::new(dir.path().to_path_buf());
+    assert!(reopened.archived_ids().await.unwrap().contains(&session_id));
+
+    // 取消归档是可逆的
+    reopened
+        .set_session_archived(&session_id, false)
+        .await
+        .unwrap();
+    assert!(!store.archived_ids().await.unwrap().contains(&session_id));
+}
+
+/// 归档不删除会话：会话文件与内容必须保持可加载（对话历史里仍可重新打开）
+#[tokio::test]
+async fn archiving_keeps_session_loadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let session = create_test_session();
+    let session_id = session.id().to_string();
+    store.save(&session, &create_test_messages()).await.unwrap();
+
+    store.set_session_archived(&session_id, true).await.unwrap();
+
+    let loaded = store.load(&session_id).await.unwrap();
+    assert_eq!(loaded.id, session_id);
+    assert_eq!(loaded.messages.len(), 3);
+}
+
+/// 归档不存在的会话必须报错，且不能把垃圾 id 写进 sidecar
+#[tokio::test]
+async fn archiving_unknown_session_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+
+    let err = store.set_session_archived("not-exist", true).await;
+    assert!(err.is_err());
+    assert!(store.archived_ids().await.unwrap().is_empty());
+}
+
+/// 删除会话时清理归档标记，避免同 id 会话重建后被误判为已归档
+#[tokio::test]
+async fn deleting_session_drops_archive_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let session = create_test_session();
+    let session_id = session.id().to_string();
+    store.save(&session, &create_test_messages()).await.unwrap();
+    store.set_session_archived(&session_id, true).await.unwrap();
+    assert!(store.archived_ids().await.unwrap().contains(&session_id));
+
+    store.delete(&session_id).await.unwrap();
+    assert!(store.archived_ids().await.unwrap().is_empty());
+}
+
+/// sidecar 损坏时按「无归档」降级，不能拖垮 archived_ids 的调用方（会话列表）
+#[tokio::test]
+async fn corrupted_archive_index_degrades_to_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    tokio::fs::write(dir.path().join("archived_sessions.json"), b"{not json")
+        .await
+        .unwrap();
+
+    let ids = store.archived_ids().await.unwrap();
+    assert!(ids.is_empty());
+}

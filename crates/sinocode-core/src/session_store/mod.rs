@@ -35,6 +35,22 @@ pub use jsonl_mirror::MirrorAudit;
 /// 配合进程 id 生成唯一的临时文件名，防止多进程并发保存同一会话时踩踏同一个 tmp。
 static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// 会话归档标记文件名（`storage_dir/archived_sessions.json`）。
+///
+/// 为什么不写进会话 JSON / SQLite 索引：归档是 GUI 的展示层状态，和会话正文、
+/// 项目归属、条目树等权威数据没有关系。用独立 sidecar 记录 id 集合，
+/// 不触发会话文件格式与索引表迁移，也不会因归档标记改动而触碰压缩/镜像等
+/// 事故阈值区；读取失败（文件缺失/损坏）一律按「无归档」降级。
+const ARCHIVE_INDEX_FILE: &str = "archived_sessions.json";
+
+/// 归档标记 sidecar 的落盘结构。
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ArchivedIndex {
+    /// 已归档的会话 id（BTreeSet 保证文件内容稳定、便于 diff）
+    #[serde(default)]
+    archived: std::collections::BTreeSet<String>,
+}
+
 /// 剥离用户消息正文里注入的 `<retrieved_context>…</retrieved_context>` 块。
 ///
 /// 这些块是当轮记忆检索的临时上下文（由宿主或 `fold_retrieved_context`
@@ -721,6 +737,8 @@ pub struct SessionStore {
     mirror_states: StdMutex<HashMap<String, MirrorState>>,
     /// 是否启用 JSONL 镜像双写（`SINOCODE_SESSION_MIRROR=0` 可关闭）
     mirror_enabled: bool,
+    /// 归档标记 sidecar 的写锁：串行化「读-改-写」，避免并发归档互相覆盖。
+    archive_lock: Mutex<()>,
 }
 
 impl SessionStore {
@@ -744,6 +762,7 @@ impl SessionStore {
             project_backfill_done: std::sync::atomic::AtomicBool::new(false),
             mirror_states: StdMutex::new(HashMap::new()),
             mirror_enabled: jsonl_mirror::mirror_enabled_from_env(),
+            archive_lock: Mutex::new(()),
         }
     }
 
@@ -801,6 +820,69 @@ impl SessionStore {
             tokio::fs::create_dir_all(&self.storage_dir).await?;
             info!("创建会话存储目录: {:?}", self.storage_dir);
         }
+        Ok(())
+    }
+
+    /// 归档标记 sidecar 的路径
+    fn archive_index_path(&self) -> PathBuf {
+        self.storage_dir.join(ARCHIVE_INDEX_FILE)
+    }
+
+    /// 读取已归档的会话 id 集合。
+    ///
+    /// 文件缺失（从未归档过）或内容损坏时一律返回空集合：归档只是展示层标记，
+    /// 不能因为它读不出来就让会话列表整体失败。损坏时记 warn 便于排查。
+    pub async fn archived_ids(&self) -> CoreResult<std::collections::BTreeSet<String>> {
+        let path = self.archive_index_path();
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+            Err(e) => {
+                return Err(CoreError::Internal(format!(
+                    "读取归档标记 {:?} 失败: {}",
+                    path, e
+                )));
+            }
+        };
+        match serde_json::from_str::<ArchivedIndex>(&text) {
+            Ok(index) => Ok(index.archived),
+            Err(e) => {
+                warn!("归档标记文件解析失败，按无归档处理: {:?} - {}", path, e);
+                Ok(Default::default())
+            }
+        }
+    }
+
+    /// 设置会话的归档标记（幂等）。
+    ///
+    /// 归档不删除会话：JSON 主存储、JSONL 镜像、SQLite 索引都不动，
+    /// 只是把 id 记进/移出 `archived_sessions.json`，所以归档后的会话依然能
+    /// 出现在对话历史里并随时重新加载。
+    pub async fn set_session_archived(&self, id: &str, archived: bool) -> CoreResult<()> {
+        // 复用 session_file_path 的 id 合法性校验（拒绝空 id / 路径穿越 / 非法字符）。
+        let path = self.session_file_path(id)?;
+        // 归档要求会话真实存在；取消归档允许文件已删除（delete 的清理路径依赖这一点）。
+        if archived && !path.exists() {
+            return Err(CoreError::SessionError(format!("会话文件不存在: {}", id)));
+        }
+
+        let _guard = self.archive_lock.lock().await;
+        let mut ids = self.archived_ids().await?;
+        let changed = if archived {
+            ids.insert(id.to_string())
+        } else {
+            ids.remove(id)
+        };
+        if !changed {
+            return Ok(());
+        }
+
+        self.ensure_dir().await?;
+        let json = serde_json::to_string_pretty(&ArchivedIndex { archived: ids })
+            .map_err(|e| CoreError::Internal(format!("序列化归档标记失败: {}", e)))?;
+        self.atomic_write(&self.archive_index_path(), json.as_bytes())
+            .await?;
+        info!("会话归档标记已更新: {} archived={}", id, archived);
         Ok(())
     }
 
@@ -1931,6 +2013,12 @@ impl SessionStore {
             if let Err(e) = idx.delete(id) {
                 warn!("删除 SQLite 索引记录失败（不影响删除）: {}", e);
             }
+        }
+
+        // 同步清理归档标记（best-effort）：会话已不存在，残留 id 只会让
+        // sidecar 无限增长，并在同 id 会话重建时被误判为已归档。
+        if let Err(e) = self.set_session_archived(id, false).await {
+            warn!("清理会话归档标记失败（不影响删除）: {} - {}", id, e);
         }
 
         // 先释放锁再清理锁表条目，避免持锁期间 remove 后并发的 get_write_lock 重建新 Arc

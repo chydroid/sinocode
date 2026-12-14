@@ -33,6 +33,20 @@ pub(crate) fn project_folder_of(
         .map(|s| s.to_string())
 }
 
+/// 读取已归档会话 id 集合。
+///
+/// 归档标记来自会话目录下的 sidecar（见 `SessionStore::archived_ids`）；
+/// 读取失败按「无归档」处理——归档只是展示层状态，不能因为它丢不出历史列表。
+async fn archived_id_set(state: &Arc<AppState>) -> std::collections::HashSet<String> {
+    state
+        .session_store
+        .archived_ids()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
 /// 列出历史会话
 #[tauri::command]
 pub(crate) async fn list_sessions(
@@ -58,6 +72,7 @@ pub(crate) async fn list_sessions_impl(
             .map_err(|e| e.to_string())?
     };
 
+    let archived = archived_id_set(state).await;
     Ok(metadata_list
         .iter()
         .map(|m| SessionMetadataFront {
@@ -70,6 +85,7 @@ pub(crate) async fn list_sessions_impl(
             model: m.model.clone(),
             parent_session_id: m.parent_session_id.clone(),
             project_folder: project_folder_of(m),
+            archived: archived.contains(&m.id),
         })
         .collect())
 }
@@ -92,6 +108,7 @@ pub(crate) async fn list_all_sessions(
         .await
         .map_err(|e| e.to_string())?;
 
+    let archived = archived_id_set(state.inner()).await;
     Ok(metadata_list
         .iter()
         .map(|m| SessionMetadataFront {
@@ -104,6 +121,7 @@ pub(crate) async fn list_all_sessions(
             model: m.model.clone(),
             parent_session_id: m.parent_session_id.clone(),
             project_folder: project_folder_of(m),
+            archived: archived.contains(&m.id),
         })
         .collect())
 }
@@ -310,6 +328,38 @@ pub(crate) async fn delete_session(
         .map_err(|e| e.to_string())
 }
 
+/// 归档 / 取消归档会话（GUI 会话标签右键菜单）。
+///
+/// 归档只写 sidecar 标记，不删除会话：对话历史照常列出，也能重新加载。
+/// 正在运行推理的会话拒绝归档——与 `delete_session` 同一判据（句柄仍在跑，
+/// 自然结束后句柄残留不算运行中），否则标签被移走会让用户看不到也停不掉任务。
+#[tauri::command]
+pub(crate) async fn archive_session(
+    state: tauri::State<'_, Arc<AppState>>,
+    session_id: String,
+    archived: bool,
+) -> Result<(), String> {
+    if archived {
+        let current_sid = state.current_session_id.read().await.clone();
+        if current_sid.as_deref() == Some(session_id.as_str()) {
+            let handle_guard = state.agent_handle.read().await;
+            if handle_guard
+                .as_ref()
+                .map(|h| !h.inner().is_finished())
+                .unwrap_or(false)
+            {
+                return Err("正在运行推理的会话无法归档，请先停止任务".to_string());
+            }
+        }
+    }
+
+    state
+        .session_store
+        .set_session_archived(&session_id, archived)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// 搜索会话：标题/ID 精确匹配 + 消息正文语义召回
 ///
 /// 只匹配标题时，用户搜「上次那个压缩 bug」往往搜不到——标题里根本没有这些词。
@@ -333,6 +383,7 @@ pub(crate) async fn search_sessions_impl(
         .await
         .map_err(|e| e.to_string())?;
 
+    let archived = archived_id_set(state).await;
     let to_front = |m: &sinocode_core::session_store::SessionMetadata| SessionMetadataFront {
         id: m.id.clone(),
         title: m.title.clone(),
@@ -343,6 +394,7 @@ pub(crate) async fn search_sessions_impl(
         model: m.model.clone(),
         parent_session_id: m.parent_session_id.clone(),
         project_folder: project_folder_of(m),
+        archived: archived.contains(&m.id),
     };
 
     let query_lower = query.to_lowercase();

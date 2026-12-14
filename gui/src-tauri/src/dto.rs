@@ -376,6 +376,9 @@ pub(crate) struct SessionMetadataFront {
     /// 分不清哪几条属于当前项目、哪几条来自别的项目。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project_folder: Option<String>,
+    /// 是否已归档（GUI 标签右键「归档本对话」）。归档只是展示层标记：
+    /// 会话仍保留在磁盘上，对话历史里照常列出并可重新加载。
+    pub(crate) archived: bool,
 }
 
 /// 项目文件信息（用于 @file 引用补全）

@@ -339,6 +339,11 @@ export interface SessionMetadata {
    * 跨项目的「会话历史」面板用它给每条会话加前缀；无法判定归属时后端不下发该字段。
    */
   projectFolder?: string;
+  /**
+   * 是否已归档（标签右键「归档本对话」）。
+   * 归档只打标记不删除：对话历史里照常列出，可重新加载。
+   */
+  archived?: boolean;
 }
 
 // 会话消息（历史记录中的消息格式）

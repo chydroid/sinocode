@@ -1448,6 +1448,7 @@ Start-Sleep -Milliseconds 300
             commands::session::list_all_sessions,
             commands::session::get_session,
             commands::session::delete_session,
+            commands::session::archive_session,
             commands::session::search_sessions,
             commands::session::export_session,
             commands::session::resume_session,
