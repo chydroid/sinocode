@@ -25,43 +25,45 @@
 | `sino.exe` | 0.3 MiB | Short-alias launcher |
 | GUI executable | 44.6 MiB | Tauri shell that reuses the OS WebView2 |
 | Rust source | ~411k lines | 10 workspace crates |
-| Tests | 5,636 `#[test]` + 832 frontend cases | Unit / integration / e2e |
+| Tests | ~5,700 Rust tests + ~800 frontend cases | Unit / integration / e2e |
 
 - **Small install, fast start.** The full CLI is a single ~30 MB executable that starts as an ordinary process spawn. Electron-based AI desktop apps typically ship 150–600 MB installers and pay a Chromium boot on every launch.
 - **Low memory.** The CLI embeds no browser engine; the GUI reuses the WebView2 that ships with Windows instead of bundling Chromium.
 - **Everything in-process.** Providers, tool executor, sandbox, session store, MCP client/server and the agent loop live in one binary — there are no sidecar services to install or supervise.
-- **Small but deep.** 411k lines of Rust with 5,636 tests, enforced by a strict wiring-contract gate (`check-wiring.ps1`, 177 contracts) and reproducible-dependency checks, keep a large surface honest.
+- **Small but deep.** 411k lines of Rust with ~5,700 tests, enforced by a strict wiring-contract gate (`check-wiring.ps1`, 177 contracts) and reproducible-dependency checks, keep a large surface honest.
 
 ## Key features
 
 - **Multi-provider support**: OpenAI / Anthropic / DeepSeek / Qwen / Zhipu / ERNIE / MiMo / Ollama / LM Studio / custom OpenAI- and Anthropic-compatible endpoints; Chinese providers work out of the box.
 - **Agent Loop state machine**: layered context compaction, checkpoints/rewind, timeout circuit breakers, automatic retry with exponential backoff. Post-tool checks, auditing and truncation all go through one shared implementation (`finalize_tool_call`); serial and parallel paths no longer have two sets of logic.
 - **`script` sandbox scripting**: call other tools in batches inside a restricted sandbox and filter their results yourself — only the summary enters the model context. Model-visible tokens for N calls drop from O(N × output size) to O(1), so large outputs no longer fill the context before being truncated.
-- **Tool system**: 5 core built-in tools (`read_file` / `edit_file` / `search_files` / `run_command` / `todo_write`) carry a full schema every turn; 22 additional **deferred, on-demand** tools (`script` / `web_search` / `web_fetch` / `read_tool_result` / `write_file` / session history / memory / subagent dispatch and control / `goal_*` / `job_*` / `read_attachment`). Only a one-line index is kept in the system prompt; the executor loads a deferred tool the moment the model calls it by name. `sinocode tools` prints the live list.
-- **@ context references**: `@file:path` / `@symbol:name` / `@docs:keyword` / `@url:url`, expanded before entering the context.
+- **Tool system**: 6 core built-in tools (`read_file` / `edit_file` / `search_files` / `run_command` / `run_subagents_parallel` / `todo_write`) carry a full schema every turn; 32 additional **deferred, on-demand** tools (`script` / `web_search` / `web_fetch` / `read_tool_result` / `list_directory` / session history / memory / subagent control / `goal_*` / `job_*` / `terminal_*` / `worktree_*` / `ask_user` / `read_attachment` / MCP resources). Only a one-line index is kept in the system prompt; the executor loads a deferred tool the moment the model calls it by name. `write_file` is now an alias of `edit_file` (full-file overwrite via the `content` parameter). `sinocode tools` lists the always-loaded set.
+- **@ context references**: `@file:path` / `@folder:dir` / `@symbol:name` / `@docs:keyword` / `@url:url` / `@skill:name`, expanded before entering the context.
 - **Accurate token counting**: word-level BPE approximation; ASCII grouped by word, CJK counted as 1.5 tokens per character.
 - **Image offloading**: only the newest 4 images / 2 MB are inlined per request. Older images are moved out of context into a content-addressed attachment store (the placeholder carries an id, and `read_attachment` restores the original image). Long image-rich sessions no longer blow up the token budget.
 - **Security sandbox**: domain allowlist (SSRF protection), path traversal checks, command allowlist, filesystem isolation and audit logs. **Sandbox tool callbacks and direct model calls share the same permission entry point** — there is no bypass. Tools that require user approval are rejected inside scripts instead of being silently executed.
 - **Plugin ecosystem**: compatible with Claude Code Skills / Hooks / Subagents / Slash Commands (`.claude/`, `.mcp.json`, `AGENTS.md`).
 - **Subagents**: multiple parallel batches and up to 3 levels of nesting; each subagent has its own context, MCP instance and permissions.
 - **MCP health checks**: MCP server availability is checked before a tool call to avoid dead invocations.
-- **Atomic batch edits**: `multi_edit` uses a locate-then-apply strategy for safe edits.
-- **GUI message queue**: outgoing messages can be queued; the stop action lives in the tab context menu.
+- **Atomic batch edits**: `edit_file` accepts an `edits[]` list; every edit is matched against the original content, must be unique and non-overlapping, and all edits are written in one atomic pass once every match validates.
+- **GUI message queue**: messages sent while the agent is running are queued and flushed in order; a manual stop button aborts the run, and the tab context menu can archive the conversation (or every tab to its left).
 - **Mid-run steering**: send multiple follow-up messages while the agent is running; they are injected at safe points within the task. The input panel shows queued/sent status.
 - **Session persistence**: JSON as the source of truth plus a SQLite metadata index; supports reconnecting and cross-session history.
 - **CLI**: full-screen TUI, Headless mode for CI/CD, MCP Server mode, rustyline tab completion.
 - **GUI desktop app**: Tauri + React + Monaco Editor, with a file tree, diff review, terminal, inline completions and session history.
-- **Dreaming engine**: extracts long-term memory from sessions while idle.
+- **Dreaming engine**: extracts long-term memory when a session ends.
 
 ### Built-in tools at a glance
 
-Main tools other than `script` (run `sinocode tools` for the complete live list):
+Main tools other than `script` (`sinocode tools` lists the always-loaded set; the deferred pool is indexed in the system prompt):
 
 | Category | Tools |
 |----------|-------|
-| Filesystem (core) | `read_file` (large files can be read in segments), `write_file`, `edit_file`, `search_files` (filename glob / ripgrep content search), `list_directory` |
+| Filesystem (core) | `read_file` (large files can be read in segments), `edit_file` (find/replace; full-file overwrite via `content`; `edits[]` batch is atomic), `search_files` (filename glob / ripgrep content search) |
 | Command execution (core) | `run_command` (background execution and timeout-to-background; the receipt includes the OS PID and output log path; use `job_list` / `job_output` or `read_file` for progress and `job_kill` to stop) |
 | Project management (core) | `todo_write` |
+| Subagent dispatch (core) | `run_subagents_parallel` (parallel batches of explore / general / plan subagents) |
+| Filesystem (on demand) | `list_directory` |
 | Network (on demand) | `web_search`, `web_fetch` |
 | Result recovery (on demand) | `read_tool_result` (page through a truncated/compacted result by `tool_call_id`) |
 | Background jobs (on demand) | `job_list`, `job_output`, `job_kill` (list / read / terminate background commands; `job_kill` reaps the whole process tree) |
@@ -69,9 +71,14 @@ Main tools other than `script` (run `sinocode tools` for the complete live list)
 | Subagent control (on demand) | `list_agents`, `send_message`, `wait_agent`, `interrupt_agent` (list / append instructions / wait / interrupt; messaging is supported in inline mode) |
 | Goal management (on demand) | `create_goal`, `get_goal`, `update_goal` (share the same goal state as `/goal` and the Goal Gate) |
 | Sandbox scripting (on demand) | `script` |
-| Sessions / subagents (on demand) | `list_sessions`, `read_session_history`, `run_subagents_parallel` |
+| Sessions (on demand) | `list_sessions`, `read_session_history` |
+| Memory (on demand) | `memory_save`, `memory_search` |
+| Terminal (on demand) | `terminal_open`, `terminal_send`, `terminal_read`, `terminal_signal`, `terminal_list`, `terminal_close` |
+| Worktrees (on demand) | `enter_worktree`, `exit_worktree`, `worktree_list` |
+| Interaction (on demand) | `ask_user` |
+| MCP resources (on demand) | `list_mcp_resources`, `read_mcp_resource` |
 
-> Tools marked "on demand" do not carry a full schema by default; only a one-line description is kept in the `<deferred_tools>` index of the system prompt. When the model calls one by name, the executor loads and runs it immediately, after which it stays available. This cuts per-turn input tokens from roughly 9,300 to roughly 6,000.
+> Tools marked "on demand" do not carry a full schema by default; only a one-line description is kept in the `<deferred_tools>` index of the system prompt. When the model calls one by name, the executor loads and runs it immediately, after which it stays available. This cut per-turn input tokens from roughly 9,300 to roughly 6,000 when the mechanism shipped in v1.0.440.
 
 > Oversized tool results are capped (hard limit 512 KB), but the complete original text is kept locally and can be paged back with `read_tool_result` without rerunning the tool.
 
@@ -90,7 +97,7 @@ if tools.result(a).contains("important") {
 
 Key points:
 
-- `tools.invoke(name, args_json)` **only registers** a call, it does not execute it; it returns a sequence number. The real result is read in the second pass with `tools.result(i)` and success is checked with `tools.ok(i)`. `args_json` must be a valid JSON **object** (for example `{"path":"a.txt"}`), not a bare string.
+- `tools.invoke(name, args_json)` **only registers** a call, it does not execute it; it returns a sequence number. The real result is read in the second pass with `tools.result(i)` and success is checked with `tools.ok(i)`. `args_json` must be valid JSON — normally the tool's parameter object (for example `{"path":"a.txt"}`), not an unquoted bare string.
 - Output must be written with `sink.text(...)` / `sink.text_line(...)` (**the `sink.` prefix is required**).
 - The sandbox has **no** filesystem, network, process, environment-variable, time or randomness APIs — all capabilities come from explicitly injected allowlisted functions.
 - `tools.invoke` goes through **the same execution entry point as a direct model call**, so permission checks, path sandboxing and the command allowlist still apply. **The approval bar is not inside the script**: if a tool would require user confirmation under the current permission mode (for example `write_file` in `strict` mode or with low-risk auto-approval disabled), the script **rejects it outright** and asks the caller to run that tool in the main conversation. It is never executed without approval.
@@ -104,8 +111,8 @@ Key points:
   store.keys();                            // list all keys
   ```
 
-  `store` is **project-scoped** (isolated by working directory, so projects do not overwrite each other) and is **committed only when the script succeeds** — if a script fails midway, its writes are discarded. Persistence is enabled in all five entry points (CLI / GUI / headless / rpc / server), stored under `~/.sinocode/script_store/<project fingerprint>.json`, so multi-turn patterns such as "read the same file list in batches" survive process restarts. It is useful for passing target lists between scripts when processing a large directory in batches. Stated limits: **session-level isolation within a project is not implemented yet**; temporary executors for parallel subagents **intentionally** disable persistence (multiple workers sharing one project would erase each other's state), so `store` in a subagent is memory-only and is discarded when the task ends.
-- Multiple calls to the same tool inside a script are **not subject to Doom Loop detection** (that mechanism targets an agent spinning without progress, whereas repeated calls in a script are explicitly orchestrated by the model). Permissions, path sandboxing, command allowlist and all other constraints still apply; approval-required tools are handled as described above (rejected inside the script, never silently executed).
+  `store` is **project-scoped** (isolated by working directory, so projects do not overwrite each other) and is **committed only when the script succeeds** — if a script fails midway, its writes are discarded. Persistence is enabled in all five entry points (CLI / GUI / headless / rpc / server), stored under `~/.sinocode/script_store/<project fingerprint>.json`, so multi-turn patterns such as "read the same file list in batches" survive process restarts. It is useful for passing target lists between scripts when processing a large directory in batches. Stated limits: **session-level isolation within a project is not implemented yet**; subagents running in the same process share the main executor's project store (they clone the same `Arc`), so their writes persist; only the separate `subagent-worker` process starts memory-only.
+- Multiple calls to the same tool inside a script are **not treated as a Doom Loop** (that mechanism targets an agent spinning without progress, whereas repetition inside a script is explicit orchestration by the model); the executor's own same-call guard still applies to side-effecting calls. Permissions, path sandboxing, command allowlist and all other constraints still apply; approval-required tools are handled as described above (rejected inside the script, never silently executed).
 - **Execution order is exactly the order written in the script**: consecutive read-only calls run concurrently for speed, but any call with side effects (file writes, commands) runs exclusively and is never reordered with its neighbours.
 - The whole script call (including all tool executions) is bounded by a single `timeout_ms` **total budget**, not just the evaluation phase. When the budget is exhausted, remaining calls are aborted but **completed results are still returned** to the script, and the result carries a `budget_exhausted` flag — data is not silently dropped. The streaming scan in `tools.grep_lines` also stops early on the same deadline and reports `timed_out=true` (in that case `count` is a partial statistic, not a total).
 - Additional limits apply: operation count, call-stack depth, array/string sizes and output budget. The operation budget is **cumulative for the whole call** (8 million by default) and is not multiplied by replay passes.
@@ -144,7 +151,7 @@ cargo run -p sinocode-cli --bin sino
 # One-shot CLI (headless)
 cargo run -p sinocode-cli -- -p "Explain src/main.rs"
 
-# Resume the last session
+# Resume the last session (reopens in the REPL)
 cargo run -p sinocode-cli -- --resume last
 
 # GUI development mode
@@ -155,22 +162,22 @@ cd gui && npm run tauri dev
 
 Every stable release publishes installers on both hosts:
 
-- [GitHub Releases](https://github.com/chydroid/sinocode/releases) — built by GitHub Actions on every tag: Linux (amd64), macOS (amd64 / arm64), Windows CLI (`sinocode-windows-amd64.exe.zip`) and the `SinoCode_<version>_x64-setup.exe` NSIS installer.
+- [GitHub Releases](https://github.com/chydroid/sinocode/releases) — built by GitHub Actions on every tag with the MSVC toolchain: Linux (amd64) and macOS (amd64 / arm64) tarballs, the Windows CLI (`sinocode-windows-amd64.exe.zip`), the `SinoCode_<version>_x64-setup.exe` NSIS installer and `SHA256SUMS.txt`.
 - [Gitee Releases](https://gitee.com/chydroid/sinocode/releases) — the Windows artifacts built on the maintainer's machine (GNU toolchain); recommended for downloads from mainland China.
 
-The portable CLI package (`SinoCode_CLI_<version>_win64.zip`) contains `sinocode.exe` and the short alias `sino.exe`; both start the TUI when launched without arguments.
+The portable CLI package (`SinoCode_CLI_<version>_win64.zip`) contains `sinocode.exe`, the short alias `sino.exe` and `bin\rg.exe` (bundled ripgrep); both executables start the TUI when launched without arguments.
 
 ### Tests
 
 ```bash
 # All Rust tests
-cargo test --workspace --lib
+cargo test --workspace
 
 # Strict lint
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Frontend type check
-cd gui && npx tsc --noEmit
+cd gui && npm run typecheck
 ```
 
 ## CLI quick reference
@@ -178,12 +185,18 @@ cd gui && npx tsc --noEmit
 | Subcommand | Description |
 |------------|-------------|
 | `config` | Configuration management (models, API keys, permissions, etc.) |
+| `provider` | Provider management (add / remove / update / enable / disable) |
 | `plugin` | Plugin management (Skills / MCP / Commands) |
-| `session` | Session management (list / search across sessions / delete / export / import / tree / verify) |
+| `session` | Session management (list / search across sessions / delete / export / import / tree / verify / trajectory) |
+| `schedule` | Scheduled task management (driven by skills through `run_command`) |
+| `trace` | Token trace inspection (requires `SINOCODE_TRACE_FULL=1`) |
+| `eval` | Evaluation harness (including the `canary` smoke set) |
 | `doctor` | Environment diagnostics |
+| `hotkeys` | Show the effective TUI keymap (overrides and conflicts) |
 | `models` | List available models |
-| `tools` | List registered tools |
+| `tools` | List the always-loaded tools |
 | `version` | Version information |
+| `help` | Command help |
 | `completions <shell>` | Generate a shell completion script |
 
 Interactive mode supports 40+ built-in slash commands (`/help` for the full list) and custom commands from `.claude/commands/*.md`.
