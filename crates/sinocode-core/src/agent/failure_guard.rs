@@ -524,8 +524,8 @@ impl AgentLoop {
             "read_file" | "grep" | "glob" | "ls" | "list_files" | "search_files"
             | "search_content" | "view" | "view_file" | "find" | "file_tree" | "resolve_uri"
             | "view_uri" => FileActivityKind::Read,
-            "edit_file" | "create_file" | "multi_edit" | "hash_edit" | "hashline_edit"
-            | "apply_patch" | "patch" | "insert_at_line" | "replace_lines"
+            "edit_file" | "create_file" | "write_file" | "multi_edit" | "hash_edit"
+            | "hashline_edit" | "apply_patch" | "patch" | "insert_at_line" | "replace_lines"
             | "syntax_aware_edit" => {
                 // 参数形态分流：有 content → Write（全文覆盖/新建），否则 → Edit（查找替换）
                 if tool_name == "edit_file" && args.get("content").is_some() {
@@ -544,8 +544,9 @@ impl AgentLoop {
         // 提取文件路径（复用 extract_affected_files 的逻辑，但这里需要原始路径）
         let paths: Vec<String> = match tool_name {
             // 单文件操作：file_path 或 path 参数
-            // v1.0.655：write_file 收编进 edit_file，create_file 旧别名保留匹配。
-            "edit_file" | "create_file" | "delete_file" | "remove_file" | "read_file" => args
+            // v1.0.655：write_file 收编进 edit_file，保留 write_file 匹配历史会话事件。
+            "edit_file" | "create_file" | "write_file" | "delete_file" | "remove_file"
+            | "read_file" => args
                 .get("file_path")
                 .or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())

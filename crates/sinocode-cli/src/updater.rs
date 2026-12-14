@@ -32,6 +32,14 @@ pub struct ReleaseInfo {
     pub notes: String,
     /// 发布附件列表
     pub assets: Vec<AssetInfo>,
+    /// 随行的 `SHA256SUMS.txt` 清单文本（匿名兜底路径置 `Some`，U2）
+    ///
+    /// 匿名兜底的资产清单是从清单行反推的，而 `SHA256SUMS.txt` **不含自身行**
+    /// （publish.ps1 / release.yml 的生成口径），`find_sha256_asset` 恒返回
+    /// `None` → 校验被静默跳过。兜底路径把已下载的清单文本随行携带，
+    /// staging 优先用它按行取哈希，不再二次下载。
+    #[serde(default)]
+    pub sha256sums: Option<String>,
 }
 
 /// 发布附件信息
@@ -608,6 +616,7 @@ fn release_from_sums(tag: &str, sums: &str) -> ReleaseInfo {
             GITEE_OWNER, GITEE_REPO, tag
         ),
         notes: String::new(),
+        sha256sums: Some(sums.to_string()),
         assets: assets_from_sums(tag, sums),
     }
 }
@@ -683,6 +692,7 @@ pub async fn check_for_updates(
         .build()?;
 
     let mut releases: Vec<serde_json::Value> = Vec::new();
+    // 「本源完成过一次成功查询」：区别「查过且无更新」与「根本没查成」（U7）。
     let mut gitee_ok = false;
 
     match fetch_all_releases(&client, &token).await {
@@ -699,9 +709,13 @@ pub async fn check_for_updates(
                 Ok(Some(info)) => {
                     tracing::info!("更新检查: API 限流，已通过 tags.atom 兜底发现新版本");
                     // 兜底结果已是「Gitee 侧最高可安装版本」，仍与 GitHub 比较后取更高者。
+                    gitee_ok = true;
                     releases.push(release_info_to_value(&info));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    // atom 可达且确实没有更新 → 这也是一次「完成」的 Gitee 查询
+                    gitee_ok = true;
+                }
                 Err(fallback_err) => {
                     tracing::debug!("更新检查: 匿名兜底也失败: {}", fallback_err);
                 }
@@ -711,15 +725,23 @@ pub async fn check_for_updates(
 
     // GitHub 源：Gitee 已发现更新时也照查，因为 GitHub 可能已发布更高版本
     // （CI 构建完成即发布，不依赖本机）。失败只记日志，不影响 Gitee 结果。
+    let mut github_ok = false;
     match fetch_github_releases(&client).await {
-        Ok(v) => releases.extend(v),
+        Ok(v) => {
+            github_ok = true;
+            releases.extend(v);
+        }
         Err(e) => tracing::debug!("更新检查: GitHub 源不可用: {}", e),
     }
 
+    // U7：两个源都没查成 ≠ 「已是最新」。返回 Err 让调用方区分「检查未完成」
+    // 与「确认无更新」（`--check-update` 此前谎报「当前已是最新版本」，与 GUI
+    // 同场景返回 Err 的口径不一致）。
+    if !gitee_ok && !github_ok {
+        anyhow::bail!("更新检查未完成：Gitee 与 GitHub 两个更新源均不可用");
+    }
+
     if releases.is_empty() {
-        if !gitee_ok {
-            tracing::debug!("更新检查: Gitee 与 GitHub 均不可用，本次跳过");
-        }
         return Ok(None);
     }
 
@@ -746,6 +768,7 @@ pub async fn check_for_updates(
             tag: release["tag_name"].as_str().unwrap_or("").to_string(),
             url: release["html_url"].as_str().unwrap_or("").to_string(),
             notes: release["body"].as_str().unwrap_or("").to_string(),
+            sha256sums: release["sha256sums"].as_str().map(|s| s.to_string()),
             assets: assets_of(release),
         }))
     } else {
@@ -760,6 +783,9 @@ fn release_info_to_value(info: &ReleaseInfo) -> serde_json::Value {
         "tag_name": info.tag,
         "html_url": info.url,
         "body": info.notes,
+        // U2：随行 sums 文本必须无损过 JSON 往返（check_for_updates 胜出条目
+        // 从 Value 重建 ReleaseInfo 时读回），否则兜底路径的校验又会被跳过。
+        "sha256sums": info.sha256sums,
         "assets": info.assets.iter().map(|a| serde_json::json!({
             "name": a.name,
             "browser_download_url": a.browser_download_url,
@@ -817,6 +843,7 @@ fn pick_latest_installable_release<'a>(
             tag: tag.to_string(),
             url: String::new(),
             notes: String::new(),
+            sha256sums: None,
             assets: assets_of(r),
         };
         if find_platform_asset_for(&info, os, arch).is_err() {
@@ -880,6 +907,7 @@ pub async fn check_for_updates_with_url(
         tag: release["tag_name"].as_str().unwrap_or("").to_string(),
         url: release["html_url"].as_str().unwrap_or("").to_string(),
         notes: release["body"].as_str().unwrap_or("").to_string(),
+        sha256sums: release["sha256sums"].as_str().map(|s| s.to_string()),
         assets: assets_of(&release),
     };
     if find_platform_asset_for(&info, target_os(), target_arch()).is_err() {
@@ -990,20 +1018,38 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     // 3. 预先取回期望 SHA256（网络），阻塞段只做盘 I/O 与解包。
     //    多行 SHA256SUMS 里按附件名选行；找不到本附件的行则跳过校验并告警
     //    （不能拿别的文件的哈希硬比，那会让每次安装都假失败）。
-    let expected_sha = match find_sha256_asset(release, &asset.name) {
-        Some(sha_asset) => {
-            let text = download_sha256_checksum(sha_asset).await?;
-            match expected_sha256_for(&text, &asset.name) {
-                Some(hash) => Some(hash),
-                None => {
-                    tracing::warn!("SHA256SUMS 中未找到 {} 的校验和行，跳过校验", asset.name);
-                    None
-                }
+    // U2：匿名兜底的 ReleaseInfo 自带 sums 文本——其资产清单由清单行反推，
+    // SHA256SUMS.txt 不含自身行，find_sha256_asset 恒 None，旧逻辑直接
+    // 「跳过校验」。随行文本优先，其次才走「下载校验和附件」旧路径。
+    let expected_sha = if let Some(inline) = release
+        .sha256sums
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        match expected_sha256_for(inline, &asset.name) {
+            Some(hash) => Some(hash),
+            None => {
+                tracing::warn!("SHA256SUMS 中未找到 {} 的校验和行，跳过校验", asset.name);
+                None
             }
         }
-        None => {
-            tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
-            None
+    } else {
+        match find_sha256_asset(release, &asset.name) {
+            Some(sha_asset) => {
+                let text = download_sha256_checksum(sha_asset).await?;
+                match expected_sha256_for(&text, &asset.name) {
+                    Some(hash) => Some(hash),
+                    None => {
+                        tracing::warn!("SHA256SUMS 中未找到 {} 的校验和行，跳过校验", asset.name);
+                        None
+                    }
+                }
+            }
+            None => {
+                tracing::warn!("未找到 SHA256 校验和文件，跳过校验");
+                None
+            }
         }
     };
 
@@ -1299,10 +1345,19 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
         }
         // 2) 写入新 exe
         if let Err(e) = std::fs::copy(&staged_main, current_exe) {
-            tracing::error!(
-                "pending 应用失败：写入新 exe 失败 {e}；旧 exe 已挪至 {}，请手动恢复",
-                old_bak.display()
-            );
+            // U4：copy 失败必须把旧 exe 挪回来。旧实现只打日志「请手动恢复」，
+            // 磁盘上直接丢了 sinocode.exe。
+            if let Err(rb) = std::fs::rename(&old_bak, current_exe) {
+                tracing::error!(
+                    "pending 应用失败：写入新 exe 失败 {e}；回滚也失败（{rb}），旧 exe 在 {}，请手动恢复",
+                    old_bak.display()
+                );
+            } else {
+                tracing::error!(
+                    "pending 应用失败：写入新 exe 失败 {e}；已回滚旧 exe 到 {}",
+                    current_exe.display()
+                );
+            }
             return None;
         }
         // 3) 附带 rg.exe（best-effort：被占用时下次再试）
@@ -2062,6 +2117,7 @@ mod tests {
             tag: "v0.2.0".to_string(),
             url: "https://github.com/sinocode-community/sinocode/releases/tag/v0.2.0".to_string(),
             notes: "新增 Hook 系统增强".to_string(),
+            sha256sums: None,
             assets: vec![AssetInfo {
                 name: "sinocode-windows-x86_64.exe".to_string(),
                 browser_download_url: "https://example.com/sinocode.exe".to_string(),
@@ -2137,6 +2193,7 @@ mod tests {
             tag: "v1.0.0".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![
                 AssetInfo {
                     name: "sinocode-linux-x86_64.tar.gz".to_string(),
@@ -2180,6 +2237,7 @@ mod tests {
             tag: "v1.0.650".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![
                 AssetInfo {
                     name: "sinocode-macos-amd64.tar.gz".to_string(),
@@ -2224,6 +2282,7 @@ mod tests {
             tag: "v1.0.650".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![AssetInfo {
                 name: "sinocode-macos-amd64.tar.gz".to_string(),
                 browser_download_url: "https://example.com/mac-amd64".to_string(),
@@ -2248,6 +2307,7 @@ mod tests {
             tag: "v1.0.600".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![
                 AssetInfo {
                     name: "SinoCode_CLI_1.0.600_win64.zip".to_string(),
@@ -2285,6 +2345,7 @@ mod tests {
             tag: "v1.0.600".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![
                 AssetInfo {
                     name: "SinoCode_1.0.600_aarch64.dmg".to_string(),
@@ -2366,6 +2427,7 @@ mod tests {
             tag: "v1.0.0".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![
                 AssetInfo {
                     name: "sinocode.exe".to_string(),
@@ -2392,6 +2454,7 @@ mod tests {
             tag: "v1.0.0".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![AssetInfo {
                 name: "sinocode.exe".to_string(),
                 browser_download_url: "https://example.com/exe".to_string(),
@@ -2514,6 +2577,7 @@ mod tests {
             tag: "v1.0.999".to_string(),
             url: "https://example.com".to_string(),
             notes: "".to_string(),
+            sha256sums: None,
             assets: vec![
                 AssetInfo {
                     name: "SinoCode_1.0.999_x64-setup.exe".to_string(),
@@ -3106,6 +3170,7 @@ mod tests {
             tag: best["tag_name"].as_str().unwrap_or("").to_string(),
             url: String::new(),
             notes: String::new(),
+            sha256sums: None,
             assets: assets_of(best),
         };
         let asset = find_platform_asset_for(&info, "windows", "x86_64").expect("应找到 CLI 包");
@@ -3131,6 +3196,7 @@ mod tests {
             tag: "v1.0.601".to_string(),
             url: "https://gitee.com/x/releases/tag/v1.0.601".to_string(),
             notes: "notes".to_string(),
+            sha256sums: None,
             assets: vec![AssetInfo {
                 name: "a.zip".to_string(),
                 browser_download_url: "https://gitee.com/a.zip".to_string(),
@@ -3144,5 +3210,40 @@ mod tests {
         assert_eq!(back[0].name, "a.zip");
         assert_eq!(back[0].browser_download_url, "https://gitee.com/a.zip");
         assert_eq!(back[0].size, 7);
+    }
+
+    /// U2 回归：匿名兜底的 ReleaseInfo 必须随行携带 SHA256SUMS 文本，并无损
+    /// 过 JSON 往返（check_for_updates 从合并列表重建 ReleaseInfo 的通道）。
+    /// 旧实现把已下载的清单文本丢弃，staging 时 find_sha256_asset 在反推的
+    /// 资产清单里找不到校验和文件（SHA256SUMS.txt 不含自身行），校验被静默跳过。
+    #[test]
+    fn test_anon_fallback_release_carries_sums_and_survives_roundtrip() {
+        let sums = "aaaa  SinoCode_1.0.999_x64-setup.exe\nbbbb  SinoCode_CLI_1.0.999_win64.zip\n";
+        let info = release_from_sums("v1.0.999", sums);
+        assert_eq!(
+            info.sha256sums.as_deref(),
+            Some(sums),
+            "兜底 ReleaseInfo 必须随行携带 sums 文本"
+        );
+        // 反推的资产清单里没有 SHA256SUMS.txt 自身 → 旧路径恒跳过校验
+        assert!(
+            find_sha256_asset(&info, "SinoCode_CLI_1.0.999_win64.zip").is_none(),
+            "反推清单不含校验和文件（这正是需要随行文本的原因）"
+        );
+        // 随行文本按附件名选行可用
+        assert_eq!(
+            expected_sha256_for(
+                info.sha256sums.as_deref().unwrap(),
+                "SinoCode_CLI_1.0.999_win64.zip"
+            ),
+            Some("bbbb".to_string())
+        );
+        // JSON 往返不得丢 sums
+        let v = release_info_to_value(&info);
+        assert_eq!(
+            v["sha256sums"].as_str(),
+            Some(sums),
+            "release_info_to_value 必须无损携带 sums"
+        );
     }
 }

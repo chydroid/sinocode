@@ -424,7 +424,11 @@ impl AgentLoop {
 
                     // R3.3e: 更新 self.state 的费用/Token 统计，
                     // 使 cost_cap/token_cap 检查生效（此前仅更新局部变量，配额检查形同虚设）
-                    let usage = self.last_inference_usage.take();
+                    // P2: 账单口径取 InferResult.usage（mid-stream 重试的每次尝试都被
+                    // 真实计费，必须跨尝试累加）；不 take last_inference_usage——它留着
+                    // 最后一次尝试的 usage 供下方 last_usage_token_anchor 建锚（P2b），
+                    // 在这里 take 掉会让锚点永远建不起来。
+                    let usage = result.usage;
                     let model_name = self
                         .last_inference_model
                         .take()
@@ -1114,21 +1118,10 @@ impl AgentLoop {
                     cache_ttl,
                 );
             }
-            self.last_inference_usage = last_usage.clone();
-            // P2: 跨尝试累加 usage（mid-stream 重试每次尝试都被 API 真实计费，
-            // 账单口径必须累加；last_inference_usage 只留最后一次供锚点用）。
-            if let Some(ref u) = last_usage {
-                accumulated_usage = Some(match accumulated_usage {
-                    None => u.clone(),
-                    Some(mut acc) => {
-                        acc.prompt_tokens += u.prompt_tokens;
-                        acc.completion_tokens += u.completion_tokens;
-                        acc.cache_read_input_tokens += u.cache_read_input_tokens;
-                        acc.cache_creation_input_tokens += u.cache_creation_input_tokens;
-                        acc
-                    }
-                });
-            }
+            // P2: last_inference_usage 只留最后一次尝试的 usage，供
+            // last_usage_token_anchor 建锚（锚点输入=最后一次请求的完整上下文）；
+            // 账单口径的跨尝试累计在 InferResult.usage 里走（上方 accumulated_usage）。
+            self.last_inference_usage = last_usage;
 
             // 根据错误类型决定是否重试
             if let Some(err) = stream_error {
@@ -1167,7 +1160,11 @@ impl AgentLoop {
                     entry.function.arguments.push_str(&tc.function.arguments);
                 }
 
-                if attempts < MID_STREAM_MAX_RETRIES && self.is_retryable_stream_error(&err) {
+                // P1: 用户已取消时不再重试（取消语义是不再发起任何请求）
+                if attempts < MID_STREAM_MAX_RETRIES
+                    && self.is_retryable_stream_error(&err)
+                    && !self.cancellation_token.is_cancelled()
+                {
                     attempts += 1;
                     warn!(
                         "流式响应中断但有部分内容（累计 {} 字符），尝试重试 {}/{}",
@@ -1215,11 +1212,21 @@ impl AgentLoop {
                 let mut tool_calls: Vec<(u32, ToolCall)> =
                     accumulated_tool_calls.into_iter().collect();
                 tool_calls.sort_by_key(|(idx, _)| *idx);
-                let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
+                let mut tool_calls: Vec<ToolCall> =
+                    tool_calls.into_iter().map(|(_, tc)| tc).collect();
+                // P1（R13-F6 同款）：用户取消时丢弃全部 tool_calls，只保留已生成正文
+                if self.cancellation_token.is_cancelled() && !tool_calls.is_empty() {
+                    warn!(
+                        "用户取消时丢弃 {} 个 tool_calls（run_single 保留已生成 content）",
+                        tool_calls.len()
+                    );
+                    tool_calls.clear();
+                }
                 return Ok(InferResult {
                     content: accumulated_content,
                     tool_calls,
                     tokens_used: usage_total.unwrap_or(total_tokens),
+                    usage: accumulated_usage,
                 });
             }
 
@@ -1247,11 +1254,21 @@ impl AgentLoop {
 
             let mut tool_calls: Vec<(u32, ToolCall)> = accumulated_tool_calls.into_iter().collect();
             tool_calls.sort_by_key(|(idx, _)| *idx);
-            let tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
+            let mut tool_calls: Vec<ToolCall> = tool_calls.into_iter().map(|(_, tc)| tc).collect();
+            // P1（R13-F6 同款）：用户取消时丢弃全部 tool_calls，只保留已生成正文。
+            // 取消 break 后落在本路径，不丢弃会让 run_single 执行不完整工具调用。
+            if self.cancellation_token.is_cancelled() && !tool_calls.is_empty() {
+                warn!(
+                    "用户取消时丢弃 {} 个 tool_calls（run_single 保留已生成 content）",
+                    tool_calls.len()
+                );
+                tool_calls.clear();
+            }
             return Ok(InferResult {
                 content: accumulated_content,
                 tool_calls,
                 tokens_used: usage_total.unwrap_or(total_tokens),
+                usage: accumulated_usage,
             });
         }
     }

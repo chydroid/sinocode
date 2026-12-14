@@ -65,13 +65,98 @@ pub(crate) async fn git_status(
     let entries = text
         .lines()
         .filter(|l| !l.is_empty())
-        .map(|l| {
-            let status = l.chars().take(2).collect::<String>();
-            let file = l.get(3..).unwrap_or("").trim().to_string();
-            GitStatusEntry { status, file }
-        })
+        .map(parse_porcelain_line)
         .collect();
     Ok(entries)
+}
+
+/// 解析 git status --porcelain=v1 的单行。
+///
+/// - 重命名/拷贝行形如 `R  old -> new`（`C` 同形态），file 取**新路径**；
+/// - 路径含空格/特殊字符时 git 用双引号包裹并做 C 风格转义
+///   （`\t` `\n` `\"` `\\` 与八进制 `\3xx` 等），需还原为真实路径。
+fn parse_porcelain_line(line: &str) -> GitStatusEntry {
+    let status = line.chars().take(2).collect::<String>();
+    let path = line.get(3..).unwrap_or("");
+    let path = if status.contains('R') || status.contains('C') {
+        rename_new_path(path)
+    } else {
+        path
+    };
+    GitStatusEntry {
+        status,
+        file: unquote_git_path(path),
+    }
+}
+
+/// 从 `old -> new` 中取出新路径部分（仍可能是带引号的原始形态）。
+/// 旧路径若是引号串，可能内含 `" -> "`，必须先按转义规则找到闭合引号再分割。
+fn rename_new_path(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
+            }
+        }
+        // i 指向闭合引号（ASCII，字符边界安全）；其后应为 " -> "
+        let after = rest.get(i + 1..).unwrap_or("");
+        after.strip_prefix(" -> ").unwrap_or(path)
+    } else {
+        path.split_once(" -> ").map(|(_, new)| new).unwrap_or(path)
+    }
+}
+
+/// 还原 git C 风格引号路径：去掉包裹双引号并解码转义
+/// （`\a \b \f \n \r \t \v \\ \"` 与八进制 `\nnn`，八进制是 UTF-8 字节）。
+/// 非引号路径保持原有 trim 行为。
+fn unquote_git_path(path: &str) -> String {
+    let Some(inner) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return path.trim().to_string();
+    };
+    let src = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'\\' && i + 1 < src.len() {
+            i += 1;
+            match src[i] {
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'v' => out.push(0x0B),
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'0'..=b'7' => {
+                    let mut val: u32 = 0;
+                    let mut n = 0;
+                    while n < 3 && i < src.len() && (b'0'..=b'7').contains(&src[i]) {
+                        val = val * 8 + (src[i] - b'0') as u32;
+                        i += 1;
+                        n += 1;
+                    }
+                    out.push(val as u8);
+                    continue;
+                }
+                other => {
+                    // 未知转义：原样保留
+                    out.push(b'\\');
+                    out.push(other);
+                }
+            }
+            i += 1;
+        } else {
+            out.push(src[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 获取文件 diff（git diff --no-color <file>）
@@ -171,7 +256,6 @@ pub(crate) async fn compare_files(
         return Err(format!("文件 B 不存在: {}", abs_b.display()));
     }
 
-    // git diff --no-index 返回码：0=相同，1=有差异，>1=错误
     let output = git_command()
         .args([
             "diff",
@@ -184,6 +268,19 @@ pub(crate) async fn compare_files(
         .output()
         .await
         .map_err(|e| format!("执行 git diff --no-index 失败: {}", e))?;
+
+    // git diff --no-index 返回码：0=相同，1=有差异，>1=错误。
+    // 不能只看 stdout 是否为空：git 出错（如参数/环境异常）时 stdout 也为空，
+    // 会被误报成「内容相同」。这里显式检查退出码，非 0/1（含被信号终止）报错。
+    match output.status.code() {
+        Some(0) | Some(1) => {}
+        _ => {
+            return Err(format!(
+                "git diff --no-index 失败: {}",
+                decode_terminal_output(&output.stderr)
+            ));
+        }
+    }
 
     let stdout = decode_terminal_output(&output.stdout).to_string();
     if stdout.is_empty() {
@@ -479,4 +576,87 @@ pub(crate) async fn git_init(state: tauri::State<'_, Arc<AppState>>) -> Result<(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_plain_path() {
+        let e = parse_porcelain_line(" M src/main.rs");
+        assert_eq!(e.status, " M");
+        assert_eq!(e.file, "src/main.rs");
+    }
+
+    #[test]
+    fn parse_rename_takes_new_path() {
+        let e = parse_porcelain_line("R  old.txt -> new.txt");
+        assert_eq!(e.status, "R ");
+        assert_eq!(e.file, "new.txt");
+    }
+
+    #[test]
+    fn parse_rename_with_worktree_modification() {
+        let e = parse_porcelain_line("RM old.txt -> new.txt");
+        assert_eq!(e.status, "RM");
+        assert_eq!(e.file, "new.txt");
+    }
+
+    #[test]
+    fn parse_copy_takes_new_path() {
+        let e = parse_porcelain_line("C  a.txt -> b.txt");
+        assert_eq!(e.status, "C ");
+        assert_eq!(e.file, "b.txt");
+    }
+
+    #[test]
+    fn parse_quoted_rename_with_spaces() {
+        let e = parse_porcelain_line(r#"R  "old name.txt" -> "new name.txt""#);
+        assert_eq!(e.file, "new name.txt");
+    }
+
+    #[test]
+    fn parse_rename_old_path_contains_arrow() {
+        // 旧路径引号串内含 " -> "，不能按第一个箭头分割
+        let e = parse_porcelain_line(r#"R  "a -> b.txt" -> c.txt"#);
+        assert_eq!(e.file, "c.txt");
+    }
+
+    #[test]
+    fn parse_quoted_rename_with_escapes() {
+        let e = parse_porcelain_line(r#"R  "old\t.txt" -> "new\t.txt""#);
+        assert_eq!(e.file, "new\t.txt");
+    }
+
+    #[test]
+    fn parse_non_rename_path_with_arrow_kept() {
+        // 非 R/C 状态不做箭头分割
+        let e = parse_porcelain_line(" M a -> b.txt");
+        assert_eq!(e.file, "a -> b.txt");
+    }
+
+    #[test]
+    fn unquote_octal_utf8() {
+        // "文件.txt" 的 UTF-8 字节八进制转义
+        let e = parse_porcelain_line(r#"?? "\346\226\207\344\273\266.txt""#);
+        assert_eq!(e.status, "??");
+        assert_eq!(e.file, "文件.txt");
+    }
+
+    #[test]
+    fn unquote_backslash_and_quote() {
+        let e = parse_porcelain_line(r#" M "a\\b\"c.txt""#);
+        assert_eq!(e.file, "a\\b\"c.txt");
+    }
+
+    #[test]
+    fn unquote_control_escapes() {
+        assert_eq!(unquote_git_path(r#""a\nb\rc\td""#), "a\nb\rc\td");
+    }
+
+    #[test]
+    fn unquote_plain_path_trimmed() {
+        assert_eq!(unquote_git_path("src/lib.rs "), "src/lib.rs");
+    }
 }

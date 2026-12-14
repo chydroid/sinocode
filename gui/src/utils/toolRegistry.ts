@@ -70,6 +70,8 @@ export function toolRunningTimeoutMs(
 // -----------------------------------------------------------------------------
 
 /// 会修改文件内容/结构的工具（Accept/Reject 与冲突检测共用）
+// v1.0.655：write_file 收编进 edit_file，保留 write_file 作为历史别名条目
+// （旧会话事件里的工具名仍会被 UI 匹配到，diff 预览/冲突检测继续生效）。
 export const FILE_EDITING_TOOL_NAMES: ReadonlySet<string> = new Set([
   "write_file",
   "edit_file",

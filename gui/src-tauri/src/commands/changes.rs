@@ -486,7 +486,12 @@ pub(crate) async fn get_session_changes(
             };
             // 若文件已被删除（如验证后清理的临时文件），磁盘读不到行数，
             // 回退到基线检查点快照统计"删除前创建的行数"，避免显示 0
-            let mut lines_added = count_physical_file_lines(&full_path);
+            // G5: 同步磁盘读移入 spawn_blocking，避免阻塞 async 执行器；
+            // 闭包捕获 owned String，JoinError 时按读取失败处理（计 0，走下方回退）
+            let mut lines_added =
+                tokio::task::spawn_blocking(move || count_physical_file_lines(&full_path))
+                    .await
+                    .unwrap_or(0);
             if lines_added == 0 {
                 if let Ok(cp) = manager.get_checkpoint(&ch.baseline_checkpoint_id).await {
                     lines_added = cp

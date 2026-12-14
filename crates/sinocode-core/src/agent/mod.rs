@@ -1728,6 +1728,9 @@ struct InferResult {
     tool_calls: Vec<ToolCall>,
     /// Token 使用量估算
     tokens_used: u64,
+    /// 跨尝试累计的真实 API usage：mid-stream 重试的每次尝试都被真实计费，
+    /// 账单口径必须累加；锚点口径（`last_inference_usage`）只留最后一次尝试。
+    usage: Option<sinocode_models::types::Usage>,
 }
 
 // =============================================================================

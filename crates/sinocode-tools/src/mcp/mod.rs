@@ -372,6 +372,12 @@ fn take_sse_event(buffer: &[u8]) -> Option<(Vec<u8>, usize)> {
     None
 }
 
+/// 事件内行切分：SSE 规范允许 `\r\n` / `\r` / `\n` 三种行边界，统一切分并
+/// 丢弃空行（`\r\n` 切出的空串）。事件**之间**的边界由 `take_sse_event` 处理。
+fn sse_event_lines(event_text: &str) -> impl Iterator<Item = &str> {
+    event_text.split(['\n', '\r']).filter(|s| !s.is_empty())
+}
+
 // =============================================================================
 // MCP 进度通知
 // =============================================================================
@@ -425,19 +431,40 @@ struct StdioMcpClient {
     tool_list_generation: ToolListGeneration,
 }
 
-/// 处理 stdio 服务器推送的 JSON-RPC 通知。
+/// 处理 stdio 服务器推送的 JSON-RPC 通知与反向请求。
 ///
 /// 由常驻 reader 调用（不再嵌在「等待某个请求响应」的读循环里），因此服务器
 /// 在**完全没有在途请求**时推送的通知也会被实时处理。只做观测与转发：
 /// 工具表变更只推进代次，不在此处重入 `tools/list`（会与在途请求争抢 stdin），
 /// 刷新仍由上层在轮次边界统一做。
-async fn handle_stdio_notification(
+///
+/// M1：带 `id` 且有 `method` 的是服务器→客户端**请求**（如 `ping`），不是通知，
+/// 必须回一个响应，否则服务器永远等不到。经既有 stdin 写通道回空 result
+/// （stdout 仍由 reader 独占，不破坏单流契约）。
+async fn handle_stdio_notification<W: tokio::io::AsyncWrite + Unpin>(
     response: &serde_json::Value,
     pending_requests: &Arc<RwLock<HashMap<u64, CancellationToken>>>,
     generation: &ToolListGeneration,
     progress_tx: Option<&mpsc::UnboundedSender<ProgressNotification>>,
     server_name: &str,
+    reply_stdin: Option<&Arc<tokio::sync::Mutex<W>>>,
 ) {
+    // M1：反向请求（有 id 且有 method）就地回空 result，不当通知吞掉。
+    if let (Some(id), Some(method)) = (
+        response.get("id"),
+        response.get("method").and_then(|m| m.as_str()),
+    ) {
+        if let Some(stdin) = reply_stdin {
+            write_stdio_reverse_response(stdin, id, method, server_name).await;
+        } else {
+            tracing::warn!(
+                "MCP 服务器 [{}] 反向请求 {} 无 stdin 写通道，无法应答",
+                server_name,
+                method
+            );
+        }
+        return;
+    }
     let Some(notif_method) = response.get("method").and_then(|m| m.as_str()) else {
         return;
     };
@@ -521,6 +548,47 @@ async fn handle_stdio_notification(
         _ => {}
     }
     tracing::debug!("跳过 MCP 通知: {:?}", response);
+}
+
+/// M1：向服务器回写反向请求的空 result 响应（id 原样回显）。
+///
+/// 走既有 stdin 写通道（与请求侧同一把锁），不触碰 reader 独占的 stdout。
+/// 写失败只记日志：反向请求多为 ping/采样，不应影响主请求流。
+async fn write_stdio_reverse_response<W: tokio::io::AsyncWrite + Unpin>(
+    stdin: &Arc<tokio::sync::Mutex<W>>,
+    id: &serde_json::Value,
+    method: &str,
+    server_name: &str,
+) {
+    let resp = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {}
+    });
+    let line = format!("{}\n", resp);
+    let mut guard = stdin.lock().await;
+    use tokio::io::AsyncWriteExt;
+    if let Err(e) = guard.write_all(line.as_bytes()).await {
+        tracing::warn!(
+            "MCP 服务器 [{}] 反向请求 {} 应答写入失败: {}",
+            server_name,
+            method,
+            e
+        );
+    } else if let Err(e) = guard.flush().await {
+        tracing::warn!(
+            "MCP 服务器 [{}] 反向请求 {} 应答 flush 失败: {}",
+            server_name,
+            method,
+            e
+        );
+    } else {
+        tracing::debug!(
+            "MCP 服务器 [{}] 反向请求 {} 已回空 result",
+            server_name,
+            method
+        );
+    }
 }
 
 /// stdout EOF 时构造诊断文本（保留 stderr 尾部，与旧读循环口径一致）。
@@ -767,6 +835,8 @@ impl StdioMcpClient {
         let progress_tx = self.progress_tx.clone();
         let server_name = self.config.name.clone();
         let stderr_for_eof = stderr_output.clone();
+        // M1：反向请求应答走既有 stdin 写通道（stdout 仍由 reader 独占）
+        let stdin_reply = self.stdin.clone();
         self.reader_handle = Some(stdio_reader::spawn_stdio_reader(
             BufReader::new(stdout),
             router,
@@ -775,8 +845,17 @@ impl StdioMcpClient {
                 let gen = generation.clone();
                 let tx = progress_tx.clone();
                 let name = server_name.clone();
+                let reply = stdin_reply.clone();
                 async move {
-                    handle_stdio_notification(&value, &pending, &gen, tx.as_ref(), &name).await;
+                    handle_stdio_notification(
+                        &value,
+                        &pending,
+                        &gen,
+                        tx.as_ref(),
+                        &name,
+                        reply.as_ref(),
+                    )
+                    .await;
                 }
             },
             move || build_stdio_eof_reason(&stderr_for_eof),
@@ -1718,14 +1797,29 @@ impl McpHttpClient {
         expected_id: u64,
         result: &mut serde_json::Value,
     ) -> ToolResult<Option<serde_json::Value>> {
-        // 解析事件中的 data 行（兼容 "data: " 和 "data:" 两种格式）
-        for line in event_text.split('\n') {
-            let Some(data) = line
-                .strip_prefix("data:")
-                .map(|s| s.strip_prefix(' ').unwrap_or(s))
-            else {
-                continue;
-            };
+        // M2：事件内行边界按 SSE 规范统一切（\r\n / \r / \n）；多行 `data:`
+        // 以 \n 拼接成单一负载后整体解析（EventSource 口径）。此前按 \n 逐行
+        // 各自解析，多行 JSON 被拆碎后每行都解析失败、静默丢弃（工具返回
+        // Ok(Null)）；事件内纯 \r 行边界也不切。
+        let mut data_lines: Vec<&str> = Vec::new();
+        for line in sse_event_lines(event_text) {
+            if let Some(data) = line.strip_prefix("data:") {
+                data_lines.push(data.strip_prefix(' ').unwrap_or(data));
+            }
+        }
+        if data_lines.is_empty() {
+            return Ok(None);
+        }
+        // 拼接整体解析失败时退回逐行解析：兼容把多条 JSON-RPC 消息塞进同一
+        // 事件 data 行的非规范服务器（旧实现逐行口径）。
+        let joined = data_lines.join("\n");
+        let mut payloads: Vec<&str> = Vec::new();
+        if serde_json::from_str::<serde_json::Value>(&joined).is_ok() {
+            payloads.push(joined.as_str());
+        } else {
+            payloads.extend(data_lines.iter().copied());
+        }
+        for data in payloads {
             let Ok(data_value) = serde_json::from_str::<serde_json::Value>(data) else {
                 continue;
             };

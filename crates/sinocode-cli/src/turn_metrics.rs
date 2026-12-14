@@ -24,7 +24,8 @@ use std::time::Duration;
 
 /// 写文件类工具白名单（与 TUI 卡片 diff 解析、`extract_file_path` 同口径）
 fn is_write_tool(name: &str) -> bool {
-    matches!(name, "edit_file")
+    // v1.0.655：write_file 收编进 edit_file，保留 write_file 匹配历史会话事件。
+    matches!(name, "edit_file" | "write_file")
 }
 
 /// 从工具参数 JSON 提取目标文件路径（`file_path` 优先，回退 `path`）

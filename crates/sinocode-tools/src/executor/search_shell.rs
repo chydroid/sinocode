@@ -567,11 +567,18 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32) -> bool {
     let re = DANGER_RE.get_or_init(|| {
         match regex::Regex::new(
             r"(?xi)
-            \|\s*(?:(?:sudo|doas|env|nohup|command|exec|setsid)\s+)*(sh|bash|zsh)\b  # 管道到 shell（含 sudo/env 包装）
+            # 管道右段命令前缀（可重复）：包装词 | 环境赋值/含=选项 | 选项[+一个值]。
+            # F5：旧版包装词后只允许紧跟 shell 词，`sudo -u root bash` 带选项即逃逸。
+            # 选项吃掉其后一个「值」token（首字符不是 - 也不含 =），与
+            # sandbox permission.rs 的 has_pipe_to_shell 状态机同口径；
+            # `sudo -i bash` 这类无值选项后直接接 shell 词。
+            # 注意：regex crate 不支持 look-around，值 token 不能写排除式断言，
+            # 只能用字符类约束（首字符非 -/=/空白/|/;，整体不含 =/空白/|/;）。
+            \|\s*(?:(?:sudo|doas|env|nohup|command|exec|setsid|nice|time)\s+|[^\s|;]*=[^\s|;]*\s+|-{1,2}[^\s|;=]+\s+(?:[^-\s|;=][^=\s|;]*\s+)?)*(?:sh|bash|zsh)\b  # 管道到 shell（含 sudo/env 包装与选项）
             | \|/bin/(sh|bash)             # 管道到 /bin/sh
             | \|/usr/bin/(sh|bash)         # 管道到 /usr/bin/sh
             | base64\s+.*\|\s*(sh|bash)    # base64 解码后管道到 shell
-            | (curl|wget)\b.*\|\s*(?:(?:sudo|doas|env|nohup|command|exec|setsid)\s+)*(sh|bash|zsh)\b # curl/wget 管道到 shell（含 sudo 包装）
+            | (curl|wget)\b.*\|\s*(?:(?:sudo|doas|env|nohup|command|exec|setsid|nice|time)\s+|[^\s|;]*=[^\s|;]*\s+|-{1,2}[^\s|;=]+\s+(?:[^-\s|;=][^=\s|;]*\s+)?)*(?:sh|bash|zsh)\b # curl/wget 管道到 shell（含 sudo 包装）
             | \|\s*env\s+(sh|bash)         # env sh/bash
             | \binvoke-webrequest\b.*\|\s*iex # PowerShell 下载并执行
             | \biwr\b.*\|\s*iex            # iwr 别名下载并执行

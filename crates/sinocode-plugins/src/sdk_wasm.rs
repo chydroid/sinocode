@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::hooks::{HookContext, HookEvent};
 use crate::sdk::{Extension, ExtensionHookOutcome};
@@ -62,6 +62,22 @@ use bindings::Extension as WasmWorld;
 const WASM_DISPATCH_EPOCH_TICKS: u64 = 500;
 const EPOCH_TICK_MS: u64 = 10;
 
+/// 宿主侧兜底超时：与 epoch deadline 等长（500 tick × 10ms = 5 秒）。
+///
+/// epoch 只在 guest 指令执行时检查——guest 经 wasip2 clocks/poll 挂起的
+/// 长计时器不消耗指令，宿主 `await` 会一直等下去。因此在宿主侧对
+/// instantiate/dispatch 的 await 再套一层 `tokio::time::timeout`，超时按
+/// trap 折算（工具路径 fail-closed，非工具路径吞掉），epoch 机制保持不变。
+const WASM_DISPATCH_TIMEOUT: Duration =
+    Duration::from_millis(WASM_DISPATCH_EPOCH_TICKS * EPOCH_TICK_MS);
+
+/// 单个 Store 的线性内存上限：256 MiB。
+///
+/// hook 是短小的判定/改写计算，正常扩展远低于此值；上限防 guest 用
+/// memory.grow 无限吃宿主内存（epoch 只限时间不限空间）。注意 wasmtime
+/// 语义：该限额对**每条**线性内存分别生效（component 通常单内存）。
+const WASM_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+
 /// 共享 Engine（进程一份：epoch tick 线程一份、编译缓存随 Engine）
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
@@ -92,6 +108,8 @@ struct HostState {
     extension_id: String,
     table: wasmtime::component::ResourceTable,
     wasi: wasmtime_wasi::WasiCtx,
+    /// Store 资源限额（内存上限，经 `Store::limiter` 接入）
+    limits: StoreLimits,
 }
 
 impl wasmtime::component::HasData for HostState {
@@ -152,8 +170,12 @@ impl WasmExtension {
                 extension_id: self.id.clone(),
                 table: wasmtime::component::ResourceTable::new(),
                 wasi: wasmtime_wasi::WasiCtxBuilder::new().build(),
+                limits: StoreLimitsBuilder::new()
+                    .memory_size(WASM_MEMORY_LIMIT_BYTES)
+                    .build(),
             },
         );
+        store.limiter(|s| &mut s.limits);
         store.set_epoch_deadline(WASM_DISPATCH_EPOCH_TICKS);
 
         let mut linker: Linker<HostState> = Linker::new(engine());
@@ -166,15 +188,30 @@ impl WasmExtension {
             return self.outcome_for_trap(event, format!("host 接线失败: {e}"));
         }
 
-        let bindings =
-            match WasmWorld::instantiate_async(&mut store, &self.component, &linker).await {
-                Ok(b) => b,
-                Err(e) => {
-                    // import/export 面与 WIT 契约不符（版本漂移/伪扩展）在链接期暴露
-                    tracing::error!("扩展 '{}' 实例化失败: {}", self.id, e);
-                    return self.outcome_for_trap(event, format!("实例化失败: {e}"));
-                }
-            };
+        // 宿主侧兜底超时（见 WASM_DISPATCH_TIMEOUT 注释）：实例化含 guest
+        // 初始化代码，同样可能经 clocks/poll 挂起，与 dispatch 一并覆盖。
+        let bindings = match tokio::time::timeout(
+            WASM_DISPATCH_TIMEOUT,
+            WasmWorld::instantiate_async(&mut store, &self.component, &linker),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                // import/export 面与 WIT 契约不符（版本漂移/伪扩展）在链接期暴露
+                tracing::error!("扩展 '{}' 实例化失败: {}", self.id, e);
+                return self.outcome_for_trap(event, format!("实例化失败: {e}"));
+            }
+            Err(_elapsed) => {
+                return self.outcome_for_trap(
+                    event,
+                    format!(
+                        "实例化超时（>{}ms，宿主兜底）",
+                        WASM_DISPATCH_TIMEOUT.as_millis()
+                    ),
+                );
+            }
+        };
 
         // WIT 未定义 provider 观测事件。折叠到任何现有变体都会让 guest 把
         // 只读观测误认成可改写的 PrepareRequest / FinishTurn，因此直接不派发
@@ -183,13 +220,23 @@ impl WasmExtension {
             return ExtensionHookOutcome::Silent;
         };
         let wit_ctx = to_wit_context(&context);
-        match bindings
-            .sinocode_extension_hooks()
-            .call_dispatch(&mut store, wit_event, &wit_ctx)
-            .await
+        match tokio::time::timeout(
+            WASM_DISPATCH_TIMEOUT,
+            bindings
+                .sinocode_extension_hooks()
+                .call_dispatch(&mut store, wit_event, &wit_ctx),
+        )
+        .await
         {
-            Ok(outcome) => from_wit_outcome(outcome),
-            Err(trap) => self.outcome_for_trap(event, format!("{trap}")),
+            Ok(Ok(outcome)) => from_wit_outcome(outcome),
+            Ok(Err(trap)) => self.outcome_for_trap(event, format!("{trap}")),
+            Err(_elapsed) => self.outcome_for_trap(
+                event,
+                format!(
+                    "dispatch 超时（>{}ms，宿主兜底）",
+                    WASM_DISPATCH_TIMEOUT.as_millis()
+                ),
+            ),
         }
     }
 

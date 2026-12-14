@@ -256,8 +256,8 @@ $contracts = @(
         note = '请求侧必须向分发器注册 oneshot 再写 stdin；退回直读 stdout 会让并发响应重新需要「代读暂存表」。注意 needle 不能含会被 rustfmt 折行的 `self.router.register(`'
     },
     @{
-        id = 'mcp-stdio-notification-handler'; needle = 'handle_stdio_notification(&value,'; minFiles = 1
-        note = '常驻 reader 读到的通知必须交给宿主处理器（取消 / 进度 / 日志 / 工具表变更），空回调等于空闲期推送被吞'
+        id = 'mcp-stdio-notification-handler'; needle = 'handle_stdio_notification('; minFiles = 1
+        note = '常驻 reader 读到的通知必须交给宿主处理器（取消 / 进度 / 日志 / 工具表变更），空回调等于空闲期推送被吞。needle 只取函数调用名：M1 后 6 参调用被 rustfmt 折行，`(&value,` 串会静默失效；tests.rs 由生产文件过滤排除，定义带泛型 `<W` 不匹配此串'
     },
     @{
         id = 'session-message-id-migration'; needle = 'ensure_message_ids(&data.id,'; minFiles = 3

@@ -5,8 +5,8 @@
 //   仅靠 update_pending.json 一个文件标记更新状态，避免锁文件/多种状态打架。
 //
 // 下载落盘完成态：
-//   下载到 .part 临时文件，HTTP 200 + 文件大小校验通过后才 rename 为 .exe，
-//   防止“文件尚未完整写入就触发安装”。
+//   下载到 .part 临时文件，HTTP 200 + 文件大小 + SHA256（拉同目录 SHA256SUMS.txt
+//   按基名选行比对）校验通过后才 rename 为 .exe，防止“文件尚未完整写入就触发安装”。
 //
 // 外部安装引导（跨平台）：
 //   所有复杂逻辑（自杀退出 → 拉起安装器）由各平台的独立引导脚本处理
@@ -21,6 +21,7 @@
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::Emitter;
@@ -436,7 +437,8 @@ fn parse_versions_from_atom(xml: &str) -> Vec<String> {
 }
 
 /// 把 SHA256SUMS.txt 的每一行转成资产 JSON（下载 URL 按 Gitee 附件路径约定拼接）。
-/// size 记 0（兜底路径拿不到 size；下载侧的完整性由 SHA256 校验兜底）。
+/// size 记 0（兜底路径拿不到 size；下载侧完整性由 `download_to_file` 拉同目录
+/// SHA256SUMS.txt 按基名校验保证，失败不落地、不进安装）。
 fn release_json_from_sums(tag: &str, sums: &str) -> serde_json::Value {
     let assets: Vec<serde_json::Value> = sums
         .lines()
@@ -682,6 +684,138 @@ fn is_cli_zip_for_os(name: &str, os: &str) -> bool {
 // download_update：后台下载（带事件推送）
 // =============================================================================
 
+/// 从下载 URL 提取安全的附件文件名（与 CLI R13-UPDATE-002 同款拒绝规则）。
+///
+/// 文件名取自 URL 末段（远端元数据，不可信）：含路径分隔符（`/`、`\`）、`..`
+/// 或盘符/ADS 冒号（`C:x.exe` 是盘符相对路径，`x.exe:stream` 是 NTFS ADS）时
+/// `dest_dir.join` 会逃出目标目录；空名会把目录本身当目标。不安全一律 `None`。
+fn safe_update_filename(url: &str) -> Option<String> {
+    let filename = url
+        .split('/')
+        .next_back()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains(':')
+    {
+        return None;
+    }
+    Some(filename.to_string())
+}
+
+/// 附件 URL 同目录的 `SHA256SUMS.txt` 地址（publish.ps1 / release.yml 均以
+/// 兄弟资产发布校验清单，`SHA256SUMS.txt` 不含自身行）。
+fn sha256_sums_url_for(asset_url: &str) -> Option<String> {
+    let (base, _tail) = asset_url.rsplit_once('/')?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(format!("{}/SHA256SUMS.txt", base))
+}
+
+/// 从 SHA256SUMS.txt 文本选出 `file_name` 的期望哈希（与 CLI
+/// `updater.rs::expected_sha256_for` 同语义）：
+/// 单行清单取首个 token；多行按基名匹配（`*` 二进制前缀与相对路径前缀剥掉，
+/// 大小写不敏感）。找不到本文件的行返回 `None`，不能拿别的文件的哈希硬比。
+fn expected_sha256_for(checksum_text: &str, file_name: &str) -> Option<String> {
+    let lines: Vec<&str> = checksum_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() <= 1 {
+        return lines
+            .first()
+            .and_then(|l| l.split_whitespace().next())
+            .map(|s| s.to_lowercase());
+    }
+    for line in lines {
+        let mut it = line.split_whitespace();
+        let (Some(hash), Some(name)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let name = name.trim_start_matches('*');
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if base.eq_ignore_ascii_case(file_name) {
+            return Some(hash.to_lowercase());
+        }
+    }
+    None
+}
+
+/// 流式计算文件 SHA256（hex 小写）。
+fn sha256_hex_of_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("打开文件计算 SHA256 失败: {}", e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读文件计算 SHA256 失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// 下载完整性校验（U1）：拉同目录 `SHA256SUMS.txt` 按基名选行，比对文件 SHA256。
+///
+/// 校验未通过（拉清单失败 / 清单无此文件行 / 哈希不匹配）一律 Err、不进安装——
+/// 下载产物会经 `install_update.cmd` 的 `"%SETUP%" /S` 以用户权限静默执行，
+/// 未校验的包不得落地（「失败不进安装」）。哈希不匹配即文件被篡改/截断/
+/// 旧版同名残留，当场删除；清单暂不可用时保留文件（可能瞬时网络故障，重试续用）。
+async fn verify_downloaded_sha256(
+    file_path: &Path,
+    logical_name: &str,
+    asset_url: &str,
+) -> Result<(), String> {
+    let sums_url = sha256_sums_url_for(asset_url)
+        .ok_or_else(|| format!("无法从下载 URL 推导 SHA256SUMS.txt 地址: {}", asset_url))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("SinoCode-AutoUpdate/1.0")
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let resp = client
+        .get(&sums_url)
+        .send()
+        .await
+        .map_err(|e| format!("拉取 SHA256SUMS.txt 失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("拉取 SHA256SUMS.txt 失败: HTTP {}", resp.status()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {}", e))?;
+    let expected = expected_sha256_for(&text, logical_name)
+        .ok_or_else(|| format!("SHA256SUMS.txt 中未找到 {} 的校验行", logical_name))?;
+
+    let path_buf = file_path.to_path_buf();
+    let actual = tokio::task::spawn_blocking(move || sha256_hex_of_file(&path_buf))
+        .await
+        .map_err(|e| format!("计算 SHA256 失败: {}", e))??;
+
+    if actual != expected {
+        let _ = std::fs::remove_file(file_path);
+        return Err(format!(
+            "SHA256 校验失败（文件已删除）：期望 {}，实际 {}",
+            expected, actual
+        ));
+    }
+    Ok(())
+}
+
 pub async fn download_to_file(
     url: &str,
     dest_dir: &Path,
@@ -691,22 +825,19 @@ pub async fn download_to_file(
     // 准备目录
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("Create update dir failed: {}", e))?;
 
-    // 从 URL 推断文件名
-    let filename = url
-        .split('/')
-        .next_back()
-        .unwrap_or("update.bin")
-        .split('?')
-        .next()
-        .unwrap_or("update.bin");
+    // 从 URL 推断文件名（远端元数据不可信：分隔符/`..`/盘符冒号一律拒绝，U3）
+    let filename = safe_update_filename(url)
+        .ok_or_else(|| format!("不安全的下载文件名，已拒绝下载: {}", url))?;
 
-    let final_path = dest_dir.join(filename);
+    let final_path = dest_dir.join(&filename);
     let part_path = dest_dir.join(format!("{}.part", filename));
 
-    // 如果目标文件已经存在且大小匹配，直接返回（断点续传简化版）
+    // 如果目标文件已经存在且大小匹配，SHA256 校验通过才复用（断点续传简化版）。
+    // 复用失败直接返回 Err：不匹配的残留已被删除，重试会全新下载。
     if final_path.exists() && expected_size > 0 {
         if let Ok(meta) = std::fs::metadata(&final_path) {
             if meta.len() == expected_size {
+                verify_downloaded_sha256(&final_path, &filename, url).await?;
                 return Ok(final_path);
             }
         }
@@ -796,6 +927,9 @@ pub async fn download_to_file(
             ));
         }
     }
+
+    // SHA256 校验（U1）：.part 校验通过才 rename 落地，失败不进安装
+    verify_downloaded_sha256(&part_path, &filename, url).await?;
 
     // 原子 rename
     std::fs::rename(&part_path, &final_path)
@@ -1864,5 +1998,141 @@ mod tests {
             "SinoCode_1.0.650_x64-setup.exe",
             "windows"
         ));
+    }
+
+    /// U3：URL 末段是远端不可信元数据，路径分隔符 / `..` / 盘符与 ADS 冒号
+    /// 一律拒绝，防止 `dest_dir.join` 逃出下载目录；查询串必须剥掉。
+    #[test]
+    fn test_safe_update_filename_rejects_traversal() {
+        // 正常文件名与带查询串：剥离 ?query 后返回基名
+        assert_eq!(
+            safe_update_filename("https://h/d/SinoCode_1.0.650_x64-setup.exe").as_deref(),
+            Some("SinoCode_1.0.650_x64-setup.exe")
+        );
+        assert_eq!(
+            safe_update_filename("https://h/d/setup.exe?x=1").as_deref(),
+            Some("setup.exe")
+        );
+
+        // 反斜杠分隔符（Windows 路径注入）
+        assert_eq!(safe_update_filename(r"https://h/d/..\evil.exe"), None);
+        assert_eq!(safe_update_filename(r"https://h/d/a\b.exe"), None);
+        // `..` 上跳
+        assert_eq!(safe_update_filename("https://h/d/..evil.exe"), None);
+        // 盘符相对路径 `C:x.exe` 与 NTFS ADS `x.exe:stream`
+        assert_eq!(safe_update_filename("https://h/d/C:x.exe"), None);
+        assert_eq!(safe_update_filename("https://h/d/x.exe:ads"), None);
+        // URL 末段为空：会把目录本身当目标
+        assert_eq!(safe_update_filename("https://h/dir/"), None);
+        assert_eq!(safe_update_filename(""), None);
+    }
+
+    /// U1：SHA256SUMS.txt 是附件的同目录兄弟资产；URL 无斜杠无法推导 → None。
+    #[test]
+    fn test_sha256_sums_url_sibling_derivation() {
+        assert_eq!(
+            sha256_sums_url_for("https://gitee.com/chydroid/sinocode/att/123").as_deref(),
+            Some("https://gitee.com/chydroid/sinocode/att/SHA256SUMS.txt")
+        );
+        assert_eq!(
+            sha256_sums_url_for("https://h/d/setup.exe?x=1").as_deref(),
+            Some("https://h/d/SHA256SUMS.txt")
+        );
+        // 无斜杠 / 斜杠前为空：推导不出同目录地址
+        assert_eq!(sha256_sums_url_for("setup.exe"), None);
+        assert_eq!(sha256_sums_url_for("/setup.exe"), None);
+    }
+
+    /// U1：多行清单必须按**本附件基名**选行（CLI updater.rs 同语义），
+    /// 不能拿首行（安装包）的哈希硬比 CLI zip；`*` 二进制前缀与相对路径
+    /// 前缀剥掉、大小写不敏感；找不到本文件的行 → None。
+    #[test]
+    fn test_expected_sha256_for_multiline_picks_basename() {
+        let sums = "AAAA  SinoCode_1.0.650_x64-setup.exe\nBBBB  SinoCode_CLI_1.0.650_win64.zip\n";
+        // 按基名各取各的哈希（旧实现恒取首 token → CLI zip 校验必败）
+        assert_eq!(
+            expected_sha256_for(sums, "SinoCode_1.0.650_x64-setup.exe").as_deref(),
+            Some("aaaa")
+        );
+        assert_eq!(
+            expected_sha256_for(sums, "SinoCode_CLI_1.0.650_win64.zip").as_deref(),
+            Some("bbbb")
+        );
+        // 基名匹配大小写不敏感，哈希统一小写
+        assert_eq!(
+            expected_sha256_for(sums, "sinocode_cli_1.0.650_WIN64.zip").as_deref(),
+            Some("bbbb")
+        );
+        // 清单里没有本文件的行 → None，不得借用别的文件的哈希
+        assert_eq!(expected_sha256_for(sums, "other.exe"), None);
+
+        // sha256sum 二进制模式的 `*` 前缀 + 相对路径前缀都要剥掉
+        let sums_prefixed = "CCCC  *./dist/sinocode-windows-amd64.exe.zip\nDDDD  other.tar.gz\n";
+        assert_eq!(
+            expected_sha256_for(sums_prefixed, "sinocode-windows-amd64.exe.zip").as_deref(),
+            Some("cccc")
+        );
+        // 反斜杠相对路径前缀同样按基名匹配
+        let sums_backslash = "EEEE  dist\\win\\setup.exe\nFFFF  x.zip\n";
+        assert_eq!(
+            expected_sha256_for(sums_backslash, "setup.exe").as_deref(),
+            Some("eeee")
+        );
+
+        // 单行裸哈希清单：首 token 即期望值（可带文件名后缀），小写化
+        assert_eq!(
+            expected_sha256_for("ABCD\n", "any.exe").as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(
+            expected_sha256_for("ABCD  any.exe", "any.exe").as_deref(),
+            Some("abcd")
+        );
+        // 空清单
+        assert_eq!(expected_sha256_for("", "x.exe"), None);
+        assert_eq!(expected_sha256_for("\n  \n", "x.exe"), None);
+    }
+
+    /// U1：流式 SHA256 用 NIST 已知向量验证（"abc" 的标准 SHA256）。
+    #[test]
+    fn test_sha256_hex_of_file_known_vector() {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode_update_sha256_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("abc.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            sha256_hex_of_file(&path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// U3：download_to_file 必须在发起任何网络请求前拒绝不安全文件名。
+    #[tokio::test]
+    async fn test_download_to_file_rejects_unsafe_filename() {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode_update_reject_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 路径穿越（反斜杠 + `..`）与空末段：一律 Err，不落任何文件
+        for url in [r"https://h/d/..\evil.exe", "https://h/dir/"] {
+            let err = download_to_file(url, &dir, 0, None::<fn(DownloadProgress)>)
+                .await
+                .expect_err("不安全文件名必须被拒绝");
+            assert!(
+                err.contains("不安全的下载文件名"),
+                "应为文件名拒绝错误，got: {err}"
+            );
+        }
+        // 目录可能被创建，但不得有任何下载产物（含 .part）
+        if dir.exists() {
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                0,
+                "拒绝后不得留下任何文件"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7434,6 +7434,306 @@ async fn mid_stream_retry_does_not_corrupt_tool_call_arguments() {
     assert_eq!(args["path"], "a.txt");
 }
 
+/// P2 回归：mid-stream 重试的每次尝试都被 API 真实计费，账单口径必须跨尝试
+/// 累加；而上下文锚点只需要最后一次尝试的 usage（其输入=最后一次请求的完整
+/// 上下文）。两次尝试各带 usage：u1=(10,4)、u2=(20,6)。
+struct RetryUsageProvider {
+    attempts: std::sync::atomic::AtomicUsize,
+    config: ProviderConfig,
+}
+
+impl RetryUsageProvider {
+    fn new() -> Self {
+        Self {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            config: ProviderConfig::openai("mock-key"),
+        }
+    }
+
+    fn usage(prompt: u32, completion: u32) -> Usage {
+        Usage {
+            cache_fields_reported: true,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            ..Default::default()
+        }
+    }
+
+    fn chunk(content: &str, usage: Usage, finish_reason: Option<&str>) -> ChatStreamChunk {
+        ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "retry-usage".to_string(),
+            model: "mock".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: Some(content.to_string()),
+                    tool_calls: None,
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: finish_reason.map(|s| s.to_string()),
+            }],
+            usage: Some(usage),
+            thinking_signature: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for RetryUsageProvider {
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(sinocode_models::error::ModelError::UnsupportedFeature(
+            "仅流式".to_string(),
+        ))
+    }
+
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let attempt = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt == 0 {
+            // 第一次尝试：已上报 usage（u1）后连接重置——该次尝试已被真实计费
+            Ok(Box::new(futures::stream::iter(vec![
+                Ok(Self::chunk("第一段", Self::usage(10, 4), None)),
+                Err(sinocode_models::error::ModelError::ApiError(
+                    "connection reset by peer".to_string(),
+                )),
+            ])))
+        } else {
+            Ok(Box::new(futures::stream::iter(vec![Ok(Self::chunk(
+                "，第二段。",
+                Self::usage(20, 6),
+                Some("stop"),
+            ))])))
+        }
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_retry_sums_usage_for_billing_keeps_last_for_anchor() {
+    let mut agent = create_test_agent(RetryUsageProvider::new());
+    let request = ChatRequest::new("mock-model", vec![ChatMessage::user("总结")]);
+    let result = agent
+        .infer_stream(request)
+        .await
+        .expect("中途重试后应成功返回");
+    assert_eq!(result.content, "第一段，第二段。", "两次尝试的正文应都保留");
+
+    let summed = result.usage.as_ref().expect("账单口径应有真实 usage");
+    assert_eq!(
+        (
+            summed.prompt_tokens,
+            summed.completion_tokens,
+            summed.total_tokens
+        ),
+        (30, 10, 40),
+        "账单口径必须跨尝试累加（每次尝试都被 API 真实计费），漏计/双计都会错账"
+    );
+
+    let last = agent
+        .last_inference_usage
+        .as_ref()
+        .expect("last_inference_usage 应保留最后一次尝试的 usage（供锚点用）");
+    assert_eq!(
+        (last.prompt_tokens, last.completion_tokens),
+        (20, 6),
+        "锚点口径必须是最后一次尝试（其输入=完整上下文），不是累加值"
+    );
+}
+
+/// P2/P2b 回归（run_single 调用点）：账单口径取 InferResult.usage（跨尝试累加），
+/// 且不得提前 take last_inference_usage——锚点在助手消息入列后才建立，依赖它。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn run_single_bills_cross_attempt_sum_and_keeps_anchor_usage() {
+    let _lock = crate::test_env_lock();
+    let dir = tempfile::tempdir().expect("创建 tempdir 失败");
+    let old_home = std::env::var("SINOCODE_HOME").ok();
+    std::env::set_var("SINOCODE_HOME", dir.path());
+    crate::trajectory::reset_writers();
+
+    let mut agent = create_test_agent(RetryUsageProvider::new());
+    // 单轮收尾：文本响应直接结束，整个 run_single 只发生一次 infer_stream 调用
+    // （内部含一次 mid-stream 重试），账单断言才是确定值。
+    agent.config.max_iterations = 1;
+    let result = agent
+        .run_single("总结进展".to_string())
+        .await
+        .expect("run_single 应成功");
+    assert!(result.success, "文本响应应成功: {}", result.message);
+
+    assert_eq!(
+        (
+            agent.state.total_input_tokens,
+            agent.state.total_output_tokens
+        ),
+        (30, 10),
+        "账单口径必须是两次尝试之和（输入 30=10+20 / 输出 10=4+6）——\
+         漏计重试=少计费，双计=重复计费"
+    );
+    let last = agent
+        .last_inference_usage
+        .as_ref()
+        .expect("提前 take last_inference_usage 会让锚点永远建不起来（P2b）");
+    assert_eq!(
+        (last.prompt_tokens, last.completion_tokens),
+        (20, 6),
+        "锚点口径必须是最后一次尝试"
+    );
+    assert!(
+        agent.state.token_anchor.is_some(),
+        "run_single 建锚依赖 last_inference_usage，被提前 take 时锚点永远为 None"
+    );
+
+    crate::trajectory::reset_writers();
+    match old_home {
+        Some(v) => std::env::set_var("SINOCODE_HOME", v),
+        None => std::env::remove_var("SINOCODE_HOME"),
+    }
+}
+
+/// P1 回归（与 stream_inference 的 R13-F6 同款语义）：用户取消时丢弃全部
+/// tool_calls、只保留已生成正文。不丢弃会让 run_single 执行用户已叫停的调用。
+/// 流在发出正文 + 完整 tool_call 后挂起；首块/末块被消费后才触发取消，
+/// 保证 tool_calls 已累积、再断言取消路径把它清空。
+struct CancelMidStreamProvider {
+    config: ProviderConfig,
+    chunk_consumed: Arc<tokio::sync::Notify>,
+}
+
+impl CancelMidStreamProvider {
+    fn new() -> Self {
+        Self {
+            config: ProviderConfig::openai("mock-key"),
+            chunk_consumed: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn chunk(
+        content: Option<&str>,
+        tool_call_args: Option<&str>,
+        finish_reason: Option<&str>,
+    ) -> ChatStreamChunk {
+        ChatStreamChunk {
+            capture_warnings: Vec::new(),
+            capture_logprob_mode: None,
+            prompt_token_ids: None,
+            completion_token_ids: None,
+            per_token_logps: None,
+            id: "cancel-mid".to_string(),
+            model: "mock".to_string(),
+            choices: vec![sinocode_models::types::StreamChoice {
+                index: 0,
+                delta: sinocode_models::types::DeltaMessage {
+                    content: content.map(|s| s.to_string()),
+                    tool_calls: tool_call_args.map(|args| {
+                        vec![sinocode_models::types::ToolCallDelta {
+                            index: 0,
+                            id: Some("call_cancel".to_string()),
+                            name: Some("read_file".to_string()),
+                            arguments: Some(args.to_string()),
+                        }]
+                    }),
+                    thinking: None,
+                    reasoning_content: None,
+                },
+                finish_reason: finish_reason.map(|s| s.to_string()),
+            }],
+            usage: None,
+            thinking_signature: None,
+        }
+    }
+
+    fn stream(
+        &self,
+    ) -> Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send> {
+        use futures::StreamExt;
+        let notify = self.chunk_consumed.clone();
+        let content_chunk = Self::chunk(Some("已完成的正文"), None, None);
+        let tool_chunk = Self::chunk(None, Some("{\"path\":\"a.txt\"}"), Some("tool_calls"));
+        // 第二块被 poll 时才发通知：此刻正文/工具调用都已累积，随后流挂起，
+        // join! 里另一侧触发取消——取消必然发生在两块都被消费之后。
+        Box::new(
+            futures::stream::iter(vec![Ok::<_, sinocode_models::error::ModelError>(
+                content_chunk,
+            )])
+            .chain(futures::stream::once(Box::pin(async move {
+                notify.notify_one();
+                Ok(tool_chunk)
+            })))
+            .chain(futures::stream::pending()),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for CancelMidStreamProvider {
+    async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+        Err(sinocode_models::error::ModelError::UnsupportedFeature(
+            "仅流式".to_string(),
+        ))
+    }
+
+    async fn chat_stream(
+        &self,
+        _request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        Ok(self.stream())
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::OpenAI
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+}
+
+#[tokio::test]
+async fn infer_stream_cancel_discards_tool_calls_keeps_content() {
+    let provider = CancelMidStreamProvider::new();
+    let chunk_consumed = provider.chunk_consumed.clone();
+    let mut agent = create_test_agent(provider);
+    let token = agent.cancellation_token().clone();
+    let request = ChatRequest::new("mock-model", vec![ChatMessage::user("继续")]);
+
+    let cancel_task = async {
+        chunk_consumed.notified().await;
+        token.cancel();
+    };
+    let (result, _) = tokio::join!(agent.infer_stream(request), cancel_task);
+    let result = result.expect("取消路径应返回 Ok（保留已生成正文）而不是整体报错");
+    assert_eq!(
+        result.content, "已完成的正文",
+        "取消时应保留已生成正文（R13-F6 语义）"
+    );
+    assert!(
+        result.tool_calls.is_empty(),
+        "取消时必须丢弃全部 tool_calls，否则 run_single 会执行用户已叫停的调用: {:?}",
+        result.tool_calls
+    );
+}
+
 /// 主循环路径：token id 在内容块、usage 在收尾块时必须跨 chunk 合并落盘。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]

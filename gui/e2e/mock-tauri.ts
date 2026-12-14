@@ -85,7 +85,14 @@ export async function mockTauriAPI(
         content: "",
         exists: true,
       },
-      health_check: true,
+      // 形状对齐 gui/src-tauri/src/commands/chat.rs:2707 HealthCheckResult，
+      // Layout.tsx 读 result.connected / result.error，返回 true 会读到 undefined。
+      health_check: {
+        connected: true,
+        error: null,
+        provider: "mock",
+        model: "mock-model",
+      },
       list_plugins: [],
       list_installed_packages: [],
       list_skills: [],

@@ -71,7 +71,12 @@ pub(crate) async fn get_dashboard_stats(
         if cache_guard.is_empty() {
             if let Some(app_dir) = dirs_next::data_local_dir().or_else(dirs_next::home_dir) {
                 let cache_path = app_dir.join("sinocode").join("dashboard_cache.json");
-                if let Ok(json) = std::fs::read_to_string(&cache_path) {
+                // G5: 同步磁盘读移入 spawn_blocking（cache_path 先 clone 成 owned）；
+                // JoinError 按读取失败处理，保持缓存为空
+                let read_path = cache_path.clone();
+                if let Ok(Ok(json)) =
+                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_path)).await
+                {
                     if let Ok(loaded) =
                         serde_json::from_str::<HashMap<String, DashboardSessionCache>>(&json)
                     {
@@ -177,11 +182,16 @@ pub(crate) async fn get_dashboard_stats(
         if cache_dirty {
             if let Some(app_dir) = dirs_next::data_local_dir().or_else(dirs_next::home_dir) {
                 let cache_path = app_dir.join("sinocode").join("dashboard_cache.json");
-                if let Some(parent) = cache_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+                // G5: 建目录与写盘移入 spawn_blocking（路径/JSON 均为 owned）；
+                // 原本就是 best-effort（let _），JoinError 同样忽略
                 if let Ok(json) = serde_json::to_string(&*cache_guard) {
-                    let _ = std::fs::write(&cache_path, json);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(&cache_path, json);
+                    })
+                    .await;
                 }
             }
         }

@@ -116,6 +116,102 @@ mid-stream 重试的每次尝试都被 API 真实计费，旧实现只保留最�
 **定性未改动**：取消吞成 Ok、usage 只取末次、MCP 反向请求/S​SE 解析边界、代次求和
 比较、router 冷却、沙箱包装词带选项等候选未逐行复核，见审计文档第二节。
 
+### 第四轮审计：19 项确认缺陷落地（详见 docs/bug-audit-2026-12-14-r4.md）
+
+**推理正确性（子代理单轮 `run_single.rs`）**
+- **取消后仍执行半截 tool_calls（P1，高）**：取消 `break` 走「正常结束」路径，已累积
+  的 `chunk_tool_calls` 被原样带回下游执行；重试路径明确清空而取消路径没有。现取消
+  出口 `tool_calls.clear()`（保留 content），与主路径 R13-F6 同口径。
+- **mid-stream 重试漏计前几次尝试 usage（P2，中）**：每次尝试都被 API 真实计费，旧
+  实现只留末次 usage，重试段漏计（cost_cap/token_cap 预算同步低估）。现
+  `accumulated_usage` 跨尝试累加 prompt/completion/cache_read/cache_creation，
+  `InferResult.usage` 计费用累计、`last_usage_token_anchor` 仍取末次（全上下文锚点），
+  计费与锚点分离。
+- **零 chunk 流退出后「正在继续重试」提示泄漏 30s（P3，低）**：waiting_notice 只在首
+  chunk 到达时 abort，流在首 chunk 前退出（空响应/即时错误）则 JoinHandle 不被
+  abort。现流循环结束/出错退出路径统一 abort。
+
+**MCP 传输**
+- **服务器→客户端反向请求被当通知吞掉（M1，低）**：`id+method` 反向请求（如服务器
+  `ping`）走通知分发 `_ => {}` 静默丢弃，永远等不到响应。现
+  `handle_stdio_notification` 识别反向请求，`write_stdio_reverse_response` 经既有
+  stdin 写通道回空 result（stdout 仍单 reader 独占）；接线契约
+  `mcp-stdio-notification-handler` needle 同步改为函数调用名（6 参调用被 rustfmt
+  折行后原 `(&value,` 串静默失效）。
+- **SSE 多行 data 未按 EventSource 规范拼接（M2，低）**：`handle_sse_event` 按 \n 切
+  开后逐行解析 data，多行 JSON 被拆碎静默丢弃返回 `Ok(Null)`；事件内纯 \r 行边界也
+  未处理。现多行 data 以 \n 拼接整体解析（失败退回逐行），`sse_event_lines` 按
+  \r/\r\n/\n 统一切行。
+
+**安全（沙箱 / 更新器 / WASM）**
+- **管道进 shell 检测漏「wrapper+选项」（F5，中高）**：`sudo -u root bash` 里 `-u`
+  不是 wrapper → 右段首个非 wrapper token 是 `-u` → 误判非 shell，危险命令逃过二次
+  确认。现 wrapper 后允许跳过其「选项[+值]」再取 shell 候选；`permission.rs`
+  `is_wrapper`（含 `contains('=')`）与 `search_shell.rs` DANGER_RE 两处同改
+  （DANGER_RE 用纯字符类：regex crate 无 look-around，前版 lookahead 使
+  `Regex::new` 失败 → OnceLock 静默降级 None → 正则危险检测整体失效）。
+- **GUI 更新器全程无 SHA256 校验（U1，高）**：`download_to_file` 只有大小校验，注释
+  却声称「完整性由 SHA256 兜底」；下载的 setup.exe 经 `/S` 静默执行，截断/篡改包以
+  用户权限运行。现下载后拉 `SHA256SUMS.txt` 按基名选行校验，失败不进安装。
+- **GUI 下载文件名无穿越防护（U3，中）**：URL 末段直接 `dest_dir.join`，可含 `\`、
+  `C:x.exe` 盘符相对路径。现与 CLI R13-UPDATE-002 相同拒绝规则（分隔符/`..`/盘符
+  前缀）。
+- **CLI 匿名兜底 SHA256 校验被静默跳过（U2，中高）**：sums 文本被丢弃只反推资产清
+  单，而 `SHA256SUMS.txt` 不含自身行 → `find_sha256_asset` 恒 None →「跳过校验」，
+  TUI/REPL 周期任务自动暂存未校验 zip。现 `ReleaseInfo` 随行携带 sums 文本，
+  staging 直接按行校验。
+- **apply_pending 写新 exe 失败不回滚（U4，中）**：`rename(current→old_bak)` 成功后
+  copy 失败只打日志，磁盘丢失 sinocode.exe。现 copy 失败分支 rename 回滚。
+- **`--check-update` 两源均不可用误报已最新（U7，低）**：双源全失败仍 `Ok(None)` →
+  打印「当前已是最新版本」。现区分「无更新」与「检查未完成」（后者 Err，与 GUI
+  一致）。
+- **WASM dispatch 5s 超时对宿主 await 不生效（U5，中）**：epoch deadline 只在 guest
+  指令执行时检查，`add_to_linker_async` 注入真实 clocks/poll 后 guest 长计时器
+  `poll.block` 可挂死宿主 await（一次 ToolResult 折叠被扩展无限挂起）。现
+  instantiate_async + dispatch 双套 `tokio::time::timeout(5s)` 兜底，超时走
+  outcome_for_trap。
+- **WASM Store 内存无上限（U6，中）**：5s 预算内可 `memory.grow` 吃 GB 级宿主内存。
+  现 `StoreLimitsBuilder` 256MiB + `store.limiter()`。
+
+**GUI（src-tauri / 前端）**
+- **忙时队列实际杀掉正在跑的推理（G1，中高）**：`QueueWhenBusy` 落到无条件
+  `handle.abort()`；定时任务队列投递 → 前端 catch 再 invoke → 后端 try_lock 成功 →
+  abort 正在跑的 Agent。现该分支也做 `agent_is_running` 判忙，运行中重新入队返回
+  queued 而非 abort。
+- **DiffViewer 异步响应无序号守卫（G2，中）**：旧响应覆盖新选择。现
+  diffSeqRef/compareSeqRef 独立序号守卫，过期响应丢弃且不误清 loading。
+- **compare_files git 出错误报「内容相同」（G3，中低）**：忽略 `output.status`。现
+  `status.code()` 仅 0/1 合法（git diff --no-index 1=有差异），其余（含信号 None）
+  Err 带 stderr。
+- **mock-tauri health_check 形状错误（G4，低）**：返回 `true`，真实返回
+  `HealthCheckResult{connected,error,..}`，e2e 状态显示断链。现返回真实形状。
+- **lint_file 绕过路径沙箱 + 若干 Tokio 阻塞 I/O（G5，低）**：lint_file 无
+  `validate_path_within_root`；changes/editor/dashboard/slash/config 多处同步阻塞
+  I/O 上 async 执行器。现补路径校验、阻塞点包 `spawn_blocking`。
+- **git_status porcelain rename/引号路径解析错误（G6，低）**：现
+  `parse_porcelain_line`/`rename_new_path`/`unquote_git_path` 按 porcelain v1 解析
+  rename 取新路径 + C 风格引号/八进制解码。
+
+**回归测试**：`infer_stream_cancel_discards_tool_calls_keeps_content` /
+`mid_stream_retry_sums_usage_for_billing_keeps_last_for_anchor` /
+`run_single_bills_cross_attempt_sum_and_keeps_anchor_usage`（core）、
+`stdio_reverse_request_gets_empty_result_response` /
+`sse_multiline_data_joined_and_parsed` / `take_sse_event_handles_mixed_line_endings`
+（tools）、sandbox permission 62 / executor lib 415、cli updater 53、GUI 170
+（含 G6 porcelain 12 例、U1/U3 校验与文件名测试）、vitest 851、e2e 14。
+
+**验证**：`cargo test --workspace` 全绿（core 2747 / tools 850，P1/P2/P3 与 M1/M2
+回归测试均执行通过）；`cargo test -p sinocode-plugins --features extension-wasm`
+全绿；靶向 sandbox permission 62 / executor lib 415 / mcp lib 101 /
+mcp_conformance 1 / mcp_server_protocol 3 / cli updater 53 / GUI 170 全绿；
+`pwsh ./scripts/preflight.ps1` 12 项全绿（宿主与 Linux cfg clippy、
+extension-wasm、`cargo metadata --locked`、接线 177+发布链 4 契约、文档/体积/
+工作流棘轮）；GUI `npm run typecheck` + vitest 851/1skip + e2e 14 全绿。
+
+**定性未改动**：压缩路径 cancel、watchdog PID 复用、`session_stop` reason 措辞、
+匿名兜底 zip-slip、校验-解包 TOCTOU、Windows 安装失败清 pending 等存疑/延期项
+一律未改，见审计文档第三节。
+
 ## [1.0.656] — 2026-12-14
 
 ### 审查第二轮：存疑项全部复核定性，7 组确认缺陷落地（详见 docs/bug-audit-2026-12-14.md §五）

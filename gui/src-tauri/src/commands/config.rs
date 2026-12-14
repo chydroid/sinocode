@@ -1950,24 +1950,32 @@ pub(crate) async fn launch_new_window(
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?;
     let path_str = canonical_str;
 
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--project-root").arg(&path_str);
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-        cmd.spawn().map_err(|e| format!("启动新进程失败: {}", e))?;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::process::Command::new(&exe)
-            .arg("--project-root")
-            .arg(&path_str)
-            .spawn()
-            .map_err(|e| format!("启动新进程失败: {}", e))?;
-    }
+    // G5: 进程创建是同步阻塞调用，移入 spawn_blocking（exe/path_str 先 clone 成 owned）
+    let spawn_exe = exe.clone();
+    let spawn_path = path_str.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = std::process::Command::new(&spawn_exe);
+            cmd.arg("--project-root").arg(&spawn_path);
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+            const DETACHED_PROCESS: u32 = 0x00000008;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+            cmd.spawn().map_err(|e| format!("启动新进程失败: {}", e))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::process::Command::new(&spawn_exe)
+                .arg("--project-root")
+                .arg(&spawn_path)
+                .spawn()
+                .map_err(|e| format!("启动新进程失败: {}", e))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("启动新进程任务失败: {}", e))??;
 
     tracing::info!("launch_new_window: 已启动新进程加载 {}", path_str);
     Ok("LAUNCHED".to_string())

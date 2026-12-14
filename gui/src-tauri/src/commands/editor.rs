@@ -205,7 +205,10 @@ pub(crate) async fn lint_file(
     path: String,
 ) -> Result<Vec<DiagnosticInfo>, String> {
     let working_dir = get_project_root(&state).await;
-    let ext = std::path::Path::new(&path)
+    // G5: lint 会把路径交给外部 linter 进程，先做项目根沙箱校验，拒绝越界路径
+    let validated = validate_path_within_root(&path, &working_dir, true).await?;
+    let lint_path = validated.to_string_lossy().to_string();
+    let ext = validated
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
@@ -220,17 +223,17 @@ pub(crate) async fn lint_file(
         // 与 lint_file 单文件语义不符且耗时过长。改为只检查目标文件。
         "ts" | "tsx" => (
             "npx".to_string(),
-            vec!["tsc".to_string(), "--noEmit".to_string(), path.clone()],
+            vec!["tsc".to_string(), "--noEmit".to_string(), lint_path.clone()],
         ),
         "py" => (
             "ruff".to_string(),
             vec![
                 "check".to_string(),
                 "--format=json".to_string(),
-                path.clone(),
+                lint_path.clone(),
             ],
         ),
-        "go" => ("go".to_string(), vec!["vet".to_string(), path.clone()]),
+        "go" => ("go".to_string(), vec!["vet".to_string(), lint_path.clone()]),
         _ => return Ok(Vec::new()),
     };
 
@@ -477,10 +480,16 @@ pub(crate) async fn replace_in_files(
         // （几乎所有代码）和超长行都会与真实行不一致，后续按整行比较必然
         // 失败 → 「预览里有 N 处匹配」但应用时一处都没改；若拿截断文本回写，
         // 还会把行尾内容截掉。这里按行号回读原文，替换后原样写回。
-        let old_text = match std::fs::read(&m.path) {
+        // G5: 同步磁盘读会阻塞 async 执行器，移入 spawn_blocking（路径先 clone 成 owned）
+        let read_path = m.path.clone();
+        let read_line = m.line;
+        let old_text = match tokio::task::spawn_blocking(move || std::fs::read(&read_path))
+            .await
+            .map_err(|e| format!("读取文件任务失败: {}", e))?
+        {
             Ok(bytes) => {
                 let content = decode_file_content(&bytes);
-                match content.lines().nth(m.line.saturating_sub(1)) {
+                match content.lines().nth(read_line.saturating_sub(1)) {
                     Some(line) => line.to_string(),
                     None => continue,
                 }

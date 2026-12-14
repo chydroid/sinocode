@@ -20,7 +20,7 @@ describe("toolRegistry：工具展示能力注册表", () => {
   });
 
   it("Diff 提示默认跟随 fileEditing，delete_file 单独关闭", () => {
-    expect(showsDiffHint("write_file")).toBe(true);
+    expect(showsDiffHint("edit_file")).toBe(true);
     expect(showsDiffHint("edit_file")).toBe(true);
     expect(showsDiffHint("delete_file")).toBe(false);
     // 非编辑工具不显示 Diff 提示

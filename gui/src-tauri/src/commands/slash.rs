@@ -1231,15 +1231,18 @@ async fn changelog_text(state: Arc<AppState>) -> String {
     let root = crate::commands::util::get_project_root(&state).await;
     let path = std::path::Path::new(&root).join("CHANGELOG.md");
     let mut s = format!("📜 SinoCode GUI {version}\n");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
+    // G5: 同步磁盘读移入 spawn_blocking（path 先 clone 成 owned）；
+    // JoinError 按读取失败处理，与原 Err 分支同样回退
+    let read_path = path.clone();
+    match tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_path)).await {
+        Ok(Ok(text)) => {
             s.push_str(&format!("更新日志：{}\n最近条目：\n", path.display()));
             for line in text.lines().take(20) {
                 s.push_str(&format!("  {line}\n"));
             }
             s = s.trim_end().to_string();
         }
-        Err(_) => s.push_str("当前项目里没有 CHANGELOG.md。"),
+        Ok(Err(_)) | Err(_) => s.push_str("当前项目里没有 CHANGELOG.md。"),
     }
     s
 }
@@ -1893,21 +1896,28 @@ async fn agents_text(state: Arc<AppState>) -> String {
         if !dir.is_dir() {
             continue;
         }
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let ext = path.extension().and_then(|e| e.to_str())?;
-                if matches!(ext, "md" | "toml" | "yaml" | "yml") {
-                    path.file_stem()
-                        .map(|stem| stem.to_string_lossy().to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // G5: 目录枚举移入 spawn_blocking（dir 先 clone 成 owned）；
+        // JoinError 按空目录处理，与原 read_dir 失败（flatten 后为空）一致
+        let scan_dir = dir.clone();
+        let mut names: Vec<String> = tokio::task::spawn_blocking(move || {
+            std::fs::read_dir(&scan_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let ext = path.extension().and_then(|e| e.to_str())?;
+                    if matches!(ext, "md" | "toml" | "yaml" | "yml") {
+                        path.file_stem()
+                            .map(|stem| stem.to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
         names.sort();
         if names.is_empty() {
             continue;
@@ -2120,7 +2130,13 @@ async fn showplan_text(state: Arc<AppState>) -> String {
             dir.display()
         );
     };
-    let body = std::fs::read_to_string(&newest).unwrap_or_default();
+    // G5: 读计划文件移入 spawn_blocking（newest 先 clone 成 owned）；
+    // JoinError 按读取失败处理，与原 unwrap_or_default 一致
+    let read_path = newest.clone();
+    let body = tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_path))
+        .await
+        .unwrap_or_else(|_| Ok(String::new()))
+        .unwrap_or_default();
     let shown: String = body.chars().take(1400).collect();
     let total = body.chars().count();
     format!(

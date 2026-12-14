@@ -287,7 +287,9 @@ pub fn render_applied_change_diff(tool_name: &str, result: &str) -> Option<Strin
         parse_change_diff_section, parse_change_stats, parse_target_path, ChangeKind,
     };
 
-    if !matches!(tool_name, "edit_file") {
+    // v1.0.655：write_file 收编进 edit_file。历史会话事件里的工具名仍是
+    // write_file，UI 匹配保留两个名字（新调用只会产生 edit_file）。
+    if !matches!(tool_name, "edit_file" | "write_file") {
         return None;
     }
     let lines = parse_change_diff_section(result);

@@ -196,6 +196,16 @@ enum BusyPolicy {
     RejectWhenBusy,
 }
 
+/// Agent 是否仍在运行：按 `agent_handle` 判定（与 `compress_context` 同口径）。
+/// 句柄在 spawn 后立即写入，任务结束即 `is_finished()`，不依赖可能残留的
+/// cancel_token。
+async fn agent_is_running(state: &Arc<AppState>) -> bool {
+    let h = state.agent_handle.read().await;
+    h.as_ref()
+        .map(|h| !h.inner().is_finished())
+        .unwrap_or(false)
+}
+
 /// `send_message` / `send_message_internal` 共用的核心逻辑（避免行为漂移）。
 ///
 /// 入参 `state: Arc<AppState>`：Tauri 命令侧解引用 `State` 后传入，
@@ -210,9 +220,16 @@ async fn send_message_impl(
 ) -> Result<String, String> {
     // （两个请求同时进入 setup 阶段会导致两个 Agent 并发运行）
     // E4: Queued Prompts — 推理期间发送的新消息入队等待，推理完成后自动处理
-    let _send_guard = match state.send_lock.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => match busy_policy {
+    //
+    // 「忙」判定不能只看 `send_lock`：锁只覆盖本函数的装配阶段，agent 真正
+    // 推理期间它早已释放（本函数 spawn 完就返回）。只靠 try_lock 会把「正在
+    // 推理」误判为空闲，GUI 消息便会走到下面的 abort 分支，打断用户正在跑的
+    // 一轮并造成历史错乱。这里按 `agent_handle` 是否仍在运行判定（与
+    // `compress_context` 同口径）；句柄在 spawn 后立即写入，任务结束即
+    // `is_finished()`，不依赖可能残留的 cancel_token。
+    let setup_guard = state.send_lock.try_lock().ok();
+    if setup_guard.is_none() || agent_is_running(&state).await {
+        match busy_policy {
             // 推理进行中（前端 GUI 路径）：将消息入队，前端完成后重发。
             BusyPolicy::QueueWhenBusy => {
                 let mut queue = state.pending_messages.lock().await;
@@ -236,26 +253,10 @@ async fn send_message_impl(
             BusyPolicy::RejectWhenBusy => {
                 return Err("agent 忙，渠道消息留在队列等待下次触发".to_string());
             }
-        },
-    };
-
-    // 渠道路径的「忙」判定不能只看 `send_lock`：锁只覆盖本函数的装配阶段，
-    // agent 真正推理期间它早已释放（本函数 spawn 完就返回）。只靠 try_lock 会把
-    // 「正在推理」误判为空闲，渠道消息便会走到下面的 abort 分支，打断用户正在
-    // 跑的一轮并造成历史错乱。这里按 `agent_handle` 是否仍在运行判定（与
-    // `compress_context` 同口径）；句柄在 spawn 后立即写入，任务结束即
-    // `is_finished()`，不依赖可能残留的 cancel_token。
-    if matches!(busy_policy, BusyPolicy::RejectWhenBusy) {
-        let running = {
-            let h = state.agent_handle.read().await;
-            h.as_ref()
-                .map(|h| !h.inner().is_finished())
-                .unwrap_or(false)
-        };
-        if running {
-            return Err("agent 忙，渠道消息留在队列等待下次触发".to_string());
         }
     }
+    // 持有装配锁直到函数结束（spawn 完成后释放），防止并发装配。
+    let _send_guard = setup_guard;
 
     // 任务栏窗口名 = 当前会话名（window_title 模块）：不再把「最近一次用户
     // 输入」的任务摘要写进窗口标题（用户反馈这不是想要的效果）。会话名在下方

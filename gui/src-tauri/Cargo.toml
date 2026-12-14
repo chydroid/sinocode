@@ -28,6 +28,7 @@ toml = { workspace = true }
 tokio = { workspace = true }
 tokio-util = "0.7"
 async-trait = { workspace = true }
+sha2 = { workspace = true }
 
 # 消息渠道真实连接（Stream / WebSocket / 扫码）
 dingtalk-stream = "0.1"

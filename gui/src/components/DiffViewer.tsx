@@ -110,6 +110,12 @@ const CheckpointMode: React.FC = () => {
     };
   }, []);
 
+  // G2: diff 请求序号守卫。每次 effect 重跑（依赖变化/卸载后重挂载）递增序号，
+  // 响应回来时只有 seq 仍是最新才应用，过期响应丢弃，避免旧选择覆盖新选择。
+  // 两个 effect 各自独立计数：共享计数会让早退分支误伤另一 effect 的合法请求。
+  const diffSeqRef = useRef(0);
+  const compareSeqRef = useRef(0);
+
   const loadCheckpoints = useCallback(async () => {
     setLoading(true);
     try {
@@ -142,6 +148,7 @@ const CheckpointMode: React.FC = () => {
 
   // 普通模式：选中检查点 → 与当前状态 diff
   useEffect(() => {
+    const seq = ++diffSeqRef.current;
     if (compareMode || !selectedCheckpoint) {
       if (!compareMode) setDiff(null);
       return;
@@ -152,15 +159,15 @@ const CheckpointMode: React.FC = () => {
         const result = await invoke<CheckpointDiffDto>('diff_with_current', {
           checkpointId: selectedCheckpoint,
         });
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || seq !== diffSeqRef.current) return;
         setDiff(result);
         setSelectedFile(result.changedFiles[0]?.path ?? null);
       } catch (e) {
+        if (!isMountedRef.current || seq !== diffSeqRef.current) return;
         toast('error', `获取 diff 失败: ${e}`);
-        if (!isMountedRef.current) return;
         setDiff(null);
       } finally {
-        if (isMountedRef.current) {
+        if (isMountedRef.current && seq === diffSeqRef.current) {
           setLoading(false);
         }
       }
@@ -169,6 +176,7 @@ const CheckpointMode: React.FC = () => {
 
   // R15-F5: 对比模式 — 选中两个检查点后调用 diff_checkpoints
   useEffect(() => {
+    const seq = ++compareSeqRef.current;
     if (!compareMode || !compareFrom || !selectedCheckpoint || compareFrom === selectedCheckpoint) {
       if (compareMode) setDiff(null);
       return;
@@ -180,15 +188,15 @@ const CheckpointMode: React.FC = () => {
           fromId: compareFrom,
           toId: selectedCheckpoint,
         });
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || seq !== compareSeqRef.current) return;
         setDiff(result);
         setSelectedFile(result.changedFiles[0]?.path ?? null);
       } catch (e) {
+        if (!isMountedRef.current || seq !== compareSeqRef.current) return;
         toast('error', `对比检查点失败: ${e}`);
-        if (!isMountedRef.current) return;
         setDiff(null);
       } finally {
-        if (isMountedRef.current) {
+        if (isMountedRef.current && seq === compareSeqRef.current) {
           setLoading(false);
         }
       }

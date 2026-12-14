@@ -953,6 +953,7 @@ async fn stdio_notification_handler_cancels_token_and_advances_generation() {
         &generation,
         None,
         "diag-probe",
+        None::<&Arc<Mutex<tokio::io::DuplexStream>>>,
     )
     .await;
     assert!(token.is_cancelled(), "取消通知必须触发 CancellationToken");
@@ -963,9 +964,75 @@ async fn stdio_notification_handler_cancels_token_and_advances_generation() {
         &generation,
         None,
         "diag-probe",
+        None::<&Arc<Mutex<tokio::io::DuplexStream>>>,
     )
     .await;
     assert_eq!(generation.get(), 1, "工具表变更通知必须推进代次");
+}
+
+/// M1：服务器→客户端反向请求（id+method，如 ping）必须就地回写空 result 响应，
+/// 不能被当通知吞掉（服务器侧会一直等到超时）；普通通知则不得写 stdin。
+#[tokio::test]
+async fn stdio_reverse_request_gets_empty_result_response() {
+    use tokio::io::AsyncBufReadExt;
+    let pending: Arc<RwLock<HashMap<u64, CancellationToken>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let generation = ToolListGeneration::default();
+    let (client_end, server_end) = tokio::io::duplex(4096);
+    let stdin = Arc::new(Mutex::new(client_end));
+
+    super::handle_stdio_notification(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "ping",
+            "params": {}
+        }),
+        &pending,
+        &generation,
+        None,
+        "diag-probe",
+        Some(&stdin),
+    )
+    .await;
+
+    let mut server = BufReader::new(server_end);
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        server.read_line(&mut line),
+    )
+    .await
+    .expect("反向请求应答应在 2s 内写出")
+    .expect("读取应答失败");
+    let resp: serde_json::Value = serde_json::from_str(line.trim()).expect("应答应为合法 JSON");
+    assert_eq!(resp["jsonrpc"], "2.0");
+    assert_eq!(resp["id"], 7, "id 必须原样回显");
+    assert_eq!(resp["result"], serde_json::json!({}), "回写空 result");
+    assert!(resp.get("method").is_none(), "响应不得带 method");
+    assert!(resp.get("error").is_none(), "空 result 不是错误");
+
+    // 普通通知不得产生任何写入
+    super::handle_stdio_notification(
+        &serde_json::json!({ "method": "notifications/message", "params": { "level": "info", "data": "hi" } }),
+        &pending,
+        &generation,
+        None,
+        "diag-probe",
+        Some(&stdin),
+    )
+    .await;
+    let mut extra = String::new();
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        server.read_line(&mut extra),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "通知不得写 stdin，实际读到 {:?}",
+        extra
+    );
 }
 
 /// 无换行符的超长输出不得让 reader 无界吃内存：超过行上限的内容被整行丢弃，
@@ -1092,6 +1159,73 @@ fn sse_event_bytes_survive_split_utf8() {
     let (event, _) = super::take_sse_event(&buffer).expect("补齐后应切出事件");
     let decoded = String::from_utf8_lossy(&event);
     assert!(decoded.contains("中文😀"), "跨 chunk 字符被拆坏: {decoded}");
+}
+
+/// M2：事件内多行 `data:` 以 \n 拼接（EventSource 口径）后整体解析；
+/// 此前按 \n 逐行各自解析把多行 JSON 拆碎、静默丢弃（工具返回 Ok(Null)）。
+/// 事件内纯 \r 行边界同样要切；非规范服务器把多条 JSON 塞同一事件时退回逐行。
+#[test]
+fn sse_multiline_data_joined_and_parsed() {
+    let client = super::McpHttpClient::build(
+        "http://127.0.0.1:19331/mcp".to_string(),
+        HashMap::new(),
+        true,
+    )
+    .expect("构造 HTTP 客户端不应失败（不联网）");
+
+    // 多行 data（\n 行尾）拼接成 pretty JSON 后整体解析
+    let mut result = serde_json::Value::Null;
+    let event = "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7,\ndata: \"result\":{\"ok\":true}}";
+    let got = client.handle_sse_event(event, 7, &mut result).unwrap();
+    assert_eq!(
+        got,
+        Some(serde_json::json!({"ok": true})),
+        "多行 data 应拼接解析"
+    );
+    assert_eq!(result, serde_json::json!({"ok": true}));
+
+    // 事件内纯 \r 行尾同样要切行
+    let mut result_cr = serde_json::Value::Null;
+    let event_cr =
+        "data: {\"jsonrpc\":\"2.0\",\rdata: \"id\":7,\rdata: \"result\":{\"v\":\"中文\"}}";
+    let got_cr = client
+        .handle_sse_event(event_cr, 7, &mut result_cr)
+        .unwrap();
+    assert_eq!(
+        got_cr,
+        Some(serde_json::json!({"v": "中文"})),
+        "\\r 行尾的多行 data 应拼接解析"
+    );
+
+    // 兼容旧口径：同一事件两行 data 各是独立 JSON-RPC 消息时逐行解析
+    let mut result_multi = serde_json::Value::Null;
+    let event_multi = "data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"n\":1}}\n\
+                       data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"n\":2}}";
+    let got_multi = client
+        .handle_sse_event(event_multi, 8, &mut result_multi)
+        .unwrap();
+    assert_eq!(
+        got_multi,
+        Some(serde_json::json!({"n": 1})),
+        "整体拼接解析失败时应退回逐行取第一条命中"
+    );
+
+    // 单行 data 回归：行为不变
+    let mut result_one = serde_json::Value::Null;
+    let event_one = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"solo\":true}}";
+    let got_one = client
+        .handle_sse_event(event_one, 9, &mut result_one)
+        .unwrap();
+    assert_eq!(got_one, Some(serde_json::json!({"solo": true})));
+
+    // 非 data 行（如 event:/id: 字段）不参与拼接
+    let mut result_fields = serde_json::Value::Null;
+    let event_fields =
+        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"f\":1}}\nid: 10";
+    let got_fields = client
+        .handle_sse_event(event_fields, 10, &mut result_fields)
+        .unwrap();
+    assert_eq!(got_fields, Some(serde_json::json!({"f": 1})));
 }
 
 /// HTTP JSON 响应必须校验 JSON-RPC id：错配/缺失不能被当成本次结果。

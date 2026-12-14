@@ -2190,9 +2190,10 @@ impl AgentLoop {
             // 会话/状态查询（只读）：幂等
             "session_list" | "session_info" | "get_session" => true,
             // 有副作用的工具：非幂等
-            "edit_file" | "create_file" | "delete_file" | "remove_file" | "move_file"
-            | "rename_file" | "copy_file" | "hash_edit" | "hashline_edit" | "patch"
-            | "apply_patch" => false,
+            // v1.0.655：保留 write_file 匹配历史会话事件。
+            "edit_file" | "create_file" | "write_file" | "delete_file" | "remove_file"
+            | "move_file" | "rename_file" | "copy_file" | "hash_edit" | "hashline_edit"
+            | "patch" | "apply_patch" => false,
             // 命令执行：非幂等（命令可能已部分执行）
             "bash" | "run_command" | "shell" | "exec" => false,
             // 子代理/任务：非幂等（可能已产生副作用）
@@ -2247,7 +2248,8 @@ impl AgentLoop {
     ) -> Vec<String> {
         let raw_files: Vec<String> = match tool_name {
             // 单文件写操作：file_path 或 path 参数
-            "edit_file" | "create_file" | "delete_file" | "remove_file" => args
+            // v1.0.655：保留 write_file 匹配历史会话事件。
+            "edit_file" | "create_file" | "write_file" | "delete_file" | "remove_file" => args
                 .get("file_path")
                 .or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())
