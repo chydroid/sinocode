@@ -253,3 +253,67 @@ describe("周期更新检测", () => {
     expect(updateCheckCalls()).toBe(1);
   });
 });
+
+describe("已下载安装包失效处理", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    invokeMock().mockClear();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+    invokeMock().mockClear();
+  });
+
+  it("持久化的已就绪安装包被清理后，检查更新会清掉就绪状态回到可下载", async () => {
+    vi.resetModules();
+    const mod = await import("./update");
+    mod.saveReadyDownload({
+      version: "9.9.9",
+      exePath: "/missing/setup.exe",
+      exeSize: 100,
+    });
+    mockInvoke((cmd) =>
+      cmd === "update_check"
+        ? Promise.resolve({
+            ...newVersionResult("9.9.9"),
+            exe_url: "https://example.com/setup.exe",
+            exe_size: 100,
+          })
+        : cmd === "update_verify_download"
+          ? Promise.resolve(false)
+          : Promise.resolve(undefined),
+    );
+
+    const res = await mod.checkUpdate("1.0.0");
+    expect(res.latest_version).toBe("9.9.9");
+    expect(mod.getDownloadState().phase).toBe("idle");
+    expect(mod.getDownloadState().exePath).toBe("");
+    expect(mod.getDownloadState().updateAvailable).toBe(true);
+    expect(mod.getReadyDownload()).toBeNull();
+  });
+
+  it("安装包失效时 installUpdate 不发 update_install，并清掉就绪状态", async () => {
+    vi.resetModules();
+    const mod = await import("./update");
+    mod.saveReadyDownload({
+      version: "9.9.9",
+      exePath: "/missing/setup.exe",
+      exeSize: 100,
+    });
+    mockInvoke((cmd) =>
+      cmd === "update_verify_download"
+        ? Promise.resolve(false)
+        : Promise.resolve(undefined),
+    );
+
+    await expect(
+      mod.installUpdate("9.9.9", "/missing/setup.exe", 100),
+    ).rejects.toThrow(/重新下载/);
+    const calls = invokeMock().mock.calls as unknown[][];
+    expect(calls.some((c) => c[0] === "update_install")).toBe(false);
+    expect(mod.getReadyDownload()).toBeNull();
+    expect(mod.getDownloadState().phase).toBe("idle");
+  });
+});

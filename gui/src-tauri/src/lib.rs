@@ -1559,6 +1559,7 @@ Start-Sleep -Milliseconds 300
             update_check,
             update_download,
             update_install,
+            update_verify_download,
             update_pending_status,
             update_clear_pending,
             update_success_status,

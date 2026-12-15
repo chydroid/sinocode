@@ -43,8 +43,8 @@ const RELEASES_PER_PAGE: u32 = 100;
 /// 翻页上限（防御性：100×5=500 个 release 封顶，正常远达不到）
 const MAX_RELEASE_PAGES: u32 = 5;
 
-/// 临时子目录名
-const UPDATE_DIR_NAME: &str = "sinocode_update";
+/// 持久化更新目录名（位于用户本地数据目录下，不再是易被清理的临时目录）
+const UPDATE_DIR_NAME: &str = "updates";
 
 /// pending 标记文件名（放安装目录旁边，重启后可读取）
 const PENDING_MARKER: &str = "update_pending.json";
@@ -239,9 +239,21 @@ pub fn pick_latest_installable_release<'a>(
 // 路径帮助
 // =============================================================================
 
+/// 更新包与安装引导脚本的存放目录。
+///
+/// **不能放 `%TEMP%`**（旧实现 `temp_dir()/sinocode_update`）：Windows 11 的
+/// 存储感知（Storage Sense）/ 清理工具会自动删除临时目录里的旧文件。用户
+/// 自动下载完成、隔几个小时再点「立即安装并重启」时，安装包和引导脚本都已
+/// 被清掉 → 安装失败（脚本找不到 setup，重启回旧版）。
+///
+/// 改放用户本地数据目录（Windows: `%LOCALAPPDATA%\sinocode\updates`，
+/// macOS: `~/Library/Application Support/sinocode/updates`，
+/// Linux: `~/.local/share/sinocode/updates`），不受临时文件清理影响。
 pub fn get_update_dir() -> PathBuf {
-    let tmp = std::env::temp_dir();
-    tmp.join(UPDATE_DIR_NAME)
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sinocode")
+        .join(UPDATE_DIR_NAME)
 }
 
 /// pending 标记放安装目录旁边：
@@ -516,7 +528,18 @@ async fn fetch_releases_via_atom(
     Ok(out)
 }
 
+/// 版本为空/不可解析时兜底为编译期版本：前端 VITE_APP_VERSION 缺失时传空串，
+/// 空串会让 is_newer 恒 false、静默恒报「已是最新」；兜底 CARGO_PKG_VERSION 恢复比较。
+fn effective_current_version(current: &str) -> &str {
+    if parse_version(current).is_some() {
+        current
+    } else {
+        env!("CARGO_PKG_VERSION")
+    }
+}
+
 pub async fn check_update(current_version: &str) -> Result<UpdateCheckResult, String> {
+    let current_version = effective_current_version(current_version);
     // access_token 从环境变量读取，未设置时省略（Gitee 对匿名请求限流，
     // 2026-11-18 实测匿名 403 Rate Limit Exceeded → 走 tags.atom 兜底）
     let token = std::env::var("GITEE_TOKEN").unwrap_or_default();
@@ -816,6 +839,14 @@ async fn verify_downloaded_sha256(
     Ok(())
 }
 
+/// 单次下载最多尝试次数（断点续传 + 断流/瞬时网络错误自动重试）
+const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
+/// 建连超时（不限制整个请求总时长：旧实现 `.timeout(30s)` 覆盖响应体读取，
+/// 安装包 15MB+ 稍慢就会被中途掐断，表现为 `error decoding response body`）
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 单次读取 chunk 的最长空闲等待（卡死才重试；持续有数据就不算超时）
+const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub async fn download_to_file(
     url: &str,
     dest_dir: &Path,
@@ -833,118 +864,236 @@ pub async fn download_to_file(
     let part_path = dest_dir.join(format!("{}.part", filename));
 
     // 如果目标文件已经存在且大小匹配，SHA256 校验通过才复用（断点续传简化版）。
-    // 复用失败直接返回 Err：不匹配的残留已被删除，重试会全新下载。
+    // 复用失败继续走下载流程（不匹配的残留已被删除，重试会全新下载）。
     if final_path.exists() && expected_size > 0 {
         if let Ok(meta) = std::fs::metadata(&final_path) {
-            if meta.len() == expected_size {
-                verify_downloaded_sha256(&final_path, &filename, url).await?;
+            if meta.len() == expected_size
+                && verify_downloaded_sha256(&final_path, &filename, url)
+                    .await
+                    .is_ok()
+            {
                 return Ok(final_path);
             }
         }
     }
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .user_agent("SinoCode-AutoUpdate/1.0")
         .build()
         .map_err(|e| format!("HTTP client init failed: {}", e))?;
 
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Download request failed: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Download returned HTTP {}", resp.status()));
-    }
-
-    let content_len = resp.content_length().unwrap_or(0);
-    let total = if expected_size > 0 {
-        expected_size
-    } else {
-        content_len
-    };
-
-    // 创建 .part 文件
-    let mut file = tokio::fs::File::create(&part_path)
-        .await
-        .map_err(|e| format!("Create part file failed: {}", e))?;
-
     use tokio::io::AsyncWriteExt;
-    let mut downloaded: u64 = 0;
-    let mut last_percent: i32 = -1;
+    let mut last_err = String::new();
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Download chunk failed: {}", e))?
-    {
-        file.write_all(&chunk)
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        if attempt > 1 {
+            // 线性退避：给瞬时断网/限流一点恢复时间
+            tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt - 1))).await;
+        }
+
+        // .part 已存在：上次中断留下的部分数据，尝试 Range 续传。
+        // 已写满（例如上次校验时 SHA256SUMS 拉取失败）则直接重试校验，不重下 15MB。
+        let existing = tokio::fs::metadata(&part_path)
             .await
-            .map_err(|e| format!("Write chunk failed: {}", e))?;
-
-        downloaded += chunk.len() as u64;
-
-        // 每 2% 或前 10% 每 1% 推送一次进度
-        if let Some(ref emit) = emit_fn {
-            let percent = if total > 0 {
-                ((downloaded as f64) / (total as f64) * 100.0).min(100.0)
-            } else {
-                0.0
-            };
-            let p_int = percent as i32;
-            let should_emit = if total == 0 {
-                downloaded.is_multiple_of(1024 * 512)
-            } else if p_int < 10 {
-                p_int != last_percent
-            } else {
-                p_int / 2 != last_percent / 2
-            };
-            if should_emit {
-                last_percent = p_int;
-                emit(DownloadProgress {
-                    total_bytes: total,
-                    downloaded_bytes: downloaded,
-                    percent,
-                });
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if expected_size > 0 && existing == expected_size {
+            match verify_downloaded_sha256(&part_path, &filename, url).await {
+                Ok(()) => {
+                    std::fs::rename(&part_path, &final_path)
+                        .map_err(|e| format!("Rename .part to final failed: {}", e))?;
+                    if let Some(ref emit) = emit_fn {
+                        emit(DownloadProgress {
+                            total_bytes: expected_size,
+                            downloaded_bytes: expected_size,
+                            percent: 100.0,
+                        });
+                    }
+                    return Ok(final_path);
+                }
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
             }
         }
-    }
-
-    file.flush().await.ok();
-    drop(file);
-
-    // 大小校验
-    if total > 0 {
-        let actual = std::fs::metadata(&part_path)
-            .map_err(|e| format!("Read part file metadata failed: {}", e))?
-            .len();
-        if actual != total {
-            return Err(format!(
-                "Download size mismatch: expected {}, got {}",
-                total, actual
-            ));
+        if expected_size > 0 && existing > expected_size {
+            // 残留比期望还大：损坏/旧文件，丢弃后重下
+            let _ = std::fs::remove_file(&part_path);
         }
+        let resume_from = if existing > 0 && (expected_size == 0 || existing < expected_size) {
+            existing
+        } else {
+            0
+        };
+
+        let mut req = client.get(url);
+        if resume_from > 0 {
+            req = req.header("Range", format!("bytes={}-", resume_from));
+        }
+        let mut resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Download request failed: {}", e);
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        let is_partial = status.as_u16() == 206;
+        if status.as_u16() == 416 {
+            // Range 越界（本地残留与远端不一致）：清掉残留，下一轮从头下载
+            let _ = std::fs::remove_file(&part_path);
+            last_err = format!("Download returned HTTP {}", status);
+            continue;
+        }
+        if status.is_client_error() {
+            return Err(format!("Download returned HTTP {}", status));
+        }
+        if !status.is_success() && !is_partial {
+            // 5xx 等可重试
+            last_err = format!("Download returned HTTP {}", status);
+            continue;
+        }
+
+        // 仅在服务器真正返回 206 时追加；返回 200 说明忽略了 Range，必须截断重写
+        let (mut file, mut downloaded) = if is_partial && resume_from > 0 {
+            match tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&part_path)
+                .await
+            {
+                Ok(f) => (f, resume_from),
+                Err(e) => {
+                    last_err = format!("Open part file failed: {}", e);
+                    continue;
+                }
+            }
+        } else {
+            match tokio::fs::File::create(&part_path).await {
+                Ok(f) => (f, 0u64),
+                Err(e) => {
+                    last_err = format!("Create part file failed: {}", e);
+                    continue;
+                }
+            }
+        };
+
+        let content_len = resp.content_length().unwrap_or(0);
+        let total = if expected_size > 0 {
+            expected_size
+        } else if is_partial && resume_from > 0 {
+            resume_from + content_len
+        } else {
+            content_len
+        };
+
+        let mut last_percent: i32 = -1;
+        let mut attempt_err: Option<String> = None;
+        loop {
+            // 只有「连续 60s 没收到任何数据」才算超时；慢速但持续传输不会被掐断
+            let next = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, resp.chunk()).await;
+            match next {
+                Ok(Ok(Some(chunk))) => {
+                    if let Err(e) = file.write_all(&chunk).await {
+                        attempt_err = Some(format!("Write chunk failed: {}", e));
+                        break;
+                    }
+                    downloaded += chunk.len() as u64;
+
+                    // 每 2% 或前 10% 每 1% 推送一次进度
+                    if let Some(ref emit) = emit_fn {
+                        let percent = if total > 0 {
+                            ((downloaded as f64) / (total as f64) * 100.0).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        let p_int = percent as i32;
+                        let should_emit = if total == 0 {
+                            downloaded.is_multiple_of(1024 * 512)
+                        } else if p_int < 10 {
+                            p_int != last_percent
+                        } else {
+                            p_int / 2 != last_percent / 2
+                        };
+                        if should_emit {
+                            last_percent = p_int;
+                            emit(DownloadProgress {
+                                total_bytes: total,
+                                downloaded_bytes: downloaded,
+                                percent,
+                            });
+                        }
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    // 对流中途断开 / 解码失败（偶发网络抖动）：保留已写入的 .part，
+                    // 下一轮带 Range 续传，而不是直接把错误甩给用户。
+                    attempt_err = Some(format!("Download chunk failed: {}", e));
+                    break;
+                }
+                Err(_) => {
+                    attempt_err = Some(format!(
+                        "Download stalled: no data received for {}s",
+                        DOWNLOAD_CHUNK_TIMEOUT.as_secs()
+                    ));
+                    break;
+                }
+            }
+        }
+
+        file.flush().await.ok();
+        drop(file);
+
+        if let Some(e) = attempt_err {
+            last_err = e;
+            continue; // 保留 .part 供下一轮续传
+        }
+
+        // 大小校验
+        if total > 0 {
+            let actual = std::fs::metadata(&part_path)
+                .map_err(|e| format!("Read part file metadata failed: {}", e))?
+                .len();
+            if actual != total {
+                last_err = format!("Download size mismatch: expected {}, got {}", total, actual);
+                if actual > total {
+                    let _ = std::fs::remove_file(&part_path);
+                }
+                continue;
+            }
+        }
+
+        // SHA256 校验（U1）：.part 校验通过才 rename 落地，失败不进安装
+        if let Err(e) = verify_downloaded_sha256(&part_path, &filename, url).await {
+            last_err = e;
+            continue;
+        }
+
+        // 原子 rename
+        if let Err(e) = std::fs::rename(&part_path, &final_path) {
+            last_err = format!("Rename .part to final failed: {}", e);
+            continue;
+        }
+
+        // 100% 完成事件
+        if let Some(ref emit) = emit_fn {
+            emit(DownloadProgress {
+                total_bytes: total,
+                downloaded_bytes: if total > 0 { total } else { downloaded },
+                percent: 100.0,
+            });
+        }
+
+        return Ok(final_path);
     }
 
-    // SHA256 校验（U1）：.part 校验通过才 rename 落地，失败不进安装
-    verify_downloaded_sha256(&part_path, &filename, url).await?;
-
-    // 原子 rename
-    std::fs::rename(&part_path, &final_path)
-        .map_err(|e| format!("Rename .part to final failed: {}", e))?;
-
-    // 100% 完成事件
-    if let Some(ref emit) = emit_fn {
-        emit(DownloadProgress {
-            total_bytes: total,
-            downloaded_bytes: if total > 0 { total } else { downloaded },
-            percent: 100.0,
-        });
-    }
-
-    Ok(final_path)
+    Err(format!(
+        "Download failed after {} attempts: {}",
+        DOWNLOAD_MAX_ATTEMPTS, last_err
+    ))
 }
 
 // =============================================================================
@@ -1097,8 +1246,7 @@ fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
         .join(&current_name)
         .to_string_lossy()
         .to_string();
-    let log_path = std::env::temp_dir()
-        .join(UPDATE_DIR_NAME)
+    let log_path = get_update_dir()
         .join("install_update.log")
         .to_string_lossy()
         .to_string();
@@ -1133,6 +1281,15 @@ rem Snapshot the old exe signature (size_timestamp) BEFORE install
 set "BEFORE=missing"
 if exist "%LAUNCH%" for %%F in ("%LAUNCH%") do set "BEFORE=%%~zF_%%~tF"
 echo [%date% %time%] [2] before=%BEFORE% >> "%LOG%"
+
+rem Installer missing (e.g. deleted by disk cleanup): fail cleanly instead of
+rem letting cmd report a bogus NSIS exit code, and bring the old app back.
+if not exist "%SETUP%" (
+  (echo {{"version":"%VERSION%","exit_code":-2}})> "%INSTALL_DIR%\update_failed.json"
+  echo [%date% %time%] [2] FAILED setup missing: %SETUP% >> "%LOG%"
+  if exist "%LAUNCH%" start "" "%LAUNCH%"
+  exit /b 0
+)
 
 rem === Stage 2: SILENT install ===
 rem NSIS rules: /S silent; /D must be the LAST argument and MUST NOT be quoted
@@ -1434,6 +1591,37 @@ pub fn get_current_install_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// 校验已下载的安装包仍在本地且大小符合预期（`expected_size == 0` 表示大小未知，只查存在）。
+///
+/// 若用户下载后隔了很久才点安装，文件可能已被磁盘清理工具/手动删除；这里在
+/// 写 pending 标记、重启进程前就拦住，避免「退出后才失败、重启回旧版」。
+fn verify_downloaded_installer(exe_path: &str, expected_size: u64) -> Result<(), String> {
+    let path = Path::new(exe_path);
+    let meta = std::fs::metadata(path)
+        .map_err(|_| format!("安装包不存在或已被系统清理（{}），请重新下载更新", exe_path))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "安装包路径不是文件（{}），请重新下载更新",
+            exe_path
+        ));
+    }
+    if expected_size > 0 && meta.len() != expected_size {
+        return Err(format!(
+            "安装包大小不匹配（期望 {} 字节，实际 {} 字节），可能下载不完整，请重新下载更新",
+            expected_size,
+            meta.len()
+        ));
+    }
+    Ok(())
+}
+
+/// 检查本地已下载的安装包是否仍然有效（存在且大小一致）。
+/// 供前端恢复「已下载就绪」状态与点击安装前校验。
+#[tauri::command]
+pub fn update_verify_download(exe_path: String, exe_size: u64) -> bool {
+    verify_downloaded_installer(&exe_path, exe_size).is_ok()
+}
+
 // =============================================================================
 // Tauri Commands（前端可调用）
 // =============================================================================
@@ -1489,6 +1677,9 @@ pub async fn update_install(
     let install_dir = get_current_install_dir()
         .ok_or_else(|| "Cannot determine install directory".to_string())?;
 
+    // 0) 安装包必须仍然存在且大小匹配（防止被系统清理后还去启动引导脚本）
+    verify_downloaded_installer(&exe_path, exe_size)?;
+
     let pending = UpdatePending {
         version: version.clone(),
         exe_path: exe_path.clone(),
@@ -1506,6 +1697,7 @@ pub async fn update_install(
 
     // 2) 生成当前平台对应的安装引导脚本（Windows: .cmd，macOS/Linux: .sh）
     let update_dir = get_update_dir();
+    std::fs::create_dir_all(&update_dir).map_err(|e| format!("Create update dir failed: {}", e))?;
     let script_ext = if cfg!(windows) { "cmd" } else { "sh" };
     let script_path = update_dir.join(format!("install_update.{}", script_ext));
     let current_pid = std::process::id();
@@ -1625,6 +1817,16 @@ mod tests {
         // 必须对比安装前后的 exe 签名，防止"没装成也报成功"
         assert!(script.contains("BEFORE"));
         assert!(script.contains("AFTER"));
+    }
+
+    #[test]
+    fn test_effective_current_version_falls_back_when_empty() {
+        assert_eq!(effective_current_version("1.0.600"), "1.0.600");
+        assert_eq!(effective_current_version(""), env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            effective_current_version("garbage"),
+            env!("CARGO_PKG_VERSION")
+        );
     }
 
     #[test]
@@ -2133,6 +2335,63 @@ mod tests {
                 "拒绝后不得留下任何文件"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归（用户反馈：Windows 11 自动下载后数小时再点「立即安装并重启」失败）：
+    /// 更新目录必须在持久化的本地数据目录下，不能再放会被存储感知清理的 %TEMP%。
+    #[test]
+    fn test_update_dir_is_persistent_not_temp() {
+        let dir = get_update_dir();
+        assert!(
+            dir.ends_with(Path::new("sinocode").join(UPDATE_DIR_NAME)),
+            "更新目录应在 <data_local_dir>/sinocode/updates 下，got: {dir:?}"
+        );
+        assert_ne!(
+            dir,
+            std::env::temp_dir().join("sinocode_update"),
+            "更新目录不能是旧的 %TEMP%/sinocode_update"
+        );
+    }
+
+    /// 引导脚本必须在跑安装器前检查安装包存在，缺失时写失败标记并重启旧版。
+    #[test]
+    fn test_windows_cmd_guards_missing_setup() {
+        let script = windows_install_cmd(&sample_pending(), 1234);
+        assert!(
+            script.contains(r#"if not exist "%SETUP%""#),
+            "must check installer exists before running NSIS, got:\n{script}"
+        );
+        assert!(
+            script.contains("FAILED setup missing"),
+            "missing installer must be logged, got:\n{script}"
+        );
+    }
+
+    /// 安装前校验：文件不存在 / 不是文件 / 大小不符都拒绝，且错误信息可操作。
+    #[test]
+    fn test_verify_downloaded_installer_checks_presence_and_size() {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode_update_verify_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("setup.exe");
+        std::fs::write(&file, b"12345").unwrap();
+        let p = file.to_string_lossy().to_string();
+
+        assert!(verify_downloaded_installer(&p, 5).is_ok());
+        assert!(verify_downloaded_installer(&p, 0).is_ok(), "0 表示大小未知");
+        let err = verify_downloaded_installer(&p, 99).unwrap_err();
+        assert!(err.contains("大小不匹配"), "{err}");
+
+        let missing = dir.join("gone.exe").to_string_lossy().to_string();
+        let err = verify_downloaded_installer(&missing, 5).unwrap_err();
+        assert!(err.contains("不存在或已被系统清理"), "{err}");
+
+        let dir_str = dir.to_string_lossy().to_string();
+        let err = verify_downloaded_installer(&dir_str, 0).unwrap_err();
+        assert!(err.contains("不是文件"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

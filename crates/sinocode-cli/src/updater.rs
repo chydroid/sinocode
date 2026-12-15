@@ -1013,7 +1013,7 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     // 2. 下载（带断点缓存与文件名安全校验）——网络 I/O，留在 async
     let payload = download_asset_with_progress(asset, &release.version, None).await?;
     let version = release.version.clone();
-    let is_zip = asset.name.to_lowercase().ends_with(".zip");
+    let kind = payload_kind(&asset.name);
 
     // 3. 预先取回期望 SHA256（网络），阻塞段只做盘 I/O 与解包。
     //    多行 SHA256SUMS 里按附件名选行；找不到本附件的行则跳过校验并告警
@@ -1060,7 +1060,7 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     tokio::task::spawn_blocking(move || {
         stage_files_blocking(
             &version,
-            is_zip,
+            kind,
             &payload,
             &asset_name,
             expected_sha.as_deref(),
@@ -1070,12 +1070,84 @@ pub async fn stage_pending_update(release: &ReleaseInfo) -> anyhow::Result<Strin
     .map_err(|e| anyhow::anyhow!("staging 阻塞任务 join 失败: {e}"))?
 }
 
+/// 附件载荷形态：zip / tar 系归档 / 裸二进制。
+/// GitHub release 的 POSIX 资产是 `sinocode-<os>-<arch>.tar.gz`（内含 `sinocode`/`sino`），
+/// Gitee/Windows 是 `.zip`。必须按形态分派解包——把 tar.gz 当裸二进制会把压缩包
+/// 字节写进可执行文件（程序损坏）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PayloadKind {
+    Zip,
+    Tar,
+    BareBinary,
+}
+
+fn payload_kind(asset_name: &str) -> PayloadKind {
+    let l = asset_name.to_lowercase();
+    if l.ends_with(".zip") {
+        PayloadKind::Zip
+    } else if l.ends_with(".tar.gz")
+        || l.ends_with(".tgz")
+        || l.ends_with(".tar.xz")
+        || l.ends_with(".tar.bz2")
+    {
+        PayloadKind::Tar
+    } else {
+        PayloadKind::BareBinary
+    }
+}
+
+/// staging 目录里的主程序文件名：Windows `sinocode.exe`、POSIX `sinocode`、
+/// 裸二进制退化 `payload.bin`。staging 的「缺主程序」检查与 apply 的选取共用，
+/// 保证 POSIX 解包结果（sinocode，无 .exe）不被误判为缺主程序。
+fn staged_main_name(ver_dir: &Path) -> Option<&'static str> {
+    if ver_dir.join("sinocode.exe").is_file() {
+        Some("sinocode.exe")
+    } else if ver_dir.join("sinocode").is_file() {
+        Some("sinocode")
+    } else if ver_dir.join("payload.bin").is_file() {
+        Some("payload.bin")
+    } else {
+        None
+    }
+}
+
+/// 解包 tar 系归档（tar.gz/tgz/tar.xz/tar.bz2）。GNU tar 与 bsdtar 的 `-xf`
+/// 都自动识别压缩格式。Windows 走 System32 bsdtar 全路径（PATH 里可能有 GNU tar
+/// 不认某些格式）；POSIX 直接用 `tar`。
+fn extract_tar_to(archive: &Path, dest: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let tar = Path::new(&system_root).join("System32").join("tar.exe");
+        let mut c = std::process::Command::new(&tar);
+        c.creation_flags(0x08000000);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = std::process::Command::new("tar");
+    let out = cmd
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .output()
+        .map_err(|e| anyhow::anyhow!("启动 tar 解包失败: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "tar 解包失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// staging 的同步落盘段（由 `stage_pending_update` 经 spawn_blocking 调度）：
 /// SHA256 校验 → 建 staging 目录 → 解包/落位 → 写 version.txt / source_exe.txt。
 /// 成功后返回版本号。
 fn stage_files_blocking(
     version: &str,
-    is_zip: bool,
+    kind: PayloadKind,
     payload: &Path,
     asset_name: &str,
     expected_sha: Option<&str>,
@@ -1100,18 +1172,27 @@ fn stage_files_blocking(
     let _ = std::fs::remove_dir_all(&staging_dir); // 重跑幂等
     std::fs::create_dir_all(&staging_dir)?;
 
-    // 解包 / 落位
-    if is_zip {
-        extract_zip_to(payload, &staging_dir).inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-        })?;
-    } else {
-        // 裸二进制附件（非 zip）：直接落位为 payload，apply 按原样替换
-        std::fs::copy(payload, staging_dir.join("payload.bin"))?;
+    // 解包 / 落位：按附件形态分派。tar 系归档必须解包——当裸二进制会把压缩包
+    // 字节写进可执行文件（程序损坏）。
+    match kind {
+        PayloadKind::Zip => {
+            extract_zip_to(payload, &staging_dir).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            })?;
+        }
+        PayloadKind::Tar => {
+            extract_tar_to(payload, &staging_dir).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            })?;
+        }
+        PayloadKind::BareBinary => {
+            // 裸二进制附件：直接落位为 payload，apply 按原样替换
+            std::fs::copy(payload, staging_dir.join("payload.bin"))?;
+        }
     }
-    if !staging_dir.join("sinocode.exe").exists() && !staging_dir.join("payload.bin").exists() {
+    if staged_main_name(&staging_dir).is_none() {
         let _ = std::fs::remove_dir_all(&staging_dir);
-        anyhow::bail!("解包结果缺少主程序（sinocode.exe / payload.bin），staging 失败");
+        anyhow::bail!("解包结果缺少主程序（sinocode.exe / sinocode / payload.bin），staging 失败");
     }
 
     // 元数据
@@ -1121,6 +1202,9 @@ fn stage_files_blocking(
         staging_dir.join("source_exe.txt"),
         source.to_string_lossy().as_ref(),
     )?;
+
+    // 暂存完成：原始下载包不再需要，避免在持久缓存目录里长期堆积旧安装包
+    let _ = std::fs::remove_file(payload);
 
     tracing::info!(
         "v{version} 已安装到暂存目录 {}（重启应用新版）",
@@ -1164,10 +1248,10 @@ fn extract_zip_to(zip: &Path, dest: &Path) -> anyhow::Result<()> {
                 Ok(o) => o.status.code(),
                 Err(_) => None,
             };
-            tracing::warn!("unzip 不可用/失败（{code:?}），退化把 zip 原样落位");
-            std::fs::copy(zip, dest.join("payload.bin"))
-                .map_err(|e| anyhow::anyhow!("解包退化落位失败: {e}"))?;
-            Ok(())
+            // 不能把 zip 原样落为 payload.bin：apply 会把压缩包字节写进可执行
+            // 文件、损坏程序。unzip 不可用时直接让 staging 失败（保留旧版），
+            // 拒绝产出损坏的可执行文件。
+            anyhow::bail!("unzip 不可用/失败（{code:?}），无法解包 zip；拒绝原样落位以免把压缩包字节写进可执行文件");
         }
     }
 }
@@ -1310,18 +1394,16 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
         v
     };
 
-    // 主 payload：优先 sinocode.exe，退化 payload.bin
-    let main_name = if ver_dir.join("sinocode.exe").exists() {
-        "sinocode.exe"
-    } else {
-        "payload.bin"
+    // 主 payload：Windows sinocode.exe、POSIX sinocode、裸二进制退化 payload.bin
+    let main_name = match staged_main_name(&ver_dir) {
+        Some(n) => n,
+        None => {
+            tracing::warn!("pending {} 缺少主程序文件，跳过", version);
+            let _ = std::fs::remove_dir_all(&ver_dir);
+            return None;
+        }
     };
     let staged_main = ver_dir.join(main_name);
-    if !staged_main.is_file() {
-        tracing::warn!("pending {} 缺少主程序文件，跳过", version);
-        let _ = std::fs::remove_dir_all(&ver_dir);
-        return None;
-    }
 
     if cfg!(target_os = "windows") {
         // 1) 挪开在跑的 exe（rename 在 Windows 上对被占用文件安全）
@@ -1803,20 +1885,55 @@ fn decide_download_cache(local_len: u64, asset_size: u64) -> DownloadCacheDecisi
     }
 }
 
+/// 单次下载最多尝试次数（断流/瞬时网络错误自动续传重试）
+const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
+/// 建连超时。不再设置覆盖整个请求（含响应体）的总超时：旧实现 `.timeout(600s)`
+/// 会在慢速下载超过 10 分钟时中途掐断，表现为 `error decoding response body`。
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 单次读取 chunk 的最长空闲等待（持续有数据就不算超时）
+const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 更新包下载缓存目录。
+///
+/// 不放 `%TEMP%`：Windows 11 存储感知 / 清理工具会删除临时目录中的旧文件，
+/// 导致跨会话的断点续传缓存（乃至下载完成的包）被清掉。与 GUI 更新器统一
+/// 放在用户本地数据目录下（Windows: `%LOCALAPPDATA%\sinocode\updates`）。
+fn download_cache_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sinocode")
+        .join("updates")
+}
+
 /// 下载附件（带进度回调）
 async fn download_asset_with_progress(
     asset: &AssetInfo,
     version: &str,
     progress_callback: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> anyhow::Result<PathBuf> {
+    download_asset_to_dir(asset, version, progress_callback, &download_cache_dir()).await
+}
+
+/// 同 [`download_asset_with_progress`]，但显式指定缓存目录（便于测试）。
+///
+/// 超时/重试策略：建连 30s、单次读块空闲 60s，取消整请求总超时；数据流中断
+/// 或连接提前结束时保留已写入的部分文件，下一轮带 `Range` 续传，最多尝试
+/// [`DOWNLOAD_MAX_ATTEMPTS`] 次。只有服务器真正返回 206 才追加写入，返回 200
+/// （忽略 Range）必须截断重写，避免把完整响应追加到旧数据后面。
+async fn download_asset_to_dir(
+    asset: &AssetInfo,
+    version: &str,
+    progress_callback: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
+    cache_dir: &Path,
+) -> anyhow::Result<PathBuf> {
     let client = reqwest::Client::builder()
         .user_agent("sinocode")
-        .timeout(Duration::from_secs(600)) // 10 分钟下载超时
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .build()?;
 
     // R13-UPDATE-002 修复：asset.name 来自远端 Release 元数据（不可信），
-    // 若包含路径分隔符或 ".."，join 到 temp_dir 会构成路径穿越，把文件写到
-    // 系统临时目录之外（任意文件写入）。拒绝不安全的文件名。
+    // 若包含路径分隔符或 ".."，join 到缓存目录会构成路径穿越，把文件写到
+    // 目标目录之外（任意文件写入）。拒绝不安全的文件名。
     if asset.name.is_empty()
         || asset.name.contains('/')
         || asset.name.contains('\\')
@@ -1825,18 +1942,17 @@ async fn download_asset_with_progress(
         anyhow::bail!("无效的附件文件名（含路径分隔符）: {}", asset.name);
     }
 
-    let mut request = client.get(&asset.browser_download_url);
+    std::fs::create_dir_all(cache_dir)?;
 
-    // 断点续传：检查是否有临时文件。
+    // 断点续传：检查是否有缓存文件。
     // 文件名带版本号：附件名跨版本复用（sinocode-windows-x86_64.exe），
     // 若只按附件名缓存，残留的旧版本完整文件会被当成“已下载完成”直接安装。
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join(format!(
+    let temp_path = cache_dir.join(format!(
         "sinocode_update_{}_{}",
         sanitize_version_for_filename(version),
         asset.name
     ));
-    let mut downloaded_bytes: u64 = 0;
+    let mut resume_from: u64 = 0;
 
     if temp_path.exists() {
         if let Ok(meta) = std::fs::metadata(&temp_path) {
@@ -1850,14 +1966,13 @@ async fn download_asset_with_progress(
                     return Ok(temp_path);
                 }
                 DownloadCacheDecision::Resume(len) => {
-                    downloaded_bytes = len;
+                    resume_from = len;
                     tracing::info!(
                         "断点续传: 已下载 {}/{} bytes ({:.1}%)",
                         len,
                         asset.size,
                         (len as f64 / asset.size as f64) * 100.0
                     );
-                    request = request.header("Range", format!("bytes={}-", len));
                 }
                 DownloadCacheDecision::Restart => {
                     // size 不可信（Gitee 返回 null/0）或本地空文件：从头全新下载。
@@ -1868,107 +1983,207 @@ async fn download_asset_with_progress(
                             meta.len()
                         );
                     }
-                    downloaded_bytes = 0;
+                    resume_from = 0;
                 }
             }
         }
     }
 
-    let resp = request.send().await?;
+    let mut last_err = String::from("未知错误");
 
-    let status = resp.status();
-    if !status.is_success() && status.as_u16() != 206 {
-        anyhow::bail!("下载失败: HTTP {}", status);
-    }
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        if attempt > 1 {
+            tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt - 1))).await;
+        }
 
-    let total_bytes = if status.as_u16() == 206 {
-        // 断点续传响应
-        asset.size
-    } else {
-        resp.content_length().unwrap_or(asset.size)
-    };
+        if asset.size > 0 && resume_from > asset.size {
+            let _ = std::fs::remove_file(&temp_path);
+            resume_from = 0;
+        }
 
-    // R13-UPDATE-003 修复：断点续传的文件打开模式不应由"是否已有部分文件"决定，
-    // 而应由服务器是否真正返回 206 分块响应决定。若服务器忽略 Range 头返回
-    // 200 全量内容（部分旧服务器/CDN），此时若仍以 append 打开会把完整 body
-    // 追加到已有部分文件之后，导致文件数据重复损坏（SHA256 必然校验失败）。
-    // 仅在 206 时追加；否则一律新建/截断并从 0 开始写入。
-    let is_partial = status.as_u16() == 206;
-    let (mut file, mut current_bytes) = if is_partial && downloaded_bytes > 0 {
-        let f = std::fs::OpenOptions::new().append(true).open(&temp_path)?;
-        (f, downloaded_bytes)
-    } else {
-        let f = std::fs::File::create(&temp_path)?;
-        (f, 0u64)
-    };
+        let mut request = client.get(&asset.browser_download_url);
+        if resume_from > 0 {
+            request = request.header("Range", format!("bytes={}-", resume_from));
+        }
+        let resp = match request.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("下载请求失败: {e}");
+                continue;
+            }
+        };
 
-    let start_time = Instant::now();
-    let mut last_log_time = Instant::now();
-    let mut bytes_since_last_log: u64 = 0;
+        let status = resp.status();
+        if status.as_u16() == 416 {
+            // Range 越界：丢弃本地残留，下一轮从头下载
+            let _ = std::fs::remove_file(&temp_path);
+            resume_from = 0;
+            last_err = format!("下载失败: HTTP {status}");
+            continue;
+        }
+        if status.is_client_error() {
+            anyhow::bail!("下载失败: HTTP {}", status);
+        }
+        if !status.is_success() && status.as_u16() != 206 {
+            last_err = format!("下载失败: HTTP {status}");
+            continue;
+        }
 
-    // 流式下载
-    let mut stream = resp.bytes_stream();
+        let is_partial = status.as_u16() == 206;
+        let content_len = resp.content_length().unwrap_or(0);
+        let total_bytes = if is_partial && resume_from > 0 {
+            if asset.size > 0 {
+                asset.size
+            } else {
+                resume_from + content_len
+            }
+        } else if asset.size > 0 {
+            asset.size
+        } else {
+            content_len
+        };
 
-    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-        let chunk = chunk?;
-        file.write_all(&chunk)?;
-        current_bytes += chunk.len() as u64;
-        bytes_since_last_log += chunk.len() as u64;
+        // R13-UPDATE-003 修复：断点续传的文件打开模式不应由"是否已有部分文件"
+        // 决定，而应由服务器是否真正返回 206 分块响应决定。若服务器忽略 Range 头返回
+        // 200 全量内容（部分旧服务器/CDN），此时若仍以 append 打开会把完整 body
+        // 追加到已有部分文件之后，导致文件数据重复损坏（SHA256 必然校验失败）。
+        // 仅在 206 时追加；否则一律新建/截断并从 0 开始写入。
+        let (mut file, mut current_bytes) = if is_partial && resume_from > 0 {
+            let f = std::fs::OpenOptions::new().append(true).open(&temp_path)?;
+            (f, resume_from)
+        } else {
+            let f = std::fs::File::create(&temp_path)?;
+            (f, 0u64)
+        };
 
-        // 进度回调或日志
-        let elapsed = start_time.elapsed().as_secs_f64();
-        let speed = if elapsed > 0.0 {
-            current_bytes as f64 / elapsed
+        let attempt_start = Instant::now();
+        let attempt_start_bytes = current_bytes;
+        let mut last_log_time = Instant::now();
+        let mut bytes_since_last_log: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        let mut attempt_error: Option<String> = None;
+
+        // 流式读取：单次 chunk 设空闲超时，中断后进入下一轮续传重试
+        loop {
+            let next = tokio::time::timeout(
+                DOWNLOAD_CHUNK_TIMEOUT,
+                futures::StreamExt::next(&mut stream),
+            )
+            .await;
+            match next {
+                Ok(Some(Ok(chunk))) => {
+                    if let Err(e) = file.write_all(&chunk) {
+                        attempt_error = Some(format!("写入下载文件失败: {e}"));
+                        break;
+                    }
+                    current_bytes += chunk.len() as u64;
+                    bytes_since_last_log += chunk.len() as u64;
+
+                    // 进度回调或日志
+                    let elapsed = attempt_start.elapsed().as_secs_f64();
+                    let attempt_bytes = current_bytes.saturating_sub(attempt_start_bytes);
+                    let speed = if elapsed > 0.0 {
+                        attempt_bytes as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+
+                    let progress = DownloadProgress {
+                        total_bytes,
+                        downloaded_bytes: current_bytes,
+                        percentage: if total_bytes > 0 {
+                            (current_bytes as f64 / total_bytes as f64) * 100.0
+                        } else {
+                            0.0
+                        },
+                        speed_bytes_per_sec: speed,
+                    };
+
+                    if let Some(ref cb) = progress_callback {
+                        cb(progress.clone());
+                    }
+
+                    // 每 2 秒或每 1MB 记录一次日志
+                    if last_log_time.elapsed() >= Duration::from_secs(2)
+                        || bytes_since_last_log >= 1024 * 1024
+                    {
+                        tracing::debug!(
+                            "下载进度: {:.1}% ({}/{}) - {:.1} MB/s",
+                            progress.percentage,
+                            format_bytes(current_bytes),
+                            format_bytes(total_bytes),
+                            speed / (1024.0 * 1024.0)
+                        );
+                        last_log_time = Instant::now();
+                        bytes_since_last_log = 0;
+                    }
+                }
+                Ok(Some(Err(e))) => {
+                    attempt_error = Some(format!("下载数据流中断: {e}"));
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    attempt_error = Some(format!(
+                        "下载停滞：{}s 未收到数据",
+                        DOWNLOAD_CHUNK_TIMEOUT.as_secs()
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let _ = file.flush();
+        drop(file);
+        drop(stream);
+
+        // 以磁盘实际字节数为准（写入失败时可能只写了部分）
+        let persisted_len = std::fs::metadata(&temp_path)
+            .map(|m| m.len())
+            .unwrap_or(current_bytes);
+
+        if let Some(e) = attempt_error {
+            last_err = e;
+            resume_from = persisted_len;
+            continue; // 保留已写入部分，下一轮 Range 续传
+        }
+
+        if total_bytes > 0 && persisted_len != total_bytes {
+            last_err = format!(
+                "下载不完整: 期望 {} 字节，实际 {} 字节",
+                total_bytes, persisted_len
+            );
+            if persisted_len > total_bytes {
+                let _ = std::fs::remove_file(&temp_path);
+                resume_from = 0;
+            } else {
+                resume_from = persisted_len;
+            }
+            continue;
+        }
+
+        let total_elapsed = attempt_start.elapsed().as_secs_f64();
+        let attempt_bytes = persisted_len.saturating_sub(attempt_start_bytes);
+        let avg_speed = if total_elapsed > 0.0 {
+            attempt_bytes as f64 / total_elapsed
         } else {
             0.0
         };
 
-        let progress = DownloadProgress {
-            total_bytes,
-            downloaded_bytes: current_bytes,
-            percentage: if total_bytes > 0 {
-                (current_bytes as f64 / total_bytes as f64) * 100.0
-            } else {
-                0.0
-            },
-            speed_bytes_per_sec: speed,
-        };
+        tracing::info!(
+            "下载完成: {} ({:.1} MB/s)",
+            format_bytes(persisted_len),
+            avg_speed / (1024.0 * 1024.0)
+        );
 
-        if let Some(ref cb) = progress_callback {
-            cb(progress.clone());
-        }
-
-        // 每 2 秒或每 1MB 记录一次日志
-        if last_log_time.elapsed() >= Duration::from_secs(2) || bytes_since_last_log >= 1024 * 1024
-        {
-            tracing::debug!(
-                "下载进度: {:.1}% ({}/{}) - {:.1} MB/s",
-                progress.percentage,
-                format_bytes(current_bytes),
-                format_bytes(total_bytes),
-                speed / (1024.0 * 1024.0)
-            );
-            last_log_time = Instant::now();
-            bytes_since_last_log = 0;
-        }
+        return Ok(temp_path);
     }
 
-    file.flush()?;
-
-    let total_elapsed = start_time.elapsed().as_secs_f64();
-    let avg_speed = if total_elapsed > 0.0 {
-        current_bytes as f64 / total_elapsed
-    } else {
-        0.0
-    };
-
-    tracing::info!(
-        "下载完成: {} ({:.1} MB/s)",
-        format_bytes(current_bytes),
-        avg_speed / (1024.0 * 1024.0)
-    );
-
-    Ok(temp_path)
+    anyhow::bail!(
+        "下载失败（已尝试 {} 次）: {}",
+        DOWNLOAD_MAX_ATTEMPTS,
+        last_err
+    )
 }
 
 /// 格式化字节数
@@ -2503,6 +2718,203 @@ mod tests {
             decide_download_cache(15_000_000, 14_906_167),
             DownloadCacheDecision::UseComplete
         );
+    }
+
+    /// 下载缓存目录必须持久化（不随 Windows 临时目录清理丢失）
+    #[test]
+    fn test_download_cache_dir_is_persistent_not_temp() {
+        let dir = download_cache_dir();
+        assert!(
+            dir.ends_with(Path::new("sinocode").join("updates")),
+            "缓存目录应在 <data_local_dir>/sinocode/updates 下，got: {dir:?}"
+        );
+        assert_ne!(
+            dir,
+            std::env::temp_dir().join("sinocode_update"),
+            "不能落在会被清理的临时目录"
+        );
+    }
+
+    #[test]
+    fn test_payload_kind_detects_archives() {
+        assert_eq!(
+            payload_kind("sinocode-windows-x86_64.zip"),
+            PayloadKind::Zip
+        );
+        assert_eq!(
+            payload_kind("sinocode-linux-amd64.tar.gz"),
+            PayloadKind::Tar
+        );
+        assert_eq!(
+            payload_kind("sinocode-macos-arm64.tar.gz"),
+            PayloadKind::Tar
+        );
+        assert_eq!(payload_kind("pkg.tgz"), PayloadKind::Tar);
+        assert_eq!(payload_kind("pkg.tar.xz"), PayloadKind::Tar);
+        assert_eq!(payload_kind("pkg.tar.bz2"), PayloadKind::Tar);
+        assert_eq!(
+            payload_kind("sinocode-windows-x86_64.exe"),
+            PayloadKind::BareBinary
+        );
+        assert_eq!(
+            payload_kind("SINOCODE-LINUX-AMD64.TAR.GZ"),
+            PayloadKind::Tar
+        );
+    }
+
+    #[test]
+    fn test_staged_main_name_platform_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(staged_main_name(dir.path()), None);
+        std::fs::write(dir.path().join("payload.bin"), b"x").unwrap();
+        assert_eq!(staged_main_name(dir.path()), Some("payload.bin"));
+        std::fs::write(dir.path().join("sinocode"), b"x").unwrap();
+        assert_eq!(staged_main_name(dir.path()), Some("sinocode"));
+        std::fs::write(dir.path().join("sinocode.exe"), b"x").unwrap();
+        assert_eq!(staged_main_name(dir.path()), Some("sinocode.exe"));
+    }
+
+    /// 回归（POSIX 自动更新损坏）：GitHub 的 POSIX 资产是 tar.gz（内含 sinocode/sino），
+    /// 必须解包出主程序，而不是把压缩包字节当裸二进制落位。用系统 tar 打包/解包，
+    /// Windows 上经 System32 bsdtar 同样可跑。
+    #[test]
+    fn test_extract_tar_to_extracts_tar_gz() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("sinocode"), b"#!/bin/sh\necho new\n").unwrap();
+        std::fs::write(src.join("sino"), b"#!/bin/sh\nexec sinocode \"$@\"\n").unwrap();
+        let archive = dir.path().join("pkg.tar.gz");
+        #[cfg(target_os = "windows")]
+        let tar = {
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            Path::new(&system_root).join("System32").join("tar.exe")
+        };
+        #[cfg(not(target_os = "windows"))]
+        let tar = PathBuf::from("tar");
+        let out = std::process::Command::new(&tar)
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg("sinocode")
+            .arg("sino")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tar 打包失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        extract_tar_to(&archive, &dest).unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("sinocode")).unwrap(),
+            b"#!/bin/sh\necho new\n"
+        );
+        assert!(dest.join("sino").is_file());
+        assert_eq!(staged_main_name(&dest), Some("sinocode"));
+    }
+
+    fn test_asset(url: &str, size: u64) -> AssetInfo {
+        AssetInfo {
+            name: "sinocode-test.bin".to_string(),
+            browser_download_url: url.to_string(),
+            size,
+        }
+    }
+
+    /// 回归：chunk 中途断开（error decoding response body）时自动重试，
+    /// 第二轮带 Range 从断点续传，最终得到完整文件。
+    #[tokio::test]
+    async fn test_download_resumes_after_chunk_interruption() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body: &'static [u8] = b"0123456789";
+
+        let server = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if i == 0 {
+                    // 声明 10 字节，只发 4 字节即断开
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    sock.write_all(&body[..4]).await.unwrap();
+                } else {
+                    assert!(
+                        req.to_lowercase().contains("range: bytes=4-"),
+                        "第二轮必须带 Range 续传，got: {req}"
+                    );
+                    sock.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 4-9/10\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    sock.write_all(&body[4..]).await.unwrap();
+                }
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = test_asset(&format!("http://{addr}/sinocode-test.bin"), 10);
+        let path = download_asset_to_dir(&asset, "1.0.999", None, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        server.await.unwrap();
+    }
+
+    /// 回归：服务器忽略 Range 返回 200 全量内容时必须截断重写，
+    /// 不能把完整响应追加到旧数据后（否则文件变成 4+10 字节损坏）。
+    #[tokio::test]
+    async fn test_download_restarts_when_server_ignores_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body: &'static [u8] = b"0123456789";
+
+        let server = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                if i == 0 {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    sock.write_all(&body[..4]).await.unwrap();
+                } else {
+                    // 忽略 Range，返回 200 全量
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    sock.write_all(body).await.unwrap();
+                }
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let asset = test_asset(&format!("http://{addr}/sinocode-test.bin"), 10);
+        let path = download_asset_to_dir(&asset, "1.0.998", None, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        server.await.unwrap();
     }
 
     #[test]

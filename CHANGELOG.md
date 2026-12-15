@@ -1,3 +1,60 @@
+## [1.0.659] — 2026-12-15
+
+### 修复：自动更新安装包被系统清理后「立即安装」失败、下载断流即失败
+
+**根因（用户反馈，Windows 11）**：
+1. 更新包与安装引导脚本放在 `%TEMP%\sinocode_update`，存储感知（Storage
+   Sense）/清理工具会自动删除临时目录旧文件。自动下载完成、隔几小时再点
+   「立即安装并重启」时安装包已被清掉——旧实现不校验就退出进程，引导脚本
+   找不到 setup 才失败，用户被重启回旧版且无提示。
+2. 下载用整请求总超时（GUI 30s / CLI 600s）覆盖响应体读取：安装包 15MB+
+   稍慢或网络抖动即 `error decoding response body`，已下载的部分全部作废。
+3. 标签右键菜单 z-[41] 低于 TODO 进度条所在 ToastContainer 的根层级 z-50，
+   菜单被遮挡无法点击。
+
+**修复**：
+- 更新目录持久化：GUI `get_update_dir()` 与 CLI `download_cache_dir()` 统一
+  改放 `<data_local_dir>/sinocode/updates`（Windows `%LOCALAPPDATA%`），不受
+  临时文件清理影响；CLI staging 成功后删除原始下载包避免持久目录堆积。
+- 下载改「建连 30s + 单 chunk 空闲 60s + 最多 4 轮 Range 续传重试」：断流/
+  停滞保留已写入部分，下一轮带 Range 续传；仅服务器真返回 206 才追加，200
+  （忽略 Range）截断重写（沿用 R13-UPDATE-003 口径）；416/残留超长清残留重下。
+- 安装包失效三重拦截：前端恢复「已下载就绪」态与点安装前经新命令
+  `update_verify_download` 校验存在/大小；后端 `update_install` 写 pending
+  前再校验；引导脚本跑 NSIS 前检查 `%SETUP%` 存在，缺失写 `update_failed.json`
+  （exit_code:-2）并拉回旧版。失效时清就绪态回到可重新下载，不再「退出后才失败」。
+- 右键菜单遮罩 z-[59] / 菜单 z-[60]，高于 ToastContainer 根层级 z-50 与仪表盘
+  包装层 z-[55]。
+
+### 修复：深度审计确认的三个 bug（POSIX 更新包 / 标签归档竞态 / 检查更新版本兜底）
+
+1. **CLI POSIX tar.gz 被当裸二进制写入 exe（HIGH）**：`stage_files_blocking` 此前把
+   下载包当裸二进制复制为主程序，但 POSIX 资产是 `tar.gz`（内含 `sinocode`/`sino`），
+   exe 被写成压缩包字节、更新后无法启动；非 Windows `unzip` 失败还把 zip 原样落位。
+   新增 `PayloadKind`/`payload_kind()`/`staged_main_name()`/`extract_tar_to()`，按平台/
+   扩展名识别 zip vs tar.gz 并解包取主程序；apply 用 `staged_main_name`（支持无扩展名
+   `sinocode`）；非 Windows 解包失败改为 bail（宁可失败不产损坏 exe）。回归
+   `test_extract_tar_to_extracts_tar_gz` 等 3 个。
+2. **ChatPanel 归档竞态（HIGH）**：`handleArchiveTabs` 跨多个 await 后用点击时的陈旧
+   闭包快照整体 `setSessions(remaining)`，回滚期间运行中标签的并发更新/新建标签；且
+   无条件 `agent.clearEvents()` 在后台任务运行时清空事件流。新增 `sessionsRef`/
+   `activeSessionIdRef` 最新值镜像，收尾读 ref + 函数式 `setSessions` 过滤；`clearEvents`/
+   清运行指针收进 `!agent.isRunning` 守卫。回归「归档进行中并发新建的标签不被陈旧快照回滚」。
+3. **getCurrentVersion 空串静默恒报「已是最新」（中）**：前端 `VITE_APP_VERSION` 缺失
+   返回空串，后端 `is_newer("", tag)` 恒 false → 静默恒报「已是最新」。`check_update`
+   入口 `effective_current_version()` 兜底 `env!("CARGO_PKG_VERSION")`；前端注释同步。
+   回归 `test_effective_current_version_falls_back_when_empty`。
+
+**审计**：`docs/bug-audit-2026-12-15.md` 记录本轮全量复核——初版 10 条候选逐条判定
+（含「损坏 .part 永久卡死」「payload 误删」「resume 偏移不一致」等）均排除或记录不修；
+分区子代理审计 + 主会话核实又确认并修复上述 3 个真实 bug；其余存疑项（check 回调覆盖
+downloading 态、.cmd 插值加固、重挂载 ref 回退）逐条判定为排除/记录不修。
+
+**验证**：CLI updater 靶向 **59/59**（含 3 个 POSIX tar.gz 回归 + 2 个本地 TCP 断流续传/
+200-忽略-Range）；GUI update 靶向 **25/25**（含版本兜底回归 + 持久化目录/安装校验/脚本
+守卫）；gui typecheck + vitest 全量（归档竞态回归 9/9）；check-wiring + preflight（CI 同参
++ Linux cfg）。
+
 ## [1.0.658] — 2026-12-14
 
 ### `write_file` 收编进 `edit_file`：统一写文件工具

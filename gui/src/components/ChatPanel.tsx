@@ -194,6 +194,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     },
   ]);
   const [activeSessionId, setActiveSessionId] = useState("default");
+  // 最新值镜像：异步回调（如归档循环）在 await 之后读当前 sessions/活动标签，
+  // 避免用点击时的陈旧闭包快照回滚并发更新、或误判活动标签。
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
   const [input, setInput] = useState("");
   // 发送键模式：enter = Enter 发送、Shift+Enter 换行（默认）；ctrl_enter = Ctrl/Cmd+Enter 发送、Enter 换行。
   // 从 localStorage 读取（由设置页保存时写入），支持热切换（sinocode:config-changed 事件）。
@@ -3563,7 +3569,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
     flushInputDrafts();
 
-    const remaining = sessions.filter((s) => !doneSet.has(s.id));
+    // 归档循环跨多个 await，期间运行中标签持续更新、用户可能切换/新建标签：
+    // 必须读最新的 sessions/活动标签（ref 镜像），不能用点击时的陈旧闭包快照，
+    // 否则会整体回滚并发更新、或让活动标签指向已移除的标签。
+    const currentSessions = sessionsRef.current;
+    const currentActive = activeSessionIdRef.current;
+    const remaining = currentSessions.filter((s) => !doneSet.has(s.id));
     if (remaining.length === 0) {
       // 全部标签都被归档：补一个空白会话，避免界面没有可用标签。
       // 运行中的标签不会被归档，正常情况下这里已无 Agent 在跑；
@@ -3591,34 +3602,37 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         }
       }
     } else {
-      setSessions(remaining);
-      if (doneSet.has(activeSessionId)) {
+      // 函数式更新：只移除被归档标签，保留期间运行中标签的并发更新。
+      setSessions((prev) => prev.filter((s) => !doneSet.has(s.id)));
+      if (doneSet.has(currentActive)) {
         // 优先切到被归档标签左侧最近的剩余标签，没有则取右侧最近的一个
         // （都按原标签顺序取「相邻」的，而不是列表末尾）。
-        const firstArchivedIdx = sessions.findIndex((s) => doneSet.has(s.id));
+        const firstArchivedIdx = currentSessions.findIndex((s) => doneSet.has(s.id));
         const leftNeighbor =
           firstArchivedIdx > 0
-            ? [...sessions.slice(0, firstArchivedIdx)]
+            ? [...currentSessions.slice(0, firstArchivedIdx)]
                 .reverse()
                 .find((s) => !doneSet.has(s.id))
             : undefined;
         const next =
           leftNeighbor ??
-          sessions.slice(firstArchivedIdx + 1).find((s) => !doneSet.has(s.id)) ??
+          currentSessions.slice(firstArchivedIdx + 1).find((s) => !doneSet.has(s.id)) ??
           remaining[0];
         setActiveSessionId(next.id);
         applySessionContext(next.id);
+        // 与标签点击切换同口径：任务运行中不清事件流/运行指针，否则后台推理
+        // 的输出会被清空或串路由到新活动标签。
         if (!agent.isRunning) {
           void invoke("switch_session", { sessionId: next.id }).catch((e) => {
             console.warn("切换后端会话失败:", e);
           });
+          agent.clearEvents();
+          const cached = sessionEventsRef.current.get(next.id);
+          if (cached) restoreTaskStepsFromEvents(cached);
+          processedEventCountRef.current = 0;
+          runningSessionIdRef.current = null;
+          toolCallIndexRef.current = new Map();
         }
-        agent.clearEvents();
-        const cached = sessionEventsRef.current.get(next.id);
-        if (cached) restoreTaskStepsFromEvents(cached);
-        processedEventCountRef.current = 0;
-        runningSessionIdRef.current = null;
-        toolCallIndexRef.current = new Map();
       }
     }
 
@@ -4217,9 +4231,13 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         );
         return (
         <>
-          {/* 点击遮罩关闭菜单 */}
+          {/* 点击遮罩关闭菜单。遮罩 z-[59] / 菜单 z-[60]：TODO 进度条所在的
+              ToastContainer 是根层级 `fixed z-50`（其内部 z-[80] 被困在该堆叠
+              上下文内，根层级只有 50），菜单必须 >50 才不被它遮挡；与标题栏
+              下拉菜单同用 z-[60]，也高于仪表盘包装层 z-[55]。祖先链
+              （relative/flex 均 z-auto）不产生堆叠上下文，此 z 直接参与根层级比较。 */}
           <div
-            className="fixed inset-0 z-[40]"
+            className="fixed inset-0 z-[59]"
             onClick={() => setTabContextMenu(null)}
             onContextMenu={(e) => {
               e.preventDefault();
@@ -4227,7 +4245,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             }}
           />
           <div
-            className="fixed z-[41] min-w-[220px] rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating py-1.5"
+            className="fixed z-[60] min-w-[220px] rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating py-1.5"
             style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
           >
             <div className="px-3 py-1.5 text-xs text-text-tertiary border-b border-border">

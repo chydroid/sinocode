@@ -149,6 +149,39 @@ function setState(partial: Partial<typeof _downloadState>) {
   _listeners.forEach((l) => l(_downloadState));
 }
 
+/**
+ * 校验本地安装包仍在（存在且大小一致）。
+ *
+ * 安装包下载后可能被磁盘清理工具删除（旧版曾放在 %TEMP%）；若只信 localStorage
+ * 里的「已就绪」记录，用户点击「立即安装」时程序退出、引导脚本找不到安装包才失败。
+ */
+export async function isDownloadedFileValid(
+  exePath: string,
+  exeSize: number,
+): Promise<boolean> {
+  try {
+    return Boolean(
+      await invoke<boolean>("update_verify_download", { exePath, exeSize }),
+    );
+  } catch {
+    // 旧后端没有该命令时不阻断，交给 update_install 兜底校验
+    return true;
+  }
+}
+
+/** 丢弃已失效的「已下载就绪」状态，回到可重新下载（保留新版本可更新提示） */
+export function invalidateReadyDownload(): void {
+  clearReadyDownload();
+  setState({
+    phase: "idle",
+    exePath: "",
+    exeSize: 0,
+    percent: 0,
+    error: "",
+    updateAvailable: true,
+  });
+}
+
 // =============================================================================
 // 后端命令调用
 // =============================================================================
@@ -158,8 +191,9 @@ export function getCurrentVersion(): string {
   // Vite define 注入 import.meta.env.VITE_APP_VERSION（见 vite.config.ts:19，
   // 从 self package.json 读，由 scripts/sync-version.ps1 同步）。
   // 兜底改为空串：未知版本不应硬编码"旧版本号"——一旦与后端版本脱节，
-  // checkUpdate 会拿 1.0.168 比 Gitee 最新版，永远判定"有更新"，诱导
-  // 自动下载覆盖已是最新的安装。空串让后端走默认版本比较路径。
+  // checkUpdate 会拿旧版本比 Gitee 最新版，永远判定"有更新"，诱导自动下载
+  // 覆盖已是最新的安装。空串由后端 check_update 兜底为编译期版本
+  // （CARGO_PKG_VERSION）再比较，不会静默恒报"已是最新"。
   return (import.meta as any).env?.VITE_APP_VERSION || "";
 }
 
@@ -201,9 +235,17 @@ async function runCheckRequest(
 
     // 若该版本安装包已在本地就绪（持久化），则保持 ready，避免页面切换后
     // 再次"检查更新"把状态重置回 idle、让用户误以为要重新下载。
-    const ready = getReadyDownload();
-    const alreadyReady =
-      ready && ready.version === result.latest_version;
+    // 但必须确认文件还在：可能已被磁盘清理/手动删除，此时清掉就绪记录，
+    // 让 UI 回到可重新下载的状态。
+    let ready = getReadyDownload();
+    let alreadyReady = false;
+    if (ready && ready.version === result.latest_version) {
+      alreadyReady = await isDownloadedFileValid(ready.exePath, ready.exeSize);
+      if (!alreadyReady) {
+        clearReadyDownload();
+        ready = null;
+      }
+    }
 
     setState({
       ..._downloadState,
@@ -288,10 +330,26 @@ export async function installUpdate(
   exePath: string,
   exeSize: number,
 ): Promise<void> {
+  // 点安装前再确认安装包仍在：可能下载后隔了很久，文件已被系统清理。
+  // 失效时不要退出进程，清掉就绪状态让用户可以直接重新下载。
+  const valid = await isDownloadedFileValid(exePath, exeSize);
+  if (!valid) {
+    invalidateReadyDownload();
+    throw new Error("安装包不存在或已被系统清理，请重新下载更新");
+  }
   // 安装已发起：一并清掉「可用」标记，否则标题栏徽章会在退出前闪回「可下载」
   setState({ phase: "idle", updateAvailable: false });
   clearReadyDownload(); // 安装已发起，清除就绪标记
-  await invoke("update_install", { version, exePath, exeSize });
+  try {
+    await invoke("update_install", { version, exePath, exeSize });
+  } catch (e: any) {
+    const msg = String(e?.message ?? e);
+    // 后端兜底校验发现安装包已失效：恢复可更新状态，避免界面卡在「不可更新」
+    if (msg.includes("安装包")) {
+      invalidateReadyDownload();
+    }
+    throw e;
+  }
 }
 
 /** 读取 pending 标记（应用启动时调用） */

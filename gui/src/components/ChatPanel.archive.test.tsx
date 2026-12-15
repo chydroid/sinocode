@@ -371,4 +371,62 @@ describe("ChatPanel 标签归档", () => {
       expect(screen.getByLabelText("会话B").getAttribute("aria-selected")).toBe("true");
     });
   });
+
+  it("归档进行中并发新建的标签不被陈旧快照回滚", async () => {
+    // 归档循环跨 await：期间用户新建标签（函数式 setSessions 追加）。
+    // 旧实现用点击时的陈旧 sessions 快照整体覆盖，会把并发新建的标签丢掉；
+    // 修复后归档收尾走函数式过滤，只移除被归档标签，保留并发更新。
+    let resolveArchive: (v: unknown) => void = () => {};
+    const archiveGate = new Promise((res) => {
+      resolveArchive = res;
+    });
+    const { rerenderWith } = renderPanel({
+      agent: makeAgent(),
+      loadedSession: makeSessionDetail(SESSION_C, "会话C"),
+      onSessionLoaded: vi.fn(),
+    });
+    await waitTabs(["会话A", "会话B", "会话C"]);
+    rerenderWith(null);
+
+    mockInvoke((cmd: string) => {
+      if (cmd === "archive_session") return archiveGate;
+      if (cmd === "new_session") return Promise.resolve("sess-new");
+      if (cmd === "switch_session") return Promise.resolve(null);
+      return Promise.resolve(undefined);
+    });
+    fireEvent.contextMenu(screen.getByLabelText("会话B"));
+    fireEvent.click(screen.getByText("归档本对话"));
+    // 归档尚未完成时并发新建标签
+    window.dispatchEvent(new Event("sinocode:new-session"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("新对话")).toBeTruthy();
+    });
+    resolveArchive(null);
+    await waitFor(() => {
+      expect(screen.queryByLabelText("会话B")).toBeNull();
+    });
+    // 并发新建的标签仍在
+    expect(screen.getByLabelText("新对话")).toBeTruthy();
+  });
+
+  it("右键菜单层级高于 TODO 进度条：菜单 z-[60] > Toast 容器根层级 z-50", async () => {
+    const { rerenderWith } = renderPanel({
+      agent: makeAgent(),
+      loadedSession: makeSessionDetail(SESSION_C, "会话C"),
+      onSessionLoaded: vi.fn(),
+    });
+    await waitTabs(["会话A", "会话B", "会话C"]);
+    rerenderWith(null);
+
+    fireEvent.contextMenu(screen.getByLabelText("会话B"));
+    const menu = screen
+      .getByText("归档本对话")
+      .closest("div[class*='fixed']") as HTMLElement;
+    // TODO 进度条所在的 ToastContainer 是 `fixed z-50`（其内部 z-[80] 被困在
+    // 该堆叠上下文内，根层级只有 50）；菜单必须 >50 才不被它遮挡。
+    expect(menu.className).toContain("z-[60]");
+    // 点击遮罩在菜单之下、TODO 条（z-50）与仪表盘包装层（z-[55]）之上
+    const overlay = menu.previousElementSibling as HTMLElement;
+    expect(overlay.className).toContain("fixed inset-0 z-[59]");
+  });
 });
