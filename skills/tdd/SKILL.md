@@ -51,6 +51,6 @@ Tests 应通过 public interfaces 验证 behavior，而不是 implementation det
 |------|------|
 | 读取现有测试 | `read_file` / `search_content` |
 | 读取 CONTEXT.md | `read_file` |
-| 写测试文件 | `write_file` / `edit_file` |
+| 写测试文件 | `edit_file` |
 | 运行测试 | `run_command`（`cargo test` / `npm test` 等） |
 | 查看测试结果 | `run_command` 输出 |

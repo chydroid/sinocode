@@ -2466,9 +2466,12 @@ impl App {
                     tracing::warn!("TUI 本轮落盘：无法初始化会话存储");
                     return;
                 };
+                // v1.0.662：load_existing 的 Err（文件损坏/IO 失败）不得当作
+                // 「会话不存在」再用 make_session_data 整份覆盖——损坏数据会比
+                // 无损保留更糟，与 REPL 侧护栏（slash/session.rs）同口径。
                 let mut data = match store.load_existing(&id).await {
                     Ok(Some(data)) => data,
-                    _ => make_session_data(
+                    Ok(None) => make_session_data(
                         &id,
                         title.clone(),
                         messages.clone(),
@@ -2476,6 +2479,10 @@ impl App {
                         &project_root,
                         None,
                     ),
+                    Err(e) => {
+                        tracing::warn!("TUI 本轮落盘：读取会话 {} 失败，放弃本轮保存: {}", id, e);
+                        return;
+                    }
                 };
                 data.messages = messages;
                 // 已有会话保留原标题（含 AI 概括结果）；新会话用截取/人工标题。

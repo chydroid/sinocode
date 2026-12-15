@@ -116,7 +116,7 @@ run_command: git tag --sort=-creatordate | head -n 5
 | 查看 commit 详情 | `git_show` |
 | 查看文件级变更 | `git_diff` |
 | 获取标签列表 | `run_command`（`git tag ...`） |
-| 写入 CHANGELOG.md | `edit_file` 或 `write_file` |
+| 写入 CHANGELOG.md | `edit_file`（content 整体写入，或 old_str/new_str 局部编辑） |
 
 ## 最佳实践
 

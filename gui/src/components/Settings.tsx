@@ -3241,7 +3241,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
             <SettingField
               label="信任工具"
-              description="自动信任的工具列表（逗号分隔，如 read_file,write_file,list_directory）"
+              description="自动信任的工具列表（逗号分隔，如 read_file,edit_file,list_directory）"
               saving={savingKey === "trusted_tools"}
               saved={savedKey === "trusted_tools"}
             >
@@ -3249,7 +3249,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 type="text"
                 value={(config.trusted_tools ?? []).join(", ")}
                 onChange={(e) => saveTrustedTools(e.target.value)}
-                placeholder="read_file, write_file, list_directory"
+                placeholder="read_file, edit_file, list_directory"
                 className="input w-full"
               />
             </SettingField>

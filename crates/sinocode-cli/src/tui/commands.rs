@@ -2907,9 +2907,11 @@ impl App {
             .clone()
             .or_else(|| default_title(&self.messages));
         let project_root = self.project_dir.to_string_lossy().into_owned();
+        // v1.0.662：Err（文件损坏/IO 失败）不视为「会话不存在」，放弃落盘
+        // 避免整份覆盖摧毁损坏但可修复的会话数据（与 REPL 侧护栏同口径）。
         let mut data = match store.load_existing(&id).await {
             Ok(Some(data)) => data,
-            _ => make_session_data(
+            Ok(None) => make_session_data(
                 &id,
                 title.clone(),
                 self.messages.clone(),
@@ -2917,6 +2919,10 @@ impl App {
                 &project_root,
                 None,
             ),
+            Err(e) => {
+                tracing::warn!("TUI 落盘：读取会话 {} 失败，放弃本轮保存: {}", id, e);
+                return;
+            }
         };
         data.messages = self.messages.clone();
         data.title = title;

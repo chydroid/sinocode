@@ -917,12 +917,20 @@ pub fn normalize_edit_file_write_args(args: &serde_json::Value) -> Option<serde_
         }
     }
     let mut normalized = obj.clone();
-    // 会话实证 session_202611292108397500000：模型只传了 file_path 就调用
-    // edit_file（全文覆盖形态），被核心层前置闸门拦下。创建空文件是唯一可无损推断的语义。
+    // v1.0.662 修复：注入 content 后必须移除命中的别名键（如 new_str）。
+    // 否则执行器 has_edit 判定会命中残留的 new_str/new_string，把这次归一
+    // 出来的「全文覆盖」调用当成 content 与查找替换混用而拒绝 —— 模型按
+    // 文档别名写全文覆盖必然失败，且报错文案还会引导它「删掉 new_str」。
     normalized.insert(
         "content".to_string(),
         serde_json::Value::String(content.unwrap_or("").to_string()),
     );
+    if let Some(k) = CONTENT_ALIASES
+        .iter()
+        .find(|k| obj.get(**k).and_then(|v| v.as_str()) == content)
+    {
+        normalized.remove(*k);
+    }
     Some(serde_json::Value::Object(normalized))
 }
 

@@ -1933,13 +1933,17 @@ impl HookManager {
                 return true;
             }
             // 简单的前缀/后缀通配符
+            // v1.0.662 修复：通配符分支必须与精确分支同口径做大小写折叠——
+            // 工具名是小写规范名（read_file/run_command），`Read*`/`Bash*` 这类
+            // Claude Code 风格匹配器原先永不命中 → hook 静默不触发。
+            let lowered = tool_name.to_ascii_lowercase();
             if let Some(prefix) = pattern.strip_suffix('*') {
-                if tool_name.starts_with(prefix) {
+                if lowered.starts_with(&prefix.to_ascii_lowercase()) {
                     return true;
                 }
             }
             if let Some(suffix) = pattern.strip_prefix('*') {
-                if tool_name.ends_with(suffix) {
+                if lowered.ends_with(&suffix.to_ascii_lowercase()) {
                     return true;
                 }
             }

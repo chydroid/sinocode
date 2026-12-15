@@ -13,7 +13,7 @@
   <a href="README.md">English documentation</a>
 </p>
 
-🟢 **Stable** | 当前版本 `1.0.661`
+🟢 **Stable** | 当前版本 `1.0.662`
 
 ## 为什么选择 SinoCode
 

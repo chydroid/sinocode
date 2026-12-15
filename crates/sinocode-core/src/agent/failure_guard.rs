@@ -1036,6 +1036,20 @@ impl AgentLoop {
         }
     }
 
+    /// 未注册工具的统一错误：工具不存在 + 定向纠错建议。
+    ///
+    /// 避免旧别名/拼错名落入 MCP 兜底时得到「所有 MCP 服务器均不可用：.」这种
+    /// 误导性内部错误（实测 `write_file` 在晚归一路径中即如此）。
+    fn unknown_tool_error(&self, tool_name: &str) -> sinocode_tools::error::ToolError {
+        let mut candidates = self.executor.registry().names();
+        candidates.extend(self.executor.registry().mcp_catalog_tool_names());
+        let suggestion = sinocode_tools::format_tool_suggestion(tool_name, &candidates);
+        sinocode_tools::error::ToolError::ToolNotFound(format!(
+            "工具 '{}' 不存在于内置工具或 MCP 服务器中。{}",
+            tool_name, suggestion
+        ))
+    }
+
     /// 执行 MCP 工具调用
     ///
     /// 当工具名不在内置 registry 中时，尝试通过 MCP 客户端执行。
@@ -1078,6 +1092,11 @@ impl AgentLoop {
 
             // 如果所有 MCP 服务器都不健康，立即返回错误
             if healthy_clients.is_empty() {
+                // 非 mcp__ 前缀的调用本不该走到 MCP 兜底（多为旧别名漏归一或
+                // 拼错名）：报「工具不存在 + 建议」而不是误导性的 MCP 故障。
+                if !tool_name.starts_with("mcp__") {
+                    return Err(self.unknown_tool_error(tool_name));
+                }
                 return Err(sinocode_tools::error::ToolError::Internal(format!(
                     "所有 MCP 服务器均不可用: {}. 请检查 MCP 配置并重启相关服务。",
                     unhealthy_servers.join(", ")
@@ -1181,18 +1200,21 @@ impl AgentLoop {
                     tool: tool_name.to_string(),
                     message: format!("MCP 服务器健康但调用失败: {}", e),
                 }),
-                None => Err(sinocode_tools::error::ToolError::ToolNotFound(format!(
-                    "工具 '{}' 不存在于任何 MCP 服务器中（已检查 {} 个健康服务器）",
-                    tool_name,
-                    healthy_clients.len()
-                ))),
+                None => {
+                    if tool_name.starts_with("mcp__") {
+                        Err(sinocode_tools::error::ToolError::ToolNotFound(format!(
+                            "工具 '{}' 不存在于任何 MCP 服务器中（已检查 {} 个健康服务器）",
+                            tool_name,
+                            healthy_clients.len()
+                        )))
+                    } else {
+                        Err(self.unknown_tool_error(tool_name))
+                    }
+                }
             };
         }
 
-        Err(sinocode_tools::error::ToolError::ToolNotFound(format!(
-            "工具 '{}' 不存在于内置工具或 MCP 服务器中",
-            tool_name
-        )))
+        Err(self.unknown_tool_error(tool_name))
     }
 }
 

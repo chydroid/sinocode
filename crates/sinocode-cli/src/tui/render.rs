@@ -2108,7 +2108,7 @@ fn render_diff_panel(f: &mut Frame, area: Rect, app: &App) {
             let inner = block.inner(area);
             f.render_widget(block, area);
             let placeholder = Paragraph::new(
-                "聚焦卡片无变更 diff\n\n该次调用未产生 diff 段（非写文件类工具或 write_file 覆盖）",
+                "聚焦卡片无变更 diff\n\n该次调用未产生 diff 段（非写文件类工具或全文覆盖 content 形态）",
             )
             .style(Style::default().fg(Color::DarkGray));
             f.render_widget(placeholder, inner);

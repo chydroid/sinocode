@@ -1496,13 +1496,22 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
     } else {
         // POSIX：运行中的二进制可被直接覆盖写。优先 rename 原子替换
         // （copy 到 .new 再 rename 覆盖），任一步失败退化为直接覆盖写。
+        // v1.0.662 修复：写入结果必须检查——旧实现 copy/rename 全失败时仍
+        // 走到 remove_dir_all，随后照常返回 Some(version)（「已应用」），权限
+        // 不足等场景下静默失败且 staging 被删、丢掉下次启动的重试机会。
+        // 口径对齐 Windows 分支：成功才清理 staging，失败保留并 warn。
         let tmp = current_exe.with_extension("new");
         let atomic_ok =
             std::fs::copy(&staged_main, &tmp).is_ok() && std::fs::rename(&tmp, current_exe).is_ok();
-        if !atomic_ok {
-            let _ = std::fs::copy(&staged_main, current_exe);
+        // 原子替换或直接覆盖写任一成功即视为写入成功 → 清理 staging；
+        // 两者皆失败 → 保留 staging 待下次启动重试。
+        if atomic_ok || std::fs::copy(&staged_main, current_exe).is_ok() {
+            let _ = std::fs::remove_dir_all(&staging_root);
+        } else {
+            tracing::warn!(
+                "pending 更新 v{version} 应用失败（copy/rename 均失败），保留 staging 待下次启动重试"
+            );
         }
-        let _ = std::fs::remove_dir_all(&staging_root);
     }
 
     // 注意区分两个调用时机：退出钩子调用时，当前进程即将结束，下次启动即新版；

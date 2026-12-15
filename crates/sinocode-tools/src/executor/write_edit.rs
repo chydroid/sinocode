@@ -677,7 +677,7 @@ fn parse_edit_requests(args: &serde_json::Value) -> ToolResult<Vec<EditRequest>>
         return Err(ToolError::InvalidArguments {
             tool: "edit_file".to_string(),
             message: format!(
-                "edits 一次最多 {} 条（本次 {} 条）。请拆成多次调用，或确认是否应该直接用 write_file 整体重写。",
+                "edits 一次最多 {} 条（本次 {} 条）。请拆成多次调用，或改用 edit_file 的 content 参数整体重写。",
                 MAX_BATCH_EDITS,
                 arr.len()
             ),
@@ -730,7 +730,7 @@ fn validate_edit_request(req: &EditRequest, index: Option<usize>) -> ToolResult<
         return Err(ToolError::InvalidArguments {
             tool: "edit_file".to_string(),
             message: format!(
-                "{}old_str 不能为空；插入内容请用 write_file，或在 old_str 中包含锚点文本。",
+                "{}old_str 不能为空；插入内容请在 old_str 中包含锚点文本；新建/整体重写请改用 edit_file 的 content 参数（与 old_str/new_str 互斥）。",
                 prefix
             ),
         });

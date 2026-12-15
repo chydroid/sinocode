@@ -1099,6 +1099,11 @@ async fn main_inner() -> anyhow::Result<()> {
                                             al.set_subagent_manager(mgr.clone());
                                         }
                                         al.set_messages(session.messages.clone());
+                                        // P4：与 slash/session.rs 的 /resume 同口径恢复运行时条目树，
+                                        // 否则退出保存会把磁盘上的分支树清空（/branch、/context-edit 结果丢失）。
+                                        if let Some(tree) = data.entry_tree.clone() {
+                                            al.set_entry_tree(tree);
+                                        }
                                         // R-FIX-2026-10-26（CLI 补齐 GUI 同款接线）：
                                         // 恢复上下文快照，使压缩历史（压缩摘要 / 分层摘要树 /
                                         // 压缩次数）跨进程不丢。此前 CLI 只恢复消息，

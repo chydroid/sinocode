@@ -91,7 +91,44 @@ impl AgentLoop {
             return Ok(());
         }
 
-        let tool_calls = valid_tool_calls;
+        let mut tool_calls = valid_tool_calls;
+
+        // 防御性工具名归一：step_execute 直接读取最后一条 assistant 消息里的
+        // tool_calls；恢复的旧会话、子代理或其它绕过 step_decide 归一循环的路径
+        // 可能仍带旧别名（write_file / Read / exec 等）。在按注册表分区前统一
+        // 走执行器同源的 sanitize_tool_name，避免未注册别名被误判成 MCP 工具
+        // （曾导致 write_file →「所有 MCP 服务器均不可用」）。同时把规范化结果
+        // 回写消息，保证历史与后续轮次看到的是同一规范名。
+        let mut tool_name_rewritten = false;
+        for tc in &mut tool_calls {
+            let resolved = sinocode_tools::executor::sanitize_tool_name(&tc.function.name);
+            if resolved != tc.function.name {
+                info!(
+                    "工具名规范化（step_execute）: {} → {}",
+                    tc.function.name, resolved
+                );
+                tc.function.name = resolved;
+                tool_name_rewritten = true;
+            }
+        }
+        if tool_name_rewritten {
+            if let Some(assistant) = self
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == "assistant")
+            {
+                if let Some(stored) = assistant.tool_calls.as_mut() {
+                    for stored_tc in stored.iter_mut() {
+                        if let Some(resolved_tc) =
+                            tool_calls.iter().find(|tc| tc.id == stored_tc.id)
+                        {
+                            stored_tc.function.name = resolved_tc.function.name.clone();
+                        }
+                    }
+                }
+            }
+        }
 
         // 处理被拒绝的工具调用，添加拒绝反馈消息
         for tc in &tool_calls {
@@ -1768,7 +1805,7 @@ impl AgentLoop {
              1. 用户原始请求是否已完全实现\n\
              2. 所有功能是否已编码并验证\n\
              3. 是否还有未解决的问题或未完成的子任务\n\n\
-             若任务**尚未完成**，请继续用工具（read_file、write_file、run_command 等）执行下一步；\n\
+             若任务**尚未完成**，请继续用工具（read_file、edit_file、run_command 等）执行下一步；\n\
              若**确实已完成**，请先用工具验证（如运行测试、检查文件），确认无误后再输出总结。\n\
              不要因上方摘要就判定任务完成——那只是历史信息，不是完成判定。\n",
         );

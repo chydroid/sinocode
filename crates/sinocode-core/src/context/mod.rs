@@ -1053,9 +1053,32 @@ impl ContextManager {
             }
             let mut group_end = idx + 1;
             if messages[idx].tool_calls.is_some() {
-                while group_end < messages.len() && messages[group_end].role == "tool" {
+                // v1.0.662 修复：组扩展不得越过「最后 2 条始终保留」的守卫边界。
+                // 旧实现无上限扫描，若 assistant(tool_calls) 位于 n-3，整组会
+                // 一路 drain 到 messages.len()，把受保护的最新工具结果也删掉。
+                // 无法完整落进可删区间时降级占位而非整组删除。
+                while group_end + 2 < messages.len() && messages[group_end].role == "tool" {
                     group_end += 1;
                 }
+            }
+            if messages[idx].tool_calls.is_some()
+                && group_end < messages.len()
+                && messages[group_end].role == "tool"
+            {
+                // 组扩展被「最后 2 条」守卫截断：尾部仍有该调用的 tool 结果。
+                // 若照常 drain 组头，会留下悬空 tool 消息（API 400），
+                // 因此改为把组头降级为占位文本、保留尾部结果。
+                let m = &mut messages[idx];
+                let stub: String = m.content.as_text().chars().take(200).collect();
+                m.content = sinocode_models::types::MessageContent::text(format!(
+                    "[早期工具调用（结果消息已保留在尾部）] {}",
+                    stub
+                ));
+                m.tool_call_id = None;
+                m.tool_calls = None;
+                report.truncated_messages += 1;
+                refresh(m, &mut tokens, &mut total, idx);
+                continue;
             }
             // 丢弃组：表与总量同步收缩，不做全量重算
             let removed: usize = tokens[idx..group_end].iter().sum();

@@ -2304,11 +2304,14 @@ impl MarketplaceClient {
             .await
             .map_err(|e| PluginError::Other(format!("删除目录失败: {}", e)))?;
 
-        // 记录残留只会在 `plugin list` 里指向已删除的目录，删不掉也只 warn
+        // v1.0.662 修复：卸载只删除了 plugins/ 或 skills/ 其中一个目录，
+        // 却按名字删掉该名字的**全部**锁记录——同名另一种（残留目录）会
+        // 变成「无记录但在磁盘上仍存在」。改为只清记录路径已不存在的条目
+        // （remove_dangling），仍指向存活目录的记录原样保留。
         let mut lock = InstallLock::load(scope, project_root)
             .await
             .unwrap_or_default();
-        if lock.remove_by_name(name) > 0 {
+        if lock.remove_dangling(name) > 0 {
             if let Err(e) = lock.save(scope, project_root).await {
                 warn!("卸载 {} 后清理安装记录失败: {}", name, e);
             }

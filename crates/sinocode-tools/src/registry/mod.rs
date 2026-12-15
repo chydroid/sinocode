@@ -1418,7 +1418,7 @@ impl ToolRegistry {
         self.register(
             Tool::new(
                 "run_command",
-                "执行 shell 命令（git/cargo/npm/pytest 等），支持后台与超时转后台；文件/目录删除移动复制也用本工具，内容编辑用 write_file/edit_file。OS/shell 以「环境信息」段为准。",
+                "执行 shell 命令（git/cargo/npm/pytest 等），支持后台与超时转后台；文件/目录删除移动复制也用本工具，内容编辑用 edit_file。OS/shell 以「环境信息」段为准。",
                 ToolCategory::Command,
                 RiskLevel::High,
             )

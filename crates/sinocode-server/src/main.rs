@@ -297,7 +297,12 @@ async fn main() -> anyhow::Result<()> {
 
     // ── 构建应用状态 ──
     // 从环境变量读取服务器 API Key（可选，设置后启用认证）
-    let server_api_key = std::env::var("SINOCODE_SERVER_API_KEY").ok();
+    // v1.0.662 修复：空串 key 会让 `Some("")` 进入鉴权中间件——任意不带
+    // Authorization 的请求落进 `_ => Err(401)` 尚可，但 `Bearer ` 空 token
+    // 会与空 key 常量时间相等，认证形同虚设。空/未配置统一视为未启用认证。
+    let server_api_key = std::env::var("SINOCODE_SERVER_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty());
 
     // 在 config 被 move 之前提取服务器监听地址
     let server_addr = format!("{}:{}", config.server.host, config.server.port);

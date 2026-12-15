@@ -91,8 +91,8 @@ triggers:
 
 | 场景 | 工具 |
 |------|------|
-| 创建/更新 CONTEXT.md | `write_file` / `edit_file` |
-| 创建 ADR | `write_file` |
+| 创建/更新 CONTEXT.md | `edit_file` |
+| 创建 ADR | `edit_file` |
 | 读取现有 CONTEXT.md | `read_file` |
 | 搜索领域术语 | `search_content` |
 | 检查代码实现 | `read_file` / `search_content` |

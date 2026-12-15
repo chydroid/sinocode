@@ -380,6 +380,17 @@ fn test_match_tool_name() {
     // 后缀通配符
     assert!(manager.match_tool_name("*Edit", "WriteEdit"));
     assert!(!manager.match_tool_name("*Edit", "EditFile"));
+
+    // v1.0.662 回归：通配符分支必须与精确分支同口径做大小写折叠——
+    // 工具名是小写规范名（read_file），`Read*`/`*File` 这类 Claude Code 风格
+    // 匹配器原先永不命中，hook 静默不触发。
+    assert!(manager.match_tool_name("Read*", "read_file"));
+    assert!(manager.match_tool_name("*File", "read_file"));
+    assert!(manager.match_tool_name("read*", "read_file"));
+    assert!(manager.match_tool_name("READ_*", "read_file"));
+    // 折叠后仍不得越界命中
+    assert!(!manager.match_tool_name("write*", "read_file"));
+    assert!(!manager.match_tool_name("*x", "read_file"));
 }
 
 #[test]

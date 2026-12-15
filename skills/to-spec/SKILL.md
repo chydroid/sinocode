@@ -96,5 +96,5 @@ Seams 越少越好，理想数量是一个。与用户确认这些 seams 是否�
 | 探索 codebase | `read_file` / `search_content` / `search_files` / `list_directory` |
 | 读取 CONTEXT.md | `read_file` |
 | 读取 ADR | `read_file` |
-| 写 spec 文件 | `write_file` |
+| 写 spec 文件 | `edit_file` |
 | 编辑 spec | `edit_file` |

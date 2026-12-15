@@ -8163,3 +8163,163 @@ async fn test_background_in_flight_wait_polling_still_exempt_from_no_content_sto
         agent.state.iteration
     );
 }
+
+// ── 2026-12-15：write_file 旧别名必须在 step_decide → step_execute 全程归一 ──
+
+/// 回归（2026-12-15 会话）：模型输出 `write_file` 时，step_decide 的
+/// resolve_tool_name 只在本地副本改成 edit_file；step_execute 仍从最后一条
+/// assistant 消息读回原名 → 注册表查不到 → 落入 MCP 兜底报
+/// 「所有 MCP 服务器均不可用」。修复后 assistant 消息里的工具名被同步为
+/// edit_file，写文件成功且历史中不再残留旧别名。
+#[tokio::test]
+async fn write_file_alias_is_synced_to_message_and_executes_as_edit_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("alias-ok.txt");
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    *executor.context().permission_mode.write().unwrap() = "full".to_string();
+    let args = serde_json::json!({
+        "file_path": target.to_string_lossy(),
+        "content": "hello alias"
+    })
+    .to_string();
+    let provider = MockQueueProvider::new(vec![
+        MockQueueProvider::tool_call_response("write_file", &args),
+        MockQueueProvider::text_response(
+            "完成\n<summary-start>\n## 任务完成\n**结论**：已写入\n</summary-end>",
+        ),
+    ]);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+
+    let (output, _) = agent
+        .run_turn("写文件".to_string())
+        .await
+        .expect("run_turn 应正常返回");
+    assert!(
+        matches!(output, AgentOutput::Text(_)),
+        "写文件后应正常收敛为文本输出，实际: {output:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap_or_default(),
+        "hello alias",
+        "write_file 别名必须真正执行 edit_file 的 content 写入"
+    );
+
+    // 历史里的 assistant 工具调用名必须已归一到 edit_file。
+    let recorded_name = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+        .find(|tc| tc.id == "call_tool_1")
+        .map(|tc| tc.function.name.clone());
+    assert_eq!(
+        recorded_name.as_deref(),
+        Some("edit_file"),
+        "历史 assistant 消息里的工具名应被改写为 edit_file"
+    );
+    let joined_tool_results = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.as_text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined_tool_results.contains("所有 MCP 服务器均不可用"),
+        "edit_file 别名不应落入 MCP 兜底，实际: {joined_tool_results}"
+    );
+}
+
+/// step_execute 自身也要能兜底旧别名：即使绕过 step_decide（恢复的旧会话 /
+/// 直接构造的历史消息），最后一条 assistant 消息里的 `write_file` 也必须按
+/// edit_file 分发执行，而不是当成未注册工具走 MCP。
+#[tokio::test]
+async fn step_execute_normalizes_legacy_write_file_alias_from_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("history-alias.txt");
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    *executor.context().permission_mode.write().unwrap() = "full".to_string();
+    let provider = MockProvider::new();
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent
+        .set_mcp_clients_shared(Arc::new(tokio::sync::Mutex::new(Vec::new())))
+        .await;
+    agent.state.state = AgentState::Executing;
+
+    let tc = ToolCall {
+        id: "call_legacy_write".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "write_file".to_string(),
+            arguments: serde_json::json!({
+                "file_path": target.to_string_lossy(),
+                "content": "from history"
+            })
+            .to_string(),
+        },
+    };
+    agent
+        .messages
+        .push(ChatMessage::assistant_with_tools("", vec![tc]));
+
+    agent.step_execute().await.expect("step_execute 应正常返回");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap_or_default(),
+        "from history",
+        "step_execute 必须把历史里的 write_file 归一到 edit_file 并落盘"
+    );
+    let tool_result = agent
+        .messages
+        .iter()
+        .find(|m| m.role == "tool")
+        .map(|m| m.content.as_text().to_string())
+        .unwrap_or_default();
+    assert!(
+        !tool_result.contains("所有 MCP 服务器均不可用") && !tool_result.contains("不存在"),
+        "不得误报 MCP 不可用或工具不存在，实际: {tool_result}"
+    );
+    let stored_name = agent
+        .messages
+        .iter()
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+        .find(|tc| tc.id == "call_legacy_write")
+        .map(|tc| tc.function.name.clone());
+    assert_eq!(stored_name.as_deref(), Some("edit_file"));
+}
+
+/// 未注册工具落入 MCP 兜底时，错误必须是「工具不存在 + 纠错建议」，
+/// 不能是误导性的「所有 MCP 服务器均不可用：.」（write_file 事故的报错来源）。
+#[tokio::test]
+async fn unknown_tool_mcp_fallback_reports_not_found_with_suggestion() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent
+        .set_mcp_clients_shared(Arc::new(tokio::sync::Mutex::new(Vec::new())))
+        .await;
+    let err = agent
+        .execute_mcp_tool("write_file", &serde_json::json!({}))
+        .await
+        .expect_err("未注册工具必须返回错误");
+    let msg = format!("{}", err);
+    assert!(
+        msg.contains("不存在") && msg.contains("edit_file"),
+        "应给出工具不存在 + 定向纠错建议 edit_file，实际: {msg}"
+    );
+    assert!(
+        !msg.contains("所有 MCP 服务器均不可用"),
+        "未注册的内置工具不应被误报成 MCP 服务器故障，实际: {msg}"
+    );
+}

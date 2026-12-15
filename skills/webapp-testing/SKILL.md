@@ -153,7 +153,7 @@ run_command: npx playwright show-report
 | 启动开发服务器 | `run_command`（blocking: false） |
 | 检查服务器就绪 | `run_command`（curl 检测端口） |
 | 停止服务器 | `StopCommand` |
-| 编写测试文件 | `write_file` / `edit_file` |
+| 编写测试文件 | `edit_file` |
 | 运行测试 | `run_command`（`npx playwright test`） |
 | 查看测试配置 | `read_file` |
 | 清理截图/报告 | `delete_file` |

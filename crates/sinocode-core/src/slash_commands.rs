@@ -238,7 +238,7 @@ impl SlashCommand {
             Self::Save => "立即保存当前会话",
             Self::Export => "导出当前会话（Markdown 或 JSON）",
             Self::Rewind => "回滚到指定检查点（/rewind [index|id]，无参数列出可用检查点）",
-            Self::Undo => "撤销最近一次写操作（edit_file/write_file/delete_file 等）",
+            Self::Undo => "撤销最近一次写操作（edit_file/delete_file 等）",
             Self::Redo => "重做最近一次被撤销的操作",
             Self::Verify => "运行质量验证（clippy/test/tsc/doc）",
             Self::Test => "测试驱动修复循环：运行测试→失败→自动修复→重试（/test [max_iterations]）",
@@ -365,7 +365,7 @@ pub fn build_prompt(
             vec![],
         ),
         SlashCommand::Undo => (
-            "撤销最近一次写操作（如 edit_file、write_file、delete_file）。".to_string(),
+            "撤销最近一次写操作（如 edit_file、delete_file）。".to_string(),
             vec![],
         ),
         SlashCommand::Redo => ("重做最近一次被撤销的操作，恢复其效果。".to_string(), vec![]),
@@ -860,7 +860,7 @@ fn build_test_prompt(args: &str) -> (String, Vec<String>) {
         1. 运行项目测试命令（cargo test / npm test / pytest / go test，自动检测项目类型）\n\
         2. 测试通过则输出「✓ 所有测试通过」并结束\n\
         3. 测试失败则分析原因，定位到具体代码位置\n\
-        4. 用 edit_file / write_file 等工具修复代码\n\
+        4. 用 edit_file 等工具修复代码\n\
         5. 重新运行测试验证修复\n\
         6. 循环步骤 2-5 直到全部通过或达到最大轮数\n\n\
         要求：\n\

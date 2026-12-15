@@ -470,7 +470,12 @@ pub(super) fn path_lexically_within(full: &Path, root: &Path) -> bool {
                 }
             }
             _ => {
-                if std::mem::discriminant(r) != std::mem::discriminant(f) {
+                // v1.0.662 修复：判别式只保证「都是 Prefix」，不比较盘符/UNC
+                // 内容。Windows 上 root=C:、full=D:\x 会被判「在项目根内」，
+                // strip_prefix_compat 再按组件位置裁出相对路径，静默指向工作
+                // 目录里同构路径的另一份文件（并绕过沙箱外审批分支）。
+                // Component 实现了 PartialEq（Prefix 按盘符内容比较），用完整相等。
+                if r != f {
                     return false;
                 }
             }

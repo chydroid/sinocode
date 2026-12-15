@@ -1,3 +1,60 @@
+## [1.0.662] — 2026-12-15
+
+### 修复：第五轮审计确认 10 个 bug（GUI 保存静默失败/别名归一互斥/天花板删最新工具结果/resume 清空分支树/TUI Err 当不存在/ hooks 通配符大小写/盘符跨根误判/updater POSIX 虚假成功/marketplace 记录误删/server 空 key 认证失效）
+
+**根因与修复（第五轮审计，详见 `docs/bug-audit-2026-12-15-r5.md`）**：
+
+1. **GUI `invoke("edit_file")` 命令后端从未注册**：后端只有 `fs.rs:313 write_file`，
+   编辑器保存/应用编辑静默失败。→ `Editor.tsx`（3 处）与 `FileTree.tsx`（1 处）统一改 `write_file`。
+2. **`normalize_edit_file_write_args` 注入 content 后未移除命中的别名键**：
+   `new_str`/`new_string`/`text`/`body`/`value` 别名被归一为 content 后仍留在参数里，
+   执行器 `has_content && has_edit` 互斥判定拒绝自己归一后的调用——模型按别名写
+   全文覆盖必然失败。→ 归一时移除命中的 CONTENT_ALIASES 键。
+3. **`enforce_context_ceiling` 第 4 级 tool 组扩展可删「最后 2 条」**：
+   组扩展无上限扫描，assistant(tool_calls) 位于 n-3 时整组 drain 到末尾，
+   把受保护的最新工具结果一起删掉。→ `while group_end + 2 < messages.len()` 守卫 +
+   组头降级为「[早期工具调用…]」占位。
+4. **`--resume` 不恢复 `entry_tree`**：退出保存用空树覆盖磁盘分支树。
+   → `al.set_entry_tree(tree)`。
+5. **`load_existing` 的 Err 被当「文件不存在」**：读盘 IO 错误继续走整份覆盖写盘。
+   → 拆 `Ok(None)`/`Err`：Err 只 warn 并 return（`tui.rs`、`tui/commands.rs` 各一处）。
+6. **`match_tool_name` 通配符分支大小写敏感**：工具名是小写规范名（read_file），
+   `Read*`/`Bash*` 这类 Claude Code 风格匹配器永不命中 → hook 静默不触发。
+   → 通配符分支 `to_ascii_lowercase` 与精确分支同口径。
+7. **`path_lexical_within` 对 `Component::Prefix` 只比判别式**：Windows 跨盘路径
+   （root=C:、full=D:\x）被判「在项目根内」，strip_prefix 后静默指向同构路径的
+   对方文件并绕过沙箱外审批分支。→ 改用 `Component` 的 `PartialEq`（Prefix 按
+   盘符内容比较）。
+8. **POSIX `apply_pending_update_at` 不检查写入结果**：失败仍删 staging 并报成功。
+   → 写入成功才删 staging；失败 warn 保留 staging。
+9. **marketplace `uninstall` 按名字删全部锁记录**：只删了 plugins/skills 其中一个
+   目录，另一侧残留目录变成「无记录但在磁盘上仍存在」。→ 只清记录指向已消失目录
+   的条目（`remove_dangling`），存活目录的记录保留。
+10. **`SINOCODE_SERVER_API_KEY` 空串使认证失效**：`Some("")` 进鉴权中间件，
+    空 token 与空 key 常量时间相等。→ `.filter(|k| !k.trim().is_empty())`，
+    空/未配置统一视为未启用认证。
+11. **工具名别名归一未回写 assistant 消息，`step_execute` 仍按原名分发**：模型输出
+    `write_file` 时 `step_decide::resolve_tool_name` 只在本地副本改成 `edit_file`，
+    `step_execute` 从最后一条 assistant 消息重新读取 tool_calls 拿到的仍是原名 →
+    注册表查不到 → 落入 MCP 兜底误报「所有 MCP 服务器均不可用」。→ 归一后同步回写
+    message；`step_execute` 入口再兜底走 `sanitize_tool_name`；MCP 兜底对非 `mcp__`
+    前缀的未注册工具返回 ToolNotFound + 定向建议（`write_file` → `edit_file`）。
+12. **错误文案/系统提示仍在教模型调用已并入的 `write_file`**：`edit_file` 空 old_str
+    报错「插入内容请用 write_file」把模型引向未注册工具（2026-12-15 会话连续 3 次
+    失败）；`prompt_sections` / `heuristics` / `goal_gate` / `step_decide` /
+    `impl_step` 压缩续行 / `/test` 提示 / registry 工具描述 / skills 文档多处残留
+    `write_file`。→ 全部改为 `edit_file`（新建/全文覆盖用 `content` 形态）；另给
+    `read_file` 不存在的 UUID 形状路径增加「改用 read_tool_result」定向提示。
+
+**回归测试**：`part3.rs::normalize_edit_file_write_removes_consumed_alias_key`、
+`context/tests.rs::test_enforce_context_ceiling_keeps_last_two_through_group_extension`、
+`hooks/tests.rs::test_match_tool_name` 通配符大小写用例、
+`part1.rs::write_file_alias_is_synced_to_message_and_executes_as_edit_file`、
+`part1.rs::step_execute_normalizes_legacy_write_file_alias_from_history`、
+`part1.rs::unknown_tool_mcp_fallback_reports_not_found_with_suggestion`、
+`part3.rs::edit_file_empty_old_str_error_teaches_content_not_removed_write_file`、
+`part3.rs::uuid_like_missing_path_hint_points_to_read_tool_result`。
+
 ## [1.0.661] — 2026-12-15
 
 ### 修复：撤销/重做改为字节快照（位置错、redo 写文件不可用、失败幻影条目、读失败误删）+ SKILL.md BOM + --output 协议 + GUI 悬停面板空隙

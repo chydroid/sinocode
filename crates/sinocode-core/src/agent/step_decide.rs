@@ -673,7 +673,7 @@ impl AgentLoop {
                         "【系统提示】工具调用 \"{name}\" 未执行：上一轮响应命中输出长度上限（finish_reason=length），\
  同批共 {total} 个调用的参数都可能被截断（即使 JSON 看似完整也可能静默缺参），因此本批全部未执行，\
  请勿假设任何调用已经生效。请重新发起：① 一次只发最关键的调用、减少同批数量；\
- ② 大段内容先用 write_file 落盘而不是塞进参数；③ 确保参数完整后再提交。"
+ ② 大段内容先用 edit_file（content 参数）落盘而不是塞进参数；③ 确保参数完整后再提交。"
                     )
                 };
                 self.messages.push(ChatMessage::tool_result(id, &feedback));
@@ -1038,7 +1038,7 @@ impl AgentLoop {
                                 TEXT_TOOL_CALL_NORMAL, self.state.text_tool_call_retries
                             );
                             self.messages.push(ChatMessage::user(
-                                "你前几次只用文字描述了操作、却没有真正调用工具。请转变思路：\n1. 不要只描述，立即用真实的工具调用落实——例如调用 list_directory 查看目录、write_file 创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
+                                "你前几次只用文字描述了操作、却没有真正调用工具。请转变思路：\n1. 不要只描述，立即用真实的工具调用落实——例如调用 list_directory 查看目录、edit_file（content 参数）创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
                             ));
                         } else {
                             warn!(
@@ -1047,8 +1047,8 @@ impl AgentLoop {
                             );
                             let nudge = "你提到了要执行的操作，但没有实际调用工具。\
                                          请直接用可用工具完成任务，而不是只描述你要做什么。\
-                                         例如查看目录结构请调用 list_directory，创建文件请调用 write_file。\
-                                         注意：write_file 请使用相对路径（相对于项目根目录），不要使用绝对路径。";
+                                         例如查看目录结构请调用 list_directory，创建文件请调用 edit_file（content 参数）。\
+                                         注意：写文件请使用相对路径（相对于项目根目录），不要使用绝对路径。";
                             self.messages.push(ChatMessage::user(nudge));
                         }
                         self.transition_to(AgentState::BuildingPrompt, None);
@@ -1286,6 +1286,26 @@ impl AgentLoop {
                         )))
                         .await;
                     tc.function.name = resolved;
+                }
+            }
+            // 把规范化后的工具名回写进历史里的 assistant 消息：step_execute 从
+            // 最后一条 assistant 消息重新读取 tool_calls 再执行。只改本地副本会让
+            // 旧别名（如 write_file → edit_file）在执行阶段仍以原名分发，注册表
+            // 查不到后落入 MCP 兜底，误报「所有 MCP 服务器均不可用」。
+            if let Some(assistant) = self
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == "assistant")
+            {
+                if let Some(stored) = assistant.tool_calls.as_mut() {
+                    for stored_tc in stored.iter_mut() {
+                        if let Some(resolved_tc) =
+                            tool_calls.iter().find(|tc| tc.id == stored_tc.id)
+                        {
+                            stored_tc.function.name = resolved_tc.function.name.clone();
+                        }
+                    }
                 }
             }
 

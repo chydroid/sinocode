@@ -1053,7 +1053,9 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
     if (!currentTab) return false;
     isSavingRef.current = true;
     try {
-      await invoke("edit_file", { path: currentTab.path, content: currentTab.content });
+      // v1.0.662 修复：后端只注册了 write_file 命令（fs.rs:313），edit_file 命令
+      // 从未注册，invoke 必失败 → 保存/格式化写盘/接受 diff 全部不可用。
+      await invoke("write_file", { path: currentTab.path, content: currentTab.content });
 
       // 自动格式化（如果启用）
       let autoFormat = false;
@@ -1066,7 +1068,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
           if (formatted && formatted !== currentTab.content) {
             const fmtPath = currentTab.path;
             setTabs(prev => prev.map(t => t.path === fmtPath ? { ...t, content: formatted, originalContent: formatted } : t));
-            await invoke("edit_file", { path: fmtPath, content: formatted });
+            await invoke("write_file", { path: fmtPath, content: formatted });
             toast("success", "已保存并格式化");
           } else {
             setTabs(prev => prev.map(t => t.path === path ? { ...t, originalContent: t.content } : t));
@@ -1338,7 +1340,7 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
 
       // 保存到磁盘
       try {
-        await invoke("edit_file", { path: tab.path, content: tab.content });
+        await invoke("write_file", { path: tab.path, content: tab.content });
       } catch (err) {
         console.error("保存文件失败:", err);
         toast("error", `保存文件失败: ${err}`);

@@ -2642,6 +2642,28 @@ fn normalize_edit_file_write_is_idempotent_and_safe() {
     );
 }
 
+/// v1.0.662 回归：归一出 content 后必须移除命中的别名键。
+/// 旧实现保留 new_str/new_string，执行器互斥判定（has_content && has_edit）
+/// 会把这次归一出来的全文覆盖调用当成「content 与查找替换混用」拒绝——
+/// 模型按文档别名写全文覆盖必然失败，且报错还引导它「删掉 new_str」。
+#[test]
+fn normalize_edit_file_write_removes_consumed_alias_key() {
+    for alias in ["new_str", "new_string", "text", "body", "value"] {
+        let args = serde_json::json!({"file_path": "a.txt", alias: "全文内容"});
+        let normalized = super::normalize_edit_file_write_args(&args)
+            .unwrap_or_else(|| panic!("别名 {alias} 应被识别为 content"));
+        assert_eq!(
+            normalized.get("content").and_then(|x| x.as_str()),
+            Some("全文内容"),
+            "content 值不正确（alias={alias}）"
+        );
+        assert!(
+            normalized.get(alias).is_none(),
+            "归一时注入 content 后必须移除命中的别名键 {alias}，否则执行器互斥判定会拒绝这次调用"
+        );
+    }
+}
+
 /// v1.0.660 回归：模型按 Claude 风格传 `old_string`/`new_string` 别名时，
 /// 归一函数**不得**把 `new_string` 当成全文 `content` 注入——否则 edit_file
 /// 走全文覆盖路径，把整个文件替换成 `new_string`（数据丢失）。
@@ -3578,5 +3600,61 @@ fn approve_once_does_not_revoke_a_pre_existing_command_grant() {
             .unwrap()
             .contains("npm test"),
         "「本次允许」的撤销不能波及更早已生效的会话级放行"
+    );
+}
+
+/// r5 回归（2026-12-15 会话）：edit_file 的空 old_str 报错仍在教模型调用已被
+/// 并入的 write_file，把模型直接引向未注册工具（会话里连续 3 次失败）。文案
+/// 必须改用 edit_file 的 content 形态，且不再出现 write_file。
+#[tokio::test]
+async fn edit_file_empty_old_str_error_teaches_content_not_removed_write_file() {
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("a.txt");
+    tokio::fs::write(&file, "hello").await.unwrap();
+    let executor = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": file.to_string_lossy(),
+                "old_str": "",
+                "new_str": "x"
+            }),
+        )
+        .await;
+    let msg = match result {
+        Ok(r) => format!("{:?} {:?}", r.content, r.error),
+        Err(e) => format!("{}", e),
+    };
+    assert!(
+        msg.contains("old_str 不能为空"),
+        "应是空 old_str 的参数错误，实际: {msg}"
+    );
+    assert!(
+        !msg.contains("write_file"),
+        "报错不得再引导调用已并入的 write_file，实际: {msg}"
+    );
+    assert!(
+        msg.contains("content"),
+        "应指向 edit_file 的 content 形态，实际: {msg}"
+    );
+}
+
+/// r5 回归（2026-12-15 会话）：read_file 被传入子代理批次 UUID 时不只报
+/// 「文件不存在」，还要点明它像工具/批次 id 并指向 read_tool_result。
+#[test]
+fn uuid_like_missing_path_hint_points_to_read_tool_result() {
+    let uuid = "c606b120-983d-40b1-85db-9e93dbf10328";
+    let hint = path_correction_hint(std::path::Path::new(uuid));
+    assert!(
+        hint.contains("read_tool_result") && hint.contains(uuid),
+        "UUID 路径应提示改用 read_tool_result(tool_call_id=...)，实际: {hint}"
+    );
+    // 普通拼写错误路径不得被 UUID 提示误伤
+    let normal = path_correction_hint(std::path::Path::new("nonexistent-file.txt"));
+    assert!(
+        !normal.contains("read_tool_result"),
+        "普通文件路径不应出现 read_tool_result 提示: {normal}"
     );
 }

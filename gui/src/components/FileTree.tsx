@@ -654,7 +654,8 @@ export default function FileTree() {
         ? `${newItemDialog.parentPath.replace(/[/\\]+$/, "")}/${newItemName.trim()}`
         : newItemName.trim();
       if (newItemDialog.type === "file") {
-        await invoke("edit_file", { path: fullPath, content: "" });
+        // v1.0.662 修复：edit_file 命令后端从未注册，invoke 必失败。
+        await invoke("write_file", { path: fullPath, content: "" });
       } else {
         await invoke("create_dir", { path: fullPath });
       }

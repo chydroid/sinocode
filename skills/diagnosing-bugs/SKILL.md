@@ -155,6 +155,6 @@ Correct seam 是 test 能以 call site 中真实发生的方式触发 **real bug
 | 运行 feedback loop | `run_command` |
 | 读取代码 | `read_file` / `search_content` |
 | 查看 git 历史 | `git_log` / `git_diff` |
-| 写测试 | `write_file` / `edit_file` |
+| 写测试 | `edit_file` |
 | 运行测试 | `run_command` |
 | 搜索错误信息 | `search_content` |

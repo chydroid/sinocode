@@ -4053,6 +4053,49 @@ fn test_enforce_context_ceiling_incremental_tokens_match_full_scan() {
         .any(|m| m.content.as_text().contains("任务目标一")));
 }
 
+/// v1.0.662 回归：第 4 级丢弃时「最后 2 条始终保留」的守卫不得被
+/// tool 组扩展击穿。旧实现组扩展无上限扫描：assistant(tool_calls) 位于
+/// n-3 时整组 drain 到 messages.len()，把受保护的最新工具结果一起删掉。
+/// 场景要点：user 目标消息不受第 1-3 级收缩，用巨型 user 消息撑爆总量
+/// 迫使第 4 级启动（巨型 tool 结果会在第 1 级被收缩到 300 字符而提前达标）。
+#[test]
+fn test_enforce_context_ceiling_keeps_last_two_through_group_extension() {
+    let huge_goal = "任".repeat(50_000);
+    let big = "据".repeat(9_000);
+    let mut messages = vec![
+        ChatMessage::system("系统指令"),
+        ChatMessage::user(huge_goal),
+        // 组头位于 n-3：组扩展旧实现会一路扫到末尾，连最后 2 条一起删
+        ChatMessage::assistant_with_tools(
+            "调用工具",
+            vec![sinocode_models::types::ToolCall {
+                id: "t1".to_string(),
+                call_type: "function".to_string(),
+                function: sinocode_models::types::FunctionCall {
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        ),
+        ChatMessage::tool_result("t1", big.clone()),
+        ChatMessage::tool_result("t2", big.clone()),
+    ];
+
+    let report = ContextManager::enforce_context_ceiling(&mut messages, 2_000);
+
+    // 旧实现整组 drain 后只剩 system+user 共 2 条；修复后最后 2 条必须存活
+    assert_eq!(messages.len(), 4, "最后 2 条不得被组扩展删除");
+    assert!(report.dropped_messages > 0, "第 4 级应当发生丢弃");
+    // 尾部两条是最新工具结果的降级占位（孤立 tool 降级保内容），片段仍在
+    for m in &messages[2..] {
+        assert!(
+            m.content.as_text().contains("据"),
+            "最新工具结果片段必须保留，实际：{}",
+            m.content.as_text()
+        );
+    }
+}
+
 /// 摘要字符硬上限：超长摘要在换行边界截断并附加说明
 #[test]
 fn test_cap_summary_text_hard_limit() {

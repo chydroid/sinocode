@@ -1290,8 +1290,37 @@ pub(super) fn path_correction_hint(missing: &Path) -> String {
             " 你是不是把路径写错了？实际存在的相近路径是：'{}'。请改用该路径重试。",
             corrected
         ),
-        None => String::new(),
+        None => {
+            // 模型偶尔把工具调用 ID / 子代理批次 UUID 当文件路径传给 read_file
+            // （2026-12-15 会话实测：read_file(file_path=c606b120-...) 本意是取回
+            // 子代理结论）。给出定向改调 read_tool_result 的提示，避免模型只看到
+            // 「文件不存在」后继续拿同一个 UUID 试别的文件工具。
+            if let Some(name) = missing.file_name().and_then(|n| n.to_str()) {
+                if looks_like_uuid(name) {
+                    return format!(
+                        " '{}' 看起来像工具调用/子代理批次 id，不是文件路径；取回被截断的工具结果或子代理结论请改用 read_tool_result(tool_call_id=\"{}\")。",
+                        name, name
+                    );
+                }
+            }
+            String::new()
+        }
     }
+}
+
+/// 判断字符串是否形如 UUID（8-4-4-4-12 十六进制，大小写不限）。
+fn looks_like_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &c)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            c == b'-'
+        } else {
+            c.is_ascii_hexdigit()
+        }
+    })
 }
 
 /// 递归遍历目录，查找与目标 stem 相似的文件（限制深度、跳过隐藏目录）
