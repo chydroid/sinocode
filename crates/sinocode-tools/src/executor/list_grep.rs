@@ -876,12 +876,19 @@ pub fn normalize_todo_write_args(args: &serde_json::Value) -> Option<serde_json:
 /// - `file_path` 等其他参数原样保留。
 pub fn normalize_edit_file_write_args(args: &serde_json::Value) -> Option<serde_json::Value> {
     let obj = args.as_object()?;
-    // 查找替换形态：old_str 与 new_str 同时存在即不介入 content 归一
-    // （避免把查找替换语义误判成全文覆盖）。仅 new_str 别名（无 old_str）时
-    // 仍按 content 归一——这是原 write_file 场景：模型沿用查找替换字段名
-    // 但意图是全文覆盖。
-    if obj.get("old_str").is_some() && (obj.get("new_str").is_some() || obj.get("edits").is_some())
-    {
+    // 查找替换形态：old 侧（old_str 或其别名 old_string）存在即不介入 content
+    // 归一，避免把查找替换语义误判成全文覆盖。
+    //
+    // v1.0.660 回归修复：旧守卫只认 `old_str`。模型按 Claude 风格传
+    // `{"old_string":..,"new_string":..}` 时 old_str 缺席、守卫不触发，而
+    // `new_string` 命中下方 CONTENT_ALIASES → 被当成全文 content 注入，
+    // edit_file 随即走全文覆盖路径，把整个文件替换成 new_string（数据丢失）。
+    // 收编前 edit_file 由 `get_old_str_arg` 在解析阶段识别 old_string，无此问题，
+    // 属 v1.0.655 合并引入的回归。old_string 与 old_str 同等视为查找替换形态。
+    // 仅 new_str 别名（无 old 侧）时仍按 content 归一——这是原 write_file 场景。
+    let has_old = obj.get("old_str").is_some() || obj.get("old_string").is_some();
+    let has_new = obj.get("new_str").is_some() || obj.get("new_string").is_some();
+    if has_old && (has_new || obj.get("edits").is_some()) {
         return None;
     }
     if obj.contains_key("content") {

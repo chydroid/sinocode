@@ -2642,6 +2642,92 @@ fn normalize_edit_file_write_is_idempotent_and_safe() {
     );
 }
 
+/// v1.0.660 回归：模型按 Claude 风格传 `old_string`/`new_string` 别名时，
+/// 归一函数**不得**把 `new_string` 当成全文 `content` 注入——否则 edit_file
+/// 走全文覆盖路径，把整个文件替换成 `new_string`（数据丢失）。
+///
+/// 旧行为（v1.0.655 收编引入）：守卫只认 `old_str`，`new_string` 命中
+/// CONTENT_ALIASES → 注入 content → 整文件被覆盖。
+#[test]
+fn normalize_edit_file_write_does_not_treat_old_string_alias_as_content() {
+    // 查找替换形态（old_string + new_string 别名）不得归一为 content
+    let alias_edit = serde_json::json!({
+        "file_path": "a.txt",
+        "old_string": "world",
+        "new_string": "rust"
+    });
+    assert!(
+        super::normalize_edit_file_write_args(&alias_edit).is_none(),
+        "old_string/new_string 别名属查找替换形态，不得被归一为全文 content"
+    );
+    // 混入 edits 时同样不介入
+    let alias_with_edits = serde_json::json!({
+        "file_path": "a.txt",
+        "old_string": "x",
+        "edits": [{"old_str": "a", "new_str": "b"}]
+    });
+    assert!(super::normalize_edit_file_write_args(&alias_with_edits).is_none());
+}
+
+/// 端到端证明：`old_string`/`new_string` 只做局部替换，不覆盖整个文件。
+#[tokio::test]
+async fn edit_file_old_string_alias_performs_partial_edit_not_overwrite() {
+    let temp = TempDir::new().unwrap();
+    let file_path = temp.path().join("alias.txt");
+    tokio::fs::write(&file_path, "hello world").await.unwrap();
+
+    let executor = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "alias.txt",
+                "old_string": "world",
+                "new_string": "rust"
+            }),
+        )
+        .await;
+
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert!(
+        result.as_ref().map(|r| r.success).unwrap_or(false),
+        "old_string/new_string 应正常执行局部替换: {:?}",
+        result.err()
+    );
+    assert_eq!(
+        content, "hello rust",
+        "必须只替换命中片段；整文件被覆盖成 new_string 即数据丢失回归"
+    );
+}
+
+/// content 与 old_string/new_string 别名混用时必须报错，不得静默取其一。
+#[tokio::test]
+async fn edit_file_content_and_old_string_alias_are_mutually_exclusive() {
+    let temp = TempDir::new().unwrap();
+    let file_path = temp.path().join("mix.txt");
+    tokio::fs::write(&file_path, "hello world").await.unwrap();
+
+    let executor = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "mix.txt",
+                "content": "whole new file",
+                "old_string": "world",
+                "new_string": "rust"
+            }),
+        )
+        .await;
+
+    assert!(
+        result.is_err() || !result.as_ref().map(|r| r.success).unwrap_or(false),
+        "content 与 old_string/new_string 混用必须失败，不得静默覆盖"
+    );
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(content, "hello world", "失败时文件不得被改写");
+}
+
 /// 统一归一入口必须在执行器 schema 校验前修好历史失败形态。
 #[tokio::test]
 async fn normalize_tool_args_accepts_session_failure_shapes() {

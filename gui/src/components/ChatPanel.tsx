@@ -26,6 +26,7 @@ import {
   FiArchive,
 } from "react-icons/fi";
 import { type AgentApi, type AgentStreamEvent } from "../hooks/useAgent";
+import SubagentActivityBar from "./SubagentActivityBar";
 import { toast } from "./Toast";
 import type { SessionDetail, SessionMetadata, SymbolInfo, RefCandidate } from "../types";
 import { AUTO_MODEL_SELECT, AUTO_MODEL_SELECT_LABEL } from "../types";
@@ -4763,6 +4764,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       </div>
       {/* v1.0.324：文件变动卡片已移入消息流（每轮任务完成总结之后内联渲染），不再固定底部 */}
       <div className="flex flex-col p-2 min-h-0 overflow-visible">{/* QueuedMessages: 指令排队面板 —— Agent 运行中发送的消息在此排队，默认任务结束后按序自动发送；支持拖拽排序 / 插话(立即注入) / 撤回(退回编辑)；注意：不能 overflow-hidden，否则模型选择下拉（absolute bottom-full 向上弹出）会被裁掉 */}
+        {/* 子智能体运行条：有子智能体运行时固定显示在聊天框底部一行，轮播各子智能体动作 */}
+        <SubagentActivityBar />
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-40 overflow-auto rounded border border-border/60 bg-surface/40">
             <div className="flex items-center gap-2 px-3 py-1.5 text-2xs text-text-secondary border-b border-border/40">

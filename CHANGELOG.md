@@ -1,3 +1,35 @@
+## [1.0.660] — 2026-12-15
+
+### 修复：`edit_file` 传 `old_string`/`new_string` 别名时整文件被覆盖（数据丢失回归）
+
+**根因（v1.0.655 收编引入）**：
+1. `normalize_edit_file_write_args`（`crates/sinocode-tools/src/executor/list_grep.rs`）
+   的查找替换守卫只认 `old_str`：模型按 Claude 风格传
+   `{"file_path": "a.txt", "old_string": "world", "new_string": "rust"}` 时守卫不触发，
+   `new_string` 命中 `CONTENT_ALIASES` → 被当成全文 `content` 注入。
+2. `execute_edit_file`（`crates/sinocode-tools/src/executor/write_edit.rs`）的
+   `has_edit` 只认 `old_str/new_str/edits` → 判为全文覆盖，**整个文件被替换成
+   `new_string`**，其余内容全部丢失。
+3. 收编后的 `edit_file` schema（`crates/sinocode-tools/src/registry/mod.rs`）只声明
+   `old_str`/`new_str`，`anyOf` 也不认别名；修复前能通过校验恰是因为别名已被误注入
+   成 `content`。收编前 `old_string` 由 `get_old_str_arg` 解析、正常局部替换，属合并
+   引入的回归。
+
+**修复**：
+- `normalize_edit_file_write_args`：查找替换守卫的 old 侧同时认 `old_str`/`old_string`、
+  new 侧同时认 `new_str`/`new_string`，查找替换形态绝不注入 `content`；仅 `new_str`/
+  `new_string` 单独出现（无 old 侧）时保留原 `write_file` 全文语义。
+- `normalize_edit_file_args`：新增 `canonicalize_edit_aliases`，在顶层与 `edits[]` 项内
+  把 `old_string→old_str`、`new_string→new_str`（仅当 old 侧存在时），让 schema `anyOf`
+  与执行器只看到规范形态；保留 `get_old_str_arg` 的别名兜底。
+- `execute_edit_file`：`has_edit` 认 `old_string`，`content` 与 `old_string/new_string`
+  混用时报错而非静默按 `content` 覆盖。
+
+**回归**：`executor/tests/part3.rs` 新增 3 条（别名不得归一为 content、端到端局部替换
+不整文件覆盖、content 与别名混用必须失败）；`cargo test -p sinocode-tools --lib -- executor::tests`
+→ 366 passed（1 ignored）；clippy / fmt / preflight 通过。详见
+`docs/bug-audit-2026-12-15-r2.md`。
+
 ## [1.0.659] — 2026-12-15
 
 ### 修复：自动更新安装包被系统清理后「立即安装」失败、下载断流即失败

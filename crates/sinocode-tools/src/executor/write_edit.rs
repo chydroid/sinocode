@@ -178,11 +178,65 @@ const DIFF_PREVIOUS_CONTENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// 只接受**能解析成数组**的字符串；其它形态原样交给 schema 报错。
 pub fn normalize_edit_file_args(args: &serde_json::Value) -> Option<serde_json::Value> {
     let obj = args.as_object()?;
-    let s = obj.get("edits")?.as_str()?;
-    let arr = serde_json::from_str::<Vec<serde_json::Value>>(s).ok()?;
-    let mut normalized = obj.clone();
-    normalized.insert("edits".to_string(), serde_json::Value::Array(arr));
-    Some(serde_json::Value::Object(normalized))
+    let mut normalized = serde_json::Value::Object(obj.clone());
+    let mut changed = false;
+
+    // 1. edits 二次序列化成字符串时拆包回数组（见上方历史事故说明）。
+    if let Some(s) = normalized.get("edits").and_then(|v| v.as_str()) {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(s) {
+            normalized["edits"] = serde_json::Value::Array(arr);
+            changed = true;
+        }
+    }
+
+    // 2. 查找替换别名归一：old_string → old_str、new_string → new_str。
+    //
+    // v1.0.660 回归修复：schema 的 properties 与 anyOf 只声明标准名
+    // （old_str + new_str）；v1.0.655 收编重写 edit_file schema 时丢掉了
+    // 别名声明，`{"old_string":..,"new_string":..}` 既无法满足 anyOf、
+    // 又会让执行器的 has_edit 漏判，从而被当成全文覆盖（数据丢失）。
+    // 在归一阶段把别名就地改写成标准名后，schema 校验与执行器都只看到
+    // 规范形态；get_old_str_arg 的别名兼容保留作脚本/嵌套调用的兜底。
+    changed |= canonicalize_edit_aliases(&mut normalized);
+    if let Some(items) = normalized.get_mut("edits").and_then(|v| v.as_array_mut()) {
+        for item in items {
+            changed |= canonicalize_edit_aliases(item);
+        }
+    }
+
+    changed.then_some(normalized)
+}
+
+/// 把单个对象里的查找替换别名改写成标准名（就地）。
+///
+/// 只在存在 old 侧（old_str 或 old_string）时才处理，确保 `new_string` 单独
+/// 出现时仍按「全文 content 别名」语义交给 `normalize_edit_file_write_args`，
+/// 不被误当作查找替换的新内容。返回是否发生改写。
+fn canonicalize_edit_aliases(value: &mut serde_json::Value) -> bool {
+    let Some(map) = value.as_object_mut() else {
+        return false;
+    };
+    if !map.contains_key("old_str") && !map.contains_key("old_string") {
+        return false;
+    }
+    let mut changed = false;
+    if !map.contains_key("old_str") {
+        if let Some(v) = map.remove("old_string") {
+            map.insert("old_str".to_string(), v);
+            changed = true;
+        }
+    } else if map.remove("old_string").is_some() {
+        changed = true;
+    }
+    if !map.contains_key("new_str") {
+        if let Some(v) = map.remove("new_string") {
+            map.insert("new_str".to_string(), v);
+            changed = true;
+        }
+    } else if map.remove("new_string").is_some() {
+        changed = true;
+    }
+    changed
 }
 
 /// 读取写入前的旧内容及其编码/BOM，供 diff 展示与**编码保真写回**共用。
@@ -253,7 +307,11 @@ pub(super) async fn execute_edit_file(
     // v1.0.655：参数形态分流。write_file 收编后，content 与 old_str/new_str/edits
     // 在同一工具下并存，按形态路由到各自执行体；两者混用即报错，不静默取其一。
     let has_content = args.get("content").is_some();
+    // v1.0.660：别名 old_string 同样视为查找替换形态，否则 content 与
+    // old_string/new_string 混用会被静默当成全文覆盖（应报错而非丢内容）
+    // ——与 list_grep.rs 归一守卫的判定保持同一口径。
     let has_edit = args.get("old_str").is_some()
+        || args.get("old_string").is_some()
         || args.get("new_str").is_some()
         || args.get("edits").is_some();
     if has_content && has_edit {
