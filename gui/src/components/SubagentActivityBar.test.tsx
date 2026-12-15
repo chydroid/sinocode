@@ -83,7 +83,7 @@ describe("SubagentActivityBar", () => {
     expect(screen.getByTestId("subagent-activity-current").textContent).toContain("代码审查员");
   });
 
-  it("悬停不足 100 秒不展开，满 100 秒后展开各项运行情况", async () => {
+  it("悬停不足 100ms 不展开，满 100ms 后展开各项运行情况", async () => {
     mockInvoke((cmd: string) => (cmd === "list_subagents" ? runningAgents : undefined));
     render(<SubagentActivityBar />);
     await waitFor(() => {
@@ -123,7 +123,7 @@ describe("SubagentActivityBar", () => {
     const wrapper = screen.getByTestId("subagent-activity-bar-wrapper");
     fireEvent.mouseEnter(wrapper);
     await act(async () => {
-      vi.advanceTimersByTime(HOVER_EXPAND_DELAY_MS - 1000);
+      vi.advanceTimersByTime(HOVER_EXPAND_DELAY_MS - 10);
     });
     fireEvent.mouseLeave(wrapper);
     await act(async () => {

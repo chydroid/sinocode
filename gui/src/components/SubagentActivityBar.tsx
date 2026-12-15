@@ -21,7 +21,7 @@ import {
  * 数据来源与 AgentViewPanel 一致：`list_subagents` 低频对账 +
  * `agent-event` 的 `subagent_step` / `subagent_progress` 实时驱动。
  */
-export const HOVER_EXPAND_DELAY_MS = 100_000;
+export const HOVER_EXPAND_DELAY_MS = 100;
 const ROTATE_INTERVAL_MS = 2500;
 
 interface SubagentInfo {
@@ -303,7 +303,7 @@ export default function SubagentActivityBar() {
       onMouseLeave={handleMouseLeave}
       data-testid="subagent-activity-bar-wrapper"
     >
-      {/* 展开面板：悬停满 100 秒后向上弹出，展示各子智能体运行情况 */}
+      {/* 展开面板：悬停满 100ms 后向上弹出，展示各子智能体运行情况 */}
       {expanded && (
         <div
           role="region"
@@ -379,9 +379,6 @@ export default function SubagentActivityBar() {
           <span className={`truncate ${actionClass(currentAct)}`} title={currentText}>
             {currentText}
           </span>
-        </span>
-        <span className="text-2xs text-text-tertiary flex-shrink-0">
-          悬停 100 秒展开
         </span>
       </div>
     </div>
