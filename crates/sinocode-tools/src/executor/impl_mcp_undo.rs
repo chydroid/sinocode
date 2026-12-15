@@ -608,92 +608,103 @@ impl ToolExecutor {
     // 细粒度撤销/重做
     // =========================================================================
 
-    /// 捕获撤销操作（在执行写操作前调用）
+    /// 写操作执行前捕获「操作前字节快照」（**不入栈**）
     ///
-    /// 根据工具名称和参数，构造对应的撤销操作并压入撤销栈。
-    /// 仅对可逆的写操作生效（edit_file；v1.0.655 起 write_file 收编进 edit_file，
-    /// 全文覆盖/新建语义保留为 content 参数形态，按参数形态分流到不同撤销变体）。
-    /// v1.0.405 专项清理：delete_file/create_directory/move_file/copy_file 的捕获臂
-    /// 随对应工具下线移除——这些工具名在 execute() 入口已被
-    /// resolve_tool_name 改写到 run_command（不可逆，不入撤销栈）。
-    pub(super) async fn capture_undo_action(&self, tool_name: &str, args: &serde_json::Value) {
-        let action = match tool_name {
-            "edit_file" => {
-                // v1.0.655：按参数形态分流——有 content 走 WriteFile 变体（字节快照），
-                // 有 old_str/new_str 走 EditFile 变体（反向替换）。
-                let has_content = args.get("content").is_some();
-                let file_path = args.get("file_path").and_then(|v| v.as_str());
-                if has_content {
-                    let Some(fp) = file_path else {
-                        return;
-                    };
-                    let original_bytes = self.read_file_for_undo(fp).await;
-                    Some(UndoAction::WriteFile {
-                        file_path: fp.to_string(),
-                        original_bytes,
-                    })
-                } else {
-                    let old_str = args.get("old_str").and_then(|v| v.as_str());
-                    let new_str = args.get("new_str").and_then(|v| v.as_str());
-                    match (file_path, old_str, new_str) {
-                        (Some(fp), Some(old), Some(new)) => Some(UndoAction::EditFile {
-                            file_path: fp.to_string(),
-                            old_str: old.to_string(),
-                            new_str: new.to_string(),
-                        }),
-                        _ => None,
-                    }
-                }
+    /// 返回的条目由调用方在写操作**成功后**交给 [`commit_undo_action`] 入栈：
+    /// 旧实现在执行前就压栈并清空 redo 栈，写操作失败会留下「什么都没发生」
+    /// 的幻影条目，还会毁掉合法的 redo 历史（2026-12-15 审计 r3）。
+    ///
+    /// 路径口径与 `execute_edit_file` 一致（`path` > `file_path` > `file`）：旧
+    /// 实现只读 `file_path`，按 schema 声明以 `path` 调用时写入成功却没有撤销
+    /// 条目。读取操作前内容失败（非 NotFound）时放弃捕获——绝不能把读失败
+    /// 当成「文件不存在」，否则撤销会走删除分支删掉既有文件（2026-11-21 同型）。
+    pub(super) async fn prepare_undo_action(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<UndoAction> {
+        // v1.0.405 专项清理：delete_file/create_directory/move_file/copy_file 的捕获臂
+        // 随对应工具下线移除——这些工具名在 execute() 入口已被
+        // resolve_tool_name 改写到 run_command（不可逆，不入撤销栈）。
+        if tool_name != "edit_file" {
+            return None;
+        }
+        let file_path = get_optional_path_arg(args)?;
+        match self.read_file_for_undo(file_path).await {
+            Ok(before) => Some(UndoAction::FileSnapshot {
+                file_path: file_path.to_string(),
+                before,
+                after: None,
+            }),
+            Err(e) => {
+                tracing::warn!(
+                    "撤销: 读取操作前快照 '{}' 失败，本次写操作不记录撤销条目: {}",
+                    file_path,
+                    e
+                );
+                None
             }
-            _ => None,
-        };
-
-        if let Some(action) = action {
-            // R12-DEEP-011: 修复嵌套锁。原实现在持有 undo_stack 锁的同时获取
-            // redo_stack 锁，若其他代码以相反顺序获取这两把锁会导致死锁。
-            // 修复：先完成 undo_stack 操作并释放锁，再获取 redo_stack 锁。
-            {
-                let mut stack = self.undo_stack.lock().await;
-                stack.push(action);
-                // M1 修复：undo_stack 大小限制，避免长期运行内存无限增长
-                // 超过上限时淘汰最旧的操作（FIFO 淘汰）
-                const MAX_UNDO_STACK_SIZE: usize = 100;
-                while stack.len() > MAX_UNDO_STACK_SIZE {
-                    stack.remove(0);
-                }
-            }
-            // undo_stack 锁已释放
-            // C1: 新写操作时清空 redo 栈（标准 undo/redo 行为：新操作后 redo 历史失效）
-            self.redo_stack.lock().await.clear();
         }
     }
 
-    /// 读取文件内容用于撤销（通过 resolve_path 解析路径）
-    /// R11-F8: 改为 async 避免在 async 上下文中阻塞 tokio runtime
-    /// R16-DEEP-050: 不再静默吞噬 I/O 错误，记录日志便于排查撤销失败
-    pub(super) async fn read_file_for_undo(&self, file_path: &str) -> Option<Vec<u8>> {
-        let full_path = match resolve_path(file_path, &self.context) {
-            Ok(p) => p,
+    /// 写操作成功后提交撤销条目：补齐操作后字节快照、入栈并清空 redo 历史
+    pub(super) async fn commit_undo_action(&self, action: UndoAction) {
+        let UndoAction::FileSnapshot {
+            file_path, before, ..
+        } = action;
+        let after = match self.read_file_for_undo(&file_path).await {
+            Ok(bytes) => bytes,
             Err(e) => {
-                tracing::warn!("撤销: 解析路径 '{}' 失败: {}", file_path, e);
-                return None;
+                tracing::warn!(
+                    "撤销: 读取操作后快照 '{}' 失败，该条目只能撤销不能重做: {}",
+                    file_path,
+                    e
+                );
+                None
             }
         };
+        let action = UndoAction::FileSnapshot {
+            file_path,
+            before,
+            after,
+        };
+        // R12-DEEP-011: 修复嵌套锁。原实现在持有 undo_stack 锁的同时获取
+        // redo_stack 锁，若其他代码以相反顺序获取这两把锁会导致死锁。
+        // 修复：先完成 undo_stack 操作并释放锁，再获取 redo_stack 锁。
+        {
+            let mut stack = self.undo_stack.lock().await;
+            stack.push(action);
+            // M1 修复：undo_stack 大小限制，避免长期运行内存无限增长
+            // 超过上限时淘汰最旧的操作（FIFO 淘汰）
+            const MAX_UNDO_STACK_SIZE: usize = 100;
+            while stack.len() > MAX_UNDO_STACK_SIZE {
+                stack.remove(0);
+            }
+        }
+        // undo_stack 锁已释放
+        // C1: 新写操作成功时清空 redo 栈（标准 undo/redo 行为：新操作后 redo 历史失效）
+        self.redo_stack.lock().await.clear();
+    }
+
+    /// 读取文件字节快照用于撤销/重做（通过 resolve_path 解析路径）
+    ///
+    /// R11-F8: 改为 async 避免在 async 上下文中阻塞 tokio runtime。
+    /// `Ok(None)` 只表示文件不存在（NotFound）；其它读取失败返回 `Err`——
+    /// 调用方绝不能把非 NotFound 失败当成「文件不存在」。
+    pub(super) async fn read_file_for_undo(&self, file_path: &str) -> ToolResult<Option<Vec<u8>>> {
+        let full_path = resolve_path(file_path, &self.context)?;
         // 读**字节**而不是 `read_to_string`：GBK 等非 UTF-8 文件解码会失败，
         // 旧实现把这种失败与 NotFound 同等对待（都返回 None），于是撤销时
         // 走「删除新创建的文件」分支，把用户既有文件删掉（2026-11-21 实测）。
         // 字节快照同时天然保住 BOM 与原编码。
         match tokio::fs::read(&full_path).await {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                tracing::warn!(
-                    "撤销: 读取文件 '{}' 失败（非 NotFound），撤销可能不完整: {}",
-                    full_path.display(),
-                    e
-                );
-                None
-            }
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ToolError::Internal(format!(
+                "读取文件 '{}' 失败: {}",
+                full_path.display(),
+                e
+            ))),
         }
     }
 
@@ -763,109 +774,51 @@ impl ToolExecutor {
         }
     }
 
-    /// 执行撤销操作
+    /// 执行撤销操作：按字节快照恢复操作前内容
     pub(super) async fn execute_undo_action(&self, action: UndoAction) -> ToolResult<String> {
-        match action {
-            UndoAction::EditFile {
-                file_path,
-                old_str,
-                new_str,
-            } => {
-                let full_path = resolve_path(&file_path, &self.context)?;
-                let (content, encoding, has_bom) = read_decoded_for_undo(&full_path).await?;
-                // 将 new_str 替换回 old_str
-                if !content.contains(&new_str) {
-                    return Err(ToolError::Internal(
-                        "无法撤销：文件中未找到替换文本".to_string(),
-                    ));
-                }
-                let new_content = content.replacen(&new_str, &old_str, 1);
-                let lossless =
-                    write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
-                Ok(undo_receipt(
-                    format!("已撤销 edit_file: {} (恢复旧文本)", file_path),
-                    lossless,
-                ))
+        let UndoAction::FileSnapshot {
+            file_path, before, ..
+        } = action;
+        let full_path = resolve_path(&file_path, &self.context)?;
+        match before {
+            Some(bytes) => {
+                // 原样写回字节快照：编码/BOM/EOL 全部保真，不做任何转换。
+                crate::atomic_write_file(&full_path, &bytes)
+                    .await
+                    .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
+                Ok(format!("已撤销 edit_file: {} (恢复原始内容)", file_path))
             }
-            UndoAction::WriteFile {
-                file_path,
-                original_bytes,
-            } => {
-                let full_path = resolve_path(&file_path, &self.context)?;
-                match original_bytes {
-                    Some(bytes) => {
-                        // 原样写回字节快照：编码/BOM/EOL 全部保真，不做任何转换。
-                        crate::atomic_write_file(&full_path, &bytes)
-                            .await
-                            .map_err(|e| ToolError::Internal(format!("恢复文件失败: {}", e)))?;
-                        Ok(format!("已撤销 write_file: {} (恢复原始内容)", file_path))
-                    }
-                    None => {
-                        tokio::fs::remove_file(&full_path)
-                            .await
-                            .map_err(|e| ToolError::Internal(format!("删除文件失败: {}", e)))?;
-                        Ok(format!(
-                            "已撤销 write_file: {} (删除新创建的文件)",
-                            file_path
-                        ))
-                    }
+            None => {
+                // 操作前文件不存在 → 本次是新建，撤销 = 删除。
+                match tokio::fs::remove_file(&full_path).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(ToolError::Internal(format!("删除文件失败: {}", e))),
                 }
+                Ok(format!(
+                    "已撤销 edit_file: {} (删除新创建的文件)",
+                    file_path
+                ))
             }
         }
     }
 
-    /// C1: 执行重做操作（重新应用原始编辑）
-    ///
-    /// UndoAction 记录的是"撤销时需要做的反向操作"，
-    /// redo 则需要执行该 action 的逆操作（即重新应用原始编辑）。
+    /// 执行重做操作：按字节快照重新写入操作后内容
     pub(super) async fn execute_redo_action(&self, action: UndoAction) -> ToolResult<String> {
-        match action {
-            UndoAction::EditFile {
-                file_path,
-                old_str,
-                new_str,
-            } => {
-                let full_path = resolve_path(&file_path, &self.context)?;
-                let (content, encoding, has_bom) = read_decoded_for_undo(&full_path).await?;
-                // redo: 将 old_str 替换回 new_str（重新应用原始编辑）
-                if !content.contains(&old_str) {
-                    return Err(ToolError::Internal(
-                        "无法重做：文件中未找到原始文本（可能已被修改）".to_string(),
-                    ));
-                }
-                let new_content = content.replacen(&old_str, &new_str, 1);
-                let lossless =
-                    write_encoded_for_undo(&full_path, &new_content, encoding, has_bom).await?;
-                Ok(undo_receipt(
-                    format!("已重做 edit_file: {} (重新应用编辑)", file_path),
-                    lossless,
-                ))
-            }
-            UndoAction::WriteFile {
-                file_path,
-                original_bytes,
-            } => {
-                let _full_path = resolve_path(&file_path, &self.context)?;
-                match original_bytes {
-                    Some(_bytes) => {
-                        // redo: 重新写入新内容（但我们不知道"新内容"是什么）
-                        // UndoAction::WriteFile 只保存了原始内容，redo 需要重新写入"新内容"
-                        // 由于我们没有保存新内容，redo WriteFile 无法精确重做
-                        // 这种情况下告诉用户使用 /rewind 或重新执行操作
-                        Err(ToolError::Internal(
-                            "无法重做 write_file: 新建文件的重做需要重新执行原始操作".to_string(),
-                        ))
-                    }
-                    None => {
-                        // 原始文件不存在（新建的文件），undo 时删除了它
-                        // redo: 重新创建空文件（但我们不知道内容）
-                        Err(ToolError::Internal(
-                            "无法重做 write_file: 新建文件的重做需要重新执行原始操作".to_string(),
-                        ))
-                    }
-                }
-            }
-        }
+        let UndoAction::FileSnapshot {
+            file_path, after, ..
+        } = action;
+        let Some(bytes) = after else {
+            return Err(ToolError::Internal(
+                "无法重做 edit_file: 未记录操作后内容快照（写入成功后读取失败），请重新执行原始操作"
+                    .to_string(),
+            ));
+        };
+        let full_path = resolve_path(&file_path, &self.context)?;
+        crate::atomic_write_file(&full_path, &bytes)
+            .await
+            .map_err(|e| ToolError::Internal(format!("重做写入失败: {}", e)))?;
+        Ok(format!("已重做 edit_file: {} (重新应用编辑)", file_path))
     }
 
     /// 获取撤销栈大小
@@ -1345,49 +1298,6 @@ impl ToolExecutor {
         }
         Ok(ToolExecutionResult::success("search_tools", output))
     }
-}
-
-/// 撤销/重做 `edit_file` 时读取文件：返回 (解码文本, 原编码, BOM 标记)。
-///
-/// 与 `write_edit.rs` 的编辑链路同一套编码 API。旧实现用 `read_to_string`，
-/// GBK 文件直接报「读取文件失败」——撤销/重做对非 UTF-8 文件完全不可用。
-async fn read_decoded_for_undo(
-    full_path: &std::path::Path,
-) -> ToolResult<(String, crate::FileEncoding, bool)> {
-    let bytes = tokio::fs::read(full_path)
-        .await
-        .map_err(|e| ToolError::Internal(format!("读取文件失败: {}", e)))?;
-    Ok(crate::decode_with_encoding(&bytes))
-}
-
-/// 撤销/重做 `edit_file` 时写回文件：按读入时的同一编码与 BOM 重新编码。
-///
-/// 走原子写入，避免撤销过程中崩溃留下半截文件（旧实现是裸 `fs::write`）。
-/// 撤销/重做回执：原编码无法表示恢复内容时补一条编码警告。
-///
-/// 与 `write_file` / `edit_file` 的回执同口径——否则撤销看似成功，
-/// 磁盘上却是 `&#NNNN;` 实体，用户与模型都无从察觉。
-fn undo_receipt(mut message: String, lossless: bool) -> String {
-    if !lossless {
-        message.push_str(
-            "\n[编码警告] 文件原编码无法表示恢复内容中的部分字符，这些字符已被写成 \
-             `&#NNNN;` 数字实体。",
-        );
-    }
-    message
-}
-
-async fn write_encoded_for_undo(
-    full_path: &std::path::Path,
-    content: &str,
-    encoding: crate::FileEncoding,
-    has_bom: bool,
-) -> ToolResult<bool> {
-    let (bytes, lossless) = crate::encode_with_encoding(content, encoding, has_bom);
-    crate::atomic_write_file(full_path, &bytes)
-        .await
-        .map_err(|e| ToolError::Internal(format!("写入文件失败: {}", e)))?;
-    Ok(lossless)
 }
 
 /// MCP 调用 race 结果。

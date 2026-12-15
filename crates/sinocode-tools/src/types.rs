@@ -919,21 +919,21 @@ impl ToolExecutionResult {
 /// 可以精确回退单个工具调用的影响。
 #[derive(Debug, Clone)]
 pub enum UndoAction {
-    /// 编辑文件撤销：将 new_str 替换回 old_str
-    EditFile {
-        file_path: String,
-        old_str: String,
-        new_str: String,
-    },
-    /// 写入文件撤销：恢复原始内容（None 表示文件原本不存在）
+    /// 写操作前后的完整字节快照（撤销=恢复 before，重做=恢复 after）
     ///
-    /// 存**原始字节**而非解码文本：GBK 等非 UTF-8 文件用 `read_to_string`
-    /// 会失败，旧实现把这种失败等同于「文件不存在」，撤销时直接删掉了
-    /// 用户的既有文件（2026-11-21 实测的数据丢失缺陷）。字节快照同时
-    /// 天然保住 BOM 与原编码，无需再猜。
-    WriteFile {
+    /// 为什么不存 `old_str`/`new_str` 反向替换（2026-12-15 审计 r3）：
+    /// 1. 旧 `EditFile` 用 `content.replacen(&new_str, &old_str, 1)` 撤销，
+    ///    改的是**全文件第一处**命中——被编辑片段在文件中重复出现时位置错
+    ///    （反例：原文 `X\nY`，old=Y new=X，撤销后得 `Y\nX`）；
+    /// 2. 旧 `WriteFile` 只存操作前内容，redo 恒返回「无法重做」；
+    /// 3. 字节快照天然保住 GBK 等非 UTF-8 编码、BOM 与 EOL（与 2026-11-21
+    ///    「读文本失败被当成文件不存在→撤销删掉既有文件」缺陷同源）。
+    FileSnapshot {
         file_path: String,
-        original_bytes: Option<Vec<u8>>,
+        /// 操作前内容；None 表示文件原本不存在（撤销=删除新建文件）
+        before: Option<Vec<u8>>,
+        /// 操作后内容；None 表示成功写入后未能读取（此时只可撤销、不可重做）
+        after: Option<Vec<u8>>,
     },
 }
 

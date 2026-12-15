@@ -313,6 +313,7 @@ pub(super) async fn execute_edit_file(
     let has_edit = args.get("old_str").is_some()
         || args.get("old_string").is_some()
         || args.get("new_str").is_some()
+        || args.get("new_string").is_some()
         || args.get("edits").is_some();
     if has_content && has_edit {
         return Err(ToolError::InvalidArguments {

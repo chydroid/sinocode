@@ -1,3 +1,44 @@
+## [1.0.661] — 2026-12-15
+
+### 修复：撤销/重做改为字节快照（位置错、redo 写文件不可用、失败幻影条目、读失败误删）+ SKILL.md BOM + --output 协议 + GUI 悬停面板空隙
+
+**根因与修复（第三轮审计，详见 `docs/bug-audit-2026-12-15-r3.md`）**：
+
+1. **撤销/重做「查找替换」定位错**：旧实现在 `impl_mcp_undo.rs` 里对整文件
+   `replacen(new_str, old_str, 1)` / 对称 `replacen(old_str, new_str, 1)`，替换的是全文件
+   第一处同名文本，而非编辑发生的位置。反例：原文 `X\nY`，old=Y new=X，撤销得到 `Y\nX`。
+2. **redo 整文件覆盖写恒不可用**：旧 `UndoAction::WriteFile` 只存 `original_bytes`，
+   redo 两个分支都直接报「无法重做 write_file」。
+   → 以上两项合并为 `UndoAction::FileSnapshot { file_path, before, after }`（`types.rs`），
+   撤销/重做直接按字节快照恢复，同时天然保住 GBK/BOM/EOL。
+3. **撤销条目在执行前入栈**：写操作失败留幻影条目，且已清空合法 redo 历史。
+   → `impl_core.rs` 改两段式：执行前 `prepare_undo_action`（只读 before，不入栈），
+   主分发成功后 `commit_undo_action`（补 after、入栈、清 redo），保留 100 条 FIFO 与
+   先放 undo 锁再取 redo 锁的死锁修复。
+4. **`read_file_for_undo` 非 NotFound 读失败当「文件不存在」** → 撤销走 `remove_file`
+   删既有文件（与 2026-11-21 GBK 事故同型）。→ 返回 `ToolResult<Option<Vec<u8>>>`，
+   仅 NotFound 为 `Ok(None)`，其余为 `Err` 并放弃捕获。
+5. **`edit_file` `has_edit` 漏 `new_string`** → 补上，`content + new_string` 混用报互斥错。
+6. **UTF-8 BOM 破坏 SKILL.md front matter**：`parse_front_matter` 的 `trim_start` 不剥
+   U+FEFF → 入口 `trim_start_matches('\u{FEFF}')`；补 `test_parse_front_matter_with_utf8_bom`。
+7. **`--output` 提示污染 json stdout**：`main.rs` headless 与单次执行两处
+   `println!("[输出已写入] ...")` 改 `eprintln!`（`docs/json.md` §1）。
+8. **GUI 子智能体运行条展开面板 6px 空隙**：`SubagentActivityBar.tsx` 面板外层改用
+   `pb-1.5` padding 桥接空隙（margin 不属元素，鼠标穿过触发 wrapper 的 `onMouseLeave`
+   收起面板，取消按钮不可达）。
+
+**回归测试**：`tests/part2.rs` 新增 3 条（undo/redo 恢复被编辑处而非首处、redo 全文覆盖、
+失败编辑不留幻影且保留 redo）；`tests/part3.rs` 新增 1 条（content 与 new_string 互斥）；
+`skills.rs` 新增 1 条（BOM front matter）；`part2.rs:2767` 改用 `FileSnapshot`。
+`cargo test -p sinocode-tools --lib -- executor::tests` → 370 passed（1 ignored）；
+`cargo test -p sinocode-plugins --lib skills` → 13 passed；`cargo test -p sinocode-cli` →
+744 passed；GUI typecheck + `SubagentActivityBar.test.tsx` 5 passed；clippy / fmt / preflight 全绿。
+
+**排除 / 记录不修**：路径别名（schema `required:["file_path"]` 拦截，不可达）；
+`-m` 单次执行模式 banner（`--output-format` 契约仅面向 `-p/--headless`）；
+GUI `update.rs` 安装目录写失败静默与 cmd 转义、updater 416 重下、publish.ps1 分页警告、
+e2e mock 缺命令、CRLF front matter 残留 `\r`（逐行解析 trim 掉）等仅留档。
+
 ## [1.0.660] — 2026-12-15
 
 ### 修复：`edit_file` 传 `old_string`/`new_string` 别名时整文件被覆盖（数据丢失回归）

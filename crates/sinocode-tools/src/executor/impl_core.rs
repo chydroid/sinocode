@@ -1336,6 +1336,9 @@ impl ToolExecutor {
         // builtin_* 三个是只读服务器（其结果在下面也走可缓存路径），
         // 不清；其余自定义 stdio/HTTP MCP 可能有外部副作用，保持清。
         let mcp_has_side_effects = is_mcp_tool && !is_mcp_readonly_cacheable;
+        // r3：写操作的两段式撤销捕获——执行前只读「操作前快照」，
+        // 成功后（见函数尾部）才入栈并清空 redo 历史。
+        let mut pending_undo: Option<UndoAction> = None;
         if mcp_has_side_effects || Self::is_write_operation(tool_name) {
             // 写操作前清空结果缓存，确保后续读取获取最新文件内容
             self.clear_result_cache();
@@ -1362,8 +1365,10 @@ impl ToolExecutor {
             }
 
             // 4.5. 捕获撤销操作（仅对非 MCP 的写操作生效）
+            // 只读快照不入栈：旧实现在执行前就压栈并清空 redo 栈，写操作失败会
+            // 留下「什么都没发生」的幻影条目，并毁掉合法的 redo 历史（2026-12-15 r3）。
             if !is_mcp_tool {
-                self.capture_undo_action(tool_name, args).await;
+                pending_undo = self.prepare_undo_action(tool_name, args).await;
             }
         }
 
@@ -1636,6 +1641,14 @@ impl ToolExecutor {
         } else {
             Self::attach_deferred_notice(result, &deferred_hint)
         };
+
+        // r3：写操作成功才提交撤销条目（失败不留幻影条目；prepare 只对 edit_file
+        // 产出条目，而 edit_file 只走上面的主分发路径，故一处提交即可）。
+        if result.success {
+            if let Some(action) = pending_undo {
+                self.commit_undo_action(action).await;
+            }
+        }
 
         Ok(result)
     }

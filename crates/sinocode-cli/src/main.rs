@@ -788,7 +788,9 @@ async fn main_inner() -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string());
             std::fs::write(output_path, &output_json)
                 .map_err(|e| anyhow::anyhow!("写入输出文件失败: {}", e))?;
-            println!("[输出已写入] {}", output_path);
+            // stdout 只放结构化输出（docs/json.md §1）；提示走 stderr，
+            // 避免 --output-format json/json-stream 时污染机器协议。
+            eprintln!("[输出已写入] {}", output_path);
         } else if render_text_output {
             // 正常显示结果（经 markdown 渲染，终端彩色 / 管道纯净文本）
             if !result.output.is_empty() {
@@ -1277,7 +1279,8 @@ async fn main_inner() -> anyhow::Result<()> {
                 .unwrap_or_default();
             std::fs::write(output_path, output_text)
                 .map_err(|e| anyhow::anyhow!("写入输出文件失败: {}", e))?;
-            println!("[输出已写入] {}", output_path);
+            // 同 headless 路径：stdout 只放结构化输出，提示走 stderr。
+            eprintln!("[输出已写入] {}", output_path);
         }
 
         return Ok(());

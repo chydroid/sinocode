@@ -189,7 +189,10 @@ struct SkillMetadataPartial {
 /// 返回 (front_matter, body)。
 /// front_matter 为 Some(String) 当且仅当内容以 `---` 开头。
 pub fn parse_front_matter(content: &str) -> (Option<String>, String) {
-    let trimmed = content.trim_start();
+    // Windows 编辑器（记事本/PowerShell 5.1）保存的 UTF-8 常带 BOM（U+FEFF），
+    // `trim_start` 不把它当空白：`\u{FEFF}---` 不以 `---` 开头，front matter
+    // 被整体当成正文，技能元数据（name/description/triggers）全部解析失败。
+    let trimmed = content.trim_start_matches('\u{FEFF}').trim_start();
     if !trimmed.starts_with("---") {
         return (None, content.to_string());
     }
@@ -294,6 +297,20 @@ mod tests {
         let (fm, body) = parse_front_matter(content);
         assert!(fm.is_none());
         assert!(body.contains("No front matter"));
+    }
+
+    /// r3 回归：带 UTF-8 BOM 的 SKILL.md 必须正常解析 front matter。
+    ///
+    /// 记事本 / PowerShell 5.1 保存的 UTF-8 常带 BOM；`trim_start` 不把 U+FEFF
+    /// 当空白，`\u{FEFF}---` 不以 `---` 开头 → front matter 整体当正文，
+    /// 技能 name/description/triggers 全部解析失败。
+    #[test]
+    fn test_parse_front_matter_with_utf8_bom() {
+        let content = "\u{FEFF}---\nname: bom-skill\ndescription: BOM skill\n---\n# Content\nBody";
+        let (fm, body) = parse_front_matter(content);
+        assert!(fm.is_some(), "带 BOM 的 front matter 必须被识别");
+        assert!(fm.unwrap().contains("name: bom-skill"));
+        assert!(body.contains("# Content"));
     }
 
     #[test]

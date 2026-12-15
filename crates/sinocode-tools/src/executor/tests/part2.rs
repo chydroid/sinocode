@@ -1364,6 +1364,125 @@ async fn test_undo_redo_edit_file_preserves_gbk() {
     assert_eq!(decoded, "世界\n");
 }
 
+/// r3 回归：撤销必须恢复**实际被编辑的那一处**，而不是全文件第一处命中。
+///
+/// 旧实现按 `content.replacen(&new_str, &old_str, 1)` 反向替换：原文 `X\nY\n`，
+/// 编辑 `Y → X` 后是 `X\nX\n`，撤销把**第一处** `X` 换成 `Y`，得到 `Y\nX\n`
+///（位置错）。改为字节快照后 undo/redo 都逐字节恢复。
+#[tokio::test]
+async fn test_undo_redo_restores_edited_occurrence_not_first_match() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("dup.txt");
+    std::fs::write(&file_path, "X\nY\n").unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    let edited = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "dup.txt",
+                "old_str": "Y",
+                "new_str": "X"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(edited.success, "编辑应成功: {:?}", edited.error);
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "X\nX\n");
+
+    executor.undo_last().await.expect("撤销应成功");
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "X\nY\n",
+        "撤销必须恢复被编辑的那一处，而不是全文件第一处命中"
+    );
+
+    executor.redo_last().await.expect("重做应成功");
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "X\nX\n");
+}
+
+/// r3 回归：全文覆盖（content 形态）的 redo 必须可用。
+///
+/// 旧 `UndoAction::WriteFile` 只存操作前内容，redo 两个分支都恒返回
+/// 「无法重做 write_file」——覆盖既有文件本可精确重做。
+#[tokio::test]
+async fn test_redo_write_file_full_content_overwrite() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("overwrite.txt");
+    std::fs::write(&file_path, "original").unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({"file_path": "overwrite.txt", "content": "new content"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "new content");
+
+    executor.undo_last().await.expect("撤销应成功");
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "original");
+
+    executor
+        .redo_last()
+        .await
+        .expect("全文覆盖的 redo 不应失败");
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "new content",
+        "redo 必须重新写入操作后的内容"
+    );
+}
+
+/// r3 回归：写操作失败不得留下幻影撤销条目，也不得毁掉合法 redo 历史。
+#[tokio::test]
+async fn test_failed_edit_leaves_no_phantom_undo_and_keeps_redo() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file_path = temp_dir.path().join("fail.txt");
+    std::fs::write(&file_path, "abc").unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+    executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({"file_path": "fail.txt", "old_str": "abc", "new_str": "xyz"}),
+        )
+        .await
+        .unwrap();
+    executor.undo_last().await.expect("撤销应成功");
+    assert_eq!(executor.undo_stack_size().await, 0);
+
+    // 必然失败的编辑（old_str 不存在）：可能以 Err 或 success=false 返回
+    let failed = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({"file_path": "fail.txt", "old_str": "not-there", "new_str": "z"}),
+        )
+        .await;
+    assert!(
+        match &failed {
+            Ok(r) => !r.success,
+            Err(_) => true,
+        },
+        "不存在的 old_str 应失败"
+    );
+
+    assert_eq!(
+        executor.undo_stack_size().await,
+        0,
+        "失败的写操作不得留下幻影撤销条目"
+    );
+    executor
+        .redo_last()
+        .await
+        .expect("失败的写操作不得清空合法 redo 历史");
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "xyz");
+}
+
 /// `rule://` 读取规则文件必须支持非 UTF-8 编码（GBK）。
 ///
 /// 2026-11-21 实测：`resolve_rule` 用 `read_to_string`，GBK 规则文件直接报
@@ -2764,9 +2883,10 @@ async fn test_clone_isolated_separates_undo_stack() {
     // 在原 executor 上推入一条 undo 操作（直接操作 undo_stack）
     {
         let mut stack = executor.undo_stack.lock().await;
-        stack.push(UndoAction::WriteFile {
+        stack.push(UndoAction::FileSnapshot {
             file_path: temp.path().join("dummy.rs").to_string_lossy().to_string(),
-            original_bytes: None,
+            before: None,
+            after: None,
         });
     }
     assert_eq!(

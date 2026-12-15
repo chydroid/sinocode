@@ -303,57 +303,62 @@ export default function SubagentActivityBar() {
       onMouseLeave={handleMouseLeave}
       data-testid="subagent-activity-bar-wrapper"
     >
-      {/* 展开面板：悬停满 100ms 后向上弹出，展示各子智能体运行情况 */}
+      {/* 展开面板：悬停满 100ms 后向上弹出，展示各子智能体运行情况。
+          外层用 padding（pb-1.5）而非 margin（mb-1.5）留出 6px：margin 区不属于
+          任何元素，鼠标从运行条移向面板会穿过空隙触发 wrapper 的 onMouseLeave
+          把面板收起，面板内的取消按钮永远点不到。 */}
       {expanded && (
-        <div
-          role="region"
-          aria-label="子智能体运行情况"
-          data-testid="subagent-activity-expanded"
-          className="absolute bottom-full left-0 right-0 mb-1.5 z-30 max-h-64 overflow-auto rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating"
-        >
-          <div className="flex items-center gap-2 px-3 py-1.5 border-b border-border text-2xs text-text-tertiary">
-            <FiCpu className="w-3 h-3 text-accent" />
-            <span>
-              子智能体 {running.length} 个运行中 · 共 {subagents.length} 个
-            </span>
-          </div>
-          <div role="list" className="divide-y divide-border">
-            {subagents.map((agent) => {
-              const act = activityFor(agent.name, activity);
-              const text = actionText(agent, act);
-              return (
-                <div key={agent.id} className="px-3 py-1.5">
-                  <div className="flex items-center gap-2">
-                    {statusIcon(agent.status)}
-                    <span className="text-xs font-medium text-text flex-1 truncate">
-                      {agent.name}
-                    </span>
-                    <span className="text-2xs text-text-tertiary flex-shrink-0">
-                      {formatElapsed(agent.elapsedSecs)}
-                    </span>
-                    {agent.status === "running" && (
-                      <button
-                        type="button"
-                        onClick={() => void handleCancel(agent.id)}
-                        className="p-0.5 rounded text-error hover:bg-error/15 transition-colors flex-shrink-0"
-                        title="取消"
-                        aria-label={`取消子智能体 ${agent.name}`}
-                      >
-                        <FiStopCircle className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+        <div className="absolute bottom-full left-0 right-0 z-30 pb-1.5">
+          <div
+            role="region"
+            aria-label="子智能体运行情况"
+            data-testid="subagent-activity-expanded"
+            className="max-h-64 overflow-auto rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating"
+          >
+            <div className="flex items-center gap-2 px-3 py-1.5 border-b border-border text-2xs text-text-tertiary">
+              <FiCpu className="w-3 h-3 text-accent" />
+              <span>
+                子智能体 {running.length} 个运行中 · 共 {subagents.length} 个
+              </span>
+            </div>
+            <div role="list" className="divide-y divide-border">
+              {subagents.map((agent) => {
+                const act = activityFor(agent.name, activity);
+                const text = actionText(agent, act);
+                return (
+                  <div key={agent.id} className="px-3 py-1.5">
+                    <div className="flex items-center gap-2">
+                      {statusIcon(agent.status)}
+                      <span className="text-xs font-medium text-text flex-1 truncate">
+                        {agent.name}
+                      </span>
+                      <span className="text-2xs text-text-tertiary flex-shrink-0">
+                        {formatElapsed(agent.elapsedSecs)}
+                      </span>
+                      {agent.status === "running" && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancel(agent.id)}
+                          className="p-0.5 rounded text-error hover:bg-error/15 transition-colors flex-shrink-0"
+                          title="取消"
+                          aria-label={`取消子智能体 ${agent.name}`}
+                        >
+                          <FiStopCircle className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 mt-0.5 ml-5 text-2xs text-text-tertiary">
+                      <span className="uppercase">{agent.agentType}</span>
+                      <span>·</span>
+                      <span>{statusLabel(agent.status)}</span>
+                    </div>
+                    <div className={`mt-0.5 ml-5 text-2xs truncate ${actionClass(act)}`} title={text}>
+                      {text}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5 mt-0.5 ml-5 text-2xs text-text-tertiary">
-                    <span className="uppercase">{agent.agentType}</span>
-                    <span>·</span>
-                    <span>{statusLabel(agent.status)}</span>
-                  </div>
-                  <div className={`mt-0.5 ml-5 text-2xs truncate ${actionClass(act)}`} title={text}>
-                    {text}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

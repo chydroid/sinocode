@@ -2728,6 +2728,37 @@ async fn edit_file_content_and_old_string_alias_are_mutually_exclusive() {
     assert_eq!(content, "hello world", "失败时文件不得被改写");
 }
 
+/// r3 回归：content 与仅有的 `new_string`（无 old 侧）混用时也要报错。
+///
+/// `has_edit` 旧判定只认 old_str/old_string/new_str/edits，漏了 `new_string`：
+/// 脚本/嵌套直调绕过归一阶段时，`content+new_string` 会静默走全文覆盖并丢弃
+/// `new_string`，与 list_grep 归一守卫的口径不一致。
+#[tokio::test]
+async fn edit_file_content_and_new_string_are_mutually_exclusive() {
+    let temp = TempDir::new().unwrap();
+    let file_path = temp.path().join("mix2.txt");
+    tokio::fs::write(&file_path, "hello world").await.unwrap();
+
+    let executor = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+    let result = executor
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "mix2.txt",
+                "content": "whole new file",
+                "new_string": "rust"
+            }),
+        )
+        .await;
+
+    assert!(
+        result.is_err() || !result.as_ref().map(|r| r.success).unwrap_or(false),
+        "content 与 new_string 混用必须失败，不得静默覆盖"
+    );
+    let content = tokio::fs::read_to_string(&file_path).await.unwrap();
+    assert_eq!(content, "hello world", "失败时文件不得被改写");
+}
+
 /// 统一归一入口必须在执行器 schema 校验前修好历史失败形态。
 #[tokio::test]
 async fn normalize_tool_args_accepts_session_failure_shapes() {
