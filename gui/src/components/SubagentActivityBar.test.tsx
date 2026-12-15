@@ -57,6 +57,10 @@ describe("SubagentActivityBar", () => {
       expect(screen.getByTestId("subagent-activity-bar")).toBeTruthy();
     });
     expect(screen.getByText("2 个子智能体运行中")).toBeTruthy();
+    // 运行中图标为动态旋转图标
+    expect(
+      screen.getByTestId("subagent-activity-icon").getAttribute("class") || ""
+    ).toContain("animate-spin");
     // 默认展示第一个运行中的子智能体
     const current = screen.getByTestId("subagent-activity-current");
     expect(current.textContent).toContain("代码审查员");
