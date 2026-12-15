@@ -90,7 +90,7 @@ function activityFor(
 
 function actionText(agent: SubagentInfo, act: SubagentActivity | undefined): string {
   if (act) {
-    if (act.kind === "step") return `正在：${act.action || "处理中"}`;
+    if (act.kind === "step") return act.action || "处理中";
     if (act.success === false) return `失败：${act.detail || "未完成"}`;
     return `完成：${act.detail || "已完成"}`;
   }

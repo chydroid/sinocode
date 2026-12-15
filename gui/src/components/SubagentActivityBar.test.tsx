@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import SubagentActivityBar, { HOVER_EXPAND_DELAY_MS } from "./SubagentActivityBar";
+import { listen } from "@tauri-apps/api/event";
 import { mockInvoke } from "../test/setup";
 
 const runningAgents = [
@@ -26,6 +27,7 @@ describe("SubagentActivityBar", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useRealTimers();
+    vi.mocked(listen).mockImplementation(async () => () => {});
   });
 
   it("没有运行中的子智能体时不渲染", async () => {
@@ -134,5 +136,30 @@ describe("SubagentActivityBar", () => {
       vi.advanceTimersByTime(2000);
     });
     expect(screen.queryByTestId("subagent-activity-expanded")).toBeNull();
+  });
+
+  it("子智能体动作直接展示，不添加“正在”前缀", async () => {
+    mockInvoke((cmd: string) => (cmd === "list_subagents" ? runningAgents : undefined));
+    let handler: ((event: { payload: unknown }) => void) | null = null;
+    vi.mocked(listen).mockImplementation(async (_event, cb) => {
+      handler = cb as (event: { payload: unknown }) => void;
+      return () => {};
+    });
+    render(<SubagentActivityBar />);
+    await waitFor(() => {
+      expect(screen.getByTestId("subagent-activity-bar")).toBeTruthy();
+    });
+    await waitFor(() => expect(handler).not.toBeNull());
+    await act(async () => {
+      handler!({
+        payload: {
+          event_type: "subagent_step",
+          data: { name: "代码审查员", action: "read_file a.rs" },
+        },
+      });
+    });
+    const current = screen.getByTestId("subagent-activity-current");
+    expect(current.textContent).toContain("read_file a.rs");
+    expect(current.textContent).not.toContain("正在");
   });
 });
