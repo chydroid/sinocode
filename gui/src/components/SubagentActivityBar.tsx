@@ -90,7 +90,7 @@ function activityFor(
 
 function actionText(agent: SubagentInfo, act: SubagentActivity | undefined): string {
   if (act) {
-    if (act.kind === "step") return act.action || "处理中";
+    if (act.kind === "step") return `：${act.action || "处理中"}`;
     if (act.success === false) return `失败：${act.detail || "未完成"}`;
     return `完成：${act.detail || "已完成"}`;
   }
@@ -382,7 +382,7 @@ export default function SubagentActivityBar() {
         <span
           key={current.id}
           data-testid="subagent-activity-current"
-          className="flex items-center gap-1.5 min-w-0 flex-1 truncate"
+          className="flex items-center min-w-0 flex-1 truncate"
         >
           <span className="font-medium text-text flex-shrink-0">{current.name}</span>
           <span className={`truncate ${actionClass(currentAct)}`} title={currentText}>

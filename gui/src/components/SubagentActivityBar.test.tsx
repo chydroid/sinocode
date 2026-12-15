@@ -138,7 +138,7 @@ describe("SubagentActivityBar", () => {
     expect(screen.queryByTestId("subagent-activity-expanded")).toBeNull();
   });
 
-  it("子智能体动作直接展示，不添加“正在”前缀", async () => {
+  it("子智能体动作去掉“正在”但保留冒号", async () => {
     mockInvoke((cmd: string) => (cmd === "list_subagents" ? runningAgents : undefined));
     let handler: ((event: { payload: unknown }) => void) | null = null;
     vi.mocked(listen).mockImplementation(async (_event, cb) => {
@@ -159,7 +159,7 @@ describe("SubagentActivityBar", () => {
       });
     });
     const current = screen.getByTestId("subagent-activity-current");
-    expect(current.textContent).toContain("read_file a.rs");
+    expect(current.textContent).toContain("代码审查员：read_file a.rs");
     expect(current.textContent).not.toContain("正在");
   });
 });
