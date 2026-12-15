@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   FiCpu,
-  FiLoader,
   FiRefreshCw,
   FiStopCircle,
   FiCheckCircle,
@@ -366,9 +365,10 @@ export default function SubagentActivityBar() {
         data-testid="subagent-activity-bar"
         className="flex items-center gap-2 h-7 px-2.5 rounded-lg border border-border bg-surface text-xs text-text-secondary overflow-hidden"
       >
-        <FiLoader
+        {/* 动态图标：呼吸脉冲的 CPU 芯片，区别于「思考中...」的圆环转圈图标 */}
+        <FiCpu
           data-testid="subagent-activity-icon"
-          className="w-3.5 h-3.5 text-accent flex-shrink-0 animate-spin"
+          className="w-3.5 h-3.5 text-accent flex-shrink-0 animate-pulse"
         />
         <span className="text-text-tertiary flex-shrink-0">
           {running.length} 个子智能体运行中
