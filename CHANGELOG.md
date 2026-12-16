@@ -1,3 +1,32 @@
+## [1.0.665] — 2026-12-16
+
+### 修复：文件树刷新误报「路径 X 逃逸了项目根目录（安全限制）」反复弹红色提示
+
+**根因（用户在其它电脑实测，设置中项目根为 novel-writer，报错路径却是 happy_balloon_quiz）**：
+
+1. 该报错来自后端**路径边界校验** `validate_path_within_root`（`commands/util.rs:89`），
+   判断"目标路径是否在当前项目根内"，**与权限/沙箱全权模式无关**（`util.rs:25-26`
+   注释明确：全权模式也会因用错根而报此错）。`list_directory` 用它校验 `list_files`
+   入参（`commands/fs.rs:19-20`），`get_project_root` 以 `state.project_root` 为权威根。
+2. 前端 `FileTree` 的 `rootPath` 是**本地缓存**，靠 `config-changed` 异步同步
+   （`FileTree.tsx:413-434、776-793`）；组件在仪表盘/专注模式下被卸载时还会错过事件。
+3. 多窗口 / "从历史项目中打开"新实例 / 配置热重载会让后端 `state.project_root` 随时切换，
+   前端 `rootPath` 随之落后。agent 每次文件操作触发 `refreshTree`（`FileTree.tsx:559`）用陈旧
+   `rootPath` 调 `list_files` → 后端拿新根校验旧根 → 判"逃逸" → 弹红错。**操作次数 = 报错次数**。
+
+**修复（`gui/src/components/FileTree.tsx`）**：
+
+- `refreshTree` 刷新时**现取 `get_config().project_root`** 作为权威根，不再信任本地
+  `rootPathRef.current`；根变化时同步本地 `rootPath` 并清空旧根下已展开目录（避免旧根子目录继续触发校验）。
+- 区分手动/自动：后台自动刷新（agent 事件触发）失败仅 `console.error`，不再弹红色 toast；
+  新增 `manualRefresh`，用户点击刷新按钮失败时才提示，消除"反复强出"。
+
+**验证**：`npm run typecheck` 退出 0；`FileTree.refresh.test.tsx` 新增回归测试 2 条
+（后台刷新现取权威根、自动静默/手动提示）+ 既有 openProject 3 条共 5/5 通过；
+`check-wiring.ps1` 178 条接线契约 0 失败、无新增零引用模块。
+
+---
+
 ## [1.0.664] — 2026-12-16
 
 ### 修复：生图工具 0 字节假成功 + 工具名被当 shell 命令的占位循环（图标设计会话复盘）

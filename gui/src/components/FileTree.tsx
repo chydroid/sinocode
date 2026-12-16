@@ -483,13 +483,29 @@ export default function FileTree() {
   }, []);
 
   // 刷新整棵树：根目录 + 所有已展开目录
-  const refreshTree = useCallback(async () => {
-    const currentRoot = rootPathRef.current;
-    if (!currentRoot || refreshingRef.current) return;
+  //
+  // 根一律现取后端权威 project_root（state.project_root），不信任本地 rootPath：
+  // 多窗口 / 从历史项目打开 / 配置热重载会让后端根随时切换，而前端 rootPath 靠
+  // config-changed 异步同步，FileTree 在仪表盘 / 专注模式下被卸载时还会错过事件。
+  // 二者一旦分叉，用陈旧 rootPath 调 list_files 就会被后端判为「逃逸项目根目录」
+  //（util.rs validate_path_within_root，与权限模式无关），每次 agent 文件操作都弹红错。
+  // manual=true（用户点刷新按钮）失败时才提示；后台自动刷新静默，避免反复打断用户。
+  const refreshTree = useCallback(async (manual = false) => {
+    if (refreshingRef.current) return;
     setRefreshing(true);
     try {
-      await loadRootFiles(currentRoot);
-      // 复制当前展开集合，避免在异步过程中状态变化导致问题
+      const cfg = await invoke<AppConfig>("get_config");
+      const authoritativeRoot: string = cfg.project_root || "";
+      if (!authoritativeRoot) return;
+      // 后端根已切换：同步本地 rootPath，并丢弃旧根下已失效的展开子目录路径。
+      if (rootPathRef.current !== authoritativeRoot) {
+        rootPathRef.current = authoritativeRoot;
+        setRootPath(authoritativeRoot);
+        setExpandedDirs(new Set());
+        setDirChildren(new Map());
+      }
+      await loadRootFiles(authoritativeRoot);
+      // 复制当前展开集合（清空后为空），避免在异步过程中状态变化导致问题
       const dirs = Array.from(expandedDirsRef.current);
       const results = await Promise.allSettled(
         dirs.map(async (dir) => {
@@ -508,11 +524,16 @@ export default function FileTree() {
       });
     } catch (e) {
       console.error("刷新文件树失败:", e);
-      toast("error", `刷新文件树失败: ${e}`);
+      if (manual) toast("error", `刷新文件树失败: ${e}`);
     } finally {
       setRefreshing(false);
     }
   }, [loadRootFiles]);
+
+  // 手动刷新按钮：失败时保留错误提示，与后台静默刷新区分
+  const manualRefresh = useCallback(() => {
+    void refreshTree(true);
+  }, [refreshTree]);
 
   // 初始加载：rootPath 变化时重置并加载根目录
   useEffect(() => {
@@ -1042,7 +1063,7 @@ export default function FileTree() {
             className={`rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors ${refreshing ? "opacity-50 cursor-not-allowed" : ""}`}
             title="刷新文件树"
             aria-label="刷新文件树"
-            onClick={refreshTree}
+            onClick={manualRefresh}
             disabled={refreshing}
           >
             <FiRefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
