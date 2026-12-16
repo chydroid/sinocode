@@ -7,7 +7,7 @@
 
 use crate::commands::SlashCommand;
 use crate::error::{PluginError, PluginResult};
-use crate::hooks::{Hook, HookEvent, HookManager, HookType};
+use crate::hooks::{AgentHookConfig, Hook, HookEvent, HookManager, HookMode, HookType};
 use crate::resolution::{
     resolve_sourced, DotDir, ResolutionReport, ResourceKind, ResourceSource, Sourced,
 };
@@ -210,18 +210,46 @@ impl Default for HooksField {
     }
 }
 
-/// hooks.json 中的单个 Hook 条目（旧版扁平格式）
+/// `enabled` 缺省为真：旧格式条目没有该字段，缺省语义必须是「启用」。
+fn default_hook_enabled() -> bool {
+    true
+}
+
+/// hooks.json 中的单个 Hook 条目（扁平格式）
+///
+/// 既要容纳旧格式的 `command`/`script`，也要容纳「设置→Hooks」保存的
+/// 完整 `Hook` 序列化结果（GUI 会把 `enabled`/`hook_type`/`prompt`/
+/// `timeout`/`async_run`/`mode` 一并写出）。少一个字段，那个开关就会在
+/// 解析层被静默丢弃——曾硬编码 `enabled: true` 导致关掉开关仍执行。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HookEntry {
     event: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    hook_type: Option<String>,
     #[serde(default)]
     command: Option<String>,
     #[serde(default)]
     script: Option<String>,
     #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    agent_config: Option<AgentHookConfig>,
+    #[serde(default)]
     matcher: Option<String>,
     #[serde(default)]
     status_message: Option<String>,
+    #[serde(default, rename = "if", alias = "if_condition")]
+    if_cond: Option<String>,
+    #[serde(default = "default_hook_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default, rename = "async", alias = "async_run")]
+    async_run: bool,
+    #[serde(default)]
+    mode: Option<HookMode>,
 }
 
 /// Claude Code 嵌套格式：一个事件下的单条匹配器分组
@@ -265,6 +293,9 @@ struct NestedHookItem {
     /// 超时秒数（嵌套格式扩展字段）
     #[serde(default)]
     timeout: Option<u64>,
+    /// 条目级启用开关（缺省启用）
+    #[serde(default = "default_hook_enabled")]
+    enabled: bool,
 }
 
 /// mcp/servers.json 文件结构
@@ -924,7 +955,7 @@ impl PluginCompatLayer {
                     prompt: None,
                     agent_config: None,
                     matcher,
-                    enabled: true,
+                    enabled: item.enabled,
                     status_message: item.status_message.clone(),
                     timeout: item.timeout,
                     async_run: item.async_flag.or(item.async_rewake).unwrap_or(false),
@@ -954,40 +985,70 @@ impl PluginCompatLayer {
             }
         })?;
 
-        // 兼容旧格式：command/script → 新格式 HookType::Command
-        // 先计算 name，避免部分移动问题
-        let name = entry
-            .command
-            .as_ref()
-            .or(entry.script.as_ref())
-            .cloned()
-            .unwrap_or_else(|| "unnamed".to_string());
-
-        let (hook_type, command, prompt) = if let Some(cmd) = entry.command {
-            (HookType::Command, Some(cmd), None)
-        } else if let Some(path) = entry.script {
-            // 旧格式的 script 也映射为 Command 类型
-            (HookType::Command, Some(path), None)
-        } else {
-            return Err(PluginError::HookParseFailed {
-                reason: "Hook 必须指定 command 或 script".to_string(),
-            });
+        // 显式 hook_type 优先（GUI/Claude Code 都会写），缺省按旧格式的
+        // command 处理。旧实现只认 command/script，prompt 类型条目直接被
+        // 判为「必须指定 command 或 script」丢弃。
+        let requested = entry
+            .hook_type
+            .as_deref()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
+        let hook_type = match requested.as_deref() {
+            None | Some("command") => HookType::Command,
+            Some("prompt") => HookType::Prompt,
+            Some("agent") => HookType::Agent,
+            Some(other) => {
+                return Err(PluginError::HookParseFailed {
+                    reason: format!("未知的 Hook 类型: {}", other),
+                })
+            }
         };
 
+        // 旧格式的 script 与 command 等价，都作为命令来源。
+        let command = entry.command.clone().or_else(|| entry.script.clone());
+        let prompt = entry.prompt.clone();
+
+        // 必需字段按类型校验：失败要能定位到具体条目，而不是运行期空跑。
+        match hook_type {
+            HookType::Command if command.is_none() => {
+                return Err(PluginError::HookParseFailed {
+                    reason: "命令 Hook 必须指定 command 或 script".to_string(),
+                })
+            }
+            HookType::Prompt if prompt.as_deref().unwrap_or("").trim().is_empty() => {
+                return Err(PluginError::HookParseFailed {
+                    reason: "Prompt Hook 必须指定 prompt".to_string(),
+                })
+            }
+            HookType::Agent if entry.agent_config.is_none() => {
+                return Err(PluginError::HookParseFailed {
+                    reason: "Agent Hook 必须指定 agent_config".to_string(),
+                })
+            }
+            _ => {}
+        }
+
+        let name = entry
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| command.clone())
+            .or_else(|| prompt.clone())
+            .unwrap_or_else(|| "unnamed".to_string());
+
         Ok(Hook {
-            if_condition: None,
+            if_condition: entry.if_cond,
             name,
             event,
             hook_type,
             command,
             prompt,
-            agent_config: None,
+            agent_config: entry.agent_config,
             matcher: entry.matcher,
-            enabled: true,
+            enabled: entry.enabled,
             status_message: entry.status_message,
-            timeout: None,
-            async_run: false,
-            mode: None,
+            timeout: entry.timeout,
+            async_run: entry.async_run,
+            mode: entry.mode,
         })
     }
 
@@ -2362,53 +2423,89 @@ mod tests {
         assert!(layer.extract_yaml_front_matter(no_fm).is_none());
     }
 
+    fn test_hook_entry(event: &str, command: Option<&str>) -> HookEntry {
+        HookEntry {
+            event: event.to_string(),
+            name: None,
+            hook_type: None,
+            command: command.map(str::to_string),
+            script: None,
+            prompt: None,
+            agent_config: None,
+            matcher: None,
+            status_message: None,
+            if_cond: None,
+            enabled: true,
+            timeout: None,
+            async_run: false,
+            mode: None,
+        }
+    }
+
     #[test]
     fn test_parse_hook_entry() {
         let layer = PluginCompatLayer::new(PathBuf::from("/tmp"));
 
         // 有效的 Command Hook
-        let entry = HookEntry {
-            event: "PreToolUse".to_string(),
-            command: Some("echo test".to_string()),
-            script: None,
-            matcher: Some("Edit".to_string()),
-            status_message: Some("Running".to_string()),
-        };
+        let mut entry = test_hook_entry("PreToolUse", Some("echo test"));
+        entry.matcher = Some("Edit".to_string());
+        entry.status_message = Some("Running".to_string());
         let hook = layer.parse_hook_entry(entry).unwrap();
         assert!(matches!(hook.event, HookEvent::PreToolUse));
         assert!(matches!(hook.hook_type, HookType::Command));
 
         // 有效的 Script Hook（映射为 Command 类型）
-        let entry = HookEntry {
-            event: "PostToolUse".to_string(),
-            command: None,
-            script: Some("./hook.sh".to_string()),
-            matcher: None,
-            status_message: None,
-        };
+        let mut entry = test_hook_entry("PostToolUse", None);
+        entry.script = Some("./hook.sh".to_string());
         let hook = layer.parse_hook_entry(entry).unwrap();
         assert!(matches!(hook.event, HookEvent::PostToolUse));
         assert!(matches!(hook.hook_type, HookType::Command));
 
         // 无效：未知事件
-        let entry = HookEntry {
-            event: "UnknownEvent".to_string(),
-            command: Some("echo".to_string()),
-            script: None,
-            matcher: None,
-            status_message: None,
-        };
-        assert!(layer.parse_hook_entry(entry).is_err());
+        assert!(layer
+            .parse_hook_entry(test_hook_entry("UnknownEvent", Some("echo")))
+            .is_err());
 
         // 无效：缺少 command 和 script
-        let entry = HookEntry {
-            event: "PreToolUse".to_string(),
-            command: None,
-            script: None,
-            matcher: None,
-            status_message: None,
-        };
-        assert!(layer.parse_hook_entry(entry).is_err());
+        assert!(layer
+            .parse_hook_entry(test_hook_entry("PreToolUse", None))
+            .is_err());
+    }
+
+    /// GUI「设置→Hooks」保存的是完整 Hook 序列化（含 enabled/hook_type/prompt）。
+    /// 解析层曾没有这些字段、硬编码 enabled: true，导致关掉的开关照旧执行、
+    /// prompt 类型条目被当成「缺少 command 或 script」丢弃。
+    #[test]
+    fn flat_entry_keeps_gui_fields_and_prompt_type() {
+        let layer = PluginCompatLayer::new(PathBuf::from("/tmp"));
+
+        let disabled: HookEntry = serde_json::from_str(
+            r#"{"event":"PostToolUse","name":"off","hook_type":"command",
+                "command":"echo hi","enabled":false}"#,
+        )
+        .unwrap();
+        let hook = layer.parse_hook_entry(disabled).unwrap();
+        assert!(!hook.enabled, "enabled:false 必须在解析后保留");
+        assert_eq!(hook.name, "off");
+
+        // 旧格式缺省 enabled 仍为启用
+        let legacy: HookEntry =
+            serde_json::from_str(r#"{"event":"Stop","command":"echo done"}"#).unwrap();
+        assert!(layer.parse_hook_entry(legacy).unwrap().enabled);
+
+        let prompt: HookEntry = serde_json::from_str(
+            r#"{"event":"PreToolUse","hook_type":"prompt",
+                "prompt":"命令含 rm -rf 时拒绝","enabled":true}"#,
+        )
+        .unwrap();
+        let hook = layer.parse_hook_entry(prompt).unwrap();
+        assert!(matches!(hook.hook_type, HookType::Prompt));
+        assert_eq!(hook.prompt.as_deref(), Some("命令含 rm -rf 时拒绝"));
+
+        // prompt 类型但没写 prompt 内容 → 拒绝解析，不能静默登记一个空 Hook
+        let empty_prompt: HookEntry =
+            serde_json::from_str(r#"{"event":"PreToolUse","hook_type":"prompt"}"#).unwrap();
+        assert!(layer.parse_hook_entry(empty_prompt).is_err());
     }
 
     /// 兼容层事件名解析必须委托唯一权威源：此前这里另有一张硬编码表，
@@ -2431,13 +2528,7 @@ mod tests {
                 Some(expected.clone()),
                 "{name} 的兼容层解析结果应与 HookManager 一致"
             );
-            let entry = HookEntry {
-                event: name.to_string(),
-                command: Some("echo ok".to_string()),
-                script: None,
-                matcher: None,
-                status_message: None,
-            };
+            let entry = test_hook_entry(name, Some("echo ok"));
             assert!(
                 layer.parse_hook_entry(entry).is_ok(),
                 "{name} 应能被 parse_hook_entry 接受"

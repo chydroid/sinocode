@@ -1,3 +1,39 @@
+## [1.0.664] — 2026-12-16
+
+### 修复：生图工具 0 字节假成功 + 工具名被当 shell 命令的占位循环（图标设计会话复盘）
+
+**根因与证据（会话 2026-12-16「给本项目设计图标」，342 步 / 176 次工具调用 / 近千万 token）**：
+
+1. **0 字节素材被当成有效内容落盘并报告成功**：时间线 `[168]` 显示 `spawn_image`
+   返回体里素材 `bytes=0`，工具仍报告成功；`[177]`/`[179]` 确认磁盘上所有
+   `generated-*.png` 都是 0 字节。模型反复以为出图成功，实际全是空文件，最终绕过工具、
+   读配置里的 `AGNES_APIKEY` 直连接口才出图。
+2. **HTTP 200 + 0 字节不重试**：`download_bytes` 在空 body 时 fall-through 到 HTTP 状态分类，
+   200 不在 transient 列表 → 立即失败，与注释承诺的「CDN 瞬态失败短重试」矛盾。
+3. **模型把 `spawn_image` 当 shell 命令**：`run_command` 执行 `spawn_image --prompt ...`
+   只得到晦涩的 `command not found`，模型无法从中得知「应改用工具调用」，随后陷入
+   30+ 次 `echo` 占位循环。工具描述也未声明「优先用项目内配置的生图/视频模型」与
+   「工具非 shell 命令」。
+
+**修复**：
+
+- `media_generation.rs`：`find_media` 跳过空 base64 / 空 data URL 解码出的 0 字节候选并继续
+  寻找下一个有效素材；`download_bytes` 用 `zero_byte_retry` 标志让 HTTP 200 + 0 字节走退避
+  重试、用尽重试才报 NoMedia；`persist_media` 写入前拒绝空字节、写后回读校验文件大小，
+  0 字节删文件并报错，绝不把空文件当成功交还模型。
+- `media_tools.rs`：`spawn_image` / `spawn_video` 描述与 system_prompt_snippet 明确「优先用
+  项目内已配置的生图/视频模型、工具非 shell 命令、不要用 run_command 执行工具名、
+  生成后用 read_file 查看」。
+- `run_command.rs`：新增 `media_tool_as_shell_hint`，shell 命令首词精确匹配
+  `spawn_image` / `spawn_video` 时直接返回「这是工具名、请改用工具调用」的可执行纠正，
+  替代晦涩的 `command not found`；仅匹配两个精确首词，不误伤合法命令。
+- 复盘与提升计划见 `docs/incident-2026-12-16-icon-generation.md`（含本轮未覆盖的子代理
+  生图工具缺失等后续项）。
+
+**验证**：`cargo test -p sinocode-core --lib media_generation` 12 测通过（含 0 字节三入口回归）；
+`cargo test -p sinocode-tools --lib media_tool_as_shell` 通过（含误伤防护断言）；
+`cargo clippy -p sinocode-core -p sinocode-tools --all-targets -- -D warnings` 零告警。
+
 ## [1.0.663] — 2026-12-16
 
 ### 修复：视频模型「测试连接」400 mode is required；异步任务轮询/素材下载链路补齐（Agnes 生图/视频实测端到端通过）

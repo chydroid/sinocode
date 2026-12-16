@@ -469,7 +469,10 @@ impl AgentLoop {
                                 }
                             }
                         };
-                        if self.check_pre_tool_use(&tc.function.name, &mut args).await {
+                        if self
+                            .check_pre_tool_use_once(&tc.id, &tc.function.name, &mut args)
+                            .await
+                        {
                             // 内置配置文件保护检查
                             if let Some(reason) =
                                 self.check_config_protection(&tc.function.name, &args)
@@ -735,7 +738,10 @@ impl AgentLoop {
                 };
 
                 // PreToolUse hook 检查（放行时钩子可能就地改写 args）
-                if !self.check_pre_tool_use(&tool_name, &mut args).await {
+                if !self
+                    .check_pre_tool_use_once(&call_id, &tool_name, &mut args)
+                    .await
+                {
                     let hook_reject = "工具调用被 PreToolUse Hook 拒绝".to_string();
                     self.messages
                         .push(ChatMessage::tool_result(&call_id, &hook_reject));

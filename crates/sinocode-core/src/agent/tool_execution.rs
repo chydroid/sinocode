@@ -1730,8 +1730,11 @@ impl AgentLoop {
                 pending.push(Pending::Skip(reason));
                 continue;
             }
-            // PreToolUse hook 检查（放行时钩子可能就地改写 args）
-            if !self.check_pre_tool_use(tool_name, &mut args).await {
+            // PreToolUse hook 检查（放行时钩子可能就地改写 args；按调用 ID 去重）
+            if !self
+                .check_pre_tool_use_once(&tc.id, tool_name, &mut args)
+                .await
+            {
                 pending.push(Pending::Skip("工具调用被 PreToolUse Hook 拒绝".to_string()));
                 continue;
             }

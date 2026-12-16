@@ -167,7 +167,10 @@ impl ToolHandler for MediaToolHandler {
 fn image_tool_definition() -> Tool {
     Tool::new(
         IMAGE_TOOL,
-        "调用已配置的生图模型生成图片素材，返回本地路径；网页/PPT 交付物需要配图时使用。",
+        "生图任务优先使用本工具——它调用项目内已配置的生图模型，返回本地图片路径。\
+         这是工具调用、不是 shell 命令：不要用 run_command 执行 `spawn_image ...`，\
+         也不要写脚本/curl 直连生图 API。网页/PPT 交付物需要配图时使用；\
+         生成后用 read_file 查看图片再继续交付。",
         sinocode_tools::types::ToolCategory::Network,
         RiskLevel::Medium,
     )
@@ -186,7 +189,7 @@ fn image_tool_definition() -> Tool {
     .with_permission_policy(PermissionPolicy::Confirm)
     .with_approval(true)
     .with_system_prompt_snippet(
-        "需要生成图片素材时调用 spawn_image；生成后用 read_file 查看并继续交付",
+        "生图优先用 spawn_image 工具（项目配置模型，非 shell 命令）；生成后 read_file 查看",
     )
     .with_deferred()
 }
@@ -194,7 +197,10 @@ fn image_tool_definition() -> Tool {
 fn video_tool_definition() -> Tool {
     Tool::new(
         VIDEO_TOOL,
-        "调用已配置的视频模型生成短视频素材，返回本地路径；小短剧/演示动画需要片段时使用。",
+        "视频生成任务优先使用本工具——它调用项目内已配置的视频模型，返回本地视频路径。\
+         这是工具调用、不是 shell 命令：不要用 run_command 执行 `spawn_video ...`，\
+         也不要写脚本/curl 直连视频 API。小短剧/演示动画需要片段时使用；\
+         生成后用 read_file 查看产物再继续交付。",
         sinocode_tools::types::ToolCategory::Network,
         RiskLevel::Medium,
     )
@@ -212,7 +218,9 @@ fn video_tool_definition() -> Tool {
     }))
     .with_permission_policy(PermissionPolicy::Confirm)
     .with_approval(true)
-    .with_system_prompt_snippet("需要生成视频片段时调用 spawn_video；返回路径后再剪辑或嵌入交付物")
+    .with_system_prompt_snippet(
+        "视频生成优先用 spawn_video 工具（项目配置模型，非 shell 命令）；返回路径后再剪辑交付",
+    )
     .with_deferred()
 }
 

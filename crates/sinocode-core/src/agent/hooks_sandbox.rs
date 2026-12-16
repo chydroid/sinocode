@@ -375,6 +375,29 @@ impl AgentLoop {
         }
     }
 
+    /// 带 `tool_call.id` 去重的 PreToolUse 判定（审批重放不二次执行 Hook）。
+    ///
+    /// 首次过门时执行 Hook，并把（可能被改写的）入参记入 `pre_tool_use_checked`；
+    /// 同一 `tool_call.id` 因审批恢复重放时直接复用首次判定与改写后的入参，
+    /// 不再重复派发 Hook（否则日志/通知/计费类脚本会一次调用跑两遍）。
+    pub(super) async fn check_pre_tool_use_once(
+        &mut self,
+        call_id: &str,
+        tool_name: &str,
+        args: &mut serde_json::Value,
+    ) -> bool {
+        if let Some(cached_args) = self.pre_tool_use_checked.get(call_id) {
+            *args = cached_args.clone();
+            return true;
+        }
+        if !self.check_pre_tool_use(tool_name, args).await {
+            return false;
+        }
+        self.pre_tool_use_checked
+            .insert(call_id.to_string(), args.clone());
+        true
+    }
+
     /// 执行 PreToolUse hooks，返回是否允许继续执行该工具
     ///
     /// 放行时若钩子带了 `updatedInput`（生态键）/ `modified_input`，就地改写

@@ -115,6 +115,8 @@ impl AgentLoop {
                     .collect::<Vec<_>>()
                     .join(" "),
             );
+            // 插话属于新的用户输入：允许再派发一次 UserPromptSubmit Hook。
+            self.user_prompt_hook_fired = false;
             // 用户插话（纠偏/补充）统一以 user role 注入，并内嵌一条明确指令，
             // 让弱模型把这条 user 消息识别为"用户新指令"并立即回应，而非沿惯性收尾。
             // 单条 user 消息自包含（正文 + 指令 + 兜底），不再拆出独立 system 消息
@@ -667,6 +669,9 @@ impl AgentLoop {
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(user_message.clone());
+        self.user_prompt_hook_fired = false;
+        // 新用户输入：上一轮的工具调用已全部落盘，PreToolUse 去重缓存可以丢弃。
+        self.pre_tool_use_checked.clear();
 
         // v1.0.331：宽泛可切分任务（如"全面细致地检查本项目并修复 bug"）→ 注入并行派发提醒。
         // 仅靠系统提示词时，实测模型仍会自己逐个文件顺序读（9-18 14:15 会话 30 轮零派发）。

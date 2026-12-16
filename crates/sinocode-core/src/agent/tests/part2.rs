@@ -6852,6 +6852,63 @@ async fn test_ptu_check_pre_tool_use_applies_updated_input() {
     );
 }
 
+/// 同一个 tool_call 在审批恢复重放时只派发一次 PreToolUse Hook。
+///
+/// 沙箱 Ask → WaitingApproval → 批准后 step_execute 会重跑同一 ToolCall；
+/// 若不去重，日志/通知类 Hook 命令会被执行两遍。
+#[tokio::test]
+async fn test_ptu_check_pre_tool_use_once_dedups_same_call() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        PTU_PAYLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let payload_path = std::env::temp_dir().join(format!("sinocode-ptu-once-{tag}.txt"));
+    let log_path = std::env::temp_dir().join(format!("sinocode-ptu-once-{tag}.log"));
+    let _ = std::fs::remove_file(&log_path);
+    std::fs::write(&payload_path, "once-marker").unwrap();
+    let command = if cfg!(windows) {
+        format!("type {} >> {}", payload_path.display(), log_path.display())
+    } else {
+        format!("cat {} >> {}", payload_path.display(), log_path.display())
+    };
+    let mut hm = HookManager::new();
+    hm.register(ptu_hook("ptu-once", &command));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    let mut args = serde_json::json!({ "command": "ls" });
+    assert!(
+        agent
+            .check_pre_tool_use_once("call-1", "run_command", &mut args)
+            .await
+    );
+    // 同一 tool_call 重放（审批批准）：直接命中缓存，不再执行 Hook
+    assert!(
+        agent
+            .check_pre_tool_use_once("call-1", "run_command", &mut args)
+            .await
+    );
+    let log1 = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(
+        log1.matches("once-marker").count(),
+        1,
+        "同一 tool_call 只应执行一次 PreToolUse Hook"
+    );
+
+    // 新的 tool_call 照常过门
+    assert!(
+        agent
+            .check_pre_tool_use_once("call-2", "run_command", &mut args)
+            .await
+    );
+    let log2 = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(log2.matches("once-marker").count(), 2);
+
+    let _ = std::fs::remove_file(&payload_path);
+    let _ = std::fs::remove_file(&log_path);
+}
+
 /// 上下文快照契约（CLI / GUI 持久化链路的共同底座，R-FIX-2026-10-26）
 ///
 /// 两侧都依赖同款链路：安装快照槽 → 引擎在关键节点（压缩后 / 返回前）发布

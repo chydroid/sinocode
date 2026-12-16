@@ -131,6 +131,9 @@ impl AgentLoop {
 
         // 保存用户输入，供路由器使用
         self.last_user_input = Some(prompt.clone());
+        self.user_prompt_hook_fired = false;
+        // 新一轮任务：清空上一轮的 PreToolUse 去重缓存。
+        self.pre_tool_use_checked.clear();
 
         // v1.0.389：重置本轮"是否发生过写操作"标记（同 run()），作为 auto_review 门槛
         self.task_mutation_observed = false;

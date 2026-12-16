@@ -56,6 +56,30 @@ fn with_command_form_hint(content: String) -> String {
     }
 }
 
+/// 会话 2026-12-16（图标设计）实证：模型把 deferred 的 `spawn_image` 当成 shell
+/// 命令执行（`spawn_image --prompt ...`），得到晦涩的 `command not found` 后
+/// 又陷入 30+ 次 echo 占位循环。这里把首词精确匹配的误用直接纠正为
+/// 「用工具调用」，避免把工具名塞进 shell。只匹配媒体工具名两个精确首词，
+/// 不碰其它命令，避免误伤合法 shell 调用。
+fn media_tool_as_shell_hint(command: &str) -> Option<&'static str> {
+    let first = command.split_whitespace().next()?;
+    let base = first.rsplit(['/', '\\']).next()?;
+    let base = base.trim_end_matches([',', ';']);
+    match base {
+        "spawn_image" => Some(
+            "[工具调用提示] `spawn_image` 是工具名，不是 shell 命令。\
+             请直接发起 spawn_image 工具调用（参数 prompt/size/output_path），\
+             不要用 run_command 执行 `spawn_image ...`；生图优先用项目内配置的生图模型工具。",
+        ),
+        "spawn_video" => Some(
+            "[工具调用提示] `spawn_video` 是工具名，不是 shell 命令。\
+             请直接发起 spawn_video 工具调用（参数 prompt/duration_secs），\
+             不要用 run_command 执行 `spawn_video ...`；视频优先用项目内配置的视频模型工具。",
+        ),
+        _ => None,
+    }
+}
+
 /// 主命令成功后再跑一条只读 `verify` 命令，并把 `expect` 比对结果并入回执。
 ///
 /// 对标 DSH 文档的"每步写入后面紧跟读取同一键 + 期望值"：一次工具调用完成
@@ -207,6 +231,16 @@ pub(super) async fn execute_run_command(
         None => (std::borrow::Cow::Borrowed(raw_command), None),
     };
     let command = command.as_ref();
+
+    // 会话 2026-12-16（图标设计）实证：模型把 deferred 的 spawn_image 当成 shell
+    // 命令，得到 command not found 后陷入 30+ 次 echo 占位循环。首词精确匹配时
+    // 直接返回纠正提示，把晦涩的 command not found 换成可执行的「改用工具调用」。
+    if let Some(hint) = media_tool_as_shell_hint(command) {
+        return Ok(ToolExecutionResult::failure(
+            "run_command",
+            hint.to_string(),
+        ));
+    }
 
     // 凭据删除前置：必须先在同一条命令链里列出凭据，避免会话 A 那种"盲删"。
     if cmdkey_delete_without_list(command) {
@@ -1246,6 +1280,30 @@ mod tests {
         }
         // 非 PowerShell shell 原样传递。
         assert_eq!(encoded_command_arg("sh", raw), raw);
+    }
+
+    /// 会话 2026-12-16：把 spawn_image/spawn_video 当 shell 命令必须被纠正，
+    /// 但合法命令（含路径前缀、普通单词）不得误伤。
+    #[test]
+    fn media_tool_as_shell_command_is_corrected() {
+        assert!(media_tool_as_shell_hint("spawn_image --prompt 'a logo'").is_some());
+        assert!(media_tool_as_shell_hint("  spawn_video --prompt 'a clip'").is_some());
+        assert!(media_tool_as_shell_hint("/usr/bin/spawn_image --prompt x").is_some());
+        let hint = media_tool_as_shell_hint("spawn_image --prompt x").unwrap();
+        assert!(
+            hint.contains("工具调用"),
+            "提示必须给出可执行的纠正: {hint}"
+        );
+        assert!(
+            hint.contains("不是 shell 命令"),
+            "必须明确否定 shell: {hint}"
+        );
+
+        // 合法命令不得误伤
+        assert!(media_tool_as_shell_hint("git status").is_none());
+        assert!(media_tool_as_shell_hint("echo spawn_image").is_none());
+        assert!(media_tool_as_shell_hint("cargo test -p sinocode-tools").is_none());
+        assert!(media_tool_as_shell_hint("").is_none());
     }
 
     #[test]

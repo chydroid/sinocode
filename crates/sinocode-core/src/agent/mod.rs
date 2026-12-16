@@ -3272,6 +3272,13 @@ pub struct AgentLoop {
     /// 上一次用户输入（供路由器使用）
     last_user_input: Option<String>,
 
+    /// 本次用户输入是否已派发过 `UserPromptSubmit` Hook。
+    ///
+    /// `step_build_prompt` 在主循环每轮迭代都会重新构建提示词，若在那里无条件
+    /// 派发，一次提交会按迭代次数重复触发 Hook（实测 1 次提交记 3 条日志）。
+    /// 每一份新用户输入（含插话）只在首轮派发一次，赋值 `last_user_input` 时复位。
+    user_prompt_hook_fired: bool,
+
     /// 当前任务目标（run/run_single 开始时捕获的真实用户任务，权威来源）。
     ///
     /// 上下文压缩后的强制续行提醒、进度摘要均以此为准，避免从消息历史中
@@ -3295,6 +3302,15 @@ pub struct AgentLoop {
 
     /// 被拒绝的工具调用 ID 集合（审批通过后，记录被拒绝的工具 ID）
     pending_rejected_ids: HashSet<String>,
+
+    /// 已派发过 `PreToolUse` Hook 的工具调用：`tool_call.id → Hook 改写后的入参`。
+    ///
+    /// 沙箱 `Ask` 会把调用挂进 `pending_permission_denied`、转 `WaitingApproval`；
+    /// 用户批准后 `step_execute` 会把**同一个** `ToolCall` 再跑一遍，于是
+    /// `check_pre_tool_use` 被二次调用，Hook 命令被执行两次（实测 `--debug`
+    /// 日志里单次工具调用出现两行「执行 Command Hook: PreToolUse」）。
+    /// 按 `tool_call.id` 记账，同一调用只过一道门；重放时还原首次改写后的入参。
+    pre_tool_use_checked: HashMap<String, serde_json::Value>,
 
     /// 执行器层面权限被拒的工具调用及原因（step_execute 中捕获的 PermissionDenied）
     ///

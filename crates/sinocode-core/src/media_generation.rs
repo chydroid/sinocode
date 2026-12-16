@@ -147,7 +147,11 @@ fn find_media(data: &Value, kind: &str) -> Option<(String, Vec<u8>)> {
                 continue;
             };
             if let Some(decoded) = decode_data_url(value) {
-                return Some(decoded);
+                // 空 data URL 解码后是空字节：跳过该候选，继续找下一个可用素材。
+                if !decoded.1.is_empty() {
+                    return Some(decoded);
+                }
+                continue;
             }
             if key == "url" && !value.starts_with("data:") {
                 continue;
@@ -155,6 +159,10 @@ fn find_media(data: &Value, kind: &str) -> Option<(String, Vec<u8>)> {
             if key == "b64_json" || key == "base64" || key == "data" {
                 use base64::Engine;
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(value) {
+                    // 空字符串是合法 base64，但解码出 0 字节不是有效素材。
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     let mime = if kind == "video" {
                         "video/mp4"
                     } else {
@@ -522,6 +530,9 @@ async fn download_bytes(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
+        // 会话复盘：HTTP 200 + 0 字节（CDN 尚未传播）必须走退避重试，不能被
+        // 下方「200 不在 transient 列表 → 立即失败」的分支拦截。
+        let mut zero_byte_retry = false;
         let mut request = client.get(url);
         if let Some(key) = api_key.filter(|_| attempt % 2 == 1) {
             request = request.header("Authorization", format!("Bearer {}", key));
@@ -551,15 +562,30 @@ async fn download_bytes(
                         .await
                         .map_err(|e| MediaGenerationError::Request(e.to_string()))?
                         .to_vec();
-                    return Ok((mime, bytes));
+                    if bytes.is_empty() {
+                        // CDN 传播延迟时会返回 HTTP 200 但空 body：这是瞬态失败，
+                        // 不能当成有效素材落盘（否则工具报告成功却只有 0 字节文件）。
+                        if attempt >= max_attempts {
+                            return Err(MediaGenerationError::NoMedia(format!(
+                                "下载素材为 0 字节（HTTP 200 无内容，可能 CDN 尚未传播）：{url}"
+                            )));
+                        }
+                        // 标记为瞬态：跳过下方 HTTP 状态分类，走到循环末尾退避重试。
+                        zero_byte_retry = true;
+                    } else {
+                        return Ok((mime, bytes));
+                    }
                 }
-                let code = status.as_u16();
-                let transient = matches!(code, 401 | 403 | 404 | 429) || (500..600).contains(&code);
-                if !transient || attempt >= max_attempts {
-                    return Err(MediaGenerationError::Http {
-                        status: code,
-                        body: format!("下载素材失败：{}", url),
-                    });
+                if !zero_byte_retry {
+                    let code = status.as_u16();
+                    let transient =
+                        matches!(code, 401 | 403 | 404 | 429) || (500..600).contains(&code);
+                    if !transient || attempt >= max_attempts {
+                        return Err(MediaGenerationError::Http {
+                            status: code,
+                            body: format!("下载素材失败：{}", url),
+                        });
+                    }
                 }
             }
             Err(error) => {
@@ -596,11 +622,27 @@ async fn extract_media(
 }
 
 fn persist_media(path: &Path, mime: &str, bytes: &[u8]) -> Result<(), MediaGenerationError> {
+    if bytes.is_empty() {
+        return Err(MediaGenerationError::NoMedia(
+            "生成服务返回 0 字节空素材，拒绝写入空文件".into(),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| MediaGenerationError::Io(e.to_string()))?;
     }
     std::fs::write(path, bytes).map_err(|e| MediaGenerationError::Io(e.to_string()))?;
-    tracing::debug!(mime = %mime, "已保存生成素材");
+    // 写后回读校验：文件系统中途截断也要以失败告终，绝不把空文件当成功交还模型。
+    let written = std::fs::metadata(path)
+        .map_err(|e| MediaGenerationError::Io(e.to_string()))?
+        .len();
+    if written == 0 {
+        let _ = std::fs::remove_file(path);
+        return Err(MediaGenerationError::NoMedia(format!(
+            "写入后素材文件仍为 0 字节：{}",
+            path.display()
+        )));
+    }
+    tracing::debug!(mime = %mime, bytes = written, "已保存生成素材");
     Ok(())
 }
 
@@ -732,6 +774,42 @@ mod tests {
         let data_url = format!("data:image/png;base64,{}", encoded);
         let value = json!({"data": [{"url": data_url}]});
         assert!(find_media(&value, "image").is_some());
+    }
+
+    /// 会话复盘 BUG-1：0 字节素材曾被当成有效素材落盘并报告成功（见
+    /// docs/incident-2026-12-16-icon-generation.md）。这里锁定三个入口。
+    #[test]
+    fn zero_byte_media_is_never_treated_as_valid() {
+        // 1) 空 base64 / 空 data URL 解码后是 0 字节，应跳过而不是当作素材。
+        assert!(find_media(&json!({"data": [{"b64_json": ""}]}), "image").is_none());
+        assert!(find_media(
+            &json!({"data": [{"url": "data:image/png;base64,"}]}),
+            "image"
+        )
+        .is_none());
+        // 有空候选时继续找下一个有效素材，不因空串提前返回 None。
+        let good = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"png");
+        let mixed = json!({"data": [{"b64_json": ""}, {"b64_json": good}]});
+        let (_, bytes) = find_media(&mixed, "image").expect("应跳过空候选取到有效素材");
+        assert_eq!(bytes, b"png");
+    }
+
+    #[test]
+    fn persist_media_rejects_empty_bytes_and_readback_truncation() {
+        let dir = std::env::temp_dir().join(format!("sinocode-media-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("empty.png");
+
+        // 空字节直接拒绝，且不留文件。
+        let err = persist_media(&target, "image/png", b"").unwrap_err();
+        assert!(err.to_string().contains("0 字节"), "{err}");
+        assert!(!target.exists(), "空素材不应写出文件");
+
+        // 非空素材正常落盘。
+        persist_media(&target, "image/png", b"real-png").expect("应写入非空素材");
+        assert_eq!(std::fs::metadata(&target).expect("文件应存在").len(), 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -41,38 +41,45 @@ impl AgentLoop {
             );
         }
 
-        // UserPromptSubmit hook：用户提交消息后触发，Hook 可拒绝执行
+        // UserPromptSubmit hook：用户提交消息后触发，Hook 可拒绝执行。
+        //
+        // 去重：`step_build_prompt` 在主循环每轮迭代都会重新构建提示词，若在此无条件
+        // 派发，一次提交会按迭代次数重复触发 Hook（实测 3 次）。一份用户输入只派发一次，
+        // 标记在 `last_user_input` 赋值处复位。
         let mut hook_rejected = false;
         let mut rejection_reason = String::new();
-        if let Some(ref hook_manager) = self.state.hook_manager {
-            let user_input = self.last_user_input.clone().unwrap_or_default();
-            let context = HookContext {
-                event: HookEvent::UserPromptSubmit,
-                tool_name: None,
-                tool_args: None,
-                tool_result: None,
-                user_input: Some(user_input),
-                session_id: None,
-                file_path: None,
-                turn_iteration: None,
-                turn_stats: None,
-                provider_observation: None,
-            };
-            // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
-            // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
-            // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
-            // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
-            let results = {
-                let hm = hook_manager.read().await;
-                hm.execute_hooks(HookEvent::UserPromptSubmit, &context)
-                    .await
-            };
-            // 读锁已释放
-            if !sinocode_plugins::hooks::results_should_proceed(&results) {
-                rejection_reason = sinocode_plugins::hooks::results_denial_reason(&results)
-                    .unwrap_or("Hook 拒绝")
-                    .to_string();
-                hook_rejected = true;
+        if !self.user_prompt_hook_fired {
+            if let Some(ref hook_manager) = self.state.hook_manager {
+                self.user_prompt_hook_fired = true;
+                let user_input = self.last_user_input.clone().unwrap_or_default();
+                let context = HookContext {
+                    event: HookEvent::UserPromptSubmit,
+                    tool_name: None,
+                    tool_args: None,
+                    tool_result: None,
+                    user_input: Some(user_input),
+                    session_id: None,
+                    file_path: None,
+                    turn_iteration: None,
+                    turn_stats: None,
+                    provider_observation: None,
+                };
+                // R12-DEEP-008: 限制读锁作用域到 execute_hooks 调用块。
+                // 注意：execute_hooks 是 &self 方法，调用期间读锁会跨 await 持有
+                // （hook 命令执行是异步的）。由于使用 RwLock，多个并发调用可同时读取，
+                // 仅在 hook 注册/注销（低频操作）时会有短暂阻塞。
+                let results = {
+                    let hm = hook_manager.read().await;
+                    hm.execute_hooks(HookEvent::UserPromptSubmit, &context)
+                        .await
+                };
+                // 读锁已释放
+                if !sinocode_plugins::hooks::results_should_proceed(&results) {
+                    rejection_reason = sinocode_plugins::hooks::results_denial_reason(&results)
+                        .unwrap_or("Hook 拒绝")
+                        .to_string();
+                    hook_rejected = true;
+                }
             }
         }
         if hook_rejected {
