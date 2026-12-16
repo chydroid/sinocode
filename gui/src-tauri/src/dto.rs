@@ -291,6 +291,11 @@ pub(crate) struct AppConfig {
     pub(crate) qq_app_id: String,
     #[serde(default)]
     pub(crate) qq_app_secret: String,
+    // ── 任务型模型槽位：原样回显给设置页表单（此前缺字段导致重开设置页表单为空） ──
+    #[serde(default)]
+    pub(crate) image_model: sinocode_core::media::MediaModelConfig,
+    #[serde(default)]
+    pub(crate) video_model: sinocode_core::media::MediaModelConfig,
 }
 
 fn default_shell_kind() -> String {

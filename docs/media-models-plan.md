@@ -22,6 +22,7 @@
 
 - GUI：`gui/src-tauri/src/state.rs` 启动时注册 `spawn_image` / `spawn_video`；
   `commands/config.rs` 保存媒体配置后重新注册工具；`commands/media.rs` 提供测试命令。
+  `get_config` 经 AppConfig DTO 原样回显 `image_model` / `video_model`，设置页表单重开不再为空。
 - CLI：`runtime.rs`、`main.rs`、`provider_factory.rs`、`headless.rs` 四类入口注册媒体工具。
 - Server：`crates/sinocode-server/src/main.rs` 注册媒体工具。
 
@@ -41,8 +42,14 @@ Agnes Video 2.5 亦为此路径）；
 
 - `data[].b64_json`
 - `data[].url`（data URL 或需 Bearer 鉴权的 HTTP URL）
-- 顶层 `id` / `task_id`（异步任务）。**本项目当前不轮询**：创建任务后若响应没有
-  可直接下载的素材，会返回明确失败，测试连接也不会误报成功。
+- 顶层 `id` / `task_id` / `video_id`（异步任务）：**自动轮询直到取回素材**。默认走
+  OpenAI Videos 兼容的 `GET {生成端点}/{id}`；非兼容服务用 `poll_endpoint`（完整 URL 或
+  相对 base_url 的路径，支持 `{id}` 占位符）、`poll_method`（GET/POST，默认 GET）、
+  `poll_body`（JSON 模板，字符串值支持 `{id}` / `{model}` 占位符）覆盖。
+  `poll_interval_secs` 默认 5，`poll_timeout_secs` 默认 600。轮询响应复用素材判定
+  （含 `metadata.url`）；明确失败状态（failed/error/cancelled/timeout）或 `error` 字段
+  立即终止；401/403 立即终止；404/405 连续 3 次终止；其余错误在预算内重试。
+  测试连接与真实生成共用同一条轮询路径，真正取回素材才报成功。
 
 请求体由 `media_generation::build_request_body` 统一构造：真实生成（`spawn_image` /
 `spawn_video`）与 GUI「测试连接」（`test_media_model`）共用同一函数，`extra_body`
@@ -69,17 +76,24 @@ Agnes Video 2.5 亦为此路径）；
 - 视频 `mode` 必填且仅 `text` / `keyframe` / `reference`；`seconds` 是字符串（"4"–"12"），
   `size` 仅 `720P`；本项目默认发送的 `duration` 是数字，Agnes 不识别，需用 `extra_body`
   的 `seconds` 补充。`mode=reference` 时不要传 `videos`。
-- 视频创建任务只返回 `id` / `task_id` / `video_id`，需用 `video_id` 与 `model_name`
-  轮询 `https://apihub.agnes-ai.com/agnesapi`，完成后取顶层 `url`。当前版本**不支持轮询**，
-  所以视频槽位即使配置正确也无法真正产出素材：测试连接会返回「已接受任务但不可直接取素材」，
-  `spawn_video` 会返回 `NoMedia`。这是待实现的轮询适配器能力，不是配置错误。
+- 视频创建任务只返回 `id` / `task_id` / `video_id`。实测（2026-12-16）本网关支持
+  OpenAI Videos 兼容的 `GET {base_url}/videos/{id}`：完成后返回 `status:"completed"`
+  与 `metadata.url`（mp4），默认轮询路径直接可用，无需额外轮询配置。旧文档的
+  `POST /agnesapi`（`video_id`+`model_name`）契约在本网关返回前端 HTML，已废弃；
+  如遇确需该契约的服务，用 `poll_endpoint` / `poll_method` / `poll_body` 配置覆盖。
+  另实测 `mode="std"` 被拒（invalid mode），合法取值仅 `text` / `keyframe` / `reference`。
+  素材下载优先 `GET {base_url}/videos/{id}/content`（实测稳定，网关鉴权直接回 mp4）；
+  `metadata.url` CDN 直链带 Bearer 持续 401，需等对象公开后无鉴权才可下载。
 - 生图响应 `data[].url`（需 Bearer）或 `data[].b64_json` 均可被现有解析器处理；
   官方建议客户端超时 `60s–360s`，本项目默认 300s 在范围内。
 
 ## 已知边界
 
 - 不硬编码任何厂商特定路径；非兼容服务需用户填写完整端点与 `extra_body`。
-- 视频服务的异步轮询/下载协议差异较大，当前实现面向「响应中直接给素材或 URL」的
-  兼容端点；异步任务 id 仅记录，后续可扩展轮询适配器。
+- 异步轮询默认 OpenAI Videos 兼容 GET；协议不同的服务用 poll_endpoint / poll_method /
+  poll_body 配置覆盖，不硬编码厂商路径。视频轮询完成后优先走 `{端点}/{id}/content`
+  下载（网关鉴权直接回素材），不支持 content 的服务回退响应里的 URL。素材下载对瞬态
+  失败（401/403/404/429/5xx/网络错误）最多重试 5 次（5/10/20/40s 退避），401/403 后的
+  重试交替去掉鉴权头（实测 Agnes 视频 CDN 直链带 Bearer 持续 401、无鉴权反而可下载）。
 - 工具返回图片只覆盖生图；视频返回本地路径，由文本模型继续处理。
 - 媒体模型未配置时，文本模型调用 `spawn_image` / `spawn_video` 会收到明确配置错误，而非静默失败。

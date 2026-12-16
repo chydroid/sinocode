@@ -168,8 +168,9 @@ fn find_media(data: &Value, kind: &str) -> Option<(String, Vec<u8>)> {
     None
 }
 
-fn remote_id(data: &Value) -> Option<String> {
-    for key in ["id", "task_id", "generation_id"] {
+/// 读取响应中的异步任务 id（id / task_id / generation_id / video_id）。
+pub fn remote_id(data: &Value) -> Option<String> {
+    for key in ["id", "task_id", "generation_id", "video_id"] {
         if let Some(value) = data.get(key).and_then(Value::as_str) {
             if !value.is_empty() {
                 return Some(value.to_string());
@@ -179,28 +180,222 @@ fn remote_id(data: &Value) -> Option<String> {
     None
 }
 
-/// 判定响应是否已携带可直接落盘的素材（base64 / data URL / HTTP URL）。
-pub fn response_has_media(data: &Value) -> bool {
-    if find_media(data, "image").is_some() {
-        return true;
-    }
-    if data.get("url").and_then(Value::as_str).is_some() {
-        return true;
-    }
+/// 提取响应中可直接下载的 HTTP(S) URL（data[].url / 顶层 url / metadata.url）。
+fn media_url(data: &Value) -> Option<&str> {
     data.get("data")
         .and_then(Value::as_array)
         .and_then(|values| values.first())
         .and_then(|item| item.get("url"))
         .and_then(Value::as_str)
-        .is_some()
+        .or_else(|| data.get("url").and_then(Value::as_str))
+        .or_else(|| data.pointer("/metadata/url").and_then(Value::as_str))
 }
 
-/// 响应只有异步任务 id 时的明确提示：本项目当前不轮询任务状态。
+/// 判定响应是否已携带可直接落盘的素材（base64 / data URL / HTTP URL）。
+pub fn response_has_media(data: &Value) -> bool {
+    find_media(data, "image").is_some() || media_url(data).is_some()
+}
+
+/// 响应只有异步任务 id 时的明确提示：指向轮询配置或兼容端点。
 pub fn async_task_hint(data: &Value) -> Option<String> {
     let id = remote_id(data)?;
     Some(format!(
-        "端点只返回异步任务 id `{id}`，当前版本不支持轮询；真实生成会失败，请改用响应中直接返回素材或 URL 的兼容端点"
+        "端点只返回异步任务 id `{id}`：请核对轮询端点（poll_endpoint，默认 GET {{生成端点}}/{{id}}）与轮询请求体（poll_body）配置，或改用响应中直接返回素材或 URL 的兼容端点"
     ))
+}
+
+/// 替换轮询配置（端点与请求体模板）中的 `{id}` / `{model}` 占位符。
+fn render_poll_template(value: &str, id: &str, model: &str) -> String {
+    value.replace("{id}", id).replace("{model}", model)
+}
+
+fn render_poll_body(template: &Value, id: &str, model: &str) -> Value {
+    match template {
+        Value::String(text) => Value::String(render_poll_template(text, id, model)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| render_poll_body(item, id, model))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), render_poll_body(item, id, model)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// 轮询 URL：留空配置走 OpenAI Videos 兼容的 `{生成端点}/{id}`；
+/// 否则按 base_url 拼接 poll_endpoint 并替换占位符（不硬编码厂商路径）。
+fn poll_url(config: &MediaModelConfig, creation_url: &str, id: &str) -> String {
+    let endpoint = config.poll_endpoint.trim();
+    if endpoint.is_empty() {
+        format!("{}/{}", creation_url.trim_end_matches('/'), id)
+    } else {
+        let rendered = render_poll_template(endpoint, id, &config.model);
+        join_api_url(config.resolved_base_url().unwrap_or(""), &rendered)
+    }
+}
+
+/// 判定轮询响应是否明确指示任务失败（失败状态或 error 字段）。
+fn poll_failure(data: &Value) -> Option<String> {
+    if let Some(error) = data.get("error").filter(|value| !value.is_null()) {
+        return Some(format!("轮询响应指示任务失败：{error}"));
+    }
+    let status = data
+        .get("status")
+        .and_then(Value::as_str)?
+        .to_ascii_lowercase();
+    matches!(
+        status.as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "timeout"
+    )
+    .then(|| {
+        format!(
+            "任务状态为 {status}：{}",
+            serde_json::to_string(data)
+                .unwrap_or_default()
+                .chars()
+                .take(500)
+                .collect::<String>()
+        )
+    })
+}
+
+async fn poll_request(
+    url: &str,
+    method: &str,
+    body: Option<&Value>,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Value, MediaGenerationError> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    let mut request = if method.eq_ignore_ascii_case("POST") {
+        let mut post = client.post(url).header("Content-Type", "application/json");
+        if let Some(body) = body {
+            post = post.json(body);
+        }
+        post
+    } else {
+        client.get(url)
+    };
+    if let Some(key) = api_key {
+        request = request.header("Authorization", format!("Bearer {}", key));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
+    if !status.is_success() {
+        return Err(MediaGenerationError::Http {
+            status: status.as_u16(),
+            body: text.chars().take(500).collect(),
+        });
+    }
+    serde_json::from_str(&text)
+        .map_err(|e| MediaGenerationError::Request(format!("轮询响应不是合法 JSON：{}", e)))
+}
+
+/// 轮询异步任务直到素材出现、明确失败或预算耗尽。
+///
+/// 真实生成与 GUI「测试连接」共用本路径：默认走 OpenAI Videos 兼容的
+/// `GET {生成端点}/{id}`，非兼容服务用 poll_endpoint / poll_method / poll_body 覆盖。
+/// 401/403 立即失败；404/405 连续 3 次失败（容忍任务创建初期的短暂传播延迟）；
+/// 其余错误在预算内重试。
+pub async fn poll_task_media(
+    config: &MediaModelConfig,
+    creation_url: &str,
+    api_key: Option<&str>,
+    task_id: &str,
+) -> Result<Value, MediaGenerationError> {
+    let url = poll_url(config, creation_url, task_id);
+    let method = if config.poll_method.trim().is_empty() {
+        "GET"
+    } else {
+        config.poll_method.trim()
+    };
+    let is_post = method.eq_ignore_ascii_case("POST");
+    let template = config
+        .poll_body
+        .clone()
+        .unwrap_or_else(|| json!({"id": "{id}"}));
+    let body = render_poll_body(&template, task_id, &config.model);
+    let interval = config.poll_interval();
+    let budget = config.poll_budget();
+    let started = std::time::Instant::now();
+    let mut not_found_streak = 0u32;
+    let mut last_state = String::from("尚未取得轮询响应");
+    loop {
+        if started.elapsed() >= budget {
+            let hint = async_task_hint(&json!({"id": task_id}))
+                .map(|value| format!("（{value}）"))
+                .unwrap_or_default();
+            return Err(MediaGenerationError::NoMedia(format!(
+                "轮询任务 `{task_id}` 超时（{} 秒），最后状态：{last_state}{hint}",
+                budget.as_secs()
+            )));
+        }
+        let request_timeout = interval.max(std::time::Duration::from_secs(30));
+        match poll_request(
+            &url,
+            method,
+            is_post.then_some(&body),
+            api_key,
+            request_timeout,
+        )
+        .await
+        {
+            Ok(value) => {
+                if response_has_media(&value) {
+                    return Ok(value);
+                }
+                if let Some(reason) = poll_failure(&value) {
+                    return Err(MediaGenerationError::NoMedia(reason));
+                }
+                not_found_streak = 0;
+                last_state = format!(
+                    "任务未完成（status={}）",
+                    value
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                );
+            }
+            Err(MediaGenerationError::Http { status, body }) => {
+                if matches!(status, 401 | 403) {
+                    return Err(MediaGenerationError::Http { status, body });
+                }
+                if matches!(status, 404 | 405) {
+                    not_found_streak += 1;
+                    if not_found_streak >= 3 {
+                        return Err(MediaGenerationError::NoMedia(format!(
+                            "轮询端点连续 3 次返回 HTTP {status}：该服务可能不支持查询此任务，请配置 poll_endpoint / poll_method / poll_body（{body}）"
+                        )));
+                    }
+                } else {
+                    not_found_streak = 0;
+                }
+                last_state = format!("HTTP {status}: {body}");
+            }
+            Err(other) => {
+                // 网络错误打断「连续 404/405」计数，避免传播期偶发抖动被误判为端点不支持。
+                not_found_streak = 0;
+                last_state = other.to_string();
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// 构造生图 / 视频生成请求体。
@@ -314,43 +509,90 @@ async fn download_bytes(
     url: &str,
     api_key: Option<&str>,
     timeout: std::time::Duration,
+    max_attempts: u32,
 ) -> Result<(String, Vec<u8>), MediaGenerationError> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
-    let mut request = client.get(url);
-    if let Some(key) = api_key {
-        request = request.header("Authorization", format!("Bearer {}", key));
+    // 素材 URL 在生成刚完成时可能遇到 CDN 鉴权/对象传播延迟（实测 Agnes 生图
+    // 瞬时 401、视频直链带 Bearer 持续 401 而无鉴权可下载）：瞬态失败短重试，
+    // 401/403 后的重试交替去掉鉴权头；max_attempts=1 用于快速探测（如 content 端点）。
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let mut request = client.get(url);
+        if let Some(key) = api_key.filter(|_| attempt % 2 == 1) {
+            request = request.header("Authorization", format!("Bearer {}", key));
+        }
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    let mime = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if mime.starts_with("text/html") || mime == "application/json" {
+                        return Err(MediaGenerationError::Request(format!(
+                            "下载返回非素材内容（{mime}）：{}",
+                            url
+                        )));
+                    }
+                    let bytes = response
+                        .bytes()
+                        .await
+                        .map_err(|e| MediaGenerationError::Request(e.to_string()))?
+                        .to_vec();
+                    return Ok((mime, bytes));
+                }
+                let code = status.as_u16();
+                let transient = matches!(code, 401 | 403 | 404 | 429) || (500..600).contains(&code);
+                if !transient || attempt >= max_attempts {
+                    return Err(MediaGenerationError::Http {
+                        status: code,
+                        body: format!("下载素材失败：{}", url),
+                    });
+                }
+            }
+            Err(error) => {
+                if attempt >= max_attempts {
+                    return Err(MediaGenerationError::Request(error.to_string()));
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5 * 2u64.pow(attempt - 1))).await;
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| MediaGenerationError::Request(e.to_string()))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(MediaGenerationError::Http {
-            status: status.as_u16(),
-            body: format!("下载素材失败：{}", url),
-        });
+}
+
+/// 从响应中提取素材：base64 / data URL 直接解码，HTTP URL 走带重试的下载。
+async fn extract_media(
+    data: &Value,
+    kind: &str,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<(String, Vec<u8>), MediaGenerationError> {
+    if let Some(media) = find_media(data, kind) {
+        return Ok(media);
     }
-    let mime = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| MediaGenerationError::Request(e.to_string()))?
-        .to_vec();
-    Ok((mime, bytes))
+    let url = media_url(data).ok_or_else(|| {
+        MediaGenerationError::NoMedia(format!(
+            "响应缺少 data[].b64_json / data[].url 字段：{}",
+            serde_json::to_string(data)
+                .unwrap_or_default()
+                .chars()
+                .take(500)
+                .collect::<String>()
+        ))
+    })?;
+    download_bytes(url, api_key, timeout, 5).await
 }
 
 fn persist_media(path: &Path, mime: &str, bytes: &[u8]) -> Result<(), MediaGenerationError> {
@@ -423,33 +665,33 @@ async fn generate(
     );
 
     let data = request_json(&url, api_key.as_deref(), &body, timeout).await?;
-    let (mime, bytes) = match find_media(&data, kind) {
-        Some(media) => media,
-        None => {
-            let url_value = data
-                .get("data")
-                .and_then(Value::as_array)
-                .and_then(|values| values.first())
-                .and_then(|item| item.get("url"))
-                .and_then(Value::as_str)
-                .or_else(|| data.get("url").and_then(Value::as_str));
-            if let Some(url) = url_value {
-                download_bytes(url, api_key.as_deref(), timeout).await?
-            } else {
-                let hint = async_task_hint(&data)
-                    .map(|value| format!("（{value}）"))
-                    .unwrap_or_default();
-                return Err(MediaGenerationError::NoMedia(format!(
-                    "响应缺少 data[].b64_json / data[].url 字段：{}{}",
-                    serde_json::to_string(&data)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(500)
-                        .collect::<String>(),
-                    hint
-                )));
+    // 异步任务（只有 id 没有素材）：与 GUI「测试连接」共用轮询路径；
+    // 既无任务 id 也无素材时才报 NoMedia。
+    let (mime, bytes) = if response_has_media(&data) {
+        extract_media(&data, kind, api_key.as_deref(), timeout).await?
+    } else if let Some(id) = remote_id(&data) {
+        let polled = poll_task_media(config, &url, api_key.as_deref(), &id).await?;
+        // 视频优先走 OpenAI Videos 兼容的 `{端点}/{id}/content`：网关鉴权直接回素材。
+        // 实测 Agnes CDN 直链带 Bearer 持续 401（无鉴权要等对象公开），content 端点稳定；
+        // 不支持 content 的服务（404/405 快速失败）回退轮询响应里的 URL。
+        if kind == "video" {
+            let content_url = format!("{}/{}/content", url.trim_end_matches('/'), id);
+            match download_bytes(&content_url, api_key.as_deref(), timeout, 1).await {
+                Ok(media) => media,
+                Err(_) => extract_media(&polled, kind, api_key.as_deref(), timeout).await?,
             }
+        } else {
+            extract_media(&polled, kind, api_key.as_deref(), timeout).await?
         }
+    } else {
+        return Err(MediaGenerationError::NoMedia(format!(
+            "响应缺少 data[].b64_json / data[].url 字段：{}",
+            serde_json::to_string(&data)
+                .unwrap_or_default()
+                .chars()
+                .take(500)
+                .collect::<String>()
+        )));
     };
 
     let extension = extension_for_content_type(&mime, fallback_extension);
@@ -541,7 +783,7 @@ mod tests {
         assert!(!response_has_media(&task));
         let hint = async_task_hint(&task).expect("应识别异步任务");
         assert!(hint.contains("task_123"), "{hint}");
-        assert!(hint.contains("不支持轮询"), "{hint}");
+        assert!(hint.contains("poll_endpoint"), "{hint}");
 
         let completed = json!({"id": "task_123", "url": "https://example.com/v.mp4"});
         assert!(response_has_media(&completed));
@@ -607,5 +849,65 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("generated-") && name.ends_with(".png")));
+    }
+
+    #[test]
+    fn remote_id_reads_video_id_and_poll_url_defaults_to_openai_style() {
+        assert_eq!(
+            remote_id(&json!({"video_id": "v_9"})).as_deref(),
+            Some("v_9")
+        );
+        let config = MediaModelConfig {
+            base_url: "https://api.example.com/v1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            poll_url(&config, "https://api.example.com/v1/videos", "v_9"),
+            "https://api.example.com/v1/videos/v_9"
+        );
+        let full = MediaModelConfig {
+            poll_endpoint: "https://poll.example/query/{id}".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            poll_url(&full, "https://api.example.com/v1/videos", "v_9"),
+            "https://poll.example/query/v_9"
+        );
+        let relative = MediaModelConfig {
+            base_url: "https://api.example.com/v1".into(),
+            poll_endpoint: "/tasks/{id}".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            poll_url(&relative, "https://api.example.com/v1/videos", "v_9"),
+            "https://api.example.com/v1/tasks/v_9"
+        );
+    }
+
+    #[test]
+    fn poll_body_renders_placeholders_and_failure_detected() {
+        let template =
+            json!({"video_id": "{id}", "model_name": "{model}", "nested": {"k": "{id}"}});
+        let rendered = render_poll_body(&template, "t_1", "m_1");
+        assert_eq!(rendered["video_id"], "t_1");
+        assert_eq!(rendered["model_name"], "m_1");
+        assert_eq!(rendered["nested"]["k"], "t_1");
+        assert!(poll_failure(&json!({"status": "queued"})).is_none());
+        assert!(poll_failure(&json!({"status": "completed"})).is_none());
+        assert!(poll_failure(&json!({"status": "failed"})).is_some());
+        assert!(poll_failure(&json!({"status": "cancelled"})).is_some());
+        assert!(poll_failure(&json!({"error": {"message": "boom"}})).is_some());
+        assert!(poll_failure(&json!({"error": null})).is_none());
+    }
+
+    #[test]
+    fn metadata_url_counts_as_media() {
+        let completed = json!({
+            "id": "t_1",
+            "status": "completed",
+            "metadata": {"url": "https://cdn.example/v.mp4"}
+        });
+        assert!(response_has_media(&completed));
+        assert_eq!(media_url(&completed), Some("https://cdn.example/v.mp4"));
     }
 }

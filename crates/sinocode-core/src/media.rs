@@ -28,6 +28,22 @@ pub struct MediaModelConfig {
     /// 额外请求体字段（例如 `response_format`、`size`、`quality`）。
     #[serde(default)]
     pub extra_body: Option<serde_json::Value>,
+    /// 异步任务轮询端点：留空走 OpenAI Videos 兼容的 `GET {生成端点}/{id}`；
+    /// 可填完整 URL 或相对 base_url 的路径，支持 `{id}` 占位符。
+    #[serde(default)]
+    pub poll_endpoint: String,
+    /// 轮询请求方法（GET / POST），留空为 GET。
+    #[serde(default)]
+    pub poll_method: String,
+    /// 轮询请求体模板（仅 POST 生效），字符串值支持 `{id}` / `{model}` 占位符。
+    #[serde(default)]
+    pub poll_body: Option<serde_json::Value>,
+    /// 轮询间隔（秒），0 回退到 5。
+    #[serde(default)]
+    pub poll_interval_secs: u64,
+    /// 轮询总预算（秒），0 回退到 600。
+    #[serde(default)]
+    pub poll_timeout_secs: u64,
 }
 
 impl MediaModelConfig {
@@ -55,6 +71,26 @@ impl MediaModelConfig {
         } else {
             endpoint
         }
+    }
+
+    /// 轮询间隔：配置为 0 时回退到 5 秒。
+    pub fn poll_interval(&self) -> std::time::Duration {
+        let secs = if self.poll_interval_secs == 0 {
+            5
+        } else {
+            self.poll_interval_secs
+        };
+        std::time::Duration::from_secs(secs)
+    }
+
+    /// 轮询总预算：配置为 0 时回退到 600 秒。
+    pub fn poll_budget(&self) -> std::time::Duration {
+        let secs = if self.poll_timeout_secs == 0 {
+            600
+        } else {
+            self.poll_timeout_secs
+        };
+        std::time::Duration::from_secs(secs)
     }
 
     /// 合并额外请求体字段（provider 级默认 + 用户配置覆盖）。
@@ -124,6 +160,33 @@ mod tests {
         assert_eq!(decoded, config);
         config.clear();
         assert!(!config.is_configured());
+    }
+
+    #[test]
+    fn poll_config_roundtrip_and_defaults() {
+        let config = MediaModelConfig {
+            model: "agnes-video-2.5-flash".into(),
+            base_url: "https://api.example.com/v1".into(),
+            poll_endpoint: "https://poll.example/query/{id}".into(),
+            poll_method: "POST".into(),
+            poll_body: Some(serde_json::json!({"video_id": "{id}", "model_name": "{model}"})),
+            poll_interval_secs: 7,
+            poll_timeout_secs: 120,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).expect("serialize");
+        let decoded: MediaModelConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, config);
+        assert_eq!(config.poll_interval(), std::time::Duration::from_secs(7));
+        assert_eq!(config.poll_budget(), std::time::Duration::from_secs(120));
+        let unset = MediaModelConfig::default();
+        assert_eq!(unset.poll_interval(), std::time::Duration::from_secs(5));
+        assert_eq!(unset.poll_budget(), std::time::Duration::from_secs(600));
+        // 旧配置文件没有轮询字段时反序列化不报错（serde default）
+        let legacy: MediaModelConfig =
+            serde_json::from_str(r#"{"model":"m","base_url":"https://x"}"#).expect("legacy");
+        assert!(legacy.poll_endpoint.is_empty());
+        assert!(legacy.poll_body.is_none());
     }
 
     #[test]

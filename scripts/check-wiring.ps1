@@ -192,6 +192,10 @@ $contracts = @(
         note = '媒体工具执行体持有配置快照；配置热重载必须重注册（实现 + GUI 热重载接线），避免保存新模型后仍调用旧端点'
     },
     @{
+        id = 'media-async-poll'; needle = 'poll_task_media('; minFiles = 2
+        note = '异步任务轮询必须接在真实生成（media_generation.rs generate）与 GUI 测试连接（commands/media.rs）两条路径；缺一路会退回「端点可达即成功」误报或异步任务直接 NoMedia'
+    },
+    @{
         id = 'tool-result-chain'; needle = 'dispatch_tool_result_folded'; minFiles = 2
         note = 'ToolResult 必须有定义 (sdk.rs) 与链式折叠调用 (hooks/mod.rs)；退回批处理 execute_hooks 会让后一个 handler 看不到前一个的改写'
     },

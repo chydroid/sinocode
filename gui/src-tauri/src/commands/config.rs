@@ -174,6 +174,8 @@ pub(crate) async fn get_config(
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
         send_enter_mode: config.general.send_enter_mode.clone(),
         accent_color: config.general.accent_color.clone(),
+        image_model: config.image_model.clone(),
+        video_model: config.video_model.clone(),
         feishu_enabled: config.general.feishu_enabled,
         feishu_app_id: config.general.feishu_app_id.clone(),
         feishu_app_secret: config.general.feishu_app_secret.clone(),

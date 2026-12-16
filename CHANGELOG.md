@@ -1,3 +1,54 @@
+## [1.0.663] — 2026-12-16
+
+### 修复：视频模型「测试连接」400 mode is required；异步任务轮询/素材下载链路补齐（Agnes 生图/视频实测端到端通过）
+
+**根因与证据（2026-12-16 实测，apihub.agnes-ai.cn 网关）**：
+
+1. **视频创建 HTTP 400 `mode is required`**：Agnes 视频接口必填 `mode`，合法取值仅
+   `text` / `keyframe` / `reference`（实测 `std` 被拒 invalid mode）。厂商必填字段走配置
+   `extra_body`（契约：不硬编码进默认请求体）——用户配置 `[video_model]` 补
+   `extra_body = { mode = "text" }` 后创建返回 200。
+2. **异步任务只返回 id，旧实现不轮询**：视频创建响应只有 `id` / `task_id` / `video_id`，
+   旧版 `spawn_video` 直接报 NoMedia、测试连接报「已接受任务但不可直接取素材」。实测本网关
+   支持 OpenAI Videos 兼容 `GET {base_url}/videos/{id}`（完成后返回 `status:"completed"`
+   与 `metadata.url`）；旧文档 `POST /agnesapi`（`video_id`+`model_name`）契约在本网关
+   返回前端 HTML，已废弃。
+3. **CDN 直链鉴权语义反常**：视频 `metadata.url` 直链带 Bearer 持续 401
+   （AuthenticationRequired），无鉴权待对象公开后可下载；生图素材 URL 在生成刚完成时
+   瞬时 401（传播延迟）。`GET {base_url}/videos/{id}/content` 带 Bearer 稳定直接回 mp4。
+4. **GUI 设置页媒体槽位不回显**：`AppConfig` DTO 缺 `image_model` / `video_model` 字段，
+   `get_config` 不返回二者，重开设置页表单为空（配置实际已保存）。
+
+**修复**：
+
+- `media.rs`：`MediaModelConfig` 新增 `poll_endpoint` / `poll_method` / `poll_body` /
+  `poll_interval_secs` / `poll_timeout_secs`（均 `#[serde(default)]`，旧配置兼容）；
+  `poll_interval()` 默认 5s、`poll_budget()` 默认 600s。
+- `media_generation.rs`：`remote_id` 识别 `video_id`；`media_url` 支持 `metadata.url`；
+  新增 `poll_task_media`——默认 OpenAI Videos 兼容 GET `{生成端点}/{id}`，非兼容服务用
+  poll_* 配置覆盖（端点与请求体模板支持 `{id}` / `{model}` 占位符）；401/403 立即终止，
+  404/405 连续 3 次终止（网络错误重置计数），failed/error/cancelled/timeout 状态或
+  `error` 字段立即终止，其余错误在预算内重试。
+- `media_generation.rs`：视频下载优先 `{端点}/{id}/content`（单次快速探测，不支持 content
+  的服务回退轮询响应里的 URL）；`download_bytes` 对瞬态失败（401/403/404/429/5xx/网络
+  错误）最多重试 5 次（5/10/20/40s 退避），401/403 后的重试交替去掉鉴权头，拒绝
+  text/html 与 application/json 假素材。
+- GUI `dto.rs` / `commands/config.rs`：`AppConfig` 补 `image_model` / `video_model` 并由
+  `get_config` 回显，设置页表单重开不再为空。
+- GUI `commands/media.rs`：测试连接与真实生成共用 `poll_task_media`，异步任务轮询取回
+  素材才报成功（视频约需 2–3 分钟，属设计行为，杜绝「端点可达即成功」误报）。
+- `docs/media-models-plan.md` 同步轮询/下载契约与实测结论；`check-wiring.ps1` 新增
+  `media-async-poll` 契约（轮询必须接在真实生成与 GUI 测试连接两条路径）。
+
+**实测验证**：
+
+- 生图：`agnes-image-2.5-flash` 真实出图（754115 字节 PNG，目检与 prompt 相符）。
+- 视频端到端：创建 200 → GET 轮询约 160s 至 completed → `/content` 下载 1330879 字节，
+  魔数 `ftypisom`，MP4 校验通过。
+- 质量门：`cargo fmt` / `clippy -D warnings` 零告警，`cargo test -p sinocode-core --lib media`
+  19 passed，`cargo check -p sinocode-gui`，gui typecheck + MediaModelSettings vitest
+  2 passed，check-wiring 178+4 契约 0 失败，零引用棘轮 28=基线。
+
 ## [1.0.662] — 2026-12-15
 
 ### 修复：第五轮审计确认 10 个 bug（GUI 保存静默失败/别名归一互斥/天花板删最新工具结果/resume 清空分支树/TUI Err 当不存在/ hooks 通配符大小写/盘符跨根误判/updater POSIX 虚假成功/marketplace 记录误删/server 空 key 认证失效）
