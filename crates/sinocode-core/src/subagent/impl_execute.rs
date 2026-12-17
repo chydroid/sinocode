@@ -476,7 +476,7 @@ impl SubagentManager {
             let mut batch_no = 0usize;
             while !rest.is_empty() {
                 batch_no += 1;
-                // 总预算耗尽就不要再启动新批：否则「3 批 × 1800s」会把外层异步
+                // 总预算耗尽就不要再启动新批：否则「3 批 × 3600s」会把外层异步
                 // 等待顶穿，连已完成结果都拿不回来。剩余任务显式收口为失败。
                 //
                 // 注意：必须在取出本批 chunk **之前**判断。此前先 `drain(..take)`
@@ -507,7 +507,7 @@ impl SubagentManager {
                 // Box::pin 递归是 E0733（async fn 不允许递归）的标准解法：
                 // 每批的 future 尺寸在同一处固定下来，编译器不再需要推算无限递归类型。
                 //
-                // 子批沿用同一个截止时刻（不是重新计 1800s），并把进度起点前移，
+                // 子批沿用同一个截止时刻（不是重新计 3600s），并把进度起点前移，
                 // 让整批进度单调推进。
                 let child_scope = ParallelBatchScope {
                     deadline: scope.deadline,
@@ -518,7 +518,7 @@ impl SubagentManager {
                     Box::pin(self.execute_parallel_inner_scoped(chunk, child_scope)).await?;
                 all.append(&mut batch_results);
                 // 批墙钟是「单批」预算，自动分批要守住总账：
-                // 否则 3 批 × 1800s 会顶穿整批共享截止与父工具阶段预算。
+                // 否则 3 批 × 3600s 会顶穿整批共享截止与父工具阶段预算。
                 if batch_no >= AUTO_SPLIT_MAX_BATCHES {
                     break;
                 }
@@ -651,7 +651,7 @@ impl SubagentManager {
         // 原样保留，父代理至少能拿到部分产出。
         //
         // v1.0.507：外层给了整批截止时刻（分波调度）时，本批只能用**剩余**预算，
-        // 且不超过单批上限——否则每波各自重建 1800s 会线性叠加、顶穿外层等待。
+        // 且不超过单批上限——否则每波各自重建批墙钟会线性叠加、顶穿外层等待。
         let batch_start = std::time::Instant::now();
         let batch_wall = match scope.deadline {
             Some(deadline) => deadline

@@ -532,13 +532,13 @@ impl SubagentManager {
 
         // ── 超时保护（Inline 模式此前无任何超时，模型无限思考会导致
         //    父代理阻塞在 manager.execute()，前端冻结、窗口控制失效）──
-        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 2100 秒（35 分钟，
-        // v1.0.649 从 1500s 放宽；略大于批墙钟 1800s，使批次墙钟先生效——
-        // 批墙钟触发可保留同批已完成 worker 的结果）。
+        // 总执行超时：优先使用 config.timeout_secs，为 0 时使用默认 3900 秒
+        // （65 分钟；2026-12-17 随批墙钟 1800s → 3600s 同步放宽；略大于批墙钟，
+        // 使批次墙钟先生效——批墙钟触发可保留同批已完成 worker 的结果）。
         let total_timeout_secs = if config.timeout_secs > 0 {
             config.timeout_secs
         } else {
-            2100
+            3900
         };
         let run_start = std::time::Instant::now();
         // 单次推理超时：非流式 chat() 无法区分"思考中"与"已卡死"，
