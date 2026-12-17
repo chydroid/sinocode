@@ -237,3 +237,23 @@
   - `crates/sinocode-core/tests/persistence_fingerprint.rs`：确定性样本（固定时间戳/路径/id）序列化取 SHA-256 与清单比对；`SINOCODE_UPDATE_PERSISTENCE_FINGERPRINTS=1` 是唯一改写清单的方式，普通测试只比对并提示「递增 schema_version + 刷新清单」。另显式断言无回执 `ScheduledTask` 不写出 `last_delivery` / `delivery_history` 键（#9 兼容语义）。`TrajectoryRecord` 样本覆盖全部 6 个事件变体；`SessionData` 样本覆盖 `serialize_messages_with_ids` 注入钩子；`TrainingTrace` 含一个完整 `TrainingTurn`。
   - 接线契约：`check-wiring.ps1` 新增 `persistence-schema-manifest`（清单存在且含 `entries`）与 `persistence-fingerprint-test`（测试引用清单路径）。
   - 回归：`cargo test -p sinocode-core --test persistence_fingerprint` 2 passed（普通模式与刷新模式各一次）；`check-wiring.ps1` 186 条契约 + 6 条发布链契约 0 失败；`check-docs.ps1` 通过。
+
+## 8. 第四批续实施记录（2026-12-17）
+
+### #16 重放金样加深（已实施）
+
+落点：`crates/sinocode-core/src/agent/tests/replay.rs`、`crates/sinocode-core/tests/fixtures/replay/{tool_failure_retry,trajectory_tool_calls}.json`。
+
+- 夹具 schema 扩展（旧夹具零字节变化）：
+  - `Expect.messages_exact: Vec<ExactMessageExpect>`（`role` + `text`）与 `Expect.trajectory_exact: Vec<String>`，均 `#[serde(default, skip_serializing_if = "Vec::is_empty")]`；旧 7 个夹具不写这两个字段，断言强度不变。
+  - `Fixture.entry: Entry { Run(默认), RunSingle }`（`#[serde(default)]`，`rename_all = "snake_case"`）。
+- 规范化（`normalize_snapshot_text`）：workdir 三种写法（原样 / JSON 转义 / 正斜杠）→ `${WORKDIR}` 并连尾部折叠为 `<ABS_PATH>`；ISO / 毫秒 / 秒时间戳、UUID、Windows/Unix 绝对路径 → 占位符；逐行折叠空白并剔除空行；幂等。
+- 轨迹金样（`canonical_trajectory_lines`）：把每条 `TrajectoryRecord` 序列化为单行 JSON，`seq` / `ts` / `duration_ms` / `cost_usd` 固定为 `"<VAR>"`，字符串字段过同一规范化；`run_fixture` 在夹具声明 `trajectory_exact` 时持 `crate::test_env_lock()`、`SINOCODE_HOME` 指向 `workdir/.sinocode-home`、`reset_writers()`、`agent.set_session_id("replay-<name>")`，收尾复原。
+- 旧 `contains` 断言改为 `contains_normalized`：原文优先，失配时两侧规范化 + 单行折叠，并容忍 `preview()`（单行 + 120 字符 + `…`）的截断省略号——否则长消息的 `contains` 必然失配。
+- `ReplayProvider` 实现 `chat_stream`（把录制响应摊成 `ChatStreamChunk`：正文/工具调用一个 choice 块、usage 单独末块）：`run_single` 走 `infer_stream → chat_stream`，trait 默认实现返回 `UnsupportedFeature("流式输出")`，否则请求数恒为 0。
+- `run_fixture` / `assert_fixture` 按入口断言：`Entry::RunSingle` **不注入** system 消息（其请求是 `request_messages()` 的投影，run_single.rs:329；system prompt 只在 `run()` 的 `step_build_prompt` 构建，step_prompt.rs:359），故 system 前缀断言仅对 `Entry::Run` 生效；`trajectory_tool_calls` 不声明 `system_prompt_contains`。
+- 新场景夹具：
+  - `tool_failure_retry`：先错路径 `notes.tx` → 文件不存在 → 模型纠正为 `notes.txt` 成功（3 次请求，6 条 `messages_exact` 全文金样，工具失败结果含 `<ABS_PATH>` 规范化）。
+  - `trajectory_tool_calls`：`entry: run_single` + `trajectory_exact`（3 行：`model_usage` / `tool_call(read_file)` / `model_usage`），验证真实生产入口写出的轨迹 JSONL 形状稳定。
+- 顺手修复 #15 遗留的 clippy 告警：`persistence_fingerprint.rs` 的 4 个 `assert!(CONST >= 1)` 改为 `const { assert!(...) }`（`assertions_on_constants`，`--all-targets -- -D warnings` 下必红）。
+- 验证：`cargo test -p sinocode-core --lib agent::tests::replay` 2 passed（3 个夹具含新 2 个，普通模式）；`cargo clippy -p sinocode-core --all-targets -- -D warnings` 通过；`check-wiring.ps1` 186 条契约 + 6 条发布链契约 0 失败；`check-docs.ps1`、`check-file-sizes.ps1` 通过。

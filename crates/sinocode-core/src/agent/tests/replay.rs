@@ -18,10 +18,13 @@
 // 运行：`cargo test -p sinocode-core --lib replay`
 // 调试：`SINOCODE_REPLAY_DEBUG=1` 打印每个夹具的实际消息链
 // 刷新：`SINOCODE_SNAPSHOT=update` 重写 `messages` / `tool_results` 断言片段
+//       （#16 声明了 `messages_exact` / `trajectory_exact` 的夹具一并刷新对应金样）
 
 use super::*;
 use sinocode_models::error::ModelError;
-use sinocode_models::types::{ContentBlock, MessageContent};
+use sinocode_models::types::{
+    ContentBlock, DeltaMessage, MessageContent, StreamChoice, ToolCallDelta,
+};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -44,8 +47,23 @@ struct Fixture {
     /// 覆盖 `AgentLoopConfig.max_inline_image_bytes`（默认 2MB）
     #[serde(default)]
     max_inline_image_bytes: Option<usize>,
+    /// 走哪个生产入口：#16 的持久化轨迹只在 `run_single`（→ `process_tool_calls`）
+    /// 写入，`run`（→ `finalize_tool_call`）不写轨迹。默认 `run`，旧夹具字节不变。
+    #[serde(default)]
+    entry: Entry,
     responses: Vec<ResponseSpec>,
     expect: Expect,
+}
+
+/// 夹具驱动的生产入口
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Entry {
+    /// `AgentLoop::run`（GUI/evals 主循环）
+    #[default]
+    Run,
+    /// `AgentLoop::run_single`（CLI 单次执行；唯一写 trajectory 的入口）
+    RunSingle,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -84,6 +102,18 @@ struct Expect {
     /// 所有请求的可见文本里必须出现的片段（用于验证占位符/提示确实进入请求）
     #[serde(default)]
     request_text_contains: Vec<String>,
+    /// #16 全文金样：规范化后的完整消息文本逐条精确比对（旧夹具不填，保持兼容）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    messages_exact: Vec<ExactMessageExpect>,
+    /// #16 持久化轨迹金样：规范化后的 trajectory JSONL 行逐行精确比对
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trajectory_exact: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+struct ExactMessageExpect {
+    role: String,
+    text: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -183,6 +213,56 @@ impl ModelProvider for ReplayProvider {
         })
     }
 
+    /// #16：`run_single` 走 `infer_stream` → `chat_stream`，而 trait 默认实现返回
+    /// `UnsupportedFeature`（会让夹具静默退化为 0 请求）。这里把录制响应摊成流式块：
+    /// 正文/工具调用一个 choice 块，usage 单独一个末块（与 OpenAI 兼容接口同形）。
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> ModelResult<Box<dyn futures::Stream<Item = ModelResult<ChatStreamChunk>> + Unpin + Send>>
+    {
+        let response = self.chat(request).await?;
+        let mut chunks: Vec<ChatStreamChunk> = Vec::new();
+        for choice in response.choices {
+            let mut delta = DeltaMessage::default();
+            let text = choice.message.content.as_text();
+            if !text.is_empty() {
+                delta.content = Some(text);
+            }
+            if let Some(tool_calls) = choice.message.tool_calls {
+                delta.tool_calls = Some(
+                    tool_calls
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, call)| ToolCallDelta {
+                            index: index as u32,
+                            id: Some(call.id),
+                            name: Some(call.function.name),
+                            arguments: Some(call.function.arguments),
+                        })
+                        .collect(),
+                );
+            }
+            chunks.push(ChatStreamChunk {
+                id: response.id.clone(),
+                model: response.model.clone(),
+                choices: vec![StreamChoice {
+                    index: choice.index,
+                    delta,
+                    finish_reason: Some(choice.finish_reason),
+                }],
+                ..Default::default()
+            });
+        }
+        chunks.push(ChatStreamChunk {
+            id: response.id,
+            model: response.model,
+            usage: Some(response.usage),
+            ..Default::default()
+        });
+        Ok(Box::new(futures::stream::iter(chunks.into_iter().map(Ok))))
+    }
+
     fn provider_type(&self) -> ProviderType {
         ProviderType::OpenAI
     }
@@ -257,6 +337,10 @@ struct Observed {
     request_text: String,
     message_roles: Vec<String>,
     message_texts: Vec<String>,
+    /// 规范化后的消息全文（#16：`messages_exact` 比对面）
+    normalized_message_texts: Vec<String>,
+    /// 规范化后的 trajectory JSONL 行（#16：`trajectory_exact` 比对面）
+    trajectory_lines: Vec<String>,
     /// (tool_call_id, 内容)
     tool_results: Vec<(String, String)>,
     system_prompt: String,
@@ -280,6 +364,8 @@ impl Observed {
                 .join("\n"),
             message_roles: messages.iter().map(|m| m.role.clone()).collect(),
             message_texts: messages.iter().map(|m| m.content.as_text()).collect(),
+            normalized_message_texts: Vec::new(),
+            trajectory_lines: Vec::new(),
             tool_results: messages
                 .iter()
                 .filter(|m| m.role == "tool")
@@ -375,6 +461,126 @@ fn preview(text: &str) -> String {
     out
 }
 
+/// #16 金样规范化：把随环境/时间抖动的片段替换为稳定占位符，其余全文保留。
+///
+/// 覆盖：临时工作目录（原样 / JSON 转义 / 正斜杠三种写法，连同尾部一起折叠为
+/// `<ABS_PATH>`）、绝对路径（Windows/Unix）、时间戳（ISO / 毫秒 / 秒）、UUID，
+/// 以及逐行空白折叠与空行剔除。规范化是幂等的：期望侧再过一遍不会漂移。
+fn normalize_snapshot_text(text: &str, workdir: &Path) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    fn re<'a>(cell: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
+        cell.get_or_init(|| Regex::new(pattern).expect("金样规范化正则非法"))
+    }
+
+    static ISO_TS: OnceLock<Regex> = OnceLock::new();
+    static UNIX_MS: OnceLock<Regex> = OnceLock::new();
+    static UNIX_SEC: OnceLock<Regex> = OnceLock::new();
+    static UUID_RE: OnceLock<Regex> = OnceLock::new();
+    static ABS_WIN: OnceLock<Regex> = OnceLock::new();
+    static ABS_UNIX: OnceLock<Regex> = OnceLock::new();
+    static WORKDIR_TAIL: OnceLock<Regex> = OnceLock::new();
+
+    let mut out = text.replace('\r', "");
+    let raw = workdir.to_string_lossy().to_string();
+    let escaped = raw.replace('\\', "\\\\");
+    let slashed = raw.replace('\\', "/");
+    for variant in [raw.as_str(), escaped.as_str(), slashed.as_str()] {
+        if !variant.is_empty() {
+            out = out.replace(variant, "${WORKDIR}");
+        }
+    }
+    // 先替换 workdir 再折叠尾部：否则本次运行得到 `${WORKDIR}\\notes.tx`，
+    // 而历史金样里另一个临时目录名会走下面的绝对路径规则变成 `<ABS_PATH>`，
+    // 两侧不对称（跨平台更明显：Linux 的 /tmp/.tmpXXXX 全被 `<ABS_PATH>` 吃掉）。
+    out = re(&WORKDIR_TAIL, r#"\$\{WORKDIR\}[^\s"'<>|,;)\]]*"#)
+        .replace_all(&out, "<ABS_PATH>")
+        .into_owned();
+    out = re(
+        &ISO_TS,
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
+    )
+    .replace_all(&out, "<TIMESTAMP>")
+    .into_owned();
+    out = re(&UNIX_MS, r"\b1\d{12}\b")
+        .replace_all(&out, "<TS_MS>")
+        .into_owned();
+    out = re(&UNIX_SEC, r"\b1\d{9}\b")
+        .replace_all(&out, "<TS_SEC>")
+        .into_owned();
+    out = re(
+        &UUID_RE,
+        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+    )
+    .replace_all(&out, "<UUID>")
+    .into_owned();
+    out = re(&ABS_WIN, r#"[A-Za-z]:\\{1,2}[^\s"'<>|,;)\]]*"#)
+        .replace_all(&out, "<ABS_PATH>")
+        .into_owned();
+    out = re(
+        &ABS_UNIX,
+        r#"/(?:tmp|var|home|Users|root|mnt|private)/[^\s"'<>|,;)\]]*"#,
+    )
+    .replace_all(&out, "<ABS_PATH>")
+    .into_owned();
+    out.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// legacy `contains` 比对：原文优先；不匹配时两侧都过规范化 + 单行折叠，
+/// 并容忍 `preview()` 写入夹具时的截断省略号。
+///
+/// 为什么需要：`update_expect` 用 `preview()` 生成 `contains`（单行、空白折叠、
+/// 超 120 字符追加 `…`），而实际消息是多行全文——直接 `contains` 对长消息必然失配。
+fn contains_normalized(haystack: &str, needle: &str, workdir: &Path) -> bool {
+    if haystack.contains(needle) {
+        return true;
+    }
+    fn flatten(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let hay = flatten(&normalize_snapshot_text(haystack, workdir));
+    let needle = flatten(&normalize_snapshot_text(needle, workdir));
+    let needle = needle.trim_end_matches('…').trim_end();
+    !needle.is_empty() && hay.contains(needle)
+}
+
+/// 轨迹金样：把每条 `TrajectoryRecord` 规范化为稳定的单行 JSON。
+///
+/// 易变字段（`seq` / `ts` / `duration_ms` / `cost_usd`）固定为 `"<VAR>"`，
+/// 字符串字段过 `normalize_snapshot_text`，其余形状（kind / tool 名 / success 等）原样保留。
+fn canonical_trajectory_lines(
+    records: &[crate::trajectory::TrajectoryRecord],
+    workdir: &Path,
+) -> Vec<String> {
+    const VOLATILE_KEYS: [&str; 4] = ["seq", "ts", "duration_ms", "cost_usd"];
+    records
+        .iter()
+        .map(|record| {
+            let mut value = serde_json::to_value(record).expect("轨迹记录必须可序列化");
+            if let Some(obj) = value.as_object_mut() {
+                for key in VOLATILE_KEYS {
+                    if obj.contains_key(key) {
+                        obj.insert(key.to_string(), serde_json::json!("<VAR>"));
+                    }
+                }
+                let keys: Vec<String> = obj.keys().cloned().collect();
+                for key in keys {
+                    if let Some(serde_json::Value::String(text)) = obj.get(&key) {
+                        let normalized = normalize_snapshot_text(text, workdir);
+                        obj.insert(key, serde_json::Value::String(normalized));
+                    }
+                }
+            }
+            serde_json::to_string(&value).expect("轨迹记录必须可序列化")
+        })
+        .collect()
+}
+
 async fn run_fixture(path: &Path, fixture: &Fixture) {
     let workdir = tempfile::tempdir().expect("创建临时工作目录失败");
     for file in &fixture.working_files {
@@ -404,18 +610,54 @@ async fn run_fixture(path: &Path, fixture: &Fixture) {
 
     let provider = Arc::new(ReplayProvider::new(&resolved));
     let handle = Arc::clone(&provider);
-    let agent = build_agent(provider, workdir.path(), fixture);
+    let needs_trajectory = !fixture.expect.trajectory_exact.is_empty();
+    let mut agent = build_agent(provider, workdir.path(), fixture);
+    let trajectory_session = format!("replay-{}", fixture.name);
+    // 轨迹写盘按进程级 SINOCODE_HOME 定位：仅在夹具声明轨迹金样时持全局锁并指向临时目录
+    let _trajectory_env = if needs_trajectory {
+        let guard = crate::test_env_lock();
+        let home = workdir.path().join(".sinocode-home");
+        std::fs::create_dir_all(&home).expect("创建临时 SINOCODE_HOME 失败");
+        std::env::set_var("SINOCODE_HOME", &home);
+        crate::trajectory::reset_writers();
+        agent.set_session_id(trajectory_session.clone());
+        Some(guard)
+    } else {
+        None
+    };
 
-    let run = tokio::time::timeout(Duration::from_secs(60), agent.run(fixture.prompt.clone()))
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "[{}] 重放超过 60s 未结束（疑似模型响应不足导致多轮重试/空转）",
-                fixture.name
+    let messages = match fixture.entry {
+        Entry::Run => {
+            let run =
+                tokio::time::timeout(Duration::from_secs(60), agent.run(fixture.prompt.clone()))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "[{}] 重放超过 60s 未结束（疑似模型响应不足导致多轮重试/空转）",
+                            fixture.name
+                        )
+                    });
+            let (_output, messages) =
+                run.unwrap_or_else(|e| panic!("[{}] agent.run 失败: {e}", fixture.name));
+            messages
+        }
+        Entry::RunSingle => {
+            let run = tokio::time::timeout(
+                Duration::from_secs(60),
+                agent.run_single(fixture.prompt.clone()),
             )
-        });
-    let (_output, messages) =
-        run.unwrap_or_else(|e| panic!("[{}] agent.run 失败: {e}", fixture.name));
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "[{}] 重放超过 60s 未结束（疑似模型响应不足导致多轮重试/空转）",
+                    fixture.name
+                )
+            });
+            run.unwrap_or_else(|e| panic!("[{}] agent.run_single 失败: {e}", fixture.name));
+            // run_single 借用实例执行，历史从访问器取回
+            agent.messages().to_vec()
+        }
+    };
 
     let requests = handle.take_requests();
 
@@ -431,7 +673,20 @@ async fn run_fixture(path: &Path, fixture: &Fixture) {
             )
         });
     let conversation = &messages[conversation_start..];
-    let observed = Observed::from_run(conversation, &requests);
+    let mut observed = Observed::from_run(conversation, &requests);
+    observed.normalized_message_texts = observed
+        .message_texts
+        .iter()
+        .map(|text| normalize_snapshot_text(text, workdir.path()))
+        .collect();
+    if needs_trajectory {
+        let records = crate::trajectory::read_session(&trajectory_session)
+            .unwrap_or_else(|e| panic!("[{}] 读取轨迹失败: {e}", fixture.name));
+        observed.trajectory_lines = canonical_trajectory_lines(&records, workdir.path());
+        crate::trajectory::reset_writers();
+        std::env::remove_var("SINOCODE_HOME");
+    }
+    drop(_trajectory_env);
 
     if std::env::var("SINOCODE_REPLAY_DEBUG").as_deref() == Ok("1") {
         eprintln!(
@@ -449,14 +704,14 @@ async fn run_fixture(path: &Path, fixture: &Fixture) {
     }
 
     if std::env::var("SINOCODE_SNAPSHOT").as_deref() == Ok("update") {
-        update_expect(path, fixture, &observed);
+        update_expect(path, fixture, &observed, workdir.path());
         return;
     }
 
-    assert_fixture(fixture, &observed);
+    assert_fixture(fixture, &observed, workdir.path());
 }
 
-fn assert_fixture(fixture: &Fixture, observed: &Observed) {
+fn assert_fixture(fixture: &Fixture, observed: &Observed, workdir: &Path) {
     let label = &fixture.name;
     let expect = &fixture.expect;
 
@@ -466,14 +721,20 @@ fn assert_fixture(fixture: &Fixture, observed: &Observed) {
         observed.request_count, expect.request_count
     );
 
-    // 「模型可见 == 已记录」：每次请求都必须以 system 开头并带用户输入；
+    // 「模型可见 == 已记录」：`run()` 入口每次请求都必须以 system 开头并带用户输入；
     // 第二次及以后的请求必须已经带上工具结果历史（否则说明工具结果没有回填）。
+    //
+    // `run_single` 入口**不注入** system 消息：它的请求就是 `request_messages()` 的投影
+    // （run_single.rs:329），system prompt 只在 `run()` 的 `step_build_prompt` 里构建
+    // （step_prompt.rs:359）。这是入口间既存差异，不是回归，故只对 `Run` 断言前缀。
     for (i, roles) in observed.request_roles.iter().enumerate() {
-        assert_eq!(
-            roles.first().map(String::as_str),
-            Some("system"),
-            "[{label}] 第 {i} 次请求缺少 system 前缀，角色序列：{roles:?}"
-        );
+        if fixture.entry == Entry::Run {
+            assert_eq!(
+                roles.first().map(String::as_str),
+                Some("system"),
+                "[{label}] 第 {i} 次请求缺少 system 前缀，角色序列：{roles:?}"
+            );
+        }
         assert!(
             roles.iter().any(|r| r == "user"),
             "[{label}] 第 {i} 次请求没有 user 消息，角色序列：{roles:?}"
@@ -509,13 +770,15 @@ fn assert_fixture(fixture: &Fixture, observed: &Observed) {
                 "[{label}] 第 {i} 条消息角色不符（实际全部角色：{:?}）",
                 observed.message_roles
             );
-            let text = &observed.message_texts[i];
+            // #16：旧 `contains` 保持原文优先；不匹配时两侧都过规范化 + 单行折叠
+            // （`preview()` 写入的 `contains` 是单行截断，直接 `contains` 对长消息必失）。
+            let raw = &observed.message_texts[i];
             assert!(
-                text.contains(&expected.contains),
+                contains_normalized(raw, &expected.contains, workdir),
                 "[{label}] 第 {i} 条 {} 消息缺少片段 {:?}\n实际内容：{}",
                 expected.role,
                 expected.contains,
-                preview(text)
+                preview(raw)
             );
         }
     }
@@ -551,7 +814,7 @@ fn assert_fixture(fixture: &Fixture, observed: &Observed) {
                 )
             });
         assert!(
-            actual.1.contains(&expected.contains),
+            contains_normalized(&actual.1, &expected.contains, workdir),
             "[{label}] 工具结果 {} 缺少片段 {:?}\n实际内容：{}",
             expected.tool_call_id,
             expected.contains,
@@ -575,6 +838,39 @@ fn assert_fixture(fixture: &Fixture, observed: &Observed) {
             observed.tool_names
         );
     }
+
+    if !expect.messages_exact.is_empty() {
+        assert_eq!(
+            observed.normalized_message_texts.len(),
+            expect.messages_exact.len(),
+            "[{label}] 全文金样消息条数漂移：实际 {:?}",
+            observed.message_roles
+        );
+        for (i, expected) in expect.messages_exact.iter().enumerate() {
+            assert_eq!(
+                observed.message_roles[i], expected.role,
+                "[{label}] 全文金样第 {i} 条消息角色不符"
+            );
+            let expected_text = normalize_snapshot_text(&expected.text, workdir);
+            assert_eq!(
+                observed.normalized_message_texts[i], expected_text,
+                "[{label}] 全文金样第 {i} 条 {} 消息正文漂移（如需刷新：SINOCODE_SNAPSHOT=update 后人工复核 diff）",
+                expected.role
+            );
+        }
+    }
+
+    if !expect.trajectory_exact.is_empty() {
+        let expected_lines: Vec<String> = expect
+            .trajectory_exact
+            .iter()
+            .map(|line| normalize_snapshot_text(line, workdir))
+            .collect();
+        assert_eq!(
+            observed.trajectory_lines, expected_lines,
+            "[{label}] 持久化轨迹金样漂移（trajectory JSONL；如需刷新：SINOCODE_SNAPSHOT=update 后人工复核 diff）"
+        );
+    }
 }
 
 /// `SINOCODE_SNAPSHOT=update`：把实际观测到的消息/工具结果写回夹具，供人工复核。
@@ -582,14 +878,15 @@ fn assert_fixture(fixture: &Fixture, observed: &Observed) {
 /// 只更新 `messages` / `tool_results` 两段（它们随行为变化），
 /// `system_prompt_contains` / `tool_names_contains` 由人维护，避免把整段
 /// system prompt 固化进夹具。
-fn update_expect(path: &Path, fixture: &Fixture, observed: &Observed) {
+fn update_expect(path: &Path, fixture: &Fixture, observed: &Observed, workdir: &Path) {
     let messages: Vec<MessageExpect> = observed
         .message_roles
         .iter()
         .zip(observed.message_texts.iter())
         .map(|(role, text)| MessageExpect {
             role: role.clone(),
-            contains: preview(text),
+            // 写入规范化后的预览：否则临时目录/时间戳会钉进夹具，下一次运行必然失败。
+            contains: preview(&normalize_snapshot_text(text, workdir)),
         })
         .collect();
     let tool_results: Vec<ToolResultExpect> = observed
@@ -597,7 +894,7 @@ fn update_expect(path: &Path, fixture: &Fixture, observed: &Observed) {
         .iter()
         .map(|(id, text)| ToolResultExpect {
             tool_call_id: id.clone(),
-            contains: preview(text),
+            contains: preview(&normalize_snapshot_text(text, workdir)),
         })
         .collect();
     let updated = Expect {
@@ -608,6 +905,24 @@ fn update_expect(path: &Path, fixture: &Fixture, observed: &Observed) {
         tool_names_contains: fixture.expect.tool_names_contains.clone(),
         request_image_counts: observed.request_image_counts.clone(),
         request_text_contains: fixture.expect.request_text_contains.clone(),
+        messages_exact: if fixture.expect.messages_exact.is_empty() {
+            Vec::new()
+        } else {
+            observed
+                .message_roles
+                .iter()
+                .zip(observed.normalized_message_texts.iter())
+                .map(|(role, text)| ExactMessageExpect {
+                    role: role.clone(),
+                    text: text.clone(),
+                })
+                .collect()
+        },
+        trajectory_exact: if fixture.expect.trajectory_exact.is_empty() {
+            Vec::new()
+        } else {
+            observed.trajectory_lines.clone()
+        },
     };
 
     let raw = std::fs::read_to_string(path).expect("读取夹具失败");

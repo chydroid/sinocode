@@ -1,0 +1,109 @@
+{
+  "expect": {
+    "messages": [
+      {
+        "contains": "读取 notes.txt 并复述内容（第一次把路径写错了，请自行纠正后重试）",
+        "role": "user"
+      },
+      {
+        "contains": "",
+        "role": "assistant"
+      },
+      {
+        "contains": "工具 read_file 执行失败: 工具执行失败 [read_file]: 文件 '<ABS_PATH>' 不存在。你是否想找: <ABS_PATH> 若都不是，请先用 list_directory 查看 '<ABS_PATH>' 的实际…",
+        "role": "tool"
+      },
+      {
+        "contains": "",
+        "role": "assistant"
+      },
+      {
+        "contains": "[FILE_READ_META: file='notes.txt', total_lines=1, read_range=1-1, status=COMPLETE] 1 REPLAY-CONTENT-42",
+        "role": "tool"
+      },
+      {
+        "contains": "<summary-start> ## 任务完成 - 第一次路径写错（notes.tx）导致读取失败，纠正为 notes.txt 后成功，内容为 REPLAY-CONTENT-42。 </summary-end>",
+        "role": "assistant"
+      }
+    ],
+    "messages_exact": [
+      {
+        "role": "user",
+        "text": "读取 notes.txt 并复述内容（第一次把路径写错了，请自行纠正后重试）"
+      },
+      {
+        "role": "assistant",
+        "text": ""
+      },
+      {
+        "role": "tool",
+        "text": "工具 read_file 执行失败: 工具执行失败 [read_file]: 文件 '<ABS_PATH>' 不存在。你是否想找:\n<ABS_PATH>\n若都不是，请先用 list_directory 查看 '<ABS_PATH>' 的实际内容，或用 glob 搜索真实文件名。 你是不是把路径写错了？实际存在的相近路径是：'<ABS_PATH>'。请改用该路径重试。\n建议: 文件不存在，请检查路径是否正确，或使用 search_files 搜索文件"
+      },
+      {
+        "role": "assistant",
+        "text": ""
+      },
+      {
+        "role": "tool",
+        "text": "[FILE_READ_META: file='notes.txt', total_lines=1, read_range=1-1, status=COMPLETE]\n1 REPLAY-CONTENT-42"
+      },
+      {
+        "role": "assistant",
+        "text": "<summary-start>\n## 任务完成\n- 第一次路径写错（notes.tx）导致读取失败，纠正为 notes.txt 后成功，内容为 REPLAY-CONTENT-42。\n</summary-end>"
+      }
+    ],
+    "request_count": 3,
+    "request_image_counts": [
+      0,
+      0,
+      0
+    ],
+    "request_text_contains": [],
+    "system_prompt_contains": [
+      "SinoCode"
+    ],
+    "tool_names_contains": [
+      "read_file"
+    ],
+    "tool_results": [
+      {
+        "contains": "工具 read_file 执行失败: 工具执行失败 [read_file]: 文件 '<ABS_PATH>' 不存在。你是否想找: <ABS_PATH> 若都不是，请先用 list_directory 查看 '<ABS_PATH>' 的实际…",
+        "tool_call_id": "call_read_typo"
+      },
+      {
+        "contains": "[FILE_READ_META: file='notes.txt', total_lines=1, read_range=1-1, status=COMPLETE] 1 REPLAY-CONTENT-42",
+        "tool_call_id": "call_read_fixed"
+      }
+    ]
+  },
+  "name": "tool_failure_retry",
+  "prompt": "读取 notes.txt 并复述内容（第一次把路径写错了，请自行纠正后重试）",
+  "responses": [
+    {
+      "arguments": {
+        "file_path": "${WORKDIR}/notes.tx"
+      },
+      "call_id": "call_read_typo",
+      "kind": "tool_call",
+      "name": "read_file"
+    },
+    {
+      "arguments": {
+        "file_path": "${WORKDIR}/notes.txt"
+      },
+      "call_id": "call_read_fixed",
+      "kind": "tool_call",
+      "name": "read_file"
+    },
+    {
+      "kind": "text",
+      "text": "<summary-start>\n## 任务完成\n- 第一次路径写错（notes.tx）导致读取失败，纠正为 notes.txt 后成功，内容为 REPLAY-CONTENT-42。\n</summary-end>"
+    }
+  ],
+  "working_files": [
+    {
+      "content": "REPLAY-CONTENT-42\n",
+      "path": "notes.txt"
+    }
+  ]
+}

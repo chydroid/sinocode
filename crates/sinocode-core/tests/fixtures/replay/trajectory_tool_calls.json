@@ -1,0 +1,70 @@
+{
+  "entry": "run_single",
+  "expect": {
+    "messages": [
+      {
+        "contains": "读取 notes.txt 并确认内容",
+        "role": "user"
+      },
+      {
+        "contains": "",
+        "role": "assistant"
+      },
+      {
+        "contains": "[FILE_READ_META: file='notes.txt', total_lines=1, read_range=1-1, status=COMPLETE] 1 REPLAY-CONTENT-77",
+        "role": "tool"
+      },
+      {
+        "contains": "<summary-start> ## 任务完成 - 已读取 notes.txt，内容为 REPLAY-CONTENT-77。 </summary-end>",
+        "role": "assistant"
+      },
+      {
+        "contains": "<system-reminder> 上一个助手回合以停止结束。再次停止前， 请回顾原始用户请求和当前进展。 任务目标真正达成了吗？还有未完成的步骤吗？ 若还有工作，请继续执行。只有确认任务已完成， 或需要无法推断的用户输入时，才应停止。 <…",
+        "role": "user"
+      }
+    ],
+    "request_count": 3,
+    "request_image_counts": [
+      0,
+      0,
+      0
+    ],
+    "request_text_contains": [],
+    "tool_names_contains": [
+      "read_file"
+    ],
+    "tool_results": [
+      {
+        "contains": "[FILE_READ_META: file='notes.txt', total_lines=1, read_range=1-1, status=COMPLETE] 1 REPLAY-CONTENT-77",
+        "tool_call_id": "call_read_traj"
+      }
+    ],
+    "trajectory_exact": [
+      "{\"cache_hit\":0,\"cache_miss\":0,\"completion\":20,\"cost_usd\":\"<VAR>\",\"kind\":\"model_usage\",\"model\":\"\",\"prompt\":10,\"provider\":\"openai\",\"schema_version\":1,\"seq\":\"<VAR>\",\"ts\":\"<VAR>\"}",
+      "{\"duration_ms\":\"<VAR>\",\"error\":\"\",\"kind\":\"tool_call\",\"name\":\"read_file\",\"schema_version\":1,\"seq\":\"<VAR>\",\"success\":true,\"ts\":\"<VAR>\"}",
+      "{\"cache_hit\":0,\"cache_miss\":0,\"completion\":20,\"cost_usd\":\"<VAR>\",\"kind\":\"model_usage\",\"model\":\"\",\"prompt\":10,\"provider\":\"openai\",\"schema_version\":1,\"seq\":\"<VAR>\",\"ts\":\"<VAR>\"}"
+    ]
+  },
+  "name": "trajectory_tool_calls",
+  "prompt": "读取 notes.txt 并确认内容",
+  "responses": [
+    {
+      "arguments": {
+        "file_path": "${WORKDIR}/notes.txt"
+      },
+      "call_id": "call_read_traj",
+      "kind": "tool_call",
+      "name": "read_file"
+    },
+    {
+      "kind": "text",
+      "text": "<summary-start>\n## 任务完成\n- 已读取 notes.txt，内容为 REPLAY-CONTENT-77。\n</summary-end>"
+    }
+  ],
+  "working_files": [
+    {
+      "content": "REPLAY-CONTENT-77\n",
+      "path": "notes.txt"
+    }
+  ]
+}
