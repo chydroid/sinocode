@@ -1531,9 +1531,17 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   // 通知 FileTree 展开唯一的目标目录分支并高亮该文件。
   const activeFileForTree =
     currentTab && currentTab.tabType !== "tool" ? currentTab.path : null;
+  const fileTabCount = tabs.filter((t) => t.tabType !== "tool").length;
   useEffect(() => {
-    if (activeFileForTree) setActiveFileLink(activeFileForTree);
-  }, [activeFileForTree]);
+    if (activeFileForTree) {
+      setActiveFileLink(activeFileForTree);
+      return;
+    }
+    // 没有当前文件标签：工具标签（Git/插件等）只是临时覆盖层，不能抹掉
+    // 之前的高亮（可能是用户刚看的文件，也可能是 LLM 正在改的文件）。
+    // 只有文件标签全部关闭时才清空，避免留下指向已关闭文件的高亮。
+    if (fileTabCount === 0) setActiveFileLink(null);
+  }, [activeFileForTree, fileTabCount]);
 
   // Monaco 主题：默认跟随应用主题（深色 / 高对比度用从 CSS 变量派生的自定义主题），
   // 也可以在设置里固定为 One Dark / Solarized Light（只在编辑器内生效，不影响整个 UI）。

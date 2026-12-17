@@ -26,8 +26,16 @@ function makeFs(dirs: Record<string, Array<{ name: string; is_dir: boolean; path
   };
 }
 
-const file = (path: string) => ({ name: path.split("/").pop()!, is_dir: false, path });
-const dir = (path: string) => ({ name: path.split("/").pop()!, is_dir: true, path });
+const file = (path: string) => ({
+  name: path.split(/[\\/]/).pop()!,
+  is_dir: false,
+  path,
+});
+const dir = (path: string) => ({
+  name: path.split(/[\\/]/).pop()!,
+  is_dir: true,
+  path,
+});
 
 /// 取某一行（文件/目录）的 DOM 节点：名字 span 挂在 role=button 的行内
 function rowOf(name: string): HTMLElement {
@@ -198,5 +206,110 @@ describe("资源管理器与当前文件联动", () => {
     await waitFor(() => expect(screen.getByText("guide.md")).toBeInTheDocument());
     expect(rowOf("src")).toHaveAttribute("aria-expanded", "false");
     expect(rowOf("docs")).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("后端返回反斜杠路径（Windows）时同样能展开并高亮", async () => {
+    // 真实后端 entry.path() 在 Windows 上是 `D:\proj\src`，与前端拼出的
+    // `D:/proj/src` 字节不同；展开集合必须存后端原始路径，否则 has() 恒为假。
+    const dirs: Record<string, Array<{ name: string; is_dir: boolean; path: string }>> = {
+      "D:\\proj": [
+        dir("D:\\proj\\src"),
+        dir("D:\\proj\\docs"),
+        file("D:\\proj\\README.md"),
+      ],
+      "D:\\proj\\src": [file("D:\\proj\\src\\run_command.rs")],
+      "D:\\proj\\docs": [file("D:\\proj\\docs\\guide.md")],
+    };
+    vi.mocked(invoke).mockImplementation(((cmd: string, args?: unknown) => {
+      if (cmd === "get_config") return { project_root: ROOT, recent_projects: [] };
+      if (cmd === "list_files") {
+        const path = (args as { path?: string } | undefined)?.path ?? "";
+        // 后端接受任一分隔符：查表时统一成反斜杠键
+        return dirs[path.replace(/\//g, "\\")] ?? [];
+      }
+      return undefined;
+    }) as never);
+
+    render(<FileTree />);
+    await screen.findByText("src");
+
+    act(() => {
+      setActiveFileLink("D:/proj/src/run_command.rs");
+    });
+
+    await waitFor(() => expect(screen.getByText("run_command.rs")).toBeInTheDocument());
+    expect(rowOf("src")).toHaveAttribute("aria-expanded", "true");
+    expect(isRowActive("run_command.rs")).toBe(true);
+  });
+
+  it("目标目录尚未创建时仍展开已存在的祖先目录", async () => {
+    // src 已存在、src/newdir 还没有：不能因为叶子目录缺失就整体丢弃展开集合，
+    // 否则 src 也会被收起，用户看不到任何上下文。
+    vi.mocked(invoke).mockImplementation(
+      makeFs({
+        [ROOT]: [dir("D:/proj/src"), dir("D:/proj/docs")],
+        "D:/proj/src": [file("D:/proj/src/main.rs")],
+        "D:/proj/docs": [file("D:/proj/docs/guide.md")],
+      }) as never
+    );
+    render(<FileTree />);
+    await screen.findByText("src");
+
+    act(() => {
+      setActiveFileLink("D:/proj/src/newdir/brand_new.rs");
+    });
+
+    await waitFor(() => expect(rowOf("src")).toHaveAttribute("aria-expanded", "true"));
+    expect(rowOf("docs")).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("LLM 新建的文件在树刷新后仍能高亮（刷新后重放联动）", async () => {
+    let hasNewFile = false;
+    vi.mocked(invoke).mockImplementation(((cmd: string, args?: unknown) => {
+      if (cmd === "get_config") return { project_root: ROOT, recent_projects: [] };
+      if (cmd === "list_files") {
+        const path = (args as { path?: string } | undefined)?.path ?? "";
+        if (path === ROOT) return [dir("D:/proj/src")];
+        if (path === "D:/proj/src") {
+          return hasNewFile
+            ? [file("D:/proj/src/brand_new.rs")]
+            : [file("D:/proj/src/main.rs")];
+        }
+        return [];
+      }
+      return undefined;
+    }) as never);
+
+    render(<FileTree />);
+    await screen.findByText("src");
+    await waitFor(() => expect(agentEventCb).not.toBeNull());
+
+    // LLM 开始创建新文件：此时树里还没有它
+    act(() => {
+      agentEventCb!({
+        payload: {
+          event_type: "tool_call_started",
+          data: {
+            tool_name: "write_file",
+            arguments: { file_path: "D:/proj/src/brand_new.rs" },
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(rowOf("src")).toHaveAttribute("aria-expanded", "true"));
+
+    // 写盘完成 → 树刷新后文件出现，联动被重放，新文件行高亮
+    hasNewFile = true;
+    act(() => {
+      agentEventCb!({
+        payload: { event_type: "tool_call_finished", data: { tool_name: "edit_file" } },
+      });
+    });
+
+    await waitFor(
+      () => expect(screen.getByText("brand_new.rs")).toBeInTheDocument(),
+      { timeout: 3000 }
+    );
+    await waitFor(() => expect(isRowActive("brand_new.rs")).toBe(true), { timeout: 3000 });
   });
 });

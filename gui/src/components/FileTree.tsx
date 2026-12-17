@@ -9,6 +9,7 @@ import { extractFilePaths } from "../utils/editorFilePaths";
 import { isFileEditingTool } from "../utils/toolRegistry";
 import {
   ACTIVE_FILE_CHANGED_EVENT,
+  ancestorChainOfPath,
   getActiveFileLink,
   normalizePathForCompare,
   relativePathUnderRoot,
@@ -583,62 +584,110 @@ export default function FileTree() {
     const targetAbs = resolvePathForLink(rawPath, root);
     if (!targetAbs) return;
     const relParts = relativePathUnderRoot(targetAbs, root);
-    if (!relParts || relParts.length === 0) return;
+    // 项目根之外的文件（全局配置、其它仓库）不在本树里：清掉可能残留的高亮，
+    // 避免继续指着上一棵树里已不存在的行。
+    if (!relParts) {
+      setActiveFileKey(null);
+      return;
+    }
+    if (relParts.length === 0) return;
     const dirParts = relParts.slice(0, -1);
-    // Windows 路径大小写不敏感；Linux 路径按原名精确匹配
-    const caseInsensitive = /^[A-Za-z]:\//.test(root.replace(/\\/g, "/")) || root.includes("\\");
+    const targetKey = normalizePathForCompare(targetAbs);
+    // Windows 盘符路径大小写不敏感；Linux 路径按原名精确匹配
+    const caseInsensitive =
+      /^[A-Za-z]:\//.test(root.replace(/\\/g, "/")) || root.includes("\\");
     const namesMatch = (a: string, b: string) =>
       caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
 
-    // 根目录条目优先用当前已加载的 files，避免重复 list_files
-    let searchEntries = filesRef.current;
-    if (searchEntries.length === 0) {
-      try {
-        searchEntries = normalizeFileEntries(await invoke("list_files", { path: root }));
-      } catch {
-        return;
-      }
-      if (seq !== linkRequestSeqRef.current) return;
-    }
-
+    // 关键：展开集合里存的必须是**后端返回的原始 entry.path**。
+    // 后端 entry.path() 在 Windows 上是 `D:\proj\src`，与前端拼出的 `D:/proj/src`
+    // 字节不同；若用字符串推导的路径入集合，`expandedDirs.has(entry.path)` 恒为假，
+    // 目录根本不会展开。所以这里逐级下钻取真实条目：缓存缺失就现拉一次。
     const chainPaths: string[] = [];
-    const loadedDirs: Array<{ path: string; entries: FileEntry[] }> = [];
+    let levelEntries: FileEntry[] = filesRef.current;
+    let levelPath = root;
+    let levelLoaded = levelEntries.length > 0;
+    let missing = false;
     for (const dirPart of dirParts) {
       if (seq !== linkRequestSeqRef.current) return;
-      const dirEntry =
-        searchEntries.find((e) => e.is_dir && e.name === dirPart) ||
-        searchEntries.find((e) => e.is_dir && namesMatch(e.name, dirPart));
-      if (!dirEntry) return;
-      chainPaths.push(dirEntry.path);
-      let children = dirChildrenRef.current.get(dirEntry.path);
-      if (!children) {
+      if (!levelLoaded) {
         try {
-          children = normalizeFileEntries(
-            await invoke("list_files", { path: dirEntry.path })
-          );
+          levelEntries = normalizeFileEntries(await invoke("list_files", { path: levelPath }));
+          if (seq !== linkRequestSeqRef.current) return;
+          levelLoaded = true;
         } catch {
-          return;
+          missing = true;
+          break;
         }
-        if (seq !== linkRequestSeqRef.current) return;
-        loadedDirs.push({ path: dirEntry.path, entries: children });
       }
-      searchEntries = children;
+      const matched =
+        levelEntries.find((e) => e.is_dir && e.name === dirPart) ??
+        levelEntries.find((e) => e.is_dir && namesMatch(e.name, dirPart));
+      if (!matched) {
+        missing = true;
+        break;
+      }
+      chainPaths.push(matched.path);
+      const cached = dirChildrenRef.current.get(matched.path);
+      if (cached) {
+        levelEntries = cached;
+        levelLoaded = true;
+      } else {
+        try {
+          const entries = normalizeFileEntries(await invoke("list_files", { path: matched.path }));
+          if (seq !== linkRequestSeqRef.current) return;
+          setDirChildren((prev) => {
+            const next = new Map(prev);
+            next.set(matched.path, entries);
+            return next;
+          });
+          levelEntries = entries;
+          levelLoaded = true;
+        } catch {
+          // 目录存在但读不到内容：仍展开它，子行稍后由树刷新补齐
+          levelEntries = [];
+          levelLoaded = true;
+        }
+      }
+      levelPath = matched.path;
     }
 
-    // 目录链已定位即可联动：新文件尚未出现在列表时先展开目录并记下高亮键，
-    // 待 tool_call_finished 后的树刷新把文件行渲染出来即可自动命中高亮。
+    if (missing) {
+      // 目录链还没落盘（LLM 正在新建目录）：只展开**已解析出的真实前缀**，
+      // 未创建的部分没有行可显示，等 tool_call_finished 后的树刷新重放联动。
+      // 不能整体丢弃 chainPaths：`src/newdir/file.rs` 里 `src` 已存在时必须保持展开。
+      setExpandedDirs(new Set(chainPaths));
+      setActiveFileKey(targetKey);
+      return;
+    }
+
+    // 目标文件行不在父目录缓存里（新建文件 / 缓存落后）时补拉一次，
+    // 否则会出现「目录展开了但文件行不存在」的空展开。
+    const targetVisible = levelEntries.some(
+      (e) => !e.is_dir && normalizePathForCompare(e.path) === targetKey
+    );
+    if (!targetVisible) {
+      try {
+        const entries = normalizeFileEntries(await invoke("list_files", { path: levelPath }));
+        if (seq !== linkRequestSeqRef.current) return;
+        if (dirParts.length === 0) {
+          setFiles(entries);
+        } else {
+          setDirChildren((prev) => {
+            const next = new Map(prev);
+            next.set(levelPath, entries);
+            return next;
+          });
+        }
+      } catch {
+        // 文件尚未落盘：保留展开与高亮键，等树刷新重放
+      }
+    }
     if (seq !== linkRequestSeqRef.current) return;
 
-    if (loadedDirs.length > 0) {
-      setDirChildren((prev) => {
-        const next = new Map(prev);
-        for (const d of loadedDirs) next.set(d.path, d.entries);
-        return next;
-      });
-    }
     // 同一时间只保留目标文件所在的目录分支（替代而非追加），其它目录全部收起
     setExpandedDirs(new Set(chainPaths));
-    setActiveFileKey(normalizePathForCompare(targetAbs));
+    setActiveFileKey(targetKey);
   }, []);
 
   // 当前文件联动：响应编辑器/LLM 发出的切换信号，并在重新挂载时补齐最近状态
@@ -698,10 +747,13 @@ export default function FileTree() {
           ) {
             const args = data?.arguments ?? data?.tool_args;
             const paths = extractFilePaths(args);
-            const target = paths[paths.length - 1];
+            // 多文件编辑只能高亮一个：取第一个（主目标）作为当前文件
+            const target = paths[0];
             if (target) {
               const resolved = resolvePathForLink(target, rootPathRef.current) ?? target;
-              setActiveFileLink(resolved);
+              // force：连续编辑同一个文件时路径没变，但树可能刚重建/刷新过，
+              // 仍需重放一次展开与高亮。
+              setActiveFileLink(resolved, true);
             }
           }
           const isFileOp =
@@ -714,7 +766,16 @@ export default function FileTree() {
             }
             autoRefreshTimerRef.current = setTimeout(() => {
               autoRefreshTimerRef.current = null;
-              refreshTree();
+              // 刷新后重放联动：新建的目录/文件此刻才出现在树里，
+              // 不重放就会停在「目录链已展开但目标文件行不存在」的状态。
+              // 注意 refreshTree 在 refreshingRef 为真时会直接早退，
+              // 因此重放不能挂在它的返回值上——无论如何都要再对齐一次。
+              void refreshTree()
+                .catch(() => {})
+                .finally(() => {
+                  const current = getActiveFileLink();
+                  if (current) void linkToFile(current);
+                });
             }, 300);
           }
         }
@@ -758,25 +819,11 @@ export default function FileTree() {
           return next;
         });
       } else {
-        // 同一时间只展开一个文件夹分支：先找出目标目录的祖先链，替换整个展开集合
-        const targetKey = normalizePathForCompare(path);
-        const visited = new Set<string>();
-        const findChain = (entries: FileEntry[], chain: string[]): string[] | null => {
-          for (const entry of entries) {
-            if (!entry.is_dir) continue;
-            const key = normalizePathForCompare(entry.path);
-            if (visited.has(key)) continue;
-            visited.add(key);
-            if (key === targetKey) return [...chain, entry.path];
-            const children = dirChildrenRef.current.get(entry.path);
-            if (children) {
-              const found = findChain(children, [...chain, entry.path]);
-              if (found) return found;
-            }
-          }
-          return null;
-        };
-        const chain = findChain(filesRef.current, []) ?? [path];
+        // 同一时间只展开一个文件夹分支：`path` 来自后端 entry.path（Windows 是反斜杠），
+        // 按它自己的分隔符前缀推导祖先链，结果与后端返回值逐字节一致，
+        // 才能命中 expandedDirs.has(entry.path)。
+        const depth = relativePathUnderRoot(path, rootPathRef.current)?.length ?? 0;
+        const chain = depth > 0 ? ancestorChainOfPath(path, depth) : [path];
         setExpandedDirs(new Set(chain));
       }
       // 展开时加载子目录内容

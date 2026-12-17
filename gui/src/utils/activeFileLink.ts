@@ -10,13 +10,16 @@ export const ACTIVE_FILE_CHANGED_EVENT = "active-file-changed";
 let activeFileLink: string | null = null;
 
 /// 通知资源管理器「当前文件」已切换（用户切换标签、编辑器自动进入 diff、LLM 开始编辑等）。
-/// 同一路径重复调用是空操作，避免每次键入都让文件树重跑展开/高亮逻辑。
-export function setActiveFileLink(path: string | null): void {
+///
+/// 同一路径重复调用默认是空操作（编辑器每个渲染周期都会调一次，去重避免白跑展开逻辑）；
+/// `force=true` 用于「路径没变但树需要重新对齐」的场景——LLM 再次编辑同一个文件、
+/// 或文件操作后树已刷新（新目录/新文件此前不在树里，必须重放一次联动才能展开并高亮）。
+export function setActiveFileLink(path: string | null, force = false): void {
   const unchanged =
     path === null || activeFileLink === null
       ? path === activeFileLink
       : normalizePathForCompare(path) === normalizePathForCompare(activeFileLink);
-  if (unchanged) return;
+  if (unchanged && !force) return;
   activeFileLink = path;
   window.dispatchEvent(new CustomEvent(ACTIVE_FILE_CHANGED_EVENT, { detail: path }));
 }
@@ -84,4 +87,27 @@ export function relativePathUnderRoot(
   const fileParts = fileAbs.split("/").filter(Boolean);
   const rootParts = rootAbs.split("/").filter(Boolean);
   return fileParts.slice(rootParts.length);
+}
+
+/// 取 path 的祖先链（含自身），depth 为它相对项目根的层数。
+///
+/// 直接对**路径字符串**做前缀推导，而不是遍历已加载的 `dirChildren` 缓存：
+/// 缓存可能落后（LLM 刚建目录、树还没刷新），靠缓存遍历会拿不到祖先，
+/// 展开集合里只剩目标目录本身，子行因为没有展开的父行而不可见。
+///
+/// 分隔符沿用 path 自身的写法（后端 `entry.path()` 在 Windows 上是 `\`），
+/// 这样产出的字符串能直接命中 `expandedDirs.has(entry.path)`。
+export function ancestorChainOfPath(path: string, depth: number): string[] {
+  if (depth <= 0) return [];
+  const sep = path.includes("\\") ? "\\" : "/";
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  if (parts.length < depth) return [];
+  const splitAt = parts.length - depth;
+  let acc = parts.slice(0, splitAt).join(sep);
+  const chain: string[] = [];
+  for (const seg of parts.slice(splitAt)) {
+    acc = `${acc}${sep}${seg}`;
+    chain.push(acc);
+  }
+  return chain;
 }
