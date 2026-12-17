@@ -150,6 +150,10 @@ const REPLAY_SPEED_MS: Record<1 | 2 | 4, number> = {
   4: 80,
 };
 
+/// 输入框自动展开的内容行数阈值：> 4 行自动展开，< 4 行自动收起，
+/// == 4 行保持当前状态不变（避免在阈值边界反复抖动）。
+export const INPUT_AUTO_EXPAND_LINE_THRESHOLD = 4;
+
 interface ChatSession {
   id: string;
   title: string;
@@ -2153,6 +2157,18 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 输入框高度自动感知：内容行数 > 4 行自动展开，< 4 行自动收起，
+  // == 4 行保持不变。覆盖键入、粘贴、历史浏览、草稿恢复等所有 setInput 路径；
+  // 发送后 setInput("") 会回到 1 行，因此也会自动收起。
+  useEffect(() => {
+    const lines = input.split("\n").length;
+    if (lines > INPUT_AUTO_EXPAND_LINE_THRESHOLD) {
+      setInputExpanded(true);
+    } else if (lines < INPUT_AUTO_EXPAND_LINE_THRESHOLD) {
+      setInputExpanded(false);
+    }
+  }, [input]);
 
   // 发布「聊天内容区上边缘」给右上角任务进度条（utils/chatAnchor.ts）。
   // 位置依赖多种布局变化：会话标签行高度、对话名行、回放进度条出现/消失、
