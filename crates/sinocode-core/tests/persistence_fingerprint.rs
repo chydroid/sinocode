@@ -374,8 +374,8 @@ fn persistence_fingerprints_match_manifest() {
 /// 版本常量必须与清单一致：只递增常量、忘了刷新清单，同样要失败。
 #[test]
 fn persistence_schema_versions_are_nonzero() {
-    assert!(SESSION_JSONL_VERSION >= 1);
-    assert!(TRAJECTORY_SCHEMA_VERSION >= 1);
-    assert!(TRAINING_TRACE_SCHEMA_VERSION >= 1);
-    assert!(USAGE_SCHEMA_VERSION >= 1);
+    const { assert!(SESSION_JSONL_VERSION >= 1) };
+    const { assert!(TRAJECTORY_SCHEMA_VERSION >= 1) };
+    const { assert!(TRAINING_TRACE_SCHEMA_VERSION >= 1) };
+    const { assert!(USAGE_SCHEMA_VERSION >= 1) };
 }
