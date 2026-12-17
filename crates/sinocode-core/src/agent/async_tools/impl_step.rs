@@ -615,16 +615,15 @@ impl AgentLoop {
                         .collect();
 
                     // 并发执行
-                    // R3 接入 parallelism_budget：按当前预算切分批次，避免突发资源耗尽。
-                    // batch_tool_calls 内部调用 current_concurrent()（含自适应调整），
-                    // 返回的批次大小受预算限制；每批之间释放执行槽给其他任务。
-                    let batches = crate::parallelism_budget::batch_tool_calls(&concurrent_args);
-                    let mut concurrent_results: Vec<Result<ToolExecutionResult, ToolError>> =
-                        Vec::with_capacity(concurrent_args.len());
-                    for batch in batches {
-                        let mut batch_results = self.executor.execute_concurrent(&batch).await;
-                        concurrent_results.append(&mut batch_results);
-                    }
+                    // R3 接入 parallelism_budget：按当前预算限制同时在飞的任务数。
+                    // 改走滚动补位池（完成一个立刻补一个），不再静态 chunks() 分批整批
+                    // await —— 后者有队头阻塞：同批里一个慢工具会挡住后面所有调用的启动。
+                    // current_concurrent() 含自适应调整，每次调用重新取当前上限。
+                    let limit = crate::parallelism_budget::current_concurrent().max(1);
+                    let concurrent_results = self
+                        .executor
+                        .execute_concurrent_with_limit(&concurrent_args, limit)
+                        .await;
 
                     // ── 处理并发执行结果：只负责「怎么调度」──
                     // 记账 / 审计 / 事件 / 记录 / 限流判定等工具完成后的每项检查

@@ -3658,3 +3658,174 @@ fn uuid_like_missing_path_hint_points_to_read_tool_result() {
         "普通文件路径不应出现 read_tool_result 提示: {normal}"
     );
 }
+
+// ══════════════════════════════════════════════════════════════════
+// #5 并发滚动补位 + 错误归因（2026-12-16）
+//
+// 此前 execute_concurrent 一次性 spawn 全部调用，agent 侧再用静态
+// chunks() 分批整批 await：同批一个慢工具会挡住后面所有调用的启动
+// （队头阻塞）。改为「上限 + 完成即补位」的滚动池后，快工具释放的
+// 槽位立刻被下一个调用占用。任务 panic/取消时的错误也必须落回它
+// 真正的调用槽位，不能填「第一个空位」。
+// ══════════════════════════════════════════════════════════════════
+
+/// 记录 start/end 事件并按参数睡眠的测试执行体
+struct RecordingHandler {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::registry::ToolHandler for RecordingHandler {
+    async fn execute(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        _context: &crate::types::ToolContext,
+    ) -> crate::error::ToolResult<crate::types::ToolExecutionResult> {
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("start:{tool_name}"));
+        let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        if ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("end:{tool_name}"));
+        Ok(crate::types::ToolExecutionResult::success(
+            tool_name,
+            format!("ok:{tool_name}"),
+        ))
+    }
+}
+
+fn register_recording(
+    registry: &ToolRegistry,
+    name: &str,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    registry
+        .register_handler_tool(crate::registry::ToolHandlerRegistration {
+            tool: crate::types::Tool::new(
+                name,
+                "测试工具",
+                crate::types::ToolCategory::Custom("test".to_string()),
+                crate::types::RiskLevel::Low,
+            ),
+            handler: Arc::new(RecordingHandler { log }),
+        })
+        .expect("注册测试 handler 应成功");
+}
+
+#[tokio::test]
+async fn concurrent_pool_rolling_fill_avoids_head_of_line_block() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for name in ["t_slow", "t_fast_a", "t_fast_b"] {
+        register_recording(&registry, name, log.clone());
+    }
+    let executor = ToolExecutor::new(registry, test_context(temp.path()));
+
+    // 上限 2：先起 slow + fast_a；fast_a 完成后 fast_b 必须立刻补位，
+    // 而不是等 slow 结束（静态 chunks(2) 会让 fast_b 等到第二批）。
+    let calls = vec![
+        ("t_slow".to_string(), serde_json::json!({"ms": 300})),
+        ("t_fast_a".to_string(), serde_json::json!({})),
+        ("t_fast_b".to_string(), serde_json::json!({})),
+    ];
+    let results = executor.execute_concurrent_with_limit(&calls, 2).await;
+
+    assert_eq!(results.len(), 3, "结果数必须与调用数一致");
+    for (i, name) in ["t_slow", "t_fast_a", "t_fast_b"].iter().enumerate() {
+        let r = results[i]
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{} 执行失败: {}", name, e));
+        assert_eq!(
+            r.content.as_deref(),
+            Some(format!("ok:{}", name).as_str()),
+            "结果顺序必须与输入一致"
+        );
+    }
+
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = |s: &str| log.iter().position(|e| e == s).unwrap_or(usize::MAX);
+    assert!(
+        pos("start:t_fast_b") < pos("end:t_slow"),
+        "滚动补位失效：第三个调用应在慢工具结束前启动，实际日志: {:?}",
+        *log
+    );
+}
+
+/// panic 的工具必须把错误落到**自己的**槽位，不能填第一个空位；
+/// 同批其他调用保持成功。
+struct PanicHandler;
+
+#[async_trait::async_trait]
+impl crate::registry::ToolHandler for PanicHandler {
+    async fn execute(
+        &self,
+        tool_name: &str,
+        _args: &serde_json::Value,
+        _context: &crate::types::ToolContext,
+    ) -> crate::error::ToolResult<crate::types::ToolExecutionResult> {
+        if tool_name == "t_boom" {
+            panic!("boom in tool");
+        }
+        Ok(crate::types::ToolExecutionResult::success(
+            tool_name,
+            format!("ok:{tool_name}"),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn concurrent_pool_attributes_panic_to_its_own_slot() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    for name in ["t_ok_a", "t_boom", "t_ok_b"] {
+        registry
+            .register_handler_tool(crate::registry::ToolHandlerRegistration {
+                tool: crate::types::Tool::new(
+                    name,
+                    "测试工具",
+                    crate::types::ToolCategory::Custom("test".to_string()),
+                    crate::types::RiskLevel::Low,
+                ),
+                handler: Arc::new(PanicHandler),
+            })
+            .expect("注册测试 handler 应成功");
+    }
+    let executor = ToolExecutor::new(registry, test_context(temp.path()));
+
+    let calls = vec![
+        ("t_ok_a".to_string(), serde_json::json!({})),
+        ("t_boom".to_string(), serde_json::json!({})),
+        ("t_ok_b".to_string(), serde_json::json!({})),
+    ];
+    let results = executor.execute_concurrent_with_limit(&calls, 3).await;
+    assert_eq!(results.len(), 3);
+
+    assert!(
+        results[0].as_ref().is_ok_and(|r| r.success),
+        "panic 归因错位：前一个调用被连带写成失败: {:?}",
+        results[0]
+    );
+    match &results[1] {
+        Err(crate::error::ToolError::ExecutionFailed { tool, message }) => {
+            assert_eq!(tool, "t_boom", "错误必须归因到 panic 的工具本身");
+            assert!(
+                message.contains("工具执行异常"),
+                "应说明是执行异常，实际: {message}"
+            );
+        }
+        other => panic!("panic 的工具应返回 ExecutionFailed，实际: {:?}", other),
+    }
+    assert!(
+        results[2].as_ref().is_ok_and(|r| r.success),
+        "panic 归因错位：后一个调用被连带写成失败: {:?}",
+        results[2]
+    );
+}
