@@ -27,19 +27,19 @@
 | 1 | 搜索工具超限结果落盘（不再永久丢失） | `packages/fs/tool-fs-search/src/glob.ts:399`、`grep.ts:371-385`（post-execute `trySaveFormattedResult`） | `executor/list_grep.rs:441` `take(100)`、`search_shell.rs:183` `MAX_SHOWN=500`；`output_spool::spill_text` 仅 `run_command` 用 | P0 | 第一批（已实施） |
 | 2 | MCP 资源列表 cursor 分页 + `resources/templates/list` | `packages/mcp/mcp-resources/src/tools.ts:17,41-53` | `mcp/mod.rs:1968-1978` 发 `{}`、丢弃 `nextCursor`；grep `resource_templates` 空 | P0 | 第一批（已实施） |
 | 3 | 工具图片视觉能力门控 + 大图自动降采样 | `packages/fs/tool-fs/src/read-image.ts:136-138,179-189`、`attachment-local/src/store.ts:61,110-120` | `executor/read_file.rs:426,454-465` >3MB 直接拒绝；`impl_finalize.rs:1196-1211` 无条件注入；`supports_images` 仅 `sinocode-cli/src/repl/run.rs:388` 用 | P1 | 第一批（门控已实施，降采样待做） |
-| 4 | 工具结果取回通道落盘持久化（>1MB 不再静默拒存） | `packages/spill/spill-policy/src/index.ts:104-131` | `tool_result_store.rs:81-84` >1MB `return`；提示文案 `args_truncate.rs:416` 仍承诺可取回 | P1 | 第二批 |
-| 5 | 工具并发滚动补位 + 错误归因（不再整批栅栏/`unknown`） | `packages/core/tools/src/batch.ts:186-218`、`agent-loop/src/agent.ts:350-375` | `parallelism_budget.rs:322-336` `chunks()`；`impl_step.rs:621-627` 整批 await；`impl_core.rs:1767-1798` Err 填第一个空位 | P1 | 第二批 |
-| 6 | 排队插话崩溃恢复接线（`restore_persisted_soft_interrupts` 零生产调用） | DSH 持久化投递机制 | `soft_interrupt.rs:305` 仅测试调用（`:644,660`）；`:201-219` 取走即清持久化 | P1 | 第二批 |
-| 7 | RPC/headless 客户端持有审批（opt-in、fail-closed） | `packages/sdk/client/README.md:30`、`packages/acp/README.md:12` | `headless_adapter.rs:222-225` 一律 `Approved`；`headless.rs:323-324` 注释自认 | P1 | 第二批 |
-| 8 | 子代理结构化输出契约 | `packages/subagent/subagent/src/structured.ts:20-30,96-110` | `subagent/mod.rs:705-713` 只有 `output: String`；`sinocode-models/src/structured_output.rs` 未接子代理 | P1 | 第三批 |
-| 9 | 调度投递回执 / 历史 / 忙碌准入 | `packages/schedule`（`delivery-history.ts:19-38,47-64`） | `scheduler.rs:1135-1143` tick 即写 `last_run/run_count`；`:267` 仅 `last_run` | P1 | 第三批 |
-| 10 | 计划审批模型侧闭环（`exit_plan_mode`） | `packages/plan/plan-mode/src/index.ts:69-90,139-160` | `agent/review.rs:1197-1233` `approve_plan` 盲执行预存 `planned_steps`；grep `exit_plan` 仅命中 `approve_plan` | P1 | 第三批 |
-| 11 | 消息级反馈（评分/分类/备注，不进模型历史） | `packages/feedback/message-feedback/README.md:12,37-47,54-58` | 全仓 grep `thumbs\|message_feedback` 空；trajectory kind 可扩展 | P2 | 第三批 |
-| 12 | 配置 JSON Schema 导出 + 生成式配置目录 | `apps/cli/src/dump-config-schema.ts:25-47`、`docs/config-catalog.md:1-8` | grep `dump.?config\|config.?schema` 空；`config.rs:991-1007` 校验已有（缺机器可读 schema） | P2 | 第三批 |
-| 13 | 独立凭证存储 + `.env` 分层 + 热轮换 | `packages/credentials/credentials/README.md:12,54-63,93`、`credentials-local/README.md:71-80,109,115` | `config.rs:1726-1730` 环境变量 > 明文 `[api_keys]`；`:839-853` 仅告警；grep `dotenv\|keyring` 空 | P2 | 第三批 |
-| 14 | LSP 代码导航工具（定义/引用/实现/hover） | `packages/lsp/tool-lsp/src/index.ts:109-123` | `types.rs:395` 仅 `CodeAnalysis` 枚举注释；全仓 grep LSP 关键词空 | P2 | 第四批（大） |
-| 15 | 持久化格式指纹门禁 + 目录 | `docs/persistence-catalog.md:14-18`、`scripts/run-gates.ts:1031` | `trajectory.rs:24`、`harness_intel.rs:581`、`usage_accounting.rs:39` 有 `schema_version` 无指纹门禁；workflows grep 空 | P2 | 第三批 |
-| 16 | 重放金样加深（全文期望 + 持久化日志/工作区期望） | `docs/testing.md:14,17,55`、`snapshots/` | `tests/fixtures/replay/*.json` 全是 `contains` 断言；`replay.rs:452-456` | P2 | 第三批 |
+| 4 | 工具结果取回通道落盘持久化（>1MB 不再静默拒存） | `packages/spill/spill-policy/src/index.ts:104-131` | `tool_result_store.rs:81-84` >1MB `return`；提示文案 `args_truncate.rs:416` 仍承诺可取回 | P1 | 第二批（已实施） |
+| 5 | 工具并发滚动补位 + 错误归因（不再整批栅栏/`unknown`） | `packages/core/tools/src/batch.ts:186-218`、`agent-loop/src/agent.ts:350-375` | `parallelism_budget.rs:322-336` `chunks()`；`impl_step.rs:621-627` 整批 await；`impl_core.rs:1767-1798` Err 填第一个空位 | P1 | 第二批（已实施） |
+| 6 | 排队插话崩溃恢复接线（`restore_persisted_soft_interrupts` 零生产调用） | DSH 持久化投递机制 | `soft_interrupt.rs:305` 仅测试调用（`:644,660`）；`:201-219` 取走即清持久化 | P1 | 第二批（已实施） |
+| 7 | RPC/headless 客户端持有审批（opt-in、fail-closed） | `packages/sdk/client/README.md:30`、`packages/acp/README.md:12` | `headless_adapter.rs:222-225` 一律 `Approved`；`headless.rs:323-324` 注释自认 | P1 | 第二批（已实施） |
+| 8 | 子代理结构化输出契约 | `packages/subagent/subagent/src/structured.ts:20-30,96-110` | `subagent/mod.rs:705-713` 只有 `output: String`；`sinocode-models/src/structured_output.rs` 未接子代理 | P1 | 第三批（已实施） |
+| 9 | 调度投递回执 / 历史 / 忙碌准入 | `packages/schedule`（`delivery-history.ts:19-38,47-64`） | `scheduler.rs:1135-1143` tick 即写 `last_run/run_count`；`:267` 仅 `last_run` | P1 | 第三批（已实施） |
+| 10 | 计划审批模型侧闭环（`exit_plan_mode`） | `packages/plan/plan-mode/src/index.ts:69-90,139-160` | `agent/review.rs:1197-1233` `approve_plan` 盲执行预存 `planned_steps`；grep `exit_plan` 仅命中 `approve_plan` | P1 | 第三批（已实施） |
+| 11 | 消息级反馈（评分/分类/备注，不进模型历史） | `packages/feedback/message-feedback/README.md:12,37-47,54-58` | 全仓 grep `thumbs\|message_feedback` 空；trajectory kind 可扩展 | P2 | 第三批（已实施） |
+| 12 | 配置 JSON Schema 导出 + 生成式配置目录 | `apps/cli/src/dump-config-schema.ts:25-47`、`docs/config-catalog.md:1-8` | grep `dump.?config\|config.?schema` 空；`config.rs:991-1007` 校验已有（缺机器可读 schema） | P2 | 第三批（已实施） |
+| 13 | 独立凭证存储 + `.env` 分层 + 热轮换 | `packages/credentials/credentials/README.md:12,54-63,93`、`credentials-local/README.md:71-80,109,115` | `config.rs:1726-1730` 环境变量 > 明文 `[api_keys]`；`:839-853` 仅告警；grep `dotenv\|keyring` 空 | P2 | 第三批（已实施） |
+| 14 | LSP 代码导航工具（定义/引用/实现/hover） | `packages/lsp/tool-lsp/src/index.ts:109-123` | `types.rs:395` 仅 `CodeAnalysis` 枚举注释；全仓 grep LSP 关键词空 | P2 | 第四批（已实施） |
+| 15 | 持久化格式指纹门禁 + 目录 | `docs/persistence-catalog.md:14-18`、`scripts/run-gates.ts:1031` | `trajectory.rs:24`、`harness_intel.rs:581`、`usage_accounting.rs:39` 有 `schema_version` 无指纹门禁；workflows grep 空 | P2 | 第三批（已实施） |
+| 16 | 重放金样加深（全文期望 + 持久化日志/工作区期望） | `docs/testing.md:14,17,55`、`snapshots/` | `tests/fixtures/replay/*.json` 全是 `contains` 断言；`replay.rs:452-456` | P2 | 第三批（已实施） |
 
 （另有 2 项低优先观察项：性能门禁内存端点/核心路径基准、本地 git 钩子分层检查点——见 §4。）
 
