@@ -257,8 +257,10 @@ pub(super) async fn execute_read_tool_result(
     let page_size = get_optional_u64_arg(args, "page_size").unwrap_or(4000) as usize;
     let page_size = page_size.clamp(200, 20_000);
 
-    // ① 主保留 store 命中（被截断的工具结果 / 子代理单条结论）
-    if let Some(full) = crate::tool_result_store::get_result(tool_call_id) {
+    // ① 主保留 store 命中（被截断的工具结果 / 子代理单条结论）；
+    //    内存未命中时回读 `.sinocode/tool-results/` 落盘副本 ——
+    //    单条超 1MB 与容量淘汰出内存的大结果都完整存在那里。
+    if let Some(full) = crate::tool_result_store::read_result(tool_call_id) {
         return Ok(render_tool_result_page(
             &full,
             tool_call_id,

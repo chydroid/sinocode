@@ -10,14 +10,25 @@
 // =============================================================================
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 最多保留的条目数
 const MAX_ENTRIES: usize = 64;
 /// 保留内容总字节上限（32MB）
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-/// 单条超过该上限不参与保留（截断形态通常已含头部语义，模型可重新调用工具获取）
+/// 单条超过该上限不再进内存，但会完整落盘（见 `spill_to_disk`）。
 const MAX_SINGLE_BYTES: usize = 1024 * 1024;
+/// 落盘目录内保留的文件数上限（与命令输出落盘同思路，避免无界增长）
+const MAX_SPILL_FILES: usize = 64;
+/// 落盘文件的保留时长（小时）
+const MAX_SPILL_AGE_HOURS: u64 = 24;
+/// 容量淘汰时只对不小于该字节数的结果落盘：
+/// 小结果重取成本低，全部落盘会让每次工具调用都多一次磁盘写。
+const SPILL_MIN_BYTES: usize = 8 * 1024;
+/// 每写若干个落盘文件触发一次有界清理（避免每次工具调用都 readdir）
+const PRUNE_EVERY: usize = 32;
 /// v1.0.425 P6：保护集（子代理结论 id）上限。
 /// 取 MAX_ENTRIES 的 2 倍——足以覆盖最大并发批次（12）外加跨轮残留，
 /// 同时保证长期会话中保护集本身不无界增长。
@@ -53,6 +64,116 @@ fn store() -> &'static Store {
     GLOBAL.get_or_init(|| Mutex::new(StoreInner::default()))
 }
 
+// =============================================================================
+// 落盘持久化（B1 补强）
+// =============================================================================
+// 内存 store 有条数/总字节上限，单条 >1MB 时旧实现直接 `return`——但截断提示
+// 仍向模型承诺「可用 read_tool_result 取回」，承诺与事实不符。现在超限内容与
+// 容量淘汰出内存的大结果都完整写入 `.sinocode/tool-results/<id>.txt`（失败即
+// 放弃，不影响工具结果本身），`read_result` 在内存未命中时回读文件。
+
+/// 落盘写入计数：仅在每 `PRUNE_EVERY` 次写后清理一次目录。
+static SPILL_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+fn spill_root() -> Option<PathBuf> {
+    // 单元测试共用进程：落到临时目录，避免污染仓库工作区
+    Some(std::env::temp_dir().join(format!("cn_tool_results_{}", std::process::id())))
+}
+
+#[cfg(not(test))]
+fn spill_root() -> Option<PathBuf> {
+    std::env::current_dir()
+        .ok()
+        .map(|dir| dir.join(".sinocode").join("tool-results"))
+}
+
+/// 结果落盘文件名：只保留安全字符 + 原 id 的哈希后缀，避免路径穿越与撞名。
+fn spill_file_name(tool_call_id: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tool_call_id.hash(&mut hasher);
+    let mut safe: String = tool_call_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(48)
+        .collect();
+    if safe.is_empty() {
+        safe.push_str("result");
+    }
+    format!("{}-{:016x}.txt", safe, hasher.finish())
+}
+
+fn spilled_path(tool_call_id: &str) -> Option<PathBuf> {
+    Some(spill_root()?.join(spill_file_name(tool_call_id)))
+}
+
+/// 把完整结果写入落盘目录；失败返回 None（fail-open）。
+fn spill_to_disk(tool_call_id: &str, content: &str) -> Option<PathBuf> {
+    if content.is_empty() {
+        return None;
+    }
+    let dir = spill_root()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(spill_file_name(tool_call_id));
+    if std::fs::write(&path, content).is_err() {
+        return None;
+    }
+    if SPILL_WRITES
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(PRUNE_EVERY)
+    {
+        prune_spill_dir(&dir);
+    }
+    Some(path)
+}
+
+/// 有界清理：先删超龄文件，再按修改时间淘汰超额文件。best-effort。
+fn prune_spill_dir(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(MAX_SPILL_AGE_HOURS * 3600);
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if mtime < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        files.push((mtime, entry.path()));
+    }
+    if files.len() <= MAX_SPILL_FILES {
+        return;
+    }
+    files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, path) in files[MAX_SPILL_FILES..].iter() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 从落盘目录回读完整结果（内存未命中时使用）。
+pub fn read_spilled(tool_call_id: &str) -> Option<String> {
+    let path = spilled_path(tool_call_id)?;
+    std::fs::read_to_string(path).ok()
+}
+
+/// 读取完整结果：先查内存，未命中再回读落盘文件。
+///
+/// 与 `get_result` 的区别：`get_result` 只看内存（旧语义，供测试与诊断用），
+/// `read_tool_result` 等取回通道应走本函数。
+pub fn read_result(tool_call_id: &str) -> Option<String> {
+    if let Some(content) = get_result(tool_call_id) {
+        return Some(content);
+    }
+    read_spilled(tool_call_id)
+}
+
 /// 在 `seen` 中登记一个曾经存在过的键（有界 FIFO）
 fn record_seen(inner: &mut StoreInner, tool_call_id: &str) {
     if inner.seen_set.contains(tool_call_id) {
@@ -78,46 +199,73 @@ fn record_seen(inner: &mut StoreInner, tool_call_id: &str) {
 /// 优先淘汰未受保护者。否则并发批次下，先落盘的结论会被后来写入的
 /// 普通工具结果挤掉——`protect_ids` 只豁免 `retain_only` 的显式清理，
 /// 并不豁免容量淘汰。
+///
+/// 单条超 `MAX_SINGLE_BYTES` 时不再直接丢弃：记入 `seen` 后**完整落盘**，
+/// 由 `read_result` 回读。淘汰出内存的大条目同样落盘——否则截断提示里
+/// 「可用 read_tool_result 取回」的承诺会在淘汰后静默失效。
 pub fn store_result(tool_call_id: &str, content: &str) {
-    if content.is_empty() || content.len() > MAX_SINGLE_BYTES {
+    if content.is_empty() {
         return;
     }
-    let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
-    // v1.0.457：先在 seen 里留下「这个键曾经存在」的痕迹。
-    // 必须在容量淘汰**之前**记录：即便本次写入后被自己挤掉，
-    // 「曾经存在过」这个事实依然成立（诊断要据此区分编造 id）。
-    record_seen(&mut inner, tool_call_id);
-    // 更新已有 key 时不改变其插入顺序
-    if !inner.map.contains_key(tool_call_id) {
-        inner.order.push_back(tool_call_id.to_string());
+    if content.len() > MAX_SINGLE_BYTES {
+        {
+            let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
+            // 与内存路径一致：先留「曾经存在过」的痕迹，诊断才能区分编造 id。
+            record_seen(&mut inner, tool_call_id);
+        }
+        // 磁盘 IO 不持锁
+        spill_to_disk(tool_call_id, content);
+        return;
     }
-    while inner.map.len() >= MAX_ENTRIES {
-        // 取最老的**未受保护**条目；全受保护时才允许淘汰最老条目
-        // （宁可牺牲一条也不能突破上限，否则 store 无界增长）
-        let victim = inner
-            .order
-            .iter()
-            .find(|id| !inner.protected.contains(id.as_str()))
-            .cloned()
-            .or_else(|| inner.order.front().cloned());
-        let Some(victim) = victim else { break };
-        inner.order.retain(|id| id != &victim);
-        inner.map.remove(&victim);
+    let mut evicted: Vec<(String, String)> = Vec::new();
+    {
+        let mut inner = store().lock().unwrap_or_else(|e| e.into_inner());
+        // v1.0.457：先在 seen 里留下「这个键曾经存在」的痕迹。
+        // 必须在容量淘汰**之前**记录：即便本次写入后被自己挤掉，
+        // 「曾经存在过」这个事实依然成立（诊断要据此区分编造 id）。
+        record_seen(&mut inner, tool_call_id);
+        // 更新已有 key 时不改变其插入顺序
+        if !inner.map.contains_key(tool_call_id) {
+            inner.order.push_back(tool_call_id.to_string());
+        }
+        while inner.map.len() >= MAX_ENTRIES {
+            // 取最老的**未受保护**条目；全受保护时才允许淘汰最老条目
+            // （宁可牺牲一条也不能突破上限，否则 store 无界增长）
+            let victim = inner
+                .order
+                .iter()
+                .find(|id| !inner.protected.contains(id.as_str()))
+                .cloned()
+                .or_else(|| inner.order.front().cloned());
+            let Some(victim) = victim else { break };
+            inner.order.retain(|id| id != &victim);
+            if let Some(old) = inner.map.remove(&victim) {
+                evicted.push((victim, old));
+            }
+        }
+        while inner.map.values().map(|v| v.len()).sum::<usize>() + content.len() > MAX_TOTAL_BYTES {
+            let victim = inner
+                .order
+                .iter()
+                .find(|id| !inner.protected.contains(id.as_str()))
+                .cloned()
+                .or_else(|| inner.order.front().cloned());
+            let Some(victim) = victim else { break };
+            inner.order.retain(|id| id != &victim);
+            if let Some(old) = inner.map.remove(&victim) {
+                evicted.push((victim, old));
+            }
+        }
+        inner
+            .map
+            .insert(tool_call_id.to_string(), content.to_string());
     }
-    while inner.map.values().map(|v| v.len()).sum::<usize>() + content.len() > MAX_TOTAL_BYTES {
-        let victim = inner
-            .order
-            .iter()
-            .find(|id| !inner.protected.contains(id.as_str()))
-            .cloned()
-            .or_else(|| inner.order.front().cloned());
-        let Some(victim) = victim else { break };
-        inner.order.retain(|id| id != &victim);
-        inner.map.remove(&victim);
+    // 只对大条目落盘：小结果重取成本低，全部落盘会让每次工具调用多一次写。
+    for (id, old) in evicted {
+        if old.len() >= SPILL_MIN_BYTES {
+            spill_to_disk(&id, &old);
+        }
     }
-    inner
-        .map
-        .insert(tool_call_id.to_string(), content.to_string());
 }
 
 /// `read_tool_result` 未命中的**真实**原因（v1.0.457）
@@ -776,6 +924,46 @@ mod tests {
         // 最新条目仍在
         assert!(get_result(&format!("call_{}", MAX_ENTRIES + 9)).is_some());
         clear_results();
+    }
+
+    /// 单条超 1MB 不再静默丢弃：内存 miss，但落盘副本可回读，且诊断记得它。
+    #[test]
+    fn test_oversize_result_spills_to_disk_and_reads_back() {
+        let _guard = test_batch_lock();
+        clear_results_and_history();
+        let id = "cn-overflow-key-v1";
+        let huge = "x".repeat(MAX_SINGLE_BYTES + 1);
+        store_result(id, &huge);
+        // 内存不占额度（旧语义保持：超大条目永不进内存）
+        assert_eq!(get_result(id), None);
+        // 但完整内容可从落盘文件回读
+        let full = read_result(id).expect("超限结果必须完整落盘并可回读");
+        assert_eq!(full.len(), MAX_SINGLE_BYTES + 1);
+        assert_ne!(diagnose_missing(id), MissReason::NeverStored);
+        let _ = std::fs::remove_file(spilled_path(id).expect("spill root"));
+        clear_results_and_history();
+    }
+
+    /// 容量淘汰出内存的大条目仍可回读（截断提示的承诺不在淘汰后失效）。
+    #[test]
+    fn test_evicted_large_result_reads_from_disk() {
+        let _guard = test_batch_lock();
+        clear_results_and_history();
+        let big_id = "cn-evicted-large-v1";
+        let big = "y".repeat(SPILL_MIN_BYTES + 64);
+        store_result(big_id, &big);
+        // 顶满条目数，把 big_id 挤出去
+        for i in 0..MAX_ENTRIES + 5 {
+            store_result(&format!("cn-churn-{}", i), "small");
+        }
+        assert_eq!(get_result(big_id), None, "大条目应已被淘汰出内存");
+        assert_eq!(
+            read_result(big_id).as_deref(),
+            Some(big.as_str()),
+            "被淘汰的大条目必须能从落盘副本回读"
+        );
+        let _ = std::fs::remove_file(spilled_path(big_id).expect("spill root"));
+        clear_results_and_history();
     }
 
     // ── 异步批次登记测试（v1.0.462）──
