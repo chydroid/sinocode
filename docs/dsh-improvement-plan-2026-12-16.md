@@ -1,0 +1,228 @@
+# DSH 对标提升与优化计划（2026-12-16）
+
+参考项目：`D:\develop\sinocode-ref\deepseek-harness`（下称 DSH，TypeScript monorepo）。
+本项目：SinoCode（Rust workspace）。
+
+## 0. 方法与口径
+
+- 4 个区域并行只读对比（agent 核心编排 / 工具与执行安全 / CLI·配置·扩展·SDK / 测试·基准·工程化），
+  每个候选项都要求**双侧源码证据**（DSH 文件:行号 + SinoCode 文件:行号或 grep 空结果），
+  只有「DSH 明确更优且 SinoCode 确实缺失/薄弱」才纳入。
+- 明确排除：`docs/compaction-benchmark-pi-dsh.md` 已落地的 compaction 改进、
+  `docs/message-channel-dsh-comparison.md` 已结论项、`docs/dsh-plugin-compat-assessment.md`
+  的插件兼容（已结论不做）、`docs/skill-install-multi-ecosystem-plan.md` 已落地项，以及
+  `SINOCODE.md` §6 已知技术债表（MCP OAuth、task graph 回调、script 会话隔离、官方 conformance、
+  Virtual Models、HookEvent::default_mode、Scheduler::evaluate_all、ProtocolEvent::ToolProgress）。
+- 不削弱安全：SinoCode 的沙箱/审批/审计比 DSH 强，不纳入「为对齐而放宽」的方向。
+- 只借设计不抄代码；每个接线点都有真实生产调用点 + 回归测试。
+
+共纳入 **16 项**（按优先级/批次分组）。
+
+---
+
+## 1. 改进项清单（≥10 项）
+
+| # | 改进项 | DSH 证据 | SinoCode 现状证据 | 优先级 | 批次 |
+|---|---|---|---|---|---|
+| 1 | 搜索工具超限结果落盘（不再永久丢失） | `packages/fs/tool-fs-search/src/glob.ts:399`、`grep.ts:371-385`（post-execute `trySaveFormattedResult`） | `executor/list_grep.rs:441` `take(100)`、`search_shell.rs:183` `MAX_SHOWN=500`；`output_spool::spill_text` 仅 `run_command` 用 | P0 | 第一批（已实施） |
+| 2 | MCP 资源列表 cursor 分页 + `resources/templates/list` | `packages/mcp/mcp-resources/src/tools.ts:17,41-53` | `mcp/mod.rs:1968-1978` 发 `{}`、丢弃 `nextCursor`；grep `resource_templates` 空 | P0 | 第一批（已实施） |
+| 3 | 工具图片视觉能力门控 + 大图自动降采样 | `packages/fs/tool-fs/src/read-image.ts:136-138,179-189`、`attachment-local/src/store.ts:61,110-120` | `executor/read_file.rs:426,454-465` >3MB 直接拒绝；`impl_finalize.rs:1196-1211` 无条件注入；`supports_images` 仅 `sinocode-cli/src/repl/run.rs:388` 用 | P1 | 第一批（门控已实施，降采样待做） |
+| 4 | 工具结果取回通道落盘持久化（>1MB 不再静默拒存） | `packages/spill/spill-policy/src/index.ts:104-131` | `tool_result_store.rs:81-84` >1MB `return`；提示文案 `args_truncate.rs:416` 仍承诺可取回 | P1 | 第二批 |
+| 5 | 工具并发滚动补位 + 错误归因（不再整批栅栏/`unknown`） | `packages/core/tools/src/batch.ts:186-218`、`agent-loop/src/agent.ts:350-375` | `parallelism_budget.rs:322-336` `chunks()`；`impl_step.rs:621-627` 整批 await；`impl_core.rs:1767-1798` Err 填第一个空位 | P1 | 第二批 |
+| 6 | 排队插话崩溃恢复接线（`restore_persisted_soft_interrupts` 零生产调用） | DSH 持久化投递机制 | `soft_interrupt.rs:305` 仅测试调用（`:644,660`）；`:201-219` 取走即清持久化 | P1 | 第二批 |
+| 7 | RPC/headless 客户端持有审批（opt-in、fail-closed） | `packages/sdk/client/README.md:30`、`packages/acp/README.md:12` | `headless_adapter.rs:222-225` 一律 `Approved`；`headless.rs:323-324` 注释自认 | P1 | 第二批 |
+| 8 | 子代理结构化输出契约 | `packages/subagent/subagent/src/structured.ts:20-30,96-110` | `subagent/mod.rs:705-713` 只有 `output: String`；`sinocode-models/src/structured_output.rs` 未接子代理 | P1 | 第三批 |
+| 9 | 调度投递回执 / 历史 / 忙碌准入 | `packages/schedule`（`delivery-history.ts:19-38,47-64`） | `scheduler.rs:1135-1143` tick 即写 `last_run/run_count`；`:267` 仅 `last_run` | P1 | 第三批 |
+| 10 | 计划审批模型侧闭环（`exit_plan_mode`） | `packages/plan/plan-mode/src/index.ts:69-90,139-160` | `agent/review.rs:1197-1233` `approve_plan` 盲执行预存 `planned_steps`；grep `exit_plan` 仅命中 `approve_plan` | P1 | 第三批 |
+| 11 | 消息级反馈（评分/分类/备注，不进模型历史） | `packages/feedback/message-feedback/README.md:12,37-47,54-58` | 全仓 grep `thumbs\|message_feedback` 空；trajectory kind 可扩展 | P2 | 第三批 |
+| 12 | 配置 JSON Schema 导出 + 生成式配置目录 | `apps/cli/src/dump-config-schema.ts:25-47`、`docs/config-catalog.md:1-8` | grep `dump.?config\|config.?schema` 空；`config.rs:991-1007` 校验已有（缺机器可读 schema） | P2 | 第三批 |
+| 13 | 独立凭证存储 + `.env` 分层 + 热轮换 | `packages/credentials/credentials/README.md:12,54-63,93`、`credentials-local/README.md:71-80,109,115` | `config.rs:1726-1730` 环境变量 > 明文 `[api_keys]`；`:839-853` 仅告警；grep `dotenv\|keyring` 空 | P2 | 第三批 |
+| 14 | LSP 代码导航工具（定义/引用/实现/hover） | `packages/lsp/tool-lsp/src/index.ts:109-123` | `types.rs:395` 仅 `CodeAnalysis` 枚举注释；全仓 grep LSP 关键词空 | P2 | 第四批（大） |
+| 15 | 持久化格式指纹门禁 + 目录 | `docs/persistence-catalog.md:14-18`、`scripts/run-gates.ts:1031` | `trajectory.rs:24`、`harness_intel.rs:581`、`usage_accounting.rs:39` 有 `schema_version` 无指纹门禁；workflows grep 空 | P2 | 第三批 |
+| 16 | 重放金样加深（全文期望 + 持久化日志/工作区期望） | `docs/testing.md:14,17,55`、`snapshots/` | `tests/fixtures/replay/*.json` 全是 `contains` 断言；`replay.rs:452-456` | P2 | 第三批 |
+
+（另有 2 项低优先观察项：性能门禁内存端点/核心路径基准、本地 git 钩子分层检查点——见 §4。）
+
+---
+
+## 2. 逐项分析（为什么 DSH 优 / SinoCode 弱 / 怎么做 / 风险）
+
+### 1. 搜索工具超限结果落盘（已实施）
+- **DSH**：glob/grep 超 `caps.maxResults` 时在 `tools/post-execute` 用 `trySaveFormattedResult` 保存**完整列表**到 spillStore，内联文本附 locator；溢写失败 fail-open。
+- **SinoCode**：`search_files` 的 glob 分支 `take(500)`、ripgrep 分支 `take(100)`、fallback 分支 `MAX_RESULTS`——**超限部分在结果构造前就被丢弃**，`tool_result_store` 只能保留已截断文本，模型无从取回。`output_spool::spill_text` 已存在但只被 `run_command` 使用。
+- **做法**：复用现有落盘机制（`output_spool::spill_list` / `spill_text_named`），超限时把完整列表写入 `.sinocode/search-output/`（与命令输出分开，避免互相淘汰），结果尾部附路径 + `read_file` 分页提示；落盘失败降级为原提示。**不改任何既有展示阈值和措辞**（CHANGELOG 有截断事故记录）。
+- **风险/约束**：`list_grep` 恰达上限语义（`list_grep.rs:624-625` 修过的细节）保持不变；落盘目录在工作区内受现有路径边界约束；单文件最多 10 万行，超出如实标注。
+
+### 2. MCP 资源分页 + 资源模板（已实施）
+- **DSH**：`list_mcp_resources` / `list_mcp_resource_templates` 均接受 `cursor` 参数并原样透传给 `resources/list` / `resources/templates/list`。
+- **SinoCode**：`mcp/mod.rs:1968-1978` 的 `list_resources` 固定发 `{}` 且丢弃 `nextCursor`；`resource_templates` 全仓 grep 空。分页服务器的资源只能看到第一页。
+- **做法**：`list_resources` / 新增 `list_resource_templates` 接受 `cursor` 并返回 `(items, next_cursor)`；`list_mcp_resources` 工具加可选 `cursor`，输出/结构化结果回显 `nextCursor`；新增延迟池工具 `list_mcp_resource_templates`（进延迟池，不占 Tier1 前缀）。
+- **风险/约束**：工具注册进延迟池（prompt 前缀字节不变）；stdio/HTTP 两种传输都要支持；某服务器不支持 templates 时逐服务器降级，不拖垮整体。
+
+### 3. 工具图片视觉能力门控 + 大图降采样
+- **DSH**：`read-image.ts:136-138` 执行前校验路由支持 image 输入，否则 `MODEL_DOES_NOT_SUPPORT_IMAGES`；大图入库时按 maxPixels/maxDimension/maxBytes 归一化降采样并记录原始尺寸（`:179-189` 附映射提示）。
+- **SinoCode**：`read_file.rs:426` `IMAGE_READ_MAX_BYTES=3MB`，超限直接报错让模型「自行压缩」；`impl_finalize.rs:1196-1211` `push_tool_result_images` 无条件注入多模态消息，能力门控只在 CLI 用户附图入口（`repl/run.rs:388`）。非视觉模型会收到 `image_url` 导致 400 或静默丢图。
+- **做法**：a) 工具结果注入前查 `router.supports_images(model)`（已有 API `sinocode-models/src/router.rs:2210`），能力位未知时与 CLI 现有口径一致放行、明确 `false` 时降级为文本元信息并附提示；b) 超限图片用 `image` crate 按长边/总像素降采样重编码，元信息附「已从 WxH 缩到 …」换算说明，仅降采样后仍超限才拒绝。
+- **风险/约束**：不改 `read_file` 现有 3MB 常量语义（降采样后仍超限才拒绝）；`image` 依赖需评估体积与 `extension-wasm` feature 组合；门控口径必须与 `repl/run.rs:388` 一致，避免两处行为分叉。
+- **本次实施情况**：门控部分实施；降采样留到第二批（避免新增依赖进本次验证面）。
+
+### 4. 工具结果取回通道落盘持久化（已实施）
+- **DSH**：spillStore 是 session 归属的持久存储，覆盖所有工具文本，失败 fail-open。
+- **SinoCode**：`tool_result_store.rs:81-84` >1MB 静默 `return`，而 `args_truncate.rs:416` 的截断提示仍承诺「full output available via read_tool_result」；64 条/32MB FIFO 可挤掉仍被引用的结果；进程重启全丢。仅 `run_command` 有 `output_spool` 落盘。
+- **做法**：`store_result` 在超单条上限或容量淘汰时把全文写入 `.sinocode/tool-results/<tool_call_id>.txt`（复用 OutputSpool 目录/清理约定），`read_tool_result` 未命中内存时回读文件；失败继续 fail-open。
+- **风险/约束**：工具输出目录清理策略（24 文件/24h）需与 `output_spool` 统一；路径必须保持在工作区内。
+
+### 5. 工具并发滚动补位 + 错误归因（已实施）
+- **DSH**：`batch.ts:186-218` `fillPool` 滚动补位（完成一个立刻启动下一个）；`agent.ts:350-375` `ToolCallRecovery` 为悬空 call 补保守 `tool/result`。
+- **SinoCode**：`parallelism_budget.rs:322-336` 静态 `chunks()` 分批 + 整批 `await`（队头阻塞）；`impl_core.rs:1780-1793` 任务 panic/取消时把错误填到「第一个空位」且 `tool:"unknown"`，多任务失败时归因错位；`impl_step.rs:653-656` 注释自认中断丢弃同批结果。
+- **做法**：`execute_concurrent` 改为按 `current_concurrent()` 上限的 `JoinSet` 滚动池，每个任务闭包捕获自身 `idx`；consumer 按模型序遍历取已提交结果；取消/终止路径给未启动 call 复用现有占位机制补合成 `tool_result`。
+- **风险/约束**：串行/并行后处理必须共用 `finalize_tool_call`（项目规则 §5）；事件顺序（ToolCallStarted/Finished）配对不能乱；现有并行度测试须保持通过。
+
+### 6. 排队插话崩溃恢复接线（已实施）
+- **DSH**：持久化投递在重启后按 messageId 找回未完成投递。
+- **SinoCode**：`soft_interrupt.rs:305` `restore_persisted_soft_interrupts` 全仓只有测试调用（`:644,660`）；`:201-219` `take_post_tool_soft_interrupt` 先 `mem::take` 再清持久化，注入前取消/崩溃则消息丢失。
+- **做法**：在会话恢复/启动加载路径接入 `restore_persisted_soft_interrupts`（生产调用点 + 测试）；清持久化移到注入确认之后。
+- **风险/约束**：不改变「取走即在内存队列」的现有语义；测试需要覆盖「重启后恢复」。
+
+### 7. RPC/headless 客户端持有审批（fail-closed）（已实施）
+- **DSH**：`sdk/client/README.md:30` opt-in 把 `approval/request` 发给客户端，handler 抛错→fail-closed 拒绝；未开 opt-in 保持原行为。
+- **SinoCode**：`headless_adapter.rs:222-225` 无条件 `Approved`（测试固化），RPC 模式路径同样；无「客户端审批」通道。
+- **做法**：新增 opt-in 能力（默认关闭保持兼容）：RPC/headless 客户端声明支持审批时，审批请求走 JSON-RPC 发给客户端，响应 `allowed-once|rejected|cancelled`，超时/错误 fail-closed；未声明时维持现状。
+- **风险/约束**：RPC outbound JSONL 字节快照（`rpc_outbound_jsonl_contract_snapshot`）与 `docs/rpc.md` 同步；默认关保证旧客户端不受影响。
+
+### 8. 子代理结构化输出契约（已实施）
+- **DSH**：`structured.ts:20-30` 子代理专属 `structured_output` 工具 + 尾随 prompt 指令；参数按调用方 JSON Schema 校验。
+- **SinoCode**：`subagent/mod.rs:705-713` 结果只有 `output: String`；`sinocode-models/src/structured_output.rs` 已有 provider 级 `response_format.json_schema` 校验，未接子代理层。
+- **做法**：并行/子代理定义可声明输出 schema；子代理结束前调用 `structured_output` 工具校验并回传结构化结果；未声明时保持纯文本。
+- **风险/约束**：不改变现有子代理默认行为；schema 进工具 schema 会占 token，仅在声明时注入。
+
+### 9. 调度投递回执 / 历史 / 忙碌准入
+- **DSH**：`delivery-history.ts:19-38` 回执附 prompt 快照、按天窗口裁剪；`:47-64` messageId 游标分页。
+- **SinoCode**：`scheduler.rs:1135-1143` tick 产生事件同时即写 `last_run/run_count` 并推进 `next_run`——投递失败/会话忙在任务记录上不可见；`:267` 仅 `last_run`。
+- **做法**：tick 只产生候选事件；消费端在消息真正入会话后回写回执（成功/失败/忙碌跳过）；目标会话活跃时跳过并记 `outcome: busy`；历史查询挂到现有 schedule 命令。
+- **风险/约束**：「空闲久只补射一次」语义（`scheduler.rs:1123` 注释 + `:1816` 测试）不能变；跨进程表锁 `with_table_lock` 沿用现有互斥。
+
+### 10. 计划审批模型侧闭环（`exit_plan_mode`）
+- **DSH**：`plan-mode/src/index.ts:69-90` 模型调用 `exit_plan_mode` 呈交计划，Approve → 下一步起执行；Keep planning → 用户反馈作为工具结果回模型修订。
+- **SinoCode**：`agent/review.rs:1197-1233` `approve_plan` 把预存 `planned_steps` 逐个 `executor.execute`，模型不在环，步骤失败无自适应；无「继续规划」反馈（grep `exit_plan` 仅命中 `approve_plan`）。
+- **做法**：Plan 白名单（`agent_mode.rs:183`）加 `exit_plan_mode(plan)` 工具：经现有问答/审批通道征询 Approve/Keep planning；Approve → 置 `plan_mode=false` 并把计划文本作为注入消息交回模型正常循环执行；Keep planning → 反馈作为工具结果返回；保留旧 `approve_plan` 兼容入口。
+- **风险/约束**：仍走既有 security_gate/审批，不得绕过；headless/无问答通道时保持 plan 模式。
+
+### 11. 消息级反馈
+- **DSH**：`message-feedback/README.md:12,37-47` 评分/分类/备注持久化于会话日志，模型完全不可见（零 token 影响）。
+- **SinoCode**：全仓 grep `thumbs|message_feedback` 空；已有 trajectory JSONL 审计流和 evals 框架，缺人工标注入口。
+- **做法**：trajectory 新增 `message_feedback` kind（session_id / message_id / rating / category / note）；CLI `/feedback` 与 GUI 消息气泡按钮；「不进模型历史、不改推理路径」；evals 按标注筛选样本。
+- **风险/约束**：旧 trajectory 字节不变（只增 kind，`docs/rpc.md:108` 约束）；备注长度上限与脱敏复用 `log_redact`。
+
+### 12. 配置 JSON Schema 导出 + 生成式配置目录
+- **DSH**：`dump-config-schema.ts:25-47` 不启动应用即输出 JSON Schema；`docs/config-catalog.md` 由脚本生成并由 doc-sync 校验新鲜度。
+- **SinoCode**：grep `dump.config|config.schema` 空；`config.rs:991-1007` 有 `serde_ignored` 未知键告警、`:907-912` `ConfigSourceReport`，缺机器可读 schema 与生成式字段文档。
+- **做法**：CLI 加 `--dump-config-schema`（stdout 只放 JSON、诊断走 stderr）；用 `schemars` 1.x（避开 `Cargo.toml:57-59` 的 indexmap 冲突）从 `Config` 导出 schema；生成配置目录文档并加一致性校验。
+- **风险/约束**：新依赖需过 `--locked` 与大小棘轮；开放映射（`api_keys`）用 `additionalProperties` 表达；生成文件标注 do-not-edit。
+
+### 13. 独立凭证存储 + `.env` 分层 + 热轮换
+- **DSH**：配置只存键名（`credentials/README.md:12`），`describe` 永不回值（`:54-58`），轮换后下一次请求即生效（`:93`）；本地存储优先级 存储文件 > 启动环境 > 项目 `.env` > home `.env`（`credentials-local/README.md:71-80`）。
+- **SinoCode**：`config.rs:1726-1730` 环境变量 > 配置文件明文 `[api_keys]`；`:839-853` 权限检查仅 Unix 告警、Windows 不检查；grep `dotenv|keyring` 空。
+- **做法**：新增 `~/.sinocode/credentials.toml`（仅 keys 段），优先级改为凭证文件 > 进程环境 > 项目 `.env` > home `.env` > 兼容旧 `[api_keys]`（读时告警引导迁移）；每次取 key 按 mtime 缓存热重读；POSIX 建 600 并对过宽权限拒载；凭证文件路径加入沙箱 `protected_files`。
+- **风险/约束**：优先级反转是用户可感知行为变更（需 CHANGELOG 说明）；`.env` 加载不得污染全局进程环境；文档（配置模板、`docs/rpc.md`）同步。
+
+### 14. LSP 代码导航工具（第四批）
+- **DSH**：`tool-lsp/src/index.ts:109-123` 单一 `lsp` 工具，四操作 goToDefinition / findReferences / goToImplementation / hover，1-based UTF-16 坐标，60s 超时，结果双限（maxLocations=100 / maxResultChars=16000）；provider 不可用返回结构化 `LSP_UNAVAILABLE`。
+- **SinoCode**：`types.rs:395` 仅 `CodeAnalysis` 分类注释；全仓 grep LSP 关键词空。
+- **做法**：普通 stdio JSON-RPC 子进程（LSP framing），注册进延迟池；只读操作归只读类、仍受进程树治理；结果复用现有双限截断。
+- **风险/约束**：不进入 Tier1 prompt 前缀；服务端索引耗时需超时预算；沙箱子进程治理不得绕过。
+
+### 15. 持久化格式指纹门禁
+- **DSH**：`persistence-catalog.md:14-18` + `persistence-schema.json` 机器清单，SHA-256 指纹，字段/可选性变更必触发；`run-gates.ts:1031` 列为门禁。
+- **SinoCode**：`trajectory.rs:24`、`harness_intel.rs:581`、`usage_accounting.rs:39` 各有 `schema_version`，但无类型指纹/目录/变更门禁，serde 字段漂移静默通过；workflows grep 零命中。
+- **做法**：新增 `crates/sinocode-core/tests/persistence_fingerprint.rs`：为持久化根类型构造规范化样本序列化，SHA-256 与入库清单 `docs/persistence-schema.json` 比对；不匹配失败并提示递增 `schema_version` + 登记变更。
+- **风险/约束**：Rust 无 TS 反射，指纹只覆盖样本序列化形状；serde 字段顺序固定；`gui/src-tauri/src/persistence.rs` 一并纳入盘点。
+
+### 16. 重放金样加深
+- **DSH**：`testing.md:14,17,55` 快照比对 assembled requests + normalized transcript + persisted-log expected；变更场景独立比对 `workspace.expected/`；多版本历史格式夹具并存。
+- **SinoCode**：`crates/sinocode-core/tests/fixtures/replay/*.json` 仅 7 个，期望字段全是 `contains` 子串断言；`replay.rs:452-456` 有刷新机制但断言深度弱；无持久化轨迹期望、无旧格式兼容夹具。
+- **做法**：扩展 `replay.rs` 的 `Observed`，捕获规范化完整转录并与全文金样比对；追加持久化日志期望与旧版本轨迹夹具。
+- **风险/约束**：金样需确定性（时间/路径脱敏），避免跨平台抖动；CI 的 keyless replay lane（`ci.yml:287-288`）继续跑。
+
+---
+
+## 3. 实施批次与验证
+
+| 批次 | 内容 | 验证 |
+|---|---|---|
+| 第一批（本次） | #1 搜索落盘、#2 MCP 分页/模板、#3 图片视觉门控 | `cargo test -p sinocode-tools --lib executor` 靶向过滤 → `cargo check -p sinocode-tools -p sinocode-core` → 受影响 crate 单测 → `pwsh ./scripts/preflight.ps1` 收尾 |
+| 第二批 | #4 结果落盘、#5 并发滚动池、#6 soft_interrupt 恢复接线、#7 RPC 审批 | 同上 + `rpc_outbound_jsonl_contract_snapshot` 快照评审 |
+| 第三批 | #8 子代理结构化输出、#9 调度回执、#10 exit_plan_mode、#11 消息反馈、#12 config schema、#13 凭证存储、#15 持久化指纹、#16 重放金样 | 同上 + docs 同步（`docs/rpc.md` / `docs/json.md`） |
+| 第四批 | #14 LSP 工具 | 新增 crate 依赖评估 + 接入延迟池 |
+
+通用约束：每批完成后按 `SINOCODE.md` §2 的顺序分层验证；提交前跑 `pwsh ./scripts/preflight.ps1` 与 `pwsh ./scripts/check-wiring.ps1`。
+
+### 第一批实施记录（2026-12-16）
+
+- **#1 搜索超限落盘**：`executor/output_spool.rs` 新增 `spill_list`；`list_grep.rs`（ripgrep 两分支与 glob 分支）、`search_shell.rs` 超限时把**完整列表**写入 `.sinocode/search-output/` 并在结果尾附路径与 `read_file` 取回提示；落盘失败降级为原提示。不改任何既有展示阈值与措辞。
+  - 回归：`output_spool::tests::spill_list_writes_prefixed_file_with_all_lines` 等 7 个落盘单测。
+- **#2 MCP 分页/模板**：`mcp/mod.rs` 增加 `ResourcePage` / `ResourceTemplateInfo` / `ResourceTemplatePage` 与 `parse_resource_page` / `parse_resource_template_page` / `cursor_params`；stdio 与 HTTP 两条传输的 `list_resources_page` / `list_resource_templates_page` 均透传 `cursor` 并回传 `nextCursor`；执行器 `list_mcp_resources` 接受 `cursor`（无 `server` 时明确失败）并回显 `nextCursors`；新增延迟池工具 `list_mcp_resource_templates`（`registry/mod.rs` 注册、`impl_core.rs` 分发）。
+  - 回归：`mcp::tests::resource_page_keeps_next_cursor` / `resource_page_without_cursor_is_last_page` / `resource_template_page_parses_mcp_field_names` / `cursor_params_only_when_non_empty`。
+- **#3 图片视觉门控**：`agent/async_tools/impl_finalize.rs` 增加 `current_model_supports_images`（路由模式取最后一次实际路由到的模型，`None` 按支持处理，与 CLI 附图入口同口径）；`push_tool_result_images` 在模型明确不支持时改为注入文本元信息并把原图存入附件仓库发 `attachment_id`，不再发多模态消息。大图自动降采样仍留在第二批（未新增 `image` 依赖）。
+  - 回归：`agent::tests::part3::tool_images_degrade_to_text_when_model_lacks_vision` / `tool_images_attach_multimodal_when_model_supports_vision`。
+
+本次验证结果：`cargo check -p sinocode-tools --all-targets` 通过；`cargo clippy -p sinocode-tools -p sinocode-core --all-targets -- -D warnings` 通过；`cargo test -p sinocode-tools --lib` 866 passed / 0 failed；core 靶向 `tool_images_` 2 passed；`check-wiring.ps1`（178 条契约、零引用 28/28）、`check-file-sizes.ps1`、`check-docs.ps1` 通过。未执行 `preflight.ps1` 全量（尚未提交/推送）。
+
+### 第二批实施记录（2026-12-16）
+
+- **#4 工具结果落盘持久化**：`sinocode-tools/src/tool_result_store.rs` 新增 `spill_root` / `spill_file_name`（安全字符化 + 哈希后缀防穿越）/ `spilled_path` / `spill_to_disk`（fail-open）/ `prune_spill_dir`（64 文件 / 24h，每 32 次写触发）/ `read_spilled` / `read_result`；`store_result` 超 1MB 不再静默 `return`，而是记入 `seen` 并完整落盘（内存语义不变：`get_result` 仍 None）；容量淘汰条目（≥8KB）在释放锁后落盘；磁盘 IO 一律不持 store 锁。`executor/format_helpers.rs` 的 `execute_read_tool_result` 改用 `read_result`，内存未命中回读 `.sinocode/tool-results/`。
+  - 回归：`tool_result_store::tests::{test_oversize_result_spills_to_disk_and_reads_back, test_evicted_large_result_reads_from_disk}`；`cargo test -p sinocode-tools --lib tool_result_store` 17 passed、`read_tool_result` 10 passed。
+- **#5 并发滚动补位 + 错误归因**：`executor/impl_core.rs` 新增 `execute_concurrent_with_limit(calls, max_concurrent)`（JoinSet 滚动池，完成一个立刻补位，取代 `chunks()` 静态分批），`execute_concurrent` 委托传 `usize::MAX`；`HashMap<tokio::task::Id, usize>` 把 `JoinError` 归因到真实 idx 与真实工具名；兜底缺失结果按 `calls[idx].0` 命名。`sinocode-core/src/agent/async_tools/impl_step.rs` 删除静态分批整批等待，改为传 `parallelism_budget::current_concurrent().max(1)`。
+  - 回归：`executor::tests::part3::{concurrent_pool_rolling_fill_avoids_head_of_line_block, concurrent_pool_attributes_panic_to_its_own_slot}`（2 passed）。
+- **#6 软中断崩溃恢复**：`agent/construct.rs` 的 `set_session_id`（会话绑定/重建唯一入口）调用 `soft_interrupt::restore_persisted_soft_interrupts`；`soft_interrupt.rs` 新增 `RESTORED` 进程内幂等集合与 `IN_FLIGHT` 暂存，`persist_soft_interrupts` 快照改为「队列 ∪ in-flight」（锁序 queue→in_flight），新增 `settle_taken(session_id, acked, requeue)` 在注入确认后结算；`clear_session` 三处内存 + 文件一并清。生产 ack 点：`run_loop.rs` 注入后（`:146`）、无正文直接结算（`:88`）、follow-up 非 UserMessage 放回（`:192`）、手动压缩成功后（`:219`）。
+  - 回归：`soft_interrupt::tests::{test_taken_interrupt_survives_crash_until_settled, test_restore_is_idempotent_within_process, test_settle_taken_requeue_keeps_single_copy}`；`cargo test -p sinocode-core --lib soft_interrupt` 22 passed。`check-wiring.ps1` 新增 `soft-interrupt-restore` / `soft-interrupt-inflight-settle`。
+- **#7 RPC/headless opt-in 客户端审批**：`headless_adapter.rs` 新增 `ApprovalKind` / `ApprovalPrompt` / `ApprovalResolver` 与 `resolve_client_approval`（审批事件在泵的两条分支先行拦截、拦截后不再交 `handle_event` 以免二次自动批准）；`headless.rs` 新增 `run_turn_with_client_approval`（`run_turn` 6 参签名不变、委托传 `None`）。`rpc_mode.rs` 新增请求 `set_approval { enabled, timeout_ms? }` / `approval_response { request_id, decision: allowed_once|rejected|cancelled }`，出站 `RpcOutbound::ApprovalRequest { request_id, kind, tools }` + `ApprovalToolInfo { tool, detail, arguments }`；`RpcSession` 持有 `client_approval` / `approval_timeout_ms`（默认 300s）/ `pending_approvals` / `next_approval_id`；`client_approval_resolver` 超时 / 本轮取消 / 通道断开一律 fail-closed 返回 `Rejected`，超时或取消时回一条 `command="approval_request", success=false` 的 response；**默认关**，未 opt-in 的旧客户端字节行为不变。`docs/rpc.md` 已同步请求表、出站字段与快照说明。
+  - 回归：`rpc_mode::tests::{client_approval_is_off_by_default_and_opt_in_toggles, approval_response_for_unknown_request_is_rejected, client_approval_resolver_routes_request_and_accepts_decision, client_approval_cancelled_and_rejected_map_to_rejected, client_approval_resolver_fails_closed_on_timeout, client_approval_resolver_fails_closed_on_cancel}` + `headless_adapter::tests::client_approval_intercepts_approval_and_permission_events`（6 passed）；`rpc_outbound_jsonl_contract_snapshot` 扩展 `approval_request` 形状；`cargo test -p sinocode-cli --bins` 750 passed / 0 failed。`check-wiring.ps1` 新增 `client-approval-intercept` / `client-approval-resolver` / `client-approval-turn-wiring`。
+
+第二批验证结果：`cargo clippy -p sinocode-cli -p sinocode-tools -p sinocode-core --all-targets -- -D warnings` 通过（顺带修复 `tool_result_store.rs` 的 `manual_is_multiple_of` 与 `run_loop.rs` 的 `iter_next_slice` 两处 clippy 告警）；`check-wiring.ps1` 183 条契约 0 失败、发布链 4 条 0 失败、零引用 28/28；`cargo test -p sinocode-cli --bins` 750 passed；core `soft_interrupt` 22 passed；tools `tool_result_store` / `read_tool_result` 17 + 10 passed；`executor::tests::part3` 新增 2 测试 passed。
+
+
+## 4. 低优先观察项（未纳入本次 16 项）
+
+- 性能门禁内存端点 + core 用户路径基准（DSH `benchmarks/AGENTS.md:10-14,19` vs `perf_large_file.rs:27-57` 仅 tools 墙钟）。
+- 本地 git hooks 分层检查点（DSH `lefthook.yml` vs 本项目无）。
+- `docs/defensive-patterns/` 评审规则库（纯文档，无机械门禁）。
+
+## 5. 排除项（复核后确认不纳入）
+
+- compaction P0/P1（v1.0.618 已落地）、消息通道（`docs/message-channel-dsh-comparison.md`）、
+  DSH 插件兼容（`docs/dsh-plugin-compat-assessment.md` 已结论不做）、多生态技能安装（已落地）。
+- bash 超时移交后台、长输出落盘、terminal 工具族、web SSRF 防御（SinoCode 更强或等价）。
+- ask_user timed 模式、todo-reminder、session 搜索、subagent 控制面（已等价或更强）。
+- 已知技术债表各项（MCP OAuth、task graph 回调、script 会话隔离、官方 conformance、Virtual Models、
+  HookEvent::default_mode、Scheduler::evaluate_all、ProtocolEvent::ToolProgress）。
+- 依赖 exact-pin（有意不做）；远程遥测（trajectory 是本地审计流，非遥测契约）。
+
+## 6. 第三批实施记录（2026-12-16）
+
+- **#8 子代理结构化输出契约**：
+  - `subagent/mod.rs`：`SubagentConfig.output_schema: Option<serde_json::Value>`（默认 `None`，旧路径字节不变）；`SubagentResult.structured: Option<serde_json::Value>`；常量 `STRUCTURED_OUTPUT_TOOL_NAME = "structured_output"`；`SubagentManager::validate_structured_output` 复用 `sinocode-models::structured_output` 的 provider 级校验。
+  - `subagent/impl_prompt.rs`：仅当 `output_schema` 声明时，`build_system_prompt` 追加「结构化输出契约」段（未声明零字节变化），`filter_tools` 注入 `structured_output` 工具（参数直接用调用方 schema）。
+  - `subagent/impl_loop.rs`：内联循环识别 `structured_output` 调用——参数先剥离框架 `tool_to_definition` 注入的 `intent`（调用方 schema 自己声明则保留），再按 schema 校验；通过则填充 `structured` + JSON 文本 `output` 并立即结束（不再发下一轮），不通过把校验错误作为工具结果回给模型允许重试；未声明 schema 时调用该工具返回错误提示。
+  - Fork 路径走同一 `run_agent_loop`，`SubagentResult.structured` 随 JSON 序列化回传，无需额外接线。
+  - 回归：`subagent::tests::part2::{test_structured_contract_absent_without_schema, test_structured_contract_injected_with_schema, test_validate_structured_output_accepts_and_rejects, test_structured_output_tool_ends_subagent_with_json, test_structured_output_validation_error_allows_retry}`（4 passed，其中 `intent` 剥离在端到端用例内覆盖）。
+
+- **#9 调度投递回执 / 历史**：
+  - `scheduler.rs`：`ScheduledTask` 新增 `#[serde(default, skip_serializing_if = "Option::is_none")] last_delivery: Option<DeliveryReceipt>` 与 `#[serde(default, skip_serializing_if = "Vec::is_empty")] delivery_history: Vec<DeliveryReceipt>`——**没有回执时不写出新键**，旧版本宿主导出的字节形状不变；新增 `DeliveryOutcome { Delivered, Skipped, Busy, Failed }`（带 `label()`）与 `DeliveryReceipt { outcome, at, detail }`；`TaskScheduler::record_delivery(task_id, outcome, detail) -> bool` 单次持 `with_table_lock` 写入并落盘（任务已删除返回 `false`），`delivery_history(task_id)` 只读查询；历史按 `MAX_DELIVERY_HISTORY` 有界、最新在前。
+  - tick 仍只推进 `last_run/run_count/next_run`（「空闲久只补射一次」语义未变）；回执由**消费端**在消息真正投递/被跳过/忙时回写，三宿主全部接线：
+    - `crates/sinocode-cli/src/repl/pump.rs`：`record_delivery_receipt` 辅助（毒化锁也取回数据），覆盖 EndSession/NeedsConsole 跳过、斜杠命令成功/解析失败、Prompt 成功/出错。
+    - `crates/sinocode-cli/src/tui.rs`：`enqueue_triggered_task` 持 `shared scheduler`，入队记 `Delivered`、EndSession 记 `Skipped`、派发失败记 `Failed`。
+    - `gui/src-tauri/src/lib.rs`：常驻 watcher 的投递回调按前端事件派发结果回写 `Delivered`/`Failed`（闭包持有 scheduler 句柄，锁毒化恢复）。
+  - 查询与展示：`sinocode schedule list` 增加「最近投递」列，新增 `sinocode schedule history <id>`（`cli_args.rs` + `schedule_cmd.rs`）；REPL `/tasks`（`slash/mod.rs`）与 TUI `/schedule list`（`tui/commands.rs`）展示最近一次回执结果。
+  - 回归：`scheduler::tests::{test_record_delivery_persists_and_is_bounded, test_legacy_task_table_without_delivery_fields_loads, test_task_without_receipt_serializes_without_new_keys}`；`cargo test -p sinocode-core --lib scheduler::` 36 passed；`cargo test -p sinocode-cli --bins schedule` 2 passed；`cargo clippy -p sinocode-cli --all-targets -- -D warnings` 通过；`cargo check -p sinocode-gui` 通过。
+  - 接线契约：`check-wiring.ps1` 新增 `schedule-delivery-receipt`（`record_delivery`，`minFiles = 4`：core + 三宿主）；184 条契约 0 失败、零引用 28/28。
+
+- **#10 计划审批模型侧闭环 `exit_plan_mode`**（对标 DSH plan-mode 的 `exit_plan_mode` 呈交计划 → 用户批准/继续规划）：
+  - `sinocode-tools/src/registry/mod.rs`：新增 `register_exit_plan_mode_tool`（`plan` 必填字符串，System / Low / 串行），进 `DEFERRED_BUILTIN_TOOLS` 延迟池（不增加 Tier1 prompt 前缀字节），并在 `register_builtin_tools` 注册。
+  - `crates/sinocode-core/src/context/prompt_sections.rs`：`PLAN_MODE_SECTION` 引导模型用 `exit_plan_mode` 呈交计划正文并说明批准/继续规划的回答语义。
+  - `agent/mod.rs`：`AgentLoop` 新增 `pending_exit_plan: Option<(String, String)>`（tool_call_id, 计划正文）；`agent/construct.rs` 初始化 `None`。
+  - `agent/step_decide.rs`：计划模式分支（非只读批次）先拦截 `exit_plan_mode`——它不是变更步骤，不记入 `planned_steps`，转交 `handle_exit_plan_mode`。
+  - `agent/review.rs`：`handle_exit_plan_mode`——plan 为空直接回报错误让模型重试；无交互通道（headless/子代理）**fail-closed** 保持计划模式并回报计划正文；有交互通道时占位 tool_result、发 `ToolCallStarted`（复用 ask_user 卡片：问题「计划已就绪，是否批准执行？」+ 选项「批准执行 / 继续规划」）并置 `pending_exit_plan` 进 WaitingApproval。`plan_approval_from_answer` 只认明确批准措辞（批准 / 批准执行 / approve / approved / yes / y / ok），其余一律按继续规划；`settle_exit_plan_answer` 批准则 `plan_mode = false`、清空旧 `planned_steps`（避免 `/approve` 再执行一遍）、发 `PlanApproved`，其余把反馈写回 tool_result 让模型修订计划。
+  - `agent/run_loop.rs`：WaitingApproval 的 ask_user 回答分支最前调用 `settle_exit_plan_answer`（已结算则直接回 BuildingPrompt，不再追加 user 消息）；取消/通道关闭分支清掉 `pending_exit_plan` 并把 tool_result 改为「计划确认被取消，计划模式保持开启」。
+  - 回归：`agent::tests::{test_plan_approval_answer_is_fail_closed, test_exit_plan_mode_without_channel_keeps_plan_mode, test_exit_plan_mode_approval_exits_plan_mode, test_exit_plan_mode_feedback_keeps_plan_mode}`（4 passed）；`cargo test -p sinocode-tools --lib -- registry` 48 passed（冻结盘点一致）。
+  - 接线契约：`check-wiring.ps1` 新增 `exit-plan-mode-intercept`（`handle_exit_plan_mode`，`minFiles = 2`）与 `exit-plan-mode-settle`（`settle_exit_plan_answer`，`minFiles = 2`）。

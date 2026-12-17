@@ -138,6 +138,34 @@ $contracts = @(
         note = '正常收尾前需消费 follow-up 插话'
     },
     @{
+        id = 'soft-interrupt-restore'; needle = 'soft_interrupt::restore_persisted_soft_interrupts'; minFiles = 1
+        note = '软中断崩溃恢复必须在 set_session_id（会话绑定/重建入口）接线；只有定义没有生产调用等于插话重启即丢'
+    },
+    @{
+        id = 'soft-interrupt-inflight-settle'; needle = 'soft_interrupt::settle_taken'; minHits = 4
+        note = '取走的软中断必须注入确认后 ack（in-flight 才不过期重放）：注入、follow-up 放回、手动压缩三路都要结算'
+    },
+    @{
+        id = 'client-approval-intercept'; needle = 'if !resolve_client_approval(&ev, &approval_tx'; minHits = 2
+        note = '#7 客户端审批（opt-in）必须在事件泵的两条分支先行拦截，否则又落回无条件自动批准'
+    },
+    @{
+        id = 'exit-plan-mode-intercept'; needle = 'handle_exit_plan_mode'; minFiles = 2
+        note = '#10 exit_plan_mode 必须在计划模式分支拦截并进入问答确认；只有工具定义等于模型调了没人拦'
+    },
+    @{
+        id = 'exit-plan-mode-settle'; needle = 'settle_exit_plan_answer'; minFiles = 2
+        note = '#10 计划确认答复必须在 ask_user 等待分支专用结算（批准退出计划模式 / 其余作为继续规划反馈）'
+    },
+    @{
+        id = 'client-approval-resolver'; needle = 'self.client_approval_resolver'; minHits = 1
+        note = '#7 RPC 必须在 handle_prompt 按 set_approval 开关注入裁决器，只有定义没有生产调用等于 opt-in 不生效'
+    },
+    @{
+        id = 'client-approval-turn-wiring'; needle = 'run_turn_with_client_approval'; minFiles = 2
+        note = '#7 裁决器必须真实传给 run_turn_with_client_approval（headless 定义 + rpc 调用点）'
+    },
+    @{
         id = 'prepare-next-turn'; needle = 'PrepareNextTurn'; minFiles = 2
         note = '轮次间扩展钩子需保留定义与触发点'
     },
@@ -745,6 +773,10 @@ $contracts = @(
     @{
         id = 'schedule-trigger-host'; needle = 'beat_or_retry'; minFiles = 2
         note = '跨进程触发权：REPL 空闲泵必须持有 TriggerHost 并在每拍 beat_or_retry（core 定义 + repl/pump.rs 调用）。缺则 REPL 与 TUI/GUI 并行时同一到期任务被多宿主各触发一次'
+    },
+    @{
+        id = 'schedule-delivery-receipt'; needle = 'record_delivery'; minFiles = 4
+        note = '投递回执：core 定义 + 三个宿主（repl/pump.rs、tui.rs watcher、gui/src-tauri/lib.rs）在消息真正入会话后回写。缺一路则该宿主触发的任务在 /tasks 与 schedule list 里永远显示 never，失败/忙碌不可见'
     },
     @{
         id = 'worktree-tool-dispatch'; needle = 'execute_worktree_tool('; minHits = 2
