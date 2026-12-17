@@ -3465,10 +3465,15 @@ async fn test_grep_fallback_exact_limit_is_not_reported_truncated() {
         .await
         .unwrap();
     let args = serde_json::json!({"file_pattern": "exact.txt"});
-    let result =
-        crate::executor::list_grep::execute_grep_fallback("needle", temp_dir.path(), &args, false)
-            .await
-            .unwrap();
+    let result = crate::executor::list_grep::execute_grep_fallback(
+        "needle",
+        temp_dir.path(),
+        &args,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     let content = result.content.unwrap();
     assert!(
         content.contains("5000 matches:"),
@@ -3491,10 +3496,15 @@ async fn test_grep_fallback_over_limit_reports_definitive_truncation() {
         .await
         .unwrap();
     let args = serde_json::json!({"file_pattern": "over.txt"});
-    let result =
-        crate::executor::list_grep::execute_grep_fallback("needle", temp_dir.path(), &args, false)
-            .await
-            .unwrap();
+    let result = crate::executor::list_grep::execute_grep_fallback(
+        "needle",
+        temp_dir.path(),
+        &args,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     let content = result.content.unwrap();
     assert!(
         content.contains("5000+ matches"),

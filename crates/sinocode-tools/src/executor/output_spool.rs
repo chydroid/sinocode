@@ -27,6 +27,7 @@
 // =============================================================================
 
 use super::args_truncate::line_is_error_bearing;
+use crate::types::ToolContext;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -290,12 +291,69 @@ pub(super) fn spill_text(spill_dir: &std::path::Path, content: &str) -> Option<P
     if content.is_empty() {
         return None;
     }
+    spill_text_named(spill_dir, "cmd", "log", content)
+}
+
+/// 与 [spill_text] 相同，但可指定文件名前缀与扩展名（列表型结果用）。
+pub(super) fn spill_text_named(
+    spill_dir: &std::path::Path,
+    prefix: &str,
+    ext: &str,
+    content: &str,
+) -> Option<PathBuf> {
+    if content.is_empty() {
+        return None;
+    }
     std::fs::create_dir_all(spill_dir).ok()?;
     prune_output_dir(spill_dir);
     let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = spill_dir.join(format!("cmd-{}-{}.log", std::process::id(), seq));
+    let path = spill_dir.join(format!("{}-{}-{}.{}", prefix, std::process::id(), seq, ext));
     std::fs::write(&path, content).ok()?;
     Some(path)
+}
+
+/// 列表型工具结果（搜索结果等）单文件最多落盘的行数。
+///
+/// 再大的命中集对模型没有实际意义，且一次性 join 会放大内存；截断处如实标注。
+const SPILL_LIST_MAX_LINES: usize = 100_000;
+
+/// 把超限的列表结果落盘，返回文件路径（失败即 None，不影响工具结果成功）。
+pub(super) fn spill_list(
+    spill_dir: &std::path::Path,
+    prefix: &str,
+    lines: &[String],
+) -> Option<PathBuf> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut body = lines
+        .iter()
+        .take(SPILL_LIST_MAX_LINES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.len() > SPILL_LIST_MAX_LINES {
+        body.push_str(&format!(
+            "\n... 仅保存前 {} 条（共 {} 条）",
+            SPILL_LIST_MAX_LINES,
+            lines.len()
+        ));
+    }
+    spill_text_named(spill_dir, prefix, "txt", &body)
+}
+
+/// 命令输出落盘目录（工作区内，与 v1.0.439 的后台日志同一策略）。
+pub(super) fn spill_dir_for(context: &ToolContext) -> PathBuf {
+    PathBuf::from(&context.working_dir)
+        .join(".sinocode")
+        .join("cmd-output")
+}
+
+/// 搜索结果等列表型结果落盘目录：与命令输出分开，避免搜索把命令日志挤掉。
+pub(super) fn search_spill_dir_for(context: &ToolContext) -> PathBuf {
+    PathBuf::from(&context.working_dir)
+        .join(".sinocode")
+        .join("search-output")
 }
 
 /// 有界清理落盘目录：先删超过 `MAX_SPILL_AGE_HOURS` 的，再按修改时间淘汰
@@ -496,6 +554,21 @@ mod tests {
         prune_output_dir(&d);
         let left = std::fs::read_dir(&d).unwrap().count();
         assert_eq!(left, MAX_KEPT_SPILL_FILES, "落盘目录必须有界");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn spill_list_writes_prefixed_file_with_all_lines() {
+        let d = dir("list");
+        let lines: Vec<String> = (0..3).map(|i| format!("line {i}")).collect();
+        let p = spill_list(&d, "search", &lines).expect("应落盘");
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("search-"), "前缀应体现在文件名上: {name}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "line 0\nline 1\nline 2"
+        );
+        assert!(spill_list(&d, "search", &[]).is_none(), "空列表不落盘");
         std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -36,10 +36,23 @@ pub(super) async fn execute_search_files(
         // v1.0.462：path 不存在时给可执行引导，而不是透出 rg 的原始 IO error
         ensure_search_path_exists(&search_dir, context)?;
         if has_ripgrep() {
-            return execute_grep_with_ripgrep(&content_pat, &search_dir, args, case_insensitive)
-                .await;
+            return execute_grep_with_ripgrep(
+                &content_pat,
+                &search_dir,
+                args,
+                case_insensitive,
+                Some(&super::output_spool::search_spill_dir_for(context)),
+            )
+            .await;
         }
-        return execute_grep_fallback(&content_pat, &search_dir, args, case_insensitive).await;
+        return execute_grep_fallback(
+            &content_pat,
+            &search_dir,
+            args,
+            case_insensitive,
+            Some(&super::output_spool::search_spill_dir_for(context)),
+        )
+        .await;
     }
 
     // 文件名 glob 搜索（content/grep 均未提供）。
@@ -184,13 +197,28 @@ pub(super) async fn execute_search_files(
     let result = if matched_files.is_empty() {
         format!("no files match '{}'{}", pattern, engine_note)
     } else if count > MAX_SHOWN {
+        // 展示上限（500 条）不变；完整文件名列表落盘供分页取回。
+        let spill_note = super::output_spool::spill_list(
+            &super::output_spool::search_spill_dir_for(context),
+            "glob",
+            &matched_files,
+        )
+        .map(|p| {
+            format!(
+                "\n[完整结果已落盘] 全部 {} 个文件见 {}，可用 read_file 配合 offset/limit 分页读取",
+                count,
+                p.display()
+            )
+        })
+        .unwrap_or_default();
         format!(
-            "{} files found (showing first {}):\n{}\n... 还有 {} 个未展示，请用更精确的 pattern 缩小范围{}",
+            "{} files found (showing first {}):\n{}\n... 还有 {} 个未展示，请用更精确的 pattern 缩小范围{}{}",
             count,
             MAX_SHOWN,
             matched_files[..MAX_SHOWN].join("\n"),
             count - MAX_SHOWN,
-            engine_note
+            engine_note,
+            spill_note
         )
     } else {
         format!(

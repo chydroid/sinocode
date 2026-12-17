@@ -627,9 +627,7 @@ pub(super) const STDERR_SPILL_AT: usize = STDERR_HEAD_BUDGET + STDERR_TAIL_BUDGE
 
 /// 命令输出落盘目录（工作区内，与 v1.0.439 的后台日志同一策略）
 fn spill_dir_for(context: &ToolContext) -> std::path::PathBuf {
-    PathBuf::from(&context.working_dir)
-        .join(".sinocode")
-        .join("cmd-output")
+    super::output_spool::spill_dir_for(context)
 }
 
 /// 为 run_command 结果补齐结构化契约字段（Pi bash 对齐：exitCode / wallTime /

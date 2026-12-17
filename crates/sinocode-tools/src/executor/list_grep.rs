@@ -277,11 +277,15 @@ fn rg_error_with_hint(stderr: &str) -> String {
 }
 
 /// 使用 ripgrep 执行正则搜索
+///
+/// `spill_dir` 为超限结果落盘目录：展示上限不变，但完整命中列表写盘，
+/// 模型可用 `read_file` 分页取回（DSH glob/grep 的 spillStore 同源设计）。
 pub(super) async fn execute_grep_with_ripgrep(
     pattern: &str,
     search_dir: &Path,
     args: &serde_json::Value,
     case_insensitive: bool,
+    spill_dir: Option<&Path>,
 ) -> ToolResult<ToolExecutionResult> {
     // 兼容别名：include/glob → file_pattern
     let file_pattern = get_optional_string_arg(args, "file_pattern")
@@ -444,9 +448,22 @@ pub(super) async fn execute_grep_with_ripgrep(
             .map(|l| truncate_grep_line(l))
             .collect();
         if total > shown.len() {
+            // 展示上限（100 条）保持不变；完整命中列表落盘供分页取回。
+            // 此前 5000 条命中只能看到 100 条，其余**永久丢失**，模型只能反复换
+            // pattern 盲猜；落盘失败时降级为现状提示，不影响本次结果成功。
+            let spill_note = spill_dir
+                .and_then(|dir| super::output_spool::spill_list(dir, "search", &rendered))
+                .map(|p| {
+                    format!(
+                        "\n[完整结果已落盘] 全部 {} 条见 {}，可用 read_file 配合 offset/limit 分页读取",
+                        total,
+                        p.display()
+                    )
+                })
+                .unwrap_or_default();
             format!(
-                "{}{} matches (showing first {}):\n{}\n... 还有 {} 条未展示，可用 file_pattern 缩小范围或更换更精确的 pattern",
-                regex_note, total, shown.len(), shown.join("\n"), total - shown.len()
+                "{}{} matches (showing first {}):\n{}\n... 还有 {} 条未展示，可用 file_pattern 缩小范围或更换更精确的 pattern{}",
+                regex_note, total, shown.len(), shown.join("\n"), total - shown.len(), spill_note
             )
         } else {
             format!("{}{} matches:\n{}", regex_note, total, shown.join("\n"))
@@ -465,6 +482,7 @@ pub(super) async fn execute_grep_fallback(
     search_dir: &Path,
     args: &serde_json::Value,
     case_insensitive: bool,
+    spill_dir: Option<&Path>,
 ) -> ToolResult<ToolExecutionResult> {
     // 编译正则表达式
     // v1.0.224：与 rg 路径对齐——非法正则自动降级为字面量匹配（regex::escape），
@@ -631,12 +649,24 @@ pub(super) async fn execute_grep_fallback(
     let result = if results.is_empty() {
         format!("{}no matches for '{}'", literal_note, pattern)
     } else if truncated {
+        // 展示上限（MAX_RESULTS）不变；完整命中列表落盘，避免最终行级截断后
+        // 尾部命中永久丢失。
+        let spill_note = spill_dir
+            .and_then(|dir| super::output_spool::spill_list(dir, "search", &results))
+            .map(|p| {
+                format!(
+                    "\n[完整结果已落盘] 见 {}，可用 read_file 配合 offset/limit 分页读取",
+                    p.display()
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "{}{}+ matches (limit {}, 已截断):\n{}",
+            "{}{}+ matches (limit {}, 已截断):\n{}{}",
             literal_note,
             count,
             MAX_RESULTS,
-            results.join("\n")
+            results.join("\n"),
+            spill_note
         )
     } else {
         format!("{}{} matches:\n{}", literal_note, count, results.join("\n"))
