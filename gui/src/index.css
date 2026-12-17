@@ -73,6 +73,11 @@
   /* 压缩进度金色扫光 */
   --gold-sweep-base: #facc15;
   --gold-sweep-highlight: #fff8d6;
+
+  /* 文件树当前文件高亮（深色主题：深青色） */
+  --file-tree-active-bg: #0f4c46;
+  --file-tree-active-fg: #ccfbf1;
+  --file-tree-active-border: #14b8a6;
 }
 
 /* 浅色主题 */
@@ -139,6 +144,11 @@
   /* 压缩进度金色扫光（浅色背景上基色压深保证可读） */
   --gold-sweep-base: #b45309;
   --gold-sweep-highlight: #f59e0b;
+
+  /* 文件树当前文件高亮（浅色主题：浅青底 + 深青字） */
+  --file-tree-active-bg: #d5f2ed;
+  --file-tree-active-fg: #0f5f58;
+  --file-tree-active-border: #0f766e;
 }
 
 /* 高对比度主题 */
@@ -203,6 +213,11 @@
   /* 压缩进度金色扫光 */
   --gold-sweep-base: #ffff00;
   --gold-sweep-highlight: #ffffff;
+
+  /* 文件树当前文件高亮（高对比度：深青底 + 白字 + 强调描边） */
+  --file-tree-active-bg: #004d47;
+  --file-tree-active-fg: #ffffff;
+  --file-tree-active-border: #2dd4bf;
 }
 
 /* =============================================================================
@@ -596,6 +611,26 @@ button {
     color: var(--warning);
     -webkit-text-fill-color: currentColor;
   }
+}
+
+/* 资源管理器「当前文件」高亮：与编辑器当前标签 / LLM 正在编辑的文件联动。
+   深色主题用深青底 + 浅青字，浅色主题用浅青底 + 深青字，高对比度主题加描边。
+   用 !important 之外的层叠优先级覆盖行内的 text-text-secondary / hover 配色。 */
+.file-tree-active-file,
+.file-tree-active-file:hover {
+  background-color: var(--file-tree-active-bg);
+  color: var(--file-tree-active-fg);
+  box-shadow: inset 2px 0 0 var(--file-tree-active-border);
+}
+/* 只覆盖文件名文字色；文件类型图标保留原有彩色，便于继续辨认类型。
+   `:hover span` 用于压过行内 span 上的 `group-hover:text-text`（否则悬停会退回普通文字色）。 */
+.file-tree-active-file span,
+.file-tree-active-file:hover span {
+  color: var(--file-tree-active-fg);
+}
+.file-tree-active-file:focus-visible {
+  outline: 2px solid var(--file-tree-active-border);
+  outline-offset: -2px;
 }
 
 /* 滑入动画：工具栏/面板出现 */

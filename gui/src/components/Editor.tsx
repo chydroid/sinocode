@@ -31,6 +31,8 @@ import { sortTabsForDisplay } from "../utils/editorTabs";
 import { disambiguateTabTitles, tabTitleFor } from "../utils/editorTabTitles";
 import { computeDiffStats } from "../utils/diffStats";
 import { detectLanguage } from "../utils/detectLanguage";
+import { extractFilePaths } from "../utils/editorFilePaths";
+import { setActiveFileLink } from "../utils/activeFileLink";
 
 // 高频面板（Layout 常驻）静态导入；低频面板才用 lazy() 拆 chunk。
 import PluginManager from "./PluginManager";
@@ -218,44 +220,6 @@ const FILE_OP_TOOLS = new Set([
   "copy_file",
   "create_directory",
 ]);
-
-// 从工具参数中提取文件路径（支持单文件和多文件编辑）
-// 导出供 ChatPanel 的多文件 diff 摘要使用
-export function extractFilePaths(args: unknown): string[] {
-  let obj: Record<string, unknown>;
-  if (typeof args === "string") {
-    try {
-      obj = JSON.parse(args);
-    } catch {
-      return [];
-    }
-  } else if (args && typeof args === "object") {
-    obj = args as Record<string, unknown>;
-  } else {
-    return [];
-  }
-
-  // Case 1: 顶层 file_path 或 path（write_file/edit_file/multi_edit 等）
-  const singlePath = (obj.file_path as string) || (obj.path as string);
-  if (singlePath) return [singlePath];
-
-  // Case 2: edits 数组（multi_file_edit，每个 edit 有独立 file_path）
-  if (Array.isArray(obj.edits)) {
-    const paths = obj.edits
-      .map((e: Record<string, unknown>) => (e?.file_path as string) || (e?.path as string))
-      .filter((p): p is string => typeof p === "string");
-    if (paths.length > 0) return [...new Set(paths)]; // 去重
-  }
-
-  // Case 3: source/destination（move_file/copy_file 使用此参数格式）
-  const source = obj.source as string | undefined;
-  const destination = obj.destination as string | undefined;
-  if (source || destination) {
-    return [source, destination].filter((p): p is string => typeof p === "string");
-  }
-
-  return [];
-}
 
 export default function EditorPanel({ activeSessionId }: { activeSessionId?: string | null }) {
   const [tabs, setTabs] = useState<Tab[]>([]);
@@ -1562,6 +1526,14 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   // 固定标签排在左侧，其余保持打开顺序
   const sortedTabs = useMemo(() => sortTabsForDisplay(tabs), [tabs]);
   const tabTitles = useMemo(() => disambiguateTabTitles(tabs), [tabs]);
+
+  // 当前文件联动资源管理器：用户切换标签、点击文件、LLM 修改后自动进入 diff 时
+  // 通知 FileTree 展开唯一的目标目录分支并高亮该文件。
+  const activeFileForTree =
+    currentTab && currentTab.tabType !== "tool" ? currentTab.path : null;
+  useEffect(() => {
+    if (activeFileForTree) setActiveFileLink(activeFileForTree);
+  }, [activeFileForTree]);
 
   // Monaco 主题：默认跟随应用主题（深色 / 高对比度用从 CSS 变量派生的自定义主题），
   // 也可以在设置里固定为 One Dark / Solarized Light（只在编辑器内生效，不影响整个 UI）。

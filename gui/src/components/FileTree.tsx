@@ -5,6 +5,16 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "./Toast";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { accessibleClick } from "../utils/a11y";
+import { extractFilePaths } from "../utils/editorFilePaths";
+import { isFileEditingTool } from "../utils/toolRegistry";
+import {
+  ACTIVE_FILE_CHANGED_EVENT,
+  getActiveFileLink,
+  normalizePathForCompare,
+  relativePathUnderRoot,
+  resolvePathForLink,
+  setActiveFileLink,
+} from "../utils/activeFileLink";
 import {
   FiFolder,
   FiFile,
@@ -310,6 +320,8 @@ interface FileTreeNodeProps {
   dirChildren: Map<string, FileEntry[]>;
   onToggleDir: (path: string) => void;
   onContextMenu: (e: React.MouseEvent, entry: FileEntry) => void;
+  /// 当前联动文件（已归一化的比较键）；仅文件行高亮
+  activeFileKey: string | null;
 }
 
 const FileTreeNode = memo(function FileTreeNode({
@@ -319,15 +331,26 @@ const FileTreeNode = memo(function FileTreeNode({
   dirChildren,
   onToggleDir,
   onContextMenu,
+  activeFileKey,
 }: FileTreeNodeProps) {
   const isExpanded = expandedDirs.has(entry.path);
+  const isActiveFile =
+    !entry.is_dir &&
+    activeFileKey !== null &&
+    normalizePathForCompare(entry.path) === activeFileKey;
 
   return (
     <div key={entry.path}>
       <div
-        className="group flex items-center gap-1.5 px-2 py-[3px] cursor-pointer text-[13px] text-text-secondary hover:bg-surface-hover hover:text-text rounded-md mx-1 select-none transition-colors"
+        className={`group flex items-center gap-1.5 px-2 py-[3px] cursor-pointer text-[13px] ${
+          isActiveFile
+            ? "file-tree-active-file"
+            : "text-text-secondary hover:bg-surface-hover hover:text-text"
+        } rounded-md mx-1 select-none transition-colors`}
         style={{ paddingLeft: `${depth * 16 + 8}px` }}
         aria-expanded={entry.is_dir ? isExpanded : undefined}
+        aria-current={isActiveFile ? "true" : undefined}
+        data-active-file={isActiveFile ? "true" : undefined}
         {...accessibleClick(() => {
           if (entry.is_dir) {
             onToggleDir(entry.path);
@@ -368,6 +391,7 @@ const FileTreeNode = memo(function FileTreeNode({
               dirChildren={dirChildren}
               onToggleDir={onToggleDir}
               onContextMenu={onContextMenu}
+              activeFileKey={activeFileKey}
             />
           ))}
         </div>
@@ -387,12 +411,14 @@ const FileTreeNode = memo(function FileTreeNode({
     prev.expandedDirs === next.expandedDirs &&
     prev.dirChildren === next.dirChildren &&
     prev.onToggleDir === next.onToggleDir &&
-    prev.onContextMenu === next.onContextMenu
+    prev.onContextMenu === next.onContextMenu &&
+    prev.activeFileKey === next.activeFileKey
   );
 });
 
 export default function FileTree() {
   const [files, setFiles] = useState<FileEntry[]>([]);
+  const filesRef = useRef(files);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const expandedDirsRef = useRef(expandedDirs);
   const [dirChildren, setDirChildren] = useState<Map<string, FileEntry[]>>(new Map());
@@ -402,9 +428,14 @@ export default function FileTree() {
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(refreshing);
   const autoRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 当前联动高亮的文件（归一化比较键，null=无高亮）
+  const [activeFileKey, setActiveFileKey] = useState<string | null>(null);
+  // 快速连续切换文件时丢弃过期的异步展开结果
+  const linkRequestSeqRef = useRef(0);
 
   // 保持 ref 与 state 同步，供稳定回调使用
   useEffect(() => { rootPathRef.current = rootPath; }, [rootPath]);
+  useEffect(() => { filesRef.current = files; }, [files]);
   useEffect(() => { expandedDirsRef.current = expandedDirs; }, [expandedDirs]);
   useEffect(() => { dirChildrenRef.current = dirChildren; }, [dirChildren]);
   useEffect(() => { refreshingRef.current = refreshing; }, [refreshing]);
@@ -535,6 +566,93 @@ export default function FileTree() {
     void refreshTree(true);
   }, [refreshTree]);
 
+  // 资源管理器联动：展开目标文件所在目录分支（仅保留这一条分支，其它目录收起）
+  // 并高亮该文件。嵌套目录会展开其祖先链，因为文件可见必须逐级展开。
+  const linkToFile = useCallback(async (rawPath: string) => {
+    const seq = ++linkRequestSeqRef.current;
+    let root = rootPathRef.current;
+    if (!root) {
+      try {
+        const cfg = await invoke<AppConfig>("get_config");
+        root = cfg.project_root || "";
+      } catch {
+        return;
+      }
+      if (!root) return;
+    }
+    const targetAbs = resolvePathForLink(rawPath, root);
+    if (!targetAbs) return;
+    const relParts = relativePathUnderRoot(targetAbs, root);
+    if (!relParts || relParts.length === 0) return;
+    const dirParts = relParts.slice(0, -1);
+    // Windows 路径大小写不敏感；Linux 路径按原名精确匹配
+    const caseInsensitive = /^[A-Za-z]:\//.test(root.replace(/\\/g, "/")) || root.includes("\\");
+    const namesMatch = (a: string, b: string) =>
+      caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+    // 根目录条目优先用当前已加载的 files，避免重复 list_files
+    let searchEntries = filesRef.current;
+    if (searchEntries.length === 0) {
+      try {
+        searchEntries = normalizeFileEntries(await invoke("list_files", { path: root }));
+      } catch {
+        return;
+      }
+      if (seq !== linkRequestSeqRef.current) return;
+    }
+
+    const chainPaths: string[] = [];
+    const loadedDirs: Array<{ path: string; entries: FileEntry[] }> = [];
+    for (const dirPart of dirParts) {
+      if (seq !== linkRequestSeqRef.current) return;
+      const dirEntry =
+        searchEntries.find((e) => e.is_dir && e.name === dirPart) ||
+        searchEntries.find((e) => e.is_dir && namesMatch(e.name, dirPart));
+      if (!dirEntry) return;
+      chainPaths.push(dirEntry.path);
+      let children = dirChildrenRef.current.get(dirEntry.path);
+      if (!children) {
+        try {
+          children = normalizeFileEntries(
+            await invoke("list_files", { path: dirEntry.path })
+          );
+        } catch {
+          return;
+        }
+        if (seq !== linkRequestSeqRef.current) return;
+        loadedDirs.push({ path: dirEntry.path, entries: children });
+      }
+      searchEntries = children;
+    }
+
+    // 目录链已定位即可联动：新文件尚未出现在列表时先展开目录并记下高亮键，
+    // 待 tool_call_finished 后的树刷新把文件行渲染出来即可自动命中高亮。
+    if (seq !== linkRequestSeqRef.current) return;
+
+    if (loadedDirs.length > 0) {
+      setDirChildren((prev) => {
+        const next = new Map(prev);
+        for (const d of loadedDirs) next.set(d.path, d.entries);
+        return next;
+      });
+    }
+    // 同一时间只保留目标文件所在的目录分支（替代而非追加），其它目录全部收起
+    setExpandedDirs(new Set(chainPaths));
+    setActiveFileKey(normalizePathForCompare(targetAbs));
+  }, []);
+
+  // 当前文件联动：响应编辑器/LLM 发出的切换信号，并在重新挂载时补齐最近状态
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const path = (event as CustomEvent<string | null>).detail;
+      if (path) void linkToFile(path);
+    };
+    window.addEventListener(ACTIVE_FILE_CHANGED_EVENT, handler);
+    const current = getActiveFileLink();
+    if (current) void linkToFile(current);
+    return () => window.removeEventListener(ACTIVE_FILE_CHANGED_EVENT, handler);
+  }, [linkToFile]);
+
   // 初始加载：rootPath 变化时重置并加载根目录
   useEffect(() => {
     if (!rootPath) return;
@@ -551,9 +669,13 @@ export default function FileTree() {
           toast("error", `加载文件列表失败: ${e}`);
         }
       }
+      // 根目录刚就绪（首次挂载 / 切项目）时补一次联动：上面清空了 expandedDirs，
+      // 若此时已有「当前文件」，需要重新展开其目录分支并高亮。
+      const current = getActiveFileLink();
+      if (!cancelled && current) void linkToFile(current);
     })();
     return () => { cancelled = true; };
-  }, [rootPath]);
+  }, [rootPath, linkToFile]);
 
   // 监听 Agent 文件操作事件，自动刷新文件树
   useEffect(() => {
@@ -567,6 +689,21 @@ export default function FileTree() {
           if (!mounted) return;
           const { event_type, data } = event.payload;
           const toolName = typeof data?.tool_name === "string" ? data.tool_name : "";
+          // LLM 开始编辑文件：立即联动资源管理器展开目录并高亮文件
+          if (
+            event_type === "tool_call_started" &&
+            toolName &&
+            toolName !== "delete_file" &&
+            isFileEditingTool(toolName)
+          ) {
+            const args = data?.arguments ?? data?.tool_args;
+            const paths = extractFilePaths(args);
+            const target = paths[paths.length - 1];
+            if (target) {
+              const resolved = resolvePathForLink(target, rootPathRef.current) ?? target;
+              setActiveFileLink(resolved);
+            }
+          }
           const isFileOp =
             event_type === "tool_call_finished" &&
             ["edit_file", "create_dir", "delete_file", "move_file", "copy_file"].includes(toolName);
@@ -608,15 +745,40 @@ export default function FileTree() {
   const toggleDir = useCallback(
     async (path: string) => {
       const isExpanded = expandedDirsRef.current.has(path);
-      setExpandedDirs((prev) => {
-        const next = new Set(prev);
-        if (next.has(path)) {
-          next.delete(path);
-        } else {
-          next.add(path);
-        }
-        return next;
-      });
+      if (isExpanded) {
+        // 折叠该目录及其后代分支，祖先目录仍保留（同一分支内可继续导航）
+        const targetKey = normalizePathForCompare(path);
+        setExpandedDirs((prev) => {
+          const next = new Set<string>();
+          for (const dir of prev) {
+            const key = normalizePathForCompare(dir);
+            if (key === targetKey || key.startsWith(`${targetKey}/`)) continue;
+            next.add(dir);
+          }
+          return next;
+        });
+      } else {
+        // 同一时间只展开一个文件夹分支：先找出目标目录的祖先链，替换整个展开集合
+        const targetKey = normalizePathForCompare(path);
+        const visited = new Set<string>();
+        const findChain = (entries: FileEntry[], chain: string[]): string[] | null => {
+          for (const entry of entries) {
+            if (!entry.is_dir) continue;
+            const key = normalizePathForCompare(entry.path);
+            if (visited.has(key)) continue;
+            visited.add(key);
+            if (key === targetKey) return [...chain, entry.path];
+            const children = dirChildrenRef.current.get(entry.path);
+            if (children) {
+              const found = findChain(children, [...chain, entry.path]);
+              if (found) return found;
+            }
+          }
+          return null;
+        };
+        const chain = findChain(filesRef.current, []) ?? [path];
+        setExpandedDirs(new Set(chain));
+      }
       // 展开时加载子目录内容
       if (!isExpanded && !dirChildrenRef.current.has(path)) {
         try {
@@ -1124,6 +1286,7 @@ export default function FileTree() {
               dirChildren={dirChildren}
               onToggleDir={toggleDir}
               onContextMenu={handleContextMenu}
+              activeFileKey={activeFileKey}
             />
           ))
         )}

@@ -14,7 +14,7 @@ import { FiCheck, FiFile, FiLoader, FiX } from "react-icons/fi";
 import { emit } from "@tauri-apps/api/event";
 import { useI18n } from "../../i18n";
 import { type ToolCallDisplayItem } from "../../utils/chatTransformers";
-import { extractFilePaths } from "../Editor";
+import { extractFilePaths } from "../../utils/editorFilePaths";
 
 export type ToolDetailSlot = "body" | "expanded";
 
