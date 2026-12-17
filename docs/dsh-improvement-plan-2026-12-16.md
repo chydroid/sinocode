@@ -226,3 +226,14 @@
   - `agent/run_loop.rs`：WaitingApproval 的 ask_user 回答分支最前调用 `settle_exit_plan_answer`（已结算则直接回 BuildingPrompt，不再追加 user 消息）；取消/通道关闭分支清掉 `pending_exit_plan` 并把 tool_result 改为「计划确认被取消，计划模式保持开启」。
   - 回归：`agent::tests::{test_plan_approval_answer_is_fail_closed, test_exit_plan_mode_without_channel_keeps_plan_mode, test_exit_plan_mode_approval_exits_plan_mode, test_exit_plan_mode_feedback_keeps_plan_mode}`（4 passed）；`cargo test -p sinocode-tools --lib -- registry` 48 passed（冻结盘点一致）。
   - 接线契约：`check-wiring.ps1` 新增 `exit-plan-mode-intercept`（`handle_exit_plan_mode`，`minFiles = 2`）与 `exit-plan-mode-settle`（`settle_exit_plan_answer`，`minFiles = 2`）。
+
+## 7. 第三批续实施记录（2026-12-17）
+
+开工前 `pwsh ./scripts/preflight.ps1`：12 项全绿（439s），#1–#10 的 Linux cfg（`cfg(not(windows))`）首次验证通过。
+
+- **#15 持久化格式指纹门禁**：
+  - `docs/persistence-schema.json`：机器清单，6 条 entry（`session_data` / `trajectory_record` / `training_trace` / `usage_daily_record` / `scheduled_task_plain` / `scheduled_task_with_receipt`），每条含 `path` + `version_const`（文件:常量）+ `schema_version` + 规范化样本 SHA-256。
+  - `docs/persistence-catalog.md`：清单用途、指纹算法、变更流程（区分兼容/不兼容变更 → 递增 `schema_version` → 显式刷新 → review diff）。
+  - `crates/sinocode-core/tests/persistence_fingerprint.rs`：确定性样本（固定时间戳/路径/id）序列化取 SHA-256 与清单比对；`SINOCODE_UPDATE_PERSISTENCE_FINGERPRINTS=1` 是唯一改写清单的方式，普通测试只比对并提示「递增 schema_version + 刷新清单」。另显式断言无回执 `ScheduledTask` 不写出 `last_delivery` / `delivery_history` 键（#9 兼容语义）。`TrajectoryRecord` 样本覆盖全部 6 个事件变体；`SessionData` 样本覆盖 `serialize_messages_with_ids` 注入钩子；`TrainingTrace` 含一个完整 `TrainingTurn`。
+  - 接线契约：`check-wiring.ps1` 新增 `persistence-schema-manifest`（清单存在且含 `entries`）与 `persistence-fingerprint-test`（测试引用清单路径）。
+  - 回归：`cargo test -p sinocode-core --test persistence_fingerprint` 2 passed（普通模式与刷新模式各一次）；`check-wiring.ps1` 186 条契约 + 6 条发布链契约 0 失败；`check-docs.ps1` 通过。

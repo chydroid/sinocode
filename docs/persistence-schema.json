@@ -1,0 +1,48 @@
+{
+  "entries": [
+    {
+      "id": "session_data",
+      "path": "~/.sinocode/sessions/<session_id>.json",
+      "schema_version": 2,
+      "sha256": "25769f8b30d7f8f74aa002fff301e47ca15c62f97183c9749f05e073694db51b",
+      "version_const": "crates/sinocode-core/src/session_store/mod.rs:SESSION_JSONL_VERSION"
+    },
+    {
+      "id": "trajectory_record",
+      "path": "~/.sinocode/trajectory/<session_id>.jsonl",
+      "schema_version": 1,
+      "sha256": "72f4df85b04b71e42e8a634f324bcfadd578a493544e43d36e9f63a596060b76",
+      "version_const": "crates/sinocode-core/src/trajectory.rs:TRAJECTORY_SCHEMA_VERSION"
+    },
+    {
+      "id": "training_trace",
+      "path": "sidecar（OpenEnv TrainingTrace 落盘投影的 JSON 单元）",
+      "schema_version": 1,
+      "sha256": "4392381499fb90f5631a4c46f14695db4f4108878179a1186e45668c712bcf0e",
+      "version_const": "crates/sinocode-core/src/harness_intel.rs:TRAINING_TRACE_SCHEMA_VERSION"
+    },
+    {
+      "id": "usage_daily_record",
+      "path": "~/.sinocode/usage/usage-<day>.jsonl + usage_state(SQLite)",
+      "schema_version": 1,
+      "sha256": "d9e7ba268e7369c15879711487931c58e76e8d9347aac1476ee9b11e61cbf841",
+      "version_const": "crates/sinocode-core/src/usage_accounting.rs:USAGE_SCHEMA_VERSION"
+    },
+    {
+      "id": "scheduled_task_plain",
+      "path": "~/.sinocode/scheduled_tasks.json（无投递回执的任务）",
+      "schema_version": null,
+      "sha256": "2d58bca18ef525350dbbb71ba7d63e5760187634a0a77d580be3069d1eb29e4f",
+      "version_const": null
+    },
+    {
+      "id": "scheduled_task_with_receipt",
+      "path": "~/.sinocode/scheduled_tasks.json（含 last_delivery / delivery_history）",
+      "schema_version": null,
+      "sha256": "a9c76737f8ea63065c71f37151c6daf5a35591e1f728c337eb2c3a34b9ced17a",
+      "version_const": null
+    }
+  ],
+  "note": "持久化格式指纹清单：由 crates/sinocode-core/tests/persistence_fingerprint.rs 生成与校验。手工修改无效，刷新请用 SINOCODE_UPDATE_PERSISTENCE_FINGERPRINTS=1 cargo test -p sinocode-core --test persistence_fingerprint。变更流程见 docs/persistence-catalog.md。",
+  "test": "crates/sinocode-core/tests/persistence_fingerprint.rs"
+}

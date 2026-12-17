@@ -1004,6 +1004,14 @@ $fileContracts = @(
     @{
         id = 'cli-sino-auto-update'; path = 'crates/sinocode-cli/src/updater.rs'; needle = 'staged_sino.is_file()'
         note = '自动更新必须把升级包内的 sino.exe 落位（老用户升级后也能获得短命令）'
+    },
+    @{
+        id = 'persistence-schema-manifest'; path = 'docs/persistence-schema.json'; needle = '"entries"'
+        note = '持久化格式指纹清单必须存在且含 entries（删清单等于拆掉 #15 门禁）'
+    },
+    @{
+        id = 'persistence-fingerprint-test'; path = 'crates/sinocode-core/tests/persistence_fingerprint.rs'; needle = 'persistence-schema.json'
+        note = '指纹测试必须真正读取清单比对，不得退化为不读清单的自证测试'
     }
 )
 $fileContractFailures = [System.Collections.Generic.List[string]]::new()
