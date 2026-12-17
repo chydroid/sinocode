@@ -1038,6 +1038,8 @@ Start-Sleep -Milliseconds 300
                 // 与用户手动插话同一套链路，天然「忙排闲跑」且不会重复发送）。
                 {
                     let scheduler = app_state_for_setup.scheduler.clone();
+                    // 回执写回用：投递回调里按实际结果调用 `record_delivery`
+                    let receipt_scheduler = scheduler.clone();
                     let app_handle = app.handle().clone();
                     let runner = sinocode_core::SchedulerRunner::new(scheduler);
                     // setup 闭包无 reactor，必须走 tauri::async_runtime::spawn 派发（见上方
@@ -1066,11 +1068,14 @@ Start-Sleep -Milliseconds 300
                                 if let Some(channel) = channel {
                                     let shared_state = shared_state.clone();
                                     let app_handle = shared_handle.clone();
+                                    let receipt_scheduler = receipt_scheduler.clone();
+                                    let receipt_task_id = task_id.clone();
+                                    let receipt_channel = channel.clone();
                                     drop(tauri::async_runtime::spawn(async move {
                                         tracing::info!(
                                             "定时任务 {task_id} 触发（来源渠道 {channel}）：{command}"
                                         );
-                                        if let Err(e) = crate::commands::session::run_channel_scheduled_task(
+                                        let (outcome, detail) = match crate::commands::session::run_channel_scheduled_task(
                                             shared_state,
                                             (*app_handle).clone(),
                                             channel,
@@ -1079,12 +1084,28 @@ Start-Sleep -Milliseconds 300
                                         )
                                         .await
                                         {
-                                            tracing::warn!("渠道定时任务执行失败: {e}");
-                                        }
+                                            Ok(()) => (
+                                                sinocode_core::scheduler::DeliveryOutcome::Delivered,
+                                                Some(format!("渠道 {receipt_channel}")),
+                                            ),
+                                            Err(e) => {
+                                                tracing::warn!("渠道定时任务执行失败: {e}");
+                                                (
+                                                    sinocode_core::scheduler::DeliveryOutcome::Failed,
+                                                    Some(format!("{e}")),
+                                                )
+                                            }
+                                        };
+                                        let mut guard = receipt_scheduler
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        guard.record_delivery(&receipt_task_id, outcome, detail);
                                     }));
                                     return;
                                 }
                                 let app_handle = shared_handle.clone();
+                                let receipt_scheduler = receipt_scheduler.clone();
+                                let receipt_task_id = task_id.clone();
                                 drop(tauri::async_runtime::spawn(async move {
                                     tracing::info!(
                                         "定时任务 {task_id} 触发：{command}（emit 给前端派发）"
@@ -1098,7 +1119,7 @@ Start-Sleep -Milliseconds 300
                                     );
                                     // 复用 E4 的 process-queued-message 派发通道把载荷发给
                                     // 前端（前端调 sendMessage：空闲即跑、忙则再入队）
-                                    let _ = app_handle.emit(
+                                    let queued = app_handle.emit(
                                         "process-queued-message",
                                         serde_json::json!({
                                             "message": format!(
@@ -1112,6 +1133,20 @@ Start-Sleep -Milliseconds 300
                                             "new_session": new_session,
                                         }),
                                     );
+                                    let (outcome, detail) = match queued {
+                                        Ok(()) => (
+                                            sinocode_core::scheduler::DeliveryOutcome::Delivered,
+                                            Some("已下发给前端派发".to_string()),
+                                        ),
+                                        Err(e) => (
+                                            sinocode_core::scheduler::DeliveryOutcome::Failed,
+                                            Some(format!("前端事件派发失败: {e}")),
+                                        ),
+                                    };
+                                    let mut guard = receipt_scheduler
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    guard.record_delivery(&receipt_task_id, outcome, detail);
                                 }));
                             })
                             .await;

@@ -1870,13 +1870,20 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         task.id, status, task.command, schedule_desc
                     );
                     println!(
-                        "  下次执行: {}  已执行: {} 次{}",
+                        "  下次执行: {}  已执行: {} 次{}  最近投递: {}",
                         task.next_run.as_deref().unwrap_or("N/A"),
                         task.run_count,
                         match task.last_run.as_deref() {
                             // 次数为 0 时上次执行必然为空，报「上次」只会让人以为数据丢了
                             Some(at) if task.run_count > 0 => format!("  上次: {}", at),
                             _ => "  上次: 尚未触发".to_string(),
+                        },
+                        match &task.last_delivery {
+                            Some(r) => match &r.detail {
+                                Some(d) => format!("{}@{}({})", r.outcome.label(), r.at, d),
+                                None => format!("{}@{}", r.outcome.label(), r.at),
+                            },
+                            None => "无回执".to_string(),
                         }
                     );
                 }

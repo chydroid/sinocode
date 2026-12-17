@@ -1303,13 +1303,20 @@ impl App {
                 }
             };
             s.push_str(&format!(
-                "[{}] {} - {} ({})\n  下次执行: {}  已执行: {} 次\n",
+                "[{}] {} - {} ({})\n  下次执行: {}  已执行: {} 次  最近投递: {}\n",
                 task.id,
                 status,
                 task.command,
                 schedule_desc,
                 task.next_run.as_deref().unwrap_or("N/A"),
-                task.run_count
+                task.run_count,
+                match &task.last_delivery {
+                    Some(r) => match &r.detail {
+                        Some(d) => format!("{}@{}({})", r.outcome.label(), r.at, d),
+                        None => format!("{}@{}", r.outcome.label(), r.at),
+                    },
+                    None => "无回执".to_string(),
+                }
             ));
         }
         s.push_str("删除: /schedule remove <ID>   启停: /schedule toggle <ID>");

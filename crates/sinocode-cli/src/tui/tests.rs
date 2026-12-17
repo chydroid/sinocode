@@ -7374,13 +7374,27 @@ fn triggered_task_enqueues_executable_payloads_and_blocks_quit() {
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
     // 斜杠命令：入队
-    enqueue_triggered_task(&follow_ups, &tx, "task-a", "/plan 整理本周发布说明", false);
+    enqueue_triggered_task(
+        &follow_ups,
+        &tx,
+        None,
+        "task-a",
+        "/plan 整理本周发布说明",
+        false,
+    );
     // 自然语言：入队
-    enqueue_triggered_task(&follow_ups, &tx, "task-b", "检查 CI 是否有失败任务", false);
+    enqueue_triggered_task(
+        &follow_ups,
+        &tx,
+        None,
+        "task-b",
+        "检查 CI 是否有失败任务",
+        false,
+    );
     // 结束会话：挡掉
-    enqueue_triggered_task(&follow_ups, &tx, "task-c", "/quit", false);
+    enqueue_triggered_task(&follow_ups, &tx, None, "task-c", "/quit", false);
     // 到点新建会话：先入 `/new` 再入载荷（顺序即执行顺序）
-    enqueue_triggered_task(&follow_ups, &tx, "task-d", "开发网页模板", true);
+    enqueue_triggered_task(&follow_ups, &tx, None, "task-d", "开发网页模板", true);
 
     let queued: Vec<String> = follow_ups
         .lock()

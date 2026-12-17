@@ -368,6 +368,11 @@ pub enum ScheduleAction {
     },
     /// 列出任务
     List,
+    /// 查看某任务的投递回执历史（最新在前）
+    History {
+        #[arg(long)]
+        id: String,
+    },
     /// 删除任务
     Remove {
         #[arg(long)]

@@ -285,6 +285,60 @@ pub struct ScheduledTask {
     /// 与 `new_session` 一样带 `#[serde(default)]`，旧任务表按 `None` 加载。
     #[serde(default)]
     pub channel: Option<String>,
+    /// 最近一次投递回执（`tick` 只产生候选事件，由真正投递的宿主回写）。
+    ///
+    /// 旧任务表没有该键，`#[serde(default)]` 按 `None` 加载；不写回执的宿主
+    /// （如第三方脚本直接改任务表）不会因此丢任务。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<DeliveryReceipt>,
+    /// 投递历史（有界，最新在前，上限 [`MAX_DELIVERY_HISTORY`]）。
+    ///
+    /// 此前 `tick` 推进 `last_run`/`run_count` 时任务状态就已前移，投递失败/会话
+    /// 忙碌被跳过在任务记录上完全不可见——用户只看到「跑过 N 次」，不知道哪次
+    /// 根本没投出去。回执把这类失败显式留下来。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_history: Vec<DeliveryReceipt>,
+}
+
+/// 投递历史每个任务保留的条数上限（防止任务表无限膨胀）。
+pub const MAX_DELIVERY_HISTORY: usize = 20;
+
+/// 投递结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    /// 载荷已实际交给会话执行（或已入队等待执行）。
+    Delivered,
+    /// 目标会话忙碌，本次跳过（下一周期照常到期）。
+    Busy,
+    /// 载荷被策略静默跳过（例如 `/exit`、需要控制台交互的命令）。
+    Skipped,
+    /// 执行失败。
+    Failed,
+}
+
+impl DeliveryOutcome {
+    /// 稳定的短标签（`/tasks` 展示与日志用，不改持久化取值）。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Busy => "busy",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// 单次投递回执
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryReceipt {
+    /// 回执时间（RFC3339）
+    pub at: String,
+    /// 投递结果
+    pub outcome: DeliveryOutcome,
+    /// 补充说明（失败原因 / 跳过原因等；固定短文本，不拼接大段输出）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// 调度模式
@@ -919,6 +973,8 @@ impl TaskScheduler {
                     created_at: now.to_rfc3339(),
                     new_session,
                     channel: None,
+                    last_delivery: None,
+                    delivery_history: Vec::new(),
                 });
                 s.persist();
                 Ok(id)
@@ -975,6 +1031,8 @@ impl TaskScheduler {
                     created_at: now.to_rfc3339(),
                     new_session,
                     channel: None,
+                    last_delivery: None,
+                    delivery_history: Vec::new(),
                 });
                 s.persist();
                 Ok(id)
@@ -1032,6 +1090,8 @@ impl TaskScheduler {
                     created_at: now.to_rfc3339(),
                     new_session,
                     channel: None,
+                    last_delivery: None,
+                    delivery_history: Vec::new(),
                 });
                 s.persist();
                 Ok(id)
@@ -1058,6 +1118,46 @@ impl TaskScheduler {
             s.persist();
             true
         })
+    }
+
+    /// 回写一次投递回执（由真正投递载荷的宿主调用）。
+    ///
+    /// `tick` 只产生候选事件并推进 `last_run`/`run_count`/`next_run`，投递结果
+    /// 由宿主在**真正投递之后**回写：成功、忙碌跳过、策略跳过、执行失败都留痕，
+    /// 否则用户在任务表上只看到「跑过 N 次」，无法分辨哪次根本没投出去。
+    ///
+    /// 锁内先重读磁盘再改（`with_table_lock`），避免把别的宿主刚推进的
+    /// `run_count` 用本进程旧快照覆盖；历史按 [`MAX_DELIVERY_HISTORY`] 截断，
+    /// 最新的排在最前。
+    pub fn record_delivery(
+        &mut self,
+        task_id: &str,
+        outcome: DeliveryOutcome,
+        detail: Option<String>,
+    ) -> bool {
+        self.with_table_lock(false, |s| {
+            let Some(task) = s.tasks.iter_mut().find(|t| t.id == task_id) else {
+                return false;
+            };
+            let receipt = DeliveryReceipt {
+                at: Utc::now().to_rfc3339(),
+                outcome,
+                detail: detail.filter(|d| !d.trim().is_empty()),
+            };
+            task.last_delivery = Some(receipt.clone());
+            task.delivery_history.insert(0, receipt);
+            task.delivery_history.truncate(MAX_DELIVERY_HISTORY);
+            s.persist();
+            true
+        })
+    }
+
+    /// 读取某任务的投递历史（最新在前）；任务不存在返回 `None`。
+    pub fn delivery_history(&self, task_id: &str) -> Option<&[DeliveryReceipt]> {
+        self.tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.delivery_history.as_slice())
     }
 
     /// 就地更新任务的可改字段；返回是否命中。
@@ -2224,5 +2324,102 @@ mod tests {
             SchedulerRunner::next_wake_secs(None),
             DYNAMIC_WAKE_SEGMENT_SECS
         );
+    }
+
+    /// 投递回执必须落盘且跨实例可见：宿主在投递后回写，`/tasks`、`schedule list`
+    /// 由任意进程读取同一份任务表都能看到「上次到底投没投出去」。
+    #[test]
+    fn test_record_delivery_persists_and_is_bounded() {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-sched-delivery-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("scheduled_tasks.json");
+        let _ = std::fs::remove_file(&path);
+
+        let mut sched = TaskScheduler::from_path(&path);
+        let id = sched
+            .add_interval_task("回执".to_string(), "5m", "/status".to_string(), None)
+            .unwrap();
+        assert!(sched.record_delivery(&id, DeliveryOutcome::Delivered, None));
+
+        // 另一个实例（模拟别的宿主/进程）能读到同一条回执
+        let reloaded = TaskScheduler::from_path(&path);
+        let history = reloaded.delivery_history(&id).expect("任务应存在");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].outcome, DeliveryOutcome::Delivered);
+        assert!(history[0].detail.is_none(), "空白 detail 应被过滤成 None");
+
+        // 超过上限后只保留最新 MAX_DELIVERY_HISTORY 条，且最新在前
+        for i in 0..(MAX_DELIVERY_HISTORY + 5) {
+            assert!(sched.record_delivery(&id, DeliveryOutcome::Busy, Some(format!("第 {i} 次")),));
+        }
+        let task = sched.list_tasks().iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.delivery_history.len(), MAX_DELIVERY_HISTORY);
+        assert_eq!(
+            task.last_delivery.as_ref().unwrap().detail.as_deref(),
+            Some(format!("第 {} 次", MAX_DELIVERY_HISTORY + 4).as_str())
+        );
+
+        // 未命中任务 id 不 panic、不写盘
+        assert!(!sched.record_delivery("missing", DeliveryOutcome::Failed, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧任务表（没有 `last_delivery` / `delivery_history` 键）必须能原样加载，
+    /// 反向也不能因为新字段让旧版本宿主读不动完整表（未知键被忽略）。
+    #[test]
+    fn test_legacy_task_table_without_delivery_fields_loads() {
+        let dir =
+            std::env::temp_dir().join(format!("sinocode-sched-legacy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("scheduled_tasks.json");
+        let legacy = serde_json::json!({
+            "next_task_seq": 1,
+            "tasks": [{
+                "id": "once_1",
+                "name": "旧任务",
+                "schedule": { "type": "once", "delay_seconds": 60 },
+                "command": "/status",
+                "args": null,
+                "enabled": true,
+                "last_run": null,
+                "next_run": null,
+                "run_count": 0,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "new_session": false,
+                "channel": null
+            }]
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+
+        let sched = TaskScheduler::from_path(&path);
+        let task = sched.list_tasks().first().expect("旧任务应被加载");
+        assert!(task.last_delivery.is_none());
+        assert!(task.delivery_history.is_empty());
+        assert_eq!(task.command, "/status");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 无回执时不写出新键：旧版本宿主读到的是原有字节形状（前向兼容）。
+    #[test]
+    fn test_task_without_receipt_serializes_without_new_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinocode-sched-delivery-json-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("scheduled_tasks.json");
+        let _ = std::fs::remove_file(&path);
+
+        let mut sched = TaskScheduler::from_path(&path);
+        sched
+            .add_interval_task("无回执".to_string(), "5m", "/status".to_string(), None)
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("last_delivery") && !raw.contains("delivery_history"),
+            "未触发过的任务不应写出回执字段: {raw}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

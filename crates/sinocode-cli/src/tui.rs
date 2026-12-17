@@ -6778,15 +6778,28 @@ impl Drop for TerminalGuard {
 fn enqueue_triggered_task(
     follow_ups: &Arc<Mutex<VecDeque<String>>>,
     tx: &mpsc::UnboundedSender<AppEvent>,
+    scheduler: Option<&sinocode_core::scheduler::SharedTaskScheduler>,
     task_id: &str,
     command: &str,
     new_session: bool,
 ) {
+    // 投递回执：入队即视为已交付（真正执行失败由后续轮次暴露），
+    // 「结束会话被跳过」单独记 Skipped——否则任务表只显示「跑过 N 次」。
+    let record = |outcome: sinocode_core::scheduler::DeliveryOutcome, detail: Option<String>| {
+        if let Some(scheduler) = scheduler {
+            let mut guard = scheduler.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record_delivery(task_id, outcome, detail);
+        }
+    };
     match crate::repl::pump::plan_payload(command, false) {
         crate::repl::pump::Payload::EndSession => {
             let _ = tx.send(AppEvent::CommandNotice(format!(
                 "⚠ 定时任务 {task_id} 的载荷「{command}」会结束会话，已跳过（下次到期仍会提示）"
             )));
+            record(
+                sinocode_core::scheduler::DeliveryOutcome::Skipped,
+                Some("载荷会结束会话，已跳过".to_string()),
+            );
         }
         _ => {
             let mut queue = follow_ups.lock().unwrap_or_else(|e| e.into_inner());
@@ -6803,6 +6816,15 @@ fn enqueue_triggered_task(
                 "⏰ 定时任务 {task_id} 触发：{command}"
             )));
             queue.push_back(command.to_string());
+            drop(queue);
+            record(
+                sinocode_core::scheduler::DeliveryOutcome::Delivered,
+                Some(if new_session {
+                    "已入队（新建会话）".to_string()
+                } else {
+                    "已入队".to_string()
+                }),
+            );
         }
     }
 }
@@ -7059,6 +7081,7 @@ pub async fn run_tui(
     if let Some(scheduler) = app.scheduler.clone() {
         let follow_ups = app.follow_ups.clone();
         let trigger_tx = tx.clone();
+        let receipt_scheduler = app.scheduler.clone();
         let runner = sinocode_core::SchedulerRunner::new(scheduler);
         // 宿主感知版（start_dynamic_hosted）：TUI 与 GUI / REPL 是不同进程却共享
         // ~/.sinocode/scheduled_tasks.json，靠触发宿主锁保证「同一时刻只有一个宿主
@@ -7075,7 +7098,14 @@ pub async fn run_tui(
                 else {
                     return;
                 };
-                enqueue_triggered_task(&follow_ups, &trigger_tx, &task_id, &command, new_session);
+                enqueue_triggered_task(
+                    &follow_ups,
+                    &trigger_tx,
+                    receipt_scheduler.as_ref(),
+                    &task_id,
+                    &command,
+                    new_session,
+                );
             })
             .await;
         scheduler_handle = Some(handle);

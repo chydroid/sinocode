@@ -102,7 +102,7 @@ pub(crate) fn handle_schedule(action: ScheduleAction) -> anyhow::Result<()> {
                     }
                 };
                 println!(
-                    "{} | {} | {} | command={} | enabled={} | next_run={:?} | runs={}{}",
+                    "{} | {} | {} | command={} | enabled={} | next_run={:?} | runs={} | last={}{}",
                     task.id,
                     task.name,
                     describe(&task.schedule),
@@ -110,8 +110,37 @@ pub(crate) fn handle_schedule(action: ScheduleAction) -> anyhow::Result<()> {
                     task.enabled,
                     task.next_run,
                     task.run_count,
+                    match &task.last_delivery {
+                        Some(r) => match &r.detail {
+                            Some(d) => format!("{}@{}({})", r.outcome.label(), r.at, d),
+                            None => format!("{}@{}", r.outcome.label(), r.at),
+                        },
+                        None => "never".to_string(),
+                    },
                     extra
                 );
+            }
+        }
+        ScheduleAction::History { id } => {
+            let history = scheduler
+                .list_tasks()
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.delivery_history.clone());
+            let Some(history) = history else {
+                println!("未找到任务 {id}");
+                return Ok(());
+            };
+            if history.is_empty() {
+                println!("任务 {id} 还没有投递回执（未触发过，或旧版本宿主未回写）");
+                return Ok(());
+            }
+            println!("任务 {id} 最近 {} 次投递（最新在前）：", history.len());
+            for r in history {
+                match r.detail {
+                    Some(d) => println!("  {} {} {}", r.at, r.outcome.label(), d),
+                    None => println!("  {} {}", r.at, r.outcome.label()),
+                }
             }
         }
         ScheduleAction::Remove { id } => {

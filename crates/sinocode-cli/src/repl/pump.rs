@@ -17,9 +17,21 @@
 use super::*;
 use crate::slash::reset_conversation_for_new_session;
 use sinocode_core::ambient;
-use sinocode_core::scheduler::SchedulerEvent;
+use sinocode_core::scheduler::{DeliveryOutcome, SchedulerEvent, SharedTaskScheduler};
 
-/// 单段最长等待（秒）：单调时钟换算 + 分段重查
+/// 回写一次投递回执（失败/忙碌/跳过都要留痕，否则任务表只显示「跑过 N 次」）。
+///
+/// 取锁失败（毒化）仍取回数据；任务已被删除时 `record_delivery` 返回 false，忽略。
+fn record_delivery_receipt(
+    scheduler: &SharedTaskScheduler,
+    task_id: &str,
+    outcome: DeliveryOutcome,
+    detail: Option<String>,
+) {
+    let mut guard = scheduler.lock().unwrap_or_else(|e| e.into_inner());
+    guard.record_delivery(task_id, outcome, detail);
+}
+
 ///
 /// `tokio::time::Instant` 走单调钟，机器休眠期间不推进；若按「距到期还有多久」
 /// 一次性睡过去，唤醒点会整体延后一个休眠时长。分段重查的代价只是每分钟 3 次的
@@ -195,17 +207,46 @@ pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -
             println!("🆕 定时任务 {task_id}：已新建会话，接下来在本会话执行载荷");
         }
         match planned {
-            Payload::EndSession => println!(
-                "⚠ 定时任务 {task_id} 的载荷「{command}」会结束会话，不自动执行（本轮已跳过，下次到期仍会提示）"
-            ),
-            Payload::NeedsConsole => println!(
-                "⏭ 定时任务 {task_id} 的载荷「{command}」需要控制台交互，空闲唤醒时跳过（本次不执行；回到提示符后可手动运行）"
-            ),
+            Payload::EndSession => {
+                println!(
+                    "⚠ 定时任务 {task_id} 的载荷「{command}」会结束会话，不自动执行（本轮已跳过，下次到期仍会提示）"
+                );
+                record_delivery_receipt(
+                    &session.scheduler,
+                    &task_id,
+                    DeliveryOutcome::Skipped,
+                    Some("载荷会结束会话，已跳过".to_string()),
+                );
+            }
+            Payload::NeedsConsole => {
+                println!(
+                    "⏭ 定时任务 {task_id} 的载荷「{command}」需要控制台交互，空闲唤醒时跳过（本次不执行；回到提示符后可手动运行）"
+                );
+                record_delivery_receipt(
+                    &session.scheduler,
+                    &task_id,
+                    DeliveryOutcome::Skipped,
+                    Some("需要控制台交互，空闲唤醒时跳过".to_string()),
+                );
+            }
             Payload::Slash(cmd) => {
                 println!("\n⏰ 定时任务 {task_id} 触发：{cmd}");
                 // 返回值 false 表示命令要求退出 REPL；泵不替用户结束会话，只提示。
                 if !handle_slash_command(cmd, session).await {
                     println!("⚠ 定时任务 {task_id} 的载荷请求结束会话，已忽略；REPL 继续。");
+                    record_delivery_receipt(
+                        &session.scheduler,
+                        &task_id,
+                        DeliveryOutcome::Skipped,
+                        Some("载荷请求结束会话，已忽略".to_string()),
+                    );
+                } else {
+                    record_delivery_receipt(
+                        &session.scheduler,
+                        &task_id,
+                        DeliveryOutcome::Delivered,
+                        Some(format!("斜杠命令 {cmd}")),
+                    );
                 }
             }
             Payload::Dsh(cmd) => {
@@ -213,12 +254,39 @@ pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -
                 // plan_payload 已判定为 dsh 命令，parse 必然命中
                 if let Some(dsh_cmd) = sinocode_plugins::parse_dsh_command(cmd) {
                     handle_dsh_command(dsh_cmd, session).await;
+                    record_delivery_receipt(
+                        &session.scheduler,
+                        &task_id,
+                        DeliveryOutcome::Delivered,
+                        Some("dsh 命令".to_string()),
+                    );
+                } else {
+                    record_delivery_receipt(
+                        &session.scheduler,
+                        &task_id,
+                        DeliveryOutcome::Failed,
+                        Some("dsh 命令解析失败".to_string()),
+                    );
                 }
             }
             Payload::Prompt(text) => {
                 println!("\n⏰ 定时任务 {task_id} 触发：{text}");
-                if let Err(e) = session.process_user_message(text).await {
-                    println!("⚠ 定时任务 {task_id} 执行失败: {e}");
+                match session.process_user_message(text).await {
+                    Ok(()) => record_delivery_receipt(
+                        &session.scheduler,
+                        &task_id,
+                        DeliveryOutcome::Delivered,
+                        None,
+                    ),
+                    Err(e) => {
+                        println!("⚠ 定时任务 {task_id} 执行失败: {e}");
+                        record_delivery_receipt(
+                            &session.scheduler,
+                            &task_id,
+                            DeliveryOutcome::Failed,
+                            Some(format!("{e}")),
+                        );
+                    }
                 }
             }
         }
