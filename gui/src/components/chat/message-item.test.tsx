@@ -1,7 +1,9 @@
 import React from "react";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import { I18nProvider } from "../../i18n";
+import { ThemeProvider } from "../../contexts/ThemeContext";
 import type { ToolCallDisplayItem, ChatDisplayItem } from "../../utils/chatTransformers";
 import { MessageItem } from "./message-item";
 
@@ -330,5 +332,63 @@ describe("process_collapse（执行过程）内的工具卡片可展开", () => 
     expect(onToggleExpand).toHaveBeenLastCalledWith("0"); // index-1+ci = 1-1+0
     fireEvent.click(screen.getByText("第二步"));
     expect(onToggleExpand).toHaveBeenLastCalledWith("1");
+  });
+});
+
+describe("消息级反馈按钮（#11）", () => {
+  beforeEach(() => {
+    // ThemeProvider 初始化会读系统主题，jsdom 没有 matchMedia，必须补桩
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+  });
+  const assistantItem = (messageId?: string): ChatDisplayItem =>
+    ({ type: "assistant", content: "这是回答", messageId }) as ChatDisplayItem;
+
+  const renderAssistant = (item: ChatDisplayItem) =>
+    render(
+      <ThemeProvider>
+        <I18nProvider>
+          <MessageItem
+            item={item}
+            index={0}
+            isStreaming={false}
+            isExpanded={false}
+            onToggleExpand={vi.fn()}
+            onApproval={vi.fn()}
+            isRunning={false}
+          />
+        </I18nProvider>
+      </ThemeProvider>
+    );
+
+  it("带 messageId 时渲染赞/踩按钮并调用 submit_message_feedback", () => {
+    const mocked = invoke as unknown as ReturnType<typeof vi.fn>;
+    mocked.mockClear();
+    mocked.mockResolvedValue(undefined);
+    renderAssistant(assistantItem("m-1"));
+    fireEvent.click(screen.getByLabelText("这条回答有帮助"));
+    expect(mocked).toHaveBeenCalledWith("submit_message_feedback", {
+      messageId: "m-1",
+      rating: "up",
+    });
+    fireEvent.click(screen.getByLabelText("这条回答不够好"));
+    expect(mocked).toHaveBeenLastCalledWith("submit_message_feedback", {
+      messageId: "m-1",
+      rating: "down",
+    });
+  });
+
+  it("没有 messageId 时不渲染反馈按钮", () => {
+    renderAssistant(assistantItem(undefined));
+    expect(screen.queryByLabelText("这条回答有帮助")).toBeNull();
+    expect(screen.queryByLabelText("这条回答不够好")).toBeNull();
   });
 });

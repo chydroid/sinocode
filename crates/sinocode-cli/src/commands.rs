@@ -1615,6 +1615,7 @@ fn trajectory_kind(event: &sinocode_core::trajectory::TrajectoryEvent) -> &'stat
         E::ToolCall { .. } => "tool_call",
         E::TurnComplete { .. } => "turn_complete",
         E::RunEnd { .. } => "run_end",
+        E::MessageFeedback { .. } => "message_feedback",
     }
 }
 
@@ -1672,6 +1673,17 @@ fn trajectory_summary(event: &sinocode_core::trajectory::TrajectoryEvent) -> Str
         }
         E::TurnComplete { no_content } => format!("no_content={}", no_content),
         E::RunEnd { reason } => format!("reason={}", reason),
+        E::MessageFeedback {
+            message_id,
+            rating,
+            category,
+            ..
+        } => format!(
+            "{} {} {}",
+            rating,
+            truncate_chars(message_id, 40),
+            category.as_deref().unwrap_or("-")
+        ),
     }
 }
 

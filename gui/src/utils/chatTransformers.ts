@@ -118,6 +118,8 @@ export type ChatDisplayItem = (
       type: "user";
       content: string;
       timestamp?: string;
+      /** 持久化消息稳定 id（#11 消息级反馈定位键）；仅从会话消息映射来的项才有 */
+      messageId?: string;
       /** 用户消息附带的多模态图像（media_type + base64 data），UI 展示缩略图 */
       images?: Array<{ media_type: string; data: string }>;
     }
@@ -126,6 +128,8 @@ export type ChatDisplayItem = (
       content: string;
       reasoning?: string;
       timestamp?: string;
+      /** 持久化消息稳定 id（#11 消息级反馈定位键）；仅从会话消息映射来的项才有 */
+      messageId?: string;
       /**
        * 仅当该助手消息是**本轮真正的最后一条总结**（run 结束/收官时由 done/finalize 明确标记）为 true。
        * 用途：防止模型在任务中段自行输出 `<summary-start>`（如逐阶段进度总结）被误渲染成「任务完成」卡片。
@@ -509,8 +513,9 @@ export function displayItemsFromMessages(
   const items: ChatDisplayItem[] = messages
     .filter((m) => m.content.trim().length > 0)
     .map((m): ChatDisplayItem => {
-      if (m.role === "user") return { type: "user", content: m.content, timestamp: m.timestamp };
-      if (m.role === "assistant") return { type: "assistant", content: m.content, timestamp: m.timestamp };
+      const messageId = m.id ?? undefined;
+      if (m.role === "user") return { type: "user", content: m.content, timestamp: m.timestamp, messageId };
+      if (m.role === "assistant") return { type: "assistant", content: m.content, timestamp: m.timestamp, messageId };
       return { type: "system", content: m.content };
     });
   // v1.0.197：为「工具调用之后流出」的最后一条助手消息补 <summary-start> 标志。
@@ -645,7 +650,8 @@ export function backfillOriginalTimestamps(
       if (idx >= 0) {
         usedUser.add(idx);
         lastTs = userMsgs[idx].timestamp;
-        result.push({ ...item, timestamp: lastTs });
+        const mid = userMsgs[idx].id ?? undefined;
+        result.push({ ...item, timestamp: lastTs, messageId: item.messageId ?? mid });
       } else {
         result.push({ ...item, timestamp: lastTs ?? fallbackTs });
       }
@@ -655,7 +661,8 @@ export function backfillOriginalTimestamps(
       if (idx >= 0) {
         usedAsst.add(idx);
         lastTs = asstMsgs[idx].timestamp;
-        result.push({ ...item, timestamp: lastTs });
+        const mid = asstMsgs[idx].id ?? undefined;
+        result.push({ ...item, timestamp: lastTs, messageId: item.messageId ?? mid });
       } else {
         result.push({ ...item, timestamp: lastTs ?? fallbackTs });
       }

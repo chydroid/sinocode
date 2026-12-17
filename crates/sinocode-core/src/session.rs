@@ -965,6 +965,7 @@ impl Session {
             // P4：携带运行时条目树（空树省略，旧会话零迁移）
             entry_tree: (!self.agent_loop.entry_tree().is_empty())
                 .then(|| self.agent_loop.entry_tree().clone()),
+            message_feedback: Vec::new(),
         }
     }
 }

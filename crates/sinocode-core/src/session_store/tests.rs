@@ -286,6 +286,8 @@ fn test_export_markdown() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     let md = SessionStore::export_markdown(&data);
@@ -323,6 +325,8 @@ fn test_export_markdown_no_title() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     let md = SessionStore::export_markdown(&data);
@@ -364,6 +368,8 @@ fn test_export_markdown_with_tool_calls() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     let md = SessionStore::export_markdown(&data);
@@ -396,6 +402,8 @@ fn test_export_json() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     let json = SessionStore::export_json(&data).unwrap();
@@ -435,6 +443,8 @@ fn test_session_data_roundtrip() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     let json = serde_json::to_string(&data).unwrap();
@@ -475,6 +485,8 @@ fn test_extract_metadata() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     let json = serde_json::to_string(&data).unwrap();
@@ -692,6 +704,8 @@ async fn test_concurrent_save_same_session() {
             task_events: Vec::new(),
             entry_tree: None,
             project_root: None,
+
+            message_feedback: Vec::new(),
         };
         handles.push(tokio::spawn(async move {
             store_clone.save_data(&data).await.expect("并发保存失败")
@@ -780,6 +794,8 @@ async fn test_concurrent_save_different_sessions() {
             task_events: Vec::new(),
             entry_tree: None,
             project_root: None,
+
+            message_feedback: Vec::new(),
         };
         handles.push(tokio::spawn(async move {
             store_clone.save_data(&data).await.expect("保存失败");
@@ -829,6 +845,8 @@ async fn test_bak_backup_created_on_save() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     // 第一次保存（无 .bak 生成，因为文件不存在）
@@ -936,6 +954,7 @@ fn build_jsonl_test_data() -> SessionData {
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
         entry_tree: None,
+        message_feedback: Vec::new(),
     };
     data.config.working_dir = Some("./test-cwd".to_string());
     data.messages = create_test_messages();
@@ -1199,6 +1218,7 @@ fn session_data_with_task_events(events: Vec<crate::task::TaskEventLine>) -> Ses
         task_events: events,
         entry_tree: None,
         project_root: None,
+        message_feedback: Vec::new(),
     }
 }
 
@@ -1985,6 +2005,7 @@ fn p4_session_data() -> SessionData {
             }],
         }),
         project_root: None,
+        message_feedback: Vec::new(),
     }
 }
 

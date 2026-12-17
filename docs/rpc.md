@@ -27,6 +27,7 @@ sinocode --mode rpc
 | `get_messages` | — | 返回 `messages: [{role, content}]` |
 | `set_approval` | `enabled: bool`，可选 `timeout_ms: number` | opt-in 客户端审批：`enabled: true` 后审批请求走 `approval_request` 出站行；**默认关**（自动批准，旧客户端字节行为不变） |
 | `approval_response` | `request_id: string`，`decision: allowed_once \| rejected \| cancelled` | 对 `approval_request` 的裁决回包；未知/已失效 `request_id` 返回 `success=false` |
+| `message_feedback` | `message_id: string`（可为 `last` = 最后一条助手消息）、`rating: up \| down`，可选 `category: accuracy \| style \| completeness \| safety \| other`、`note: string`（≤500 字符，脱敏后写入） | 写一条消息级反馈到轨迹审计流（`message_feedback` kind）；**不进模型历史、不触发推理**；未知 `message_id` 返回 `success=false` |
 
 ```json
 {"id":"1","type":"prompt","message":"列出 src 下的文件"}

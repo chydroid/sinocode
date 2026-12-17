@@ -471,6 +471,8 @@ pub(crate) async fn persist_session_snapshot(
             .as_ref()
             .and_then(|d| d.project_root.clone())
             .or(project_root),
+
+        message_feedback: Vec::new(),
     };
     if let Err(e) = session_store.save_data(&session_data).await {
         tracing::warn!("保存会话快照失败: {}", e);
@@ -556,6 +558,8 @@ pub(crate) async fn persist_messages_now(state: &Arc<AppState>, session_id: &str
         // P4：保留已有条目树（同上，GUI UI 未接线先透传保真）
         entry_tree: existing_data.as_ref().and_then(|d| d.entry_tree.clone()),
         project_root: existing_data.as_ref().and_then(|d| d.project_root.clone()),
+
+        message_feedback: Vec::new(),
     };
     if let Err(e) = state.session_store.save_data(&session_data).await {
         tracing::warn!("持久化会话失败: {}", e);

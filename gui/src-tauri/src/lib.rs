@@ -1330,6 +1330,7 @@ Start-Sleep -Milliseconds 300
                                                     .as_ref()
                                                     .and_then(|d| d.project_root.clone())
                                                     .or(close_project_root),
+                                                message_feedback: Vec::new(),
                                             };
                                         if let Err(e) = session_store.save_data(&session_data).await
                                         {
@@ -1390,6 +1391,7 @@ Start-Sleep -Milliseconds 300
             // 对话（Agent 集成）
             commands::chat::send_message,
             commands::chat::get_messages,
+            commands::chat::submit_message_feedback,
             commands::chat::stop_inference,
             commands::chat::set_session_interrupt,
             commands::chat::health_check,

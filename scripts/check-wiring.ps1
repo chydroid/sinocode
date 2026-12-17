@@ -208,6 +208,14 @@ $contracts = @(
         note = 'trajectory 必须有真实读取入口（CLI session trajectory）；只写不读等于审计流不可消费'
     },
     @{
+        id = 'message-feedback-write'; needle = 'message_feedback::submit('; minFiles = 3
+        note = '消息级反馈必须在 CLI /feedback、RPC message_feedback、GUI submit_message_feedback 三路都接真实写入口'
+    },
+    @{
+        id = 'message-feedback-persist'; needle = 'message_feedback::latest_per_message('; minFiles = 1
+        note = 'SessionData.message_feedback 必须在保存时由轨迹派生（按 message_id 取最新），否则会话侧永远为空'
+    },
+    @{
         id = 'media-tool-registration'; needle = 'register_media_tools('; minFiles = 5
         note = 'spawn_image / spawn_video 必须在 GUI / CLI 主入口 / provider_factory / headless / server 五个生产装配点注册；缺一路则该前端的文本模型无法协调生图/视频'
     },

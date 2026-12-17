@@ -132,6 +132,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                 handle_runbook(session);
                 return true;
             }
+            SlashCommand::Feedback => {
+                // #11：消息级反馈只落轨迹审计流，绝不进入模型历史。
+                handle_feedback(session, &slash_args);
+                return true;
+            }
             SlashCommand::Reload => {
                 // 对标 Pi `/reload`：hooks / 扩展 / skills / 提示词 / 项目配置
                 // 一次热重载，并按 SessionStop → 重建 → SessionStart 通知扩展。

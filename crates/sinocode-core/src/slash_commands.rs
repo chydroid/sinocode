@@ -108,6 +108,8 @@ pub enum SlashCommand {
     /// CLI 本地执行并发起落盘，不调用模型。GUI/TUI 本轮未接入：枚举里保留命令名，
     /// 是为了让 `/runbook` 的解析、帮助与接线契约保持一致，后续接入无需再改协议。
     Runbook,
+    /// 消息级反馈（评分/分类/备注，不进模型历史；/feedback <message_id|last> <up|down> [--category X] [--note 文本]）
+    Feedback,
     /// 自定义命令
     Custom(String),
 }
@@ -166,6 +168,7 @@ impl SlashCommand {
             "checkout" | "co" | "switch-branch" => Self::Checkout,
             "context-edit" | "edit-ctx" | "ctx-edit" => Self::ContextEdit,
             "runbook" => Self::Runbook,
+            "feedback" | "rate" => Self::Feedback,
             other => Self::Custom(other.to_string()),
         };
 
@@ -211,6 +214,7 @@ impl SlashCommand {
             Self::Checkout => "checkout",
             Self::ContextEdit => "context-edit",
             Self::Runbook => "runbook",
+            Self::Feedback => "feedback",
             Self::Custom(name) => name,
         }
     }
@@ -254,6 +258,7 @@ impl SlashCommand {
             Self::Checkout => "切换到指定分支（/checkout <分支ID>，支持前缀匹配）",
             Self::ContextEdit => "追加式上下文编辑：/context-edit <消息ID|#N> [--clear|<新内容>]，--undo <编辑ID> 撤销",
             Self::Runbook => "生成系统变更 runbook（CLI 本地执行；GUI/TUI 暂未接入）",
+            Self::Feedback => "消息级反馈：评分/分类/备注（不进模型历史，只落轨迹审计流）",
             Self::Custom(_) => "自定义命令",
         }
     }
@@ -297,6 +302,7 @@ impl SlashCommand {
             Self::Checkout,
             Self::ContextEdit,
             Self::Runbook,
+            Self::Feedback,
         ]
     }
 }
@@ -408,6 +414,13 @@ pub fn build_prompt(
         SlashCommand::Runbook => (
             "生成系统变更 runbook 是 CLI 本地操作：请在 REPL 中执行 /runbook（不调用模型，\
              GUI/TUI 暂未接入）。"
+                .to_string(),
+            vec![],
+        ),
+        // #11：CLI 本地写入轨迹反馈并 return，不会走到这里；保留端中性兜底，
+        // 避免 GUI 等其它命令源引用 build_prompt 时缺分支（反馈不进模型历史）。
+        SlashCommand::Feedback => (
+            "消息级反馈是本地操作（/feedback），不会发送给模型；请在 CLI 或 GUI 中使用。"
                 .to_string(),
             vec![],
         ),
@@ -1183,6 +1196,7 @@ pub fn list_commands() -> Vec<(SlashCommand, &'static str)> {
                 SlashCommand::Checkout => "切换到指定分支（支持前缀匹配）",
                 SlashCommand::ContextEdit => "追加式上下文编辑（未来请求生效，原始历史不变）",
                 SlashCommand::Runbook => "生成系统变更 runbook（CLI 本地执行；GUI/TUI 暂未接入）",
+                SlashCommand::Feedback => "消息级反馈（评分/分类/备注，不进模型历史）",
                 SlashCommand::Custom(_) => "",
             };
             (cmd, desc)
@@ -1244,6 +1258,7 @@ pub fn list_commands_with_category() -> Vec<CommandInfo> {
                 | SlashCommand::Checkout
                 | SlashCommand::ContextEdit => "utility",
                 SlashCommand::Runbook => "utility",
+                SlashCommand::Feedback => "utility",
                 SlashCommand::Custom(_) => return None,
             };
             Some(CommandInfo {

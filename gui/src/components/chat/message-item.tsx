@@ -3,6 +3,7 @@
 // =============================================================================
 
 import { useState, useEffect, memo } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   FiChevronDown,
   FiChevronRight,
@@ -11,6 +12,8 @@ import {
   FiCpu,
   FiLink,
   FiCopy,
+  FiThumbsUp,
+  FiThumbsDown,
 } from "react-icons/fi";
 import { useI18n } from "../../i18n";
 import { toast } from "../Toast";
@@ -378,6 +381,18 @@ export const MessageItem = memo(
         toast("success", t("chat.copy.success"));
       });
     };
+    // 消息级反馈（#11）：只写后端审计流（trajectory），不触发新一轮推理、不改消息历史。
+    // 后端无活动会话或校验失败时按错误提示，绝不静默丢弃。
+    const handleFeedback = (messageId: string, rating: "up" | "down") => {
+      invoke("submit_message_feedback", { messageId, rating })
+        .then(() => {
+          toast("success", t("chat.feedback.saved"));
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          toast("error", `${t("chat.feedback.failed")}: ${msg}`);
+        });
+    };
     switch (item.type) {
       case "user": {
         const userTime = formatMessageTime(item.timestamp);
@@ -499,6 +514,30 @@ export const MessageItem = memo(
                 >
                   <FiCopy className="w-3 h-3" />
                 </button>
+              )}
+              {!isStreaming && item.messageId && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleFeedback(item.messageId!, "up")}
+                    data-tooltip={t("chat.feedback.up")}
+                    data-tooltip-pos="top"
+                    aria-label={t("chat.feedback.up")}
+                    className="shrink-0 flex items-center text-text-tertiary hover:text-accent transition-colors select-none"
+                  >
+                    <FiThumbsUp className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleFeedback(item.messageId!, "down")}
+                    data-tooltip={t("chat.feedback.down")}
+                    data-tooltip-pos="top"
+                    aria-label={t("chat.feedback.down")}
+                    className="shrink-0 flex items-center text-text-tertiary hover:text-accent transition-colors select-none"
+                  >
+                    <FiThumbsDown className="w-3 h-3" />
+                  </button>
+                </>
               )}
             </div>
           </div>

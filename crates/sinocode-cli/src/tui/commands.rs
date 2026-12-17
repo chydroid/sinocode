@@ -2981,6 +2981,7 @@ pub(crate) fn make_session_data(
         task_events: Vec::new(),
         entry_tree: None,
         project_root: Some(project_root.to_string()),
+        message_feedback: Vec::new(),
     }
 }
 

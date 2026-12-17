@@ -434,6 +434,7 @@ async fn send_message_impl(
                 .as_ref()
                 .and_then(|d| d.project_root.clone())
                 .or(current_project_root),
+            message_feedback: Vec::new(),
         };
         if let Err(e) = state.session_store.save_data(&session_data).await {
             tracing::warn!("增量保存会话失败（用户消息阶段）: {}", e);
@@ -2303,6 +2304,7 @@ pub(crate) async fn get_messages(
     Ok(messages
         .iter()
         .map(|m| ChatMessageData {
+            id: m.id.clone(),
             role: m.role.clone(),
             content: m.content.as_text(),
             tool_calls: m.tool_calls.as_ref().map(|tcs| {
@@ -2316,6 +2318,43 @@ pub(crate) async fn get_messages(
             }),
         })
         .collect())
+}
+
+/// 提交消息级反馈（#11）：`up` / `down` + 可选分类/备注。
+///
+/// 唯一写入路径是 `sinocode_core::message_feedback::submit`（→ 轨迹审计流）；
+/// 反馈**不进模型历史、不触发新一轮推理**，因此这里只写审计流并回执，
+/// 不回写 `current_messages`。会话侧 `SessionData.message_feedback` 由
+/// `SessionStore::save_data` 在保存时按 `message_id` 派生最新结论。
+#[tauri::command]
+pub(crate) async fn submit_message_feedback(
+    state: tauri::State<'_, Arc<AppState>>,
+    message_id: String,
+    rating: String,
+    category: Option<String>,
+    note: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let session_id = state
+        .current_session_id
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "当前没有活动会话，无法提交反馈".to_string())?;
+    let fb = sinocode_core::message_feedback::submit(
+        &session_id,
+        &message_id,
+        &rating,
+        category.as_deref(),
+        note.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "sessionId": fb.session_id,
+        "messageId": fb.message_id,
+        "rating": fb.rating.as_str(),
+        "category": fb.category,
+        "note": fb.note,
+    }))
 }
 
 /// 用户实际打出的斜杠命令名（去掉 `/`、参数与大小写）。

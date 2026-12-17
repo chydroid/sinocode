@@ -645,6 +645,12 @@ pub struct SessionData {
     /// 重派生（`{session_id}/branch/{n}/{j}`），保证跨进程稳定可定位。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_tree: Option<crate::session_tree::RuntimeEntryTree>,
+    /// #11 消息级反馈：每条消息只保留最新一条（按 `message_id` 覆盖写）。
+    ///
+    /// 会话侧只存当前结论（历史结论在轨迹审计流里）；空时整字段省略，
+    /// 无反馈的旧会话文件字节不变。反馈**绝不**进入 `messages` / provider 请求体。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_feedback: Vec<crate::message_feedback::MessageFeedback>,
 }
 
 impl SessionData {
@@ -689,6 +695,7 @@ impl SessionData {
             task_events: Vec::new(),
             entry_tree: None,
             project_root: None,
+            message_feedback: Vec::new(),
         }
     }
 }
@@ -938,6 +945,15 @@ impl SessionStore {
         sanitize_messages(&mut data.messages);
         ensure_message_ids(&data.id, &mut data.messages);
 
+        // #11：消息级反馈的唯一写入源是轨迹审计流；会话侧只存「每条消息最新结论」
+        // （按 message_id 覆盖）。保存时从轨迹派生，保证 CLI / RPC / GUI 任一入口
+        // 提交的反馈都能随会话文件持久化；无反馈时保持空表，旧文件字节不变。
+        if data.message_feedback.is_empty() {
+            if let Ok(latest) = crate::message_feedback::latest_per_message(&data.id) {
+                data.message_feedback = latest;
+            }
+        }
+
         // P4（条目树）：空会话没有可锚定的活动路径——分支点与 context_edit
         // 锚点全部指向不存在的消息，保留只会让 `/tree` 列出不可达分支
         // （TUI 的 `/clear` 后退出保存即触发：TUI 无引擎树，只能透传旧值）。
@@ -1024,6 +1040,15 @@ impl SessionStore {
         // 当成用户说过的话回显、被后续轮次误读为指令。
         sanitize_messages(&mut data.messages);
         ensure_message_ids(&data.id, &mut data.messages);
+
+        // #11：消息级反馈的唯一写入源是轨迹审计流；会话侧只存「每条消息最新结论」
+        // （按 message_id 覆盖）。保存时从轨迹派生，保证 CLI / RPC / GUI 任一入口
+        // 提交的反馈都能随会话文件持久化；无反馈时保持空表，旧文件字节不变。
+        if data.message_feedback.is_empty() {
+            if let Ok(latest) = crate::message_feedback::latest_per_message(&data.id) {
+                data.message_feedback = latest;
+            }
+        }
 
         // P4（条目树）：空会话没有可锚定的活动路径——分支点与 context_edit
         // 锚点全部指向不存在的消息，保留只会让 `/tree` 列出不可达分支
@@ -2284,6 +2309,8 @@ impl SessionStore {
                 rewind_undo_snapshot: None,
                 task_events: Vec::new(),
                 entry_tree: None,
+
+                message_feedback: Vec::new(),
             }
         };
         // 头字段覆盖（id/title/parent_session 以头为准，保证一致性）

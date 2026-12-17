@@ -379,6 +379,7 @@ mod tests {
             task_events: Vec::new(),
             entry_tree: None,
             project_root: None,
+            message_feedback: Vec::new(),
         }
     }
 

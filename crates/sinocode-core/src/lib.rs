@@ -56,6 +56,7 @@ pub mod media_tools;
 pub mod memorable_name;
 pub mod memory;
 pub mod memory_graph;
+pub mod message_feedback;
 pub mod message_rewind;
 pub mod mission;
 pub mod model_selection;

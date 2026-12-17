@@ -21,7 +21,10 @@ use std::sync::Mutex;
 use tracing::warn;
 
 /// 轨迹记录 schema 版本（字段布局变更时递增）
-pub const TRAJECTORY_SCHEMA_VERSION: u32 = 1;
+///
+/// v2（#11）：新增 `message_feedback` kind（消息级人工标注，见 `message_feedback` 模块）。
+/// 只增 kind，旧记录（v1）字节不变、仍可解析。
+pub const TRAJECTORY_SCHEMA_VERSION: u32 = 2;
 
 /// 轨迹记录类型
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +71,16 @@ pub enum TrajectoryEvent {
     TurnComplete { no_content: bool },
     /// 一次运行/会话结束
     RunEnd { reason: String },
+    /// 消息级反馈（#11）：评分/分类/备注，纯审计标注，绝不进入模型历史
+    MessageFeedback {
+        session_id: String,
+        message_id: String,
+        rating: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// 写入磁盘的轨迹记录外壳
@@ -352,6 +365,30 @@ pub fn record_run_end(session_id: &str, reason: &str) {
         session_id,
         TrajectoryEvent::RunEnd {
             reason: reason.to_string(),
+        },
+    );
+}
+
+/// 便捷封装：MessageFeedback（#11）
+///
+/// `session_id` 会被写入事件体（离线筛选时无需依赖文件名）；`rating` 由调用方
+/// 校验后传入（`"up"` / `"down"`）。字段 `category` / `note` 省略时**不写出键**，
+/// 旧读者即使遇到未知 kind 也只会跳过该行（`read_session` 容错约定）。
+pub fn record_message_feedback(
+    session_id: &str,
+    message_id: &str,
+    rating: &str,
+    category: Option<&str>,
+    note: Option<&str>,
+) {
+    record(
+        session_id,
+        TrajectoryEvent::MessageFeedback {
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+            rating: rating.to_string(),
+            category: category.map(|s| s.to_string()),
+            note: note.map(|s| s.to_string()),
         },
     );
 }

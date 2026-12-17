@@ -267,6 +267,10 @@ const en: TranslationDict = {
   "chat.copy.link": "Message link copied",
   "chat.copy-link.tooltip": "Copy jump link to this message",
   "chat.copy-message": "Copy this message",
+  "chat.feedback.up": "This answer was helpful",
+  "chat.feedback.down": "This answer was not good",
+  "chat.feedback.saved": "Feedback recorded",
+  "chat.feedback.failed": "Failed to submit feedback",
 
   // #10 Index invalidation
   "repoMap.stale": "Project files changed; the symbol index may be stale",

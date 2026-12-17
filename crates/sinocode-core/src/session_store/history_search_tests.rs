@@ -40,6 +40,8 @@ async fn test_p1_2_rewind_snapshot_persists_through_save_load() {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     store.save_data(&data).await.unwrap();

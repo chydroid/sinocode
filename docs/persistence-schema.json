@@ -10,8 +10,8 @@
     {
       "id": "trajectory_record",
       "path": "~/.sinocode/trajectory/<session_id>.jsonl",
-      "schema_version": 1,
-      "sha256": "72f4df85b04b71e42e8a634f324bcfadd578a493544e43d36e9f63a596060b76",
+      "schema_version": 2,
+      "sha256": "1a3d0138ef34459a3f76f6bffc0ce6a566c3d78e9187edc5287ead901db56724",
       "version_const": "crates/sinocode-core/src/trajectory.rs:TRAJECTORY_SCHEMA_VERSION"
     },
     {

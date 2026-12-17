@@ -11,6 +11,11 @@ use tokio::sync::RwLock;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessageData {
+    /// 消息稳定 id（#11 消息级反馈的定位键）。
+    ///
+    /// 只存在于 GUI DTO 层：`ChatMessage` 的协议序列化有意不输出 id，这里是
+    /// 显式透出给前端的唯一入口；未派生时为空。
+    pub id: Option<String>,
     /// 角色：user / assistant / system / tool
     pub role: String,
     /// 消息内容

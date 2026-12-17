@@ -163,6 +163,8 @@ pub(crate) fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value>
                 .unwrap_or_else(chrono::Utc::now);
             let timestamp_rfc = dt.to_rfc3339();
             serde_json::json!({
+                // #11：消息级反馈的定位键（load 时 ensure_message_ids 已确定性回填）
+                "id": msg.id,
                 "role": msg.role,
                 "content": msg.content.as_text(),
                 "toolCalls": msg.tool_calls,
@@ -1271,6 +1273,7 @@ pub(crate) fn branch_session_data(
         entry_tree: source.entry_tree.clone(),
         // v1.0.438：分支会话继承源会话的项目归属（分支必在同一项目下产生）
         project_root: source.project_root.clone(),
+        message_feedback: Vec::new(),
     }
 }
 
@@ -1397,6 +1400,7 @@ mod session_field_tests {
             // 测试用最小会话：无任务事件流
             task_events: Vec::new(),
             entry_tree: None,
+            message_feedback: Vec::new(),
         }
     }
 

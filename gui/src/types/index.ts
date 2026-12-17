@@ -348,6 +348,8 @@ export interface SessionMetadata {
 
 // 会话消息（历史记录中的消息格式）
 export interface SessionMessage {
+  /** 消息稳定 id（后端 load 时确定性回填，用于消息级反馈定位） */
+  id?: string | null;
   role: string;
   content: string;
   timestamp: string;

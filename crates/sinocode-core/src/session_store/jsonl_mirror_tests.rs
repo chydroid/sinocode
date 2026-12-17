@@ -31,6 +31,7 @@ fn test_data(id: &str, messages: Vec<ChatMessage>) -> SessionData {
         rewind_undo_snapshot: None,
         task_events: Vec::new(),
         entry_tree: None,
+        message_feedback: Vec::new(),
     }
 }
 

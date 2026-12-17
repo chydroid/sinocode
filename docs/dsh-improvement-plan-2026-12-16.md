@@ -257,3 +257,18 @@
   - `trajectory_tool_calls`：`entry: run_single` + `trajectory_exact`（3 行：`model_usage` / `tool_call(read_file)` / `model_usage`），验证真实生产入口写出的轨迹 JSONL 形状稳定。
 - 顺手修复 #15 遗留的 clippy 告警：`persistence_fingerprint.rs` 的 4 个 `assert!(CONST >= 1)` 改为 `const { assert!(...) }`（`assertions_on_constants`，`--all-targets -- -D warnings` 下必红）。
 - 验证：`cargo test -p sinocode-core --lib agent::tests::replay` 2 passed（3 个夹具含新 2 个，普通模式）；`cargo clippy -p sinocode-core --all-targets -- -D warnings` 通过；`check-wiring.ps1` 186 条契约 + 6 条发布链契约 0 失败；`check-docs.ps1`、`check-file-sizes.ps1` 通过。
+
+### #11 消息级反馈（已实施）
+
+落点：`crates/sinocode-core/src/message_feedback.rs`（新）、`trajectory.rs`、`session_store/mod.rs`、`slash_commands.rs`、`crates/sinocode-cli/src/slash/{mod,session}.rs`、`crates/sinocode-cli/src/rpc_mode.rs`、`gui/src-tauri/src/commands/chat.rs`、`gui/src/components/chat/message-item.tsx`、`gui/src/utils/chatTransformers.ts`。
+
+- 轨迹：`TrajectoryEvent::MessageFeedback { session_id, message_id, rating, category, note }` + `record_message_feedback`；`TRAJECTORY_SCHEMA_VERSION` 1→2（只增 kind，旧记录仍可解析，旧夹具字节不变）。持久化指纹清单 `docs/persistence-schema.json` 同步刷新（sha256 + schema_version=2）。
+- `message_feedback.rs`：唯一写入口 `submit()`（校验 rating 别名 up/down、category ∈ {accuracy,style,completeness,safety,other}、note ≤500 字符且经 `log_redact::redact_url_queries` 脱敏 + 控制字符折叠），读侧 `for_session()` / `latest_for_message()`（后写覆盖先写）。
+- 会话侧存储：`SessionData.message_feedback: Vec<MessageFeedback>`（serde 默认空，旧会话文件兼容）；两条保存路径在字段为空时调 `latest_per_message()` 从轨迹派生回填——轨迹仍是唯一写入源，会话文件只是投影。
+- 三路生产入口（全部调用 `message_feedback::submit`）：
+  - CLI `/feedback <message_id|last> <up|down> [--category X] [--note 文本]`（`slash/session.rs::handle_feedback`，纯解析函数独立单测）。
+  - RPC `{"type":"message_feedback", message_id, rating, category?, note?}`（`rpc_mode.rs`，`last` 解析为最后一条助手消息，未知 id 返回 `success=false`），`docs/rpc.md` 请求表已同步。
+  - GUI `submit_message_feedback` Tauri 命令 + 助手气泡 👍/👎 按钮；消息 DTO（`ChatMessageData` / `SessionMessage` / `ChatDisplayItem`）透出持久化 `messageId`（load 时 `ensure_message_ids` 已回填）。
+- 红线保持：反馈**不进模型历史、不触发推理**（`submit` 只写轨迹），旧客户端/旧会话字节行为不变。
+- 接线契约：`check-wiring.ps1` 新增 `message-feedback-write`（`message_feedback::submit(` ≥3 文件）与 `message-feedback-persist`（`message_feedback::latest_per_message(` ≥1 文件）。
+- 回归：`cargo test -p sinocode-core --lib message_feedback` 6 passed；`cargo test -p sinocode-cli message_feedback`（RPC 端到端：写轨迹、`last` 解析、未知 id 拒绝、不进模型历史）passed；`cargo test -p sinocode-core --test persistence_fingerprint` 2 passed；`gui` 的 `message-item.test.tsx` 22 passed（新增赞/踩调用与无 id 不渲染两例）。

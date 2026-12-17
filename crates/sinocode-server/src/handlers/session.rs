@@ -88,6 +88,7 @@ pub async fn create_session(
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+        message_feedback: Vec::new(),
     };
 
     // 序列化并保存到文件

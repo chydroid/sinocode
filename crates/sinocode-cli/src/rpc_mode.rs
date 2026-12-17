@@ -73,6 +73,17 @@ pub enum RpcRequestBody {
         request_id: String,
         decision: ClientApprovalDecision,
     },
+    /// 消息级反馈（#11）：`type: "message_feedback"`，只写轨迹审计流，
+    /// 不进模型历史；`message_id` 传 `last` 取最后一条助手消息。
+    MessageFeedback {
+        message_id: String,
+        /// `up` / `down`（也接受 `thumbs_up` / `thumbs_down`）
+        rating: String,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
 }
 
 /// 客户端对 `approval_request` 的裁决（#7）
@@ -289,6 +300,86 @@ impl RpcSession {
                         },
                     })),
                 ));
+            }
+            RpcRequestBody::MessageFeedback {
+                message_id,
+                rating,
+                category,
+                note,
+            } => {
+                let session_id = self.core.session_id.clone();
+                // 与 CLI 同口径：`last` 取最后一条 assistant，内存消息缺 id 时
+                // 用持久化同一算法确定性补齐（保证 id 与会话恢复后一致）。
+                let resolved = {
+                    let mut state = self.state.lock().await;
+                    sinocode_core::session_store::ensure_message_ids(
+                        &session_id,
+                        &mut state.messages,
+                    );
+                    if message_id == "last" {
+                        state
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "assistant")
+                            .or_else(|| state.messages.last())
+                            .and_then(|m| m.id.clone())
+                    } else {
+                        state
+                            .messages
+                            .iter()
+                            .find(|m| m.id.as_deref() == Some(message_id.as_str()))
+                            .and_then(|m| m.id.clone())
+                    }
+                };
+                match resolved {
+                    None => {
+                        let _ = out.send(response(
+                            id,
+                            "message_feedback",
+                            false,
+                            Some(serde_json::json!({
+                                "message": format!(
+                                    "未找到消息 `{message_id}`（可用 last 取最后一条助手消息）"
+                                ),
+                            })),
+                        ));
+                    }
+                    Some(resolved_id) => {
+                        match sinocode_core::message_feedback::submit(
+                            &session_id,
+                            &resolved_id,
+                            &rating,
+                            category.as_deref(),
+                            note.as_deref(),
+                        ) {
+                            Ok(fb) => {
+                                let _ = out.send(response(
+                                    id,
+                                    "message_feedback",
+                                    true,
+                                    Some(serde_json::json!({
+                                        "session_id": fb.session_id,
+                                        "message_id": fb.message_id,
+                                        "rating": fb.rating.as_str(),
+                                        "category": fb.category,
+                                        "note": fb.note,
+                                    })),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = out.send(response(
+                                    id,
+                                    "message_feedback",
+                                    false,
+                                    Some(serde_json::json!({
+                                        "message": e.to_string(),
+                                    })),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1244,6 +1335,111 @@ mod tests {
             RpcRequestBody::Prompt { message } => assert_eq!(message, "hi"),
             other => panic!("意外的请求体: {other:?}"),
         }
+    }
+
+    /// #11：RPC `message_feedback` 写入轨迹（不进模型历史），`last` 解析到最后
+    /// 一条助手消息，未知 message_id 明确失败。
+    #[tokio::test]
+    async fn message_feedback_writes_trajectory_and_rejects_unknown_id() {
+        static FEEDBACK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = FEEDBACK_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("临时目录");
+        std::env::set_var("SINOCODE_HOME", dir.path());
+        sinocode_core::trajectory::reset_writers();
+
+        let session = session_with(vec![ScriptedStep::Turn {
+            text: "这是一条足够长的最终回复，用来绕过续写检测阈值判定。",
+        }]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 空会话没有可标注的消息：必须明确失败
+        session
+            .handle_line(
+                r#"{"type":"message_feedback","message_id":"last","rating":"up"}"#,
+                &tx,
+            )
+            .await;
+        let items = drain(&mut rx).await;
+        match &items[0] {
+            RpcOutbound::Response {
+                command, success, ..
+            } => {
+                assert_eq!(command, "message_feedback");
+                assert!(!success, "空会话 last 必须失败");
+            }
+            _ => unreachable!(),
+        }
+
+        session
+            .handle_line(r#"{"type":"prompt","message":"问"}"#, &tx)
+            .await;
+        let _ = wait_turn(&mut rx, std::time::Duration::from_secs(20)).await;
+
+        session
+            .handle_line(
+                r#"{"type":"message_feedback","id":"fb1","message_id":"last","rating":"up","category":"style","note":"清楚"}"#,
+                &tx,
+            )
+            .await;
+        let items = drain(&mut rx).await;
+        let recorded = match &items[0] {
+            RpcOutbound::Response {
+                id,
+                command,
+                success,
+                data,
+            } => {
+                assert_eq!(id.as_deref(), Some("fb1"));
+                assert_eq!(command, "message_feedback");
+                assert!(*success, "有助手消息时 last 应成功");
+                data.as_ref().unwrap().clone()
+            }
+            _ => unreachable!(),
+        };
+        let message_id = recorded["message_id"]
+            .as_str()
+            .expect("回执必须带 message_id")
+            .to_string();
+        assert!(!message_id.is_empty());
+        assert_eq!(recorded["rating"], "up");
+        assert_eq!(recorded["category"], "style");
+        assert_eq!(recorded["note"], "清楚");
+
+        // 未知 id 必须明确失败，不静默落到别的消息
+        session
+            .handle_line(
+                r#"{"type":"message_feedback","message_id":"no-such","rating":"down"}"#,
+                &tx,
+            )
+            .await;
+        let items = drain(&mut rx).await;
+        match &items[0] {
+            RpcOutbound::Response { success, .. } => assert!(!success, "未知 id 必须失败"),
+            _ => unreachable!(),
+        }
+
+        // 轨迹里真的落了一条 message_feedback
+        let stored = sinocode_core::message_feedback::for_session("rpc-test").expect("读轨迹");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].message_id, message_id);
+        assert_eq!(stored[0].rating.as_str(), "up");
+        assert_eq!(stored[0].category.as_deref(), Some("style"));
+        assert_eq!(stored[0].note.as_deref(), Some("清楚"));
+
+        // 不进入模型历史
+        {
+            let state = session.state.lock().await;
+            assert!(
+                !state
+                    .messages
+                    .iter()
+                    .any(|m| m.content.as_text().contains("message_feedback")),
+                "反馈不得进入模型上下文"
+            );
+        }
+
+        sinocode_core::trajectory::reset_writers();
+        std::env::remove_var("SINOCODE_HOME");
     }
 
     #[allow(dead_code)]

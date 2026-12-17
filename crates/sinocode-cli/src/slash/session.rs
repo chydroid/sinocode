@@ -70,6 +70,7 @@ pub(crate) fn build_session_data(
             task_events: Vec::new(),
             entry_tree,
             project_root: None,
+            message_feedback: Vec::new(),
         },
     }
 }
@@ -264,6 +265,8 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         task_events: Vec::new(),
         entry_tree: None,
         project_root: None,
+
+        message_feedback: Vec::new(),
     };
 
     if use_json {
@@ -345,6 +348,124 @@ pub(crate) fn handle_runbook(session: &mut ReplSession) {
     }
 }
 
+/// 解析 `/feedback` 参数：`<message_id|last> <up|down> [--category <分类>] [--note <备注>]`。
+///
+/// 备注可以包含空格：`--note` 之后的所有 token 拼成一条备注；评分之后的裸文本
+/// 同样按备注处理（兼容 `/feedback last down 答非所问`）。
+pub(crate) fn parse_feedback_args(
+    args: &str,
+) -> Result<(String, String, Option<String>, Option<String>), String> {
+    let mut iter = args.split_whitespace();
+    let target = iter.next().ok_or_else(|| {
+        "用法: /feedback <message_id|last> <up|down> [--category <分类>] [--note <备注>]"
+            .to_string()
+    })?;
+    let rating = iter
+        .next()
+        .ok_or_else(|| "缺少评分（up|down）".to_string())?;
+    let mut category: Option<String> = None;
+    let mut note_parts: Vec<&str> = Vec::new();
+    while let Some(tok) = iter.next() {
+        match tok {
+            "--category" | "-c" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--category 缺少取值".to_string())?;
+                category = Some(val.to_string());
+            }
+            "--note" | "-n" => {
+                // 备注吃掉剩余全部 token（允许含空格），不再解析后续选项
+                note_parts.extend(iter.by_ref());
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("未知选项 {other}"));
+            }
+            other => note_parts.push(other),
+        }
+    }
+    let note = if note_parts.is_empty() {
+        None
+    } else {
+        Some(note_parts.join(" "))
+    };
+    Ok((target.to_string(), rating.to_string(), category, note))
+}
+
+/// 把 `<message_id|last>` 解析成消息 id。
+///
+/// `last` 取最后一条 assistant（没有则取最后一条消息）；未知 id 返回 `None`
+/// ——按 #11 约定必须明确失败，不能静默记到不存在的消息上。
+pub(crate) fn resolve_feedback_message_id(
+    messages: &mut [ChatMessage],
+    session_id: &str,
+    target: &str,
+) -> Option<String> {
+    // 内存消息的 id 可能为空（稳定 id 只在持久化路径回填）；用持久化同一算法
+    // 确定性补齐，保证 CLI `/feedback` 拿到的 id 与落盘/会话恢复后一致。
+    sinocode_core::session_store::ensure_message_ids(session_id, messages);
+    if target == "last" {
+        return messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .or_else(|| messages.last())
+            .and_then(|m| m.id.clone());
+    }
+    messages
+        .iter()
+        .find(|m| m.id.as_deref() == Some(target))
+        .and_then(|m| m.id.clone())
+}
+
+/// `/feedback`：消息级反馈（#11），只写轨迹审计流，**绝不进入模型历史**。
+pub(crate) fn handle_feedback(session: &mut ReplSession, args: &str) {
+    let (target, rating, category, note) = match parse_feedback_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("✗ {}", e);
+            return;
+        }
+    };
+    // 未保存过的会话也要有稳定 session_id（与 /runbook 同口径），反馈才能
+    // 挂到之后 /save 生成的同一份轨迹上。
+    let session_id = session.session_id.clone().unwrap_or_else(|| {
+        let id = sinocode_core::generate_session_id(None);
+        session.session_id = Some(id.clone());
+        id
+    });
+    let message_id = match resolve_feedback_message_id(&mut session.messages, &session_id, &target)
+    {
+        Some(id) => id,
+        None => {
+            println!(
+                    "✗ 未找到消息 `{}`（用 `/feedback last ...` 标注最后一条助手回复，或传入会话里实际存在的 message_id）",
+                    target
+                );
+            return;
+        }
+    };
+    match sinocode_core::message_feedback::submit(
+        &session_id,
+        &message_id,
+        &rating,
+        category.as_deref(),
+        note.as_deref(),
+    ) {
+        Ok(fb) => println!(
+            "✓ 已记录消息级反馈：{} {} {}{}",
+            fb.message_id,
+            fb.rating.as_str(),
+            fb.category.as_deref().unwrap_or("-"),
+            fb.note
+                .as_deref()
+                .map(|n| format!(" note={n}"))
+                .unwrap_or_default()
+        ),
+        Err(e) => println!("✗ 反馈未记录: {}", e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +508,7 @@ mod tests {
             task_events: Vec::new(),
             entry_tree: tree,
             project_root: None,
+            message_feedback: Vec::new(),
         }
     }
 
@@ -458,6 +580,51 @@ mod tests {
         assert!(
             data.entry_tree.is_none(),
             "运行时树为空时必须清空落盘旧树（/clear 语义）"
+        );
+    }
+
+    /// `/feedback` 参数：message_id + 评分 + `--note` 之后全部按备注拼接
+    #[test]
+    fn parse_feedback_args_handles_note_with_spaces() {
+        let (target, rating, category, note) =
+            parse_feedback_args("last down --category accuracy --note 数字 不对 且过时")
+                .expect("参数应解析成功");
+        assert_eq!(target, "last");
+        assert_eq!(rating, "down");
+        assert_eq!(category.as_deref(), Some("accuracy"));
+        assert_eq!(note.as_deref(), Some("数字 不对 且过时"));
+    }
+
+    /// 评分之后的裸文本按备注处理；未知选项明确失败
+    #[test]
+    fn parse_feedback_args_rejects_unknown_option() {
+        let (_, _, _, note) = parse_feedback_args("msg-1 up 回答很清楚").expect("裸文本按备注");
+        assert_eq!(note.as_deref(), Some("回答很清楚"));
+        assert!(parse_feedback_args("msg-1 up --bogus x").is_err());
+        assert!(parse_feedback_args("msg-1").is_err(), "缺少评分必须失败");
+    }
+
+    /// `last` 取最后一条 assistant；未知 id 必须明确失败（None）
+    #[test]
+    fn resolve_feedback_message_id_last_and_unknown() {
+        let mut messages = vec![
+            ChatMessage::user("q"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let last = resolve_feedback_message_id(&mut messages, "s_feedback", "last")
+            .expect("last 必须解析出 id");
+        assert_eq!(
+            messages
+                .iter()
+                .find(|m| m.id.as_deref() == Some(last.as_str()))
+                .map(|m| m.content.as_text()),
+            Some("a2".to_string())
+        );
+        assert!(
+            resolve_feedback_message_id(&mut messages, "s_feedback", "no-such-id").is_none(),
+            "未知 id 不能静默落到别的消息"
         );
     }
 }

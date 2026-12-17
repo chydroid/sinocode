@@ -640,6 +640,8 @@ impl SessionEntryLog {
                     rewind_undo_snapshot: None,
                     task_events: Vec::new(),
                     entry_tree: None,
+
+                    message_feedback: Vec::new(),
                 }
             }
         };
@@ -1561,6 +1563,7 @@ mod tests {
             rewind_undo_snapshot: None,
             task_events: Vec::new(),
             entry_tree: None,
+            message_feedback: Vec::new(),
         };
         data.config.working_dir = Some("/work".into());
         // 固定稳定 id：导出后条目 id 应直接等于消息 id（m0/m1/m2）。

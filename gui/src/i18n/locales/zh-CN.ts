@@ -265,6 +265,10 @@ const zhCN = {
   "chat.copy.link": "消息链接已复制",
   "chat.copy-link.tooltip": "复制此消息的跳转链接",
   "chat.copy-message": "复制此消息",
+  "chat.feedback.up": "这条回答有帮助",
+  "chat.feedback.down": "这条回答不够好",
+  "chat.feedback.saved": "反馈已记录",
+  "chat.feedback.failed": "提交反馈失败",
 
   // #10 索引失效提示
   "repoMap.stale": "检测到项目文件变更，符号索引可能已过期",
