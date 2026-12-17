@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// - `normal` (Normal): 默认模式，标准模型和流程
 /// - `/xhigh` (High): 最强模型，全面验证
 /// - `Ultra`: Ultra Code 模式，动态工作流，最多 100 个子代理并行
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
     /// 快速模式 - 使用便宜的模型、跳过详细验证

@@ -23,7 +23,7 @@ use uuid::Uuid;
 // =============================================================================
 
 /// 通知类型
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub enum NotificationType {
     /// 任务完成
     TaskCompleted,
@@ -87,7 +87,7 @@ pub enum NotificationStatus {
 // =============================================================================
 
 /// Email 通知配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EmailConfig {
     /// SMTP 服务器地址
     pub smtp_host: String,

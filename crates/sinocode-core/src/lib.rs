@@ -29,6 +29,7 @@ pub mod compaction_safety;
 pub mod compose_mode;
 pub mod config;
 pub mod config_reload_listeners;
+pub mod config_schema;
 pub mod config_watcher;
 pub mod context;
 pub mod context_rebuilder;

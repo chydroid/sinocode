@@ -428,7 +428,7 @@ pub enum ToolCategory {
 /// parallelizable = true
 /// timeout_secs = 60
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, schemars::JsonSchema)]
 pub struct CustomToolConfig {
     /// 工具名称（唯一标识）
     pub name: String,
@@ -505,7 +505,9 @@ pub enum RiskLevel {
 /// - Auto: 自动允许
 /// - Confirm: 需要确认
 /// - Deny: 禁止
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionPolicy {
     /// 自动允许

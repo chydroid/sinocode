@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// OpenAI Responses API 的推理努力级别
 ///
 /// 控制 thinking tokens 数量，影响推理深度和成本。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum ReasoningEffort {

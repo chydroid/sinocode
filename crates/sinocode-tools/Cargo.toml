@@ -20,6 +20,8 @@ futures = { workspace = true }
 # 序列化
 serde = { workspace = true }
 serde_json = { workspace = true }
+# #12：配置 JSON Schema 导出所需的枚举/结构派生
+schemars = { workspace = true }
 
 # HTTP 客户端（用于 MCP HTTP+SSE 传输）
 reqwest = { workspace = true }

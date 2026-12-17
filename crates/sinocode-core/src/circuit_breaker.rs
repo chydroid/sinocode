@@ -27,12 +27,15 @@ mod duration_serde {
 }
 
 /// 断路器配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CircuitBreakerConfig {
     /// 失败次数阈值，超过后进入 Open 状态
     pub failure_threshold: usize,
     /// Open 状态持续时间，超过后进入 HalfOpen 状态
+    ///
+    /// serde 用 `duration_serde` 二进制序列化为秒数（u64），schema 必须同形。
     #[serde(with = "duration_serde")]
+    #[schemars(with = "u64")]
     pub open_duration: Duration,
     /// HalfOpen 状态下允许的最大请求数
     pub half_open_max_calls: usize,

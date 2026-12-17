@@ -561,11 +561,27 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                 println!("⚠️  初始化配置失败: {}", e);
             }
         },
+        Some(ConfigAction::Schema { catalog }) => {
+            // stdout 只放产物本身（可安全重定向给编辑器/CI），诊断信息一律走 stderr。
+            if catalog {
+                print!(
+                    "{}",
+                    sinocode_core::config_schema::render_catalog(
+                        &sinocode_core::config_schema::config_schema()
+                    )
+                );
+            } else {
+                print!("{}", sinocode_core::config_schema::config_schema_pretty());
+            }
+        }
         None => {
             println!("📋 配置管理:");
             println!("   sinocode config show              - 显示当前配置");
             println!("   sinocode config set <key> <value> - 设置配置项");
             println!("   sinocode config init              - 初始化配置文件");
+            println!(
+                "   sinocode config schema            - 输出配置 JSON Schema（draft 2020-12）"
+            );
             println!();
             println!("   示例:");
             println!("   sinocode config set general.default_model deepseek-v4-flash");
@@ -2596,6 +2612,72 @@ mod tests {
         .expect_err("明文远程地址必须被拒");
         assert!(err.to_string().contains("必须使用 HTTPS"), "{err}");
         assert!(config.video_model.model.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod config_schema_snapshot {
+    use sinocode_core::config_schema::{
+        config_schema, config_schema_pretty, render_catalog, UPDATE_ENV,
+    };
+
+    /// 仓库根（`crates/sinocode-cli/src/commands.rs` 上溯三级）。
+    fn repo_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .canonicalize()
+            .expect("仓库根必须可解析")
+    }
+
+    /// 落盘的生成物必须与代码里的 schema 一致。
+    ///
+    /// 变更流程：
+    /// 1. 确认这是**有意的**配置字段/标注变化；
+    /// 2. `SINOCODE_UPDATE_CONFIG_SCHEMA=1 cargo test -p sinocode-cli --bins config_schema_snapshot`；
+    /// 3. 在提交里单独 review `docs/config-schema.json` / `docs/config-catalog.md` 的 diff。
+    ///
+    /// 普通测试运行**绝不**改写文档：没有开关时只比对。
+    #[test]
+    fn docs_are_up_to_date() {
+        let root = repo_root();
+        let schema_path = root.join("docs").join("config-schema.json");
+        let catalog_path = root.join("docs").join("config-catalog.md");
+
+        let schema = config_schema();
+        let expected_schema = config_schema_pretty();
+        let expected_catalog = render_catalog(&schema);
+
+        if std::env::var(UPDATE_ENV).as_deref() == Ok("1") {
+            std::fs::write(&schema_path, &expected_schema).expect("写入 config-schema.json 失败");
+            std::fs::write(&catalog_path, &expected_catalog).expect("写入 config-catalog.md 失败");
+            return;
+        }
+
+        let actual_schema = std::fs::read_to_string(&schema_path).unwrap_or_default();
+        assert_eq!(
+            actual_schema, expected_schema,
+            "docs/config-schema.json 已过期：用 {UPDATE_ENV}=1 刷新并 review diff"
+        );
+
+        let actual_catalog = std::fs::read_to_string(&catalog_path).unwrap_or_default();
+        assert_eq!(
+            actual_catalog, expected_catalog,
+            "docs/config-catalog.md 已过期：用 {UPDATE_ENV}=1 刷新并 review diff"
+        );
+    }
+
+    /// `config schema` 的输出必须是可解析的 JSON 且版本固定。
+    #[test]
+    fn schema_output_is_valid_json() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&config_schema_pretty()).expect("输出必须是合法 JSON");
+        assert_eq!(
+            parsed["$schema"],
+            serde_json::Value::String(
+                sinocode_core::config_schema::CONFIG_SCHEMA_DRAFT.to_string()
+            )
+        );
     }
 }
 

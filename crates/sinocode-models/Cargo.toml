@@ -23,6 +23,8 @@ bytes = { workspace = true }
 # 序列化
 serde = { workspace = true }
 serde_json = { workspace = true }
+# #12：配置 JSON Schema 导出所需的枚举/结构派生
+schemars = { workspace = true }
 
 # 正则表达式
 regex = { workspace = true }

@@ -242,6 +242,12 @@ pub enum ConfigAction {
     },
     /// 初始化配置
     Init,
+    /// 输出配置 JSON Schema（draft 2020-12），供编辑器补全 / CI 校验使用
+    Schema {
+        /// 改为输出 Markdown 配置目录（与 docs/config-catalog.md 同源）
+        #[arg(long)]
+        catalog: bool,
+    },
 }
 
 /// 插件子命令

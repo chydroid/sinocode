@@ -51,6 +51,11 @@ serde_yaml = "0.9"
 serde_ignored = "0.1"
 toml = "0.8"
 
+# JSON Schema 派生（#12：`sinocode config schema` 导出 draft 2020-12）。
+# 选 1.x 而非 0.8：1.x 不再把 indexmap 作为必选依赖，规避下方 indexmap 注释里
+# 描述的 `IndexMap<K, V>` 泛型冲突；`derive` feature 由 schemars_derive 提供。
+schemars = { version = "1", features = ["derive"] }
+
 # v1.0.423：为 indexmap 1.x 显式打开 `std` feature。
 #
 # 背景见 gui/src-tauri/Cargo.toml 的 [build-dependencies] 段（那里才是关键位置）。

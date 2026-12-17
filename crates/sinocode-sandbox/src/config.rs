@@ -15,7 +15,9 @@ use std::path::PathBuf;
 ///
 /// 默认 `Ask`，保持既有行为不变；切换为 `Never` 会改变 GUI/CLI/headless 的行为，
 /// 因此需要显式开启（配置字段或 `SINOCODE_APPROVAL_POLICY=never`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalPolicy {
     /// 交给应答者；无应答者时按既有策略回退（兼容）

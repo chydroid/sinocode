@@ -272,3 +272,19 @@
 - 红线保持：反馈**不进模型历史、不触发推理**（`submit` 只写轨迹），旧客户端/旧会话字节行为不变。
 - 接线契约：`check-wiring.ps1` 新增 `message-feedback-write`（`message_feedback::submit(` ≥3 文件）与 `message-feedback-persist`（`message_feedback::latest_per_message(` ≥1 文件）。
 - 回归：`cargo test -p sinocode-core --lib message_feedback` 6 passed；`cargo test -p sinocode-cli message_feedback`（RPC 端到端：写轨迹、`last` 解析、未知 id 拒绝、不进模型历史）passed；`cargo test -p sinocode-core --test persistence_fingerprint` 2 passed；`gui` 的 `message-item.test.tsx` 22 passed（新增赞/踩调用与无 id 不渲染两例）。
+
+### #12 配置 JSON Schema 导出 + 生成式配置目录（已实施）
+
+落点：`crates/sinocode-core/src/config_schema.rs`（新）、各配置类型的 `JsonSchema` 派生、`crates/sinocode-cli/src/{cli_args,commands}.rs`、`docs/config-schema.json`、`docs/config-catalog.md`。
+
+- 依赖：workspace 统一 `schemars = { version = "1", features = ["derive"] }`（1.2.1 已被 serde_with 引入 Cargo.lock，`--locked` 不新增版本树；1.x 不依赖 indexmap，避开根 `Cargo.toml` 的 `IndexMap<K,V>` 泛型冲突）。core/models/tools/sandbox 四个 crate 各自 `schemars = { workspace = true }`。
+- 派生：`SinoCodeConfig` 全部嵌套类型补 `schemars::JsonSchema`（含 `ApiKeyValues`(untagged)、`OutputStyle`(含 `Custom{instructions}` 结构变体)、跨 crate 的 `AgentLoopConfig`/`CircuitBreakerConfig`/`ExtendedThinkingConfig`/`EffortLevel`/`ReasoningEffort`/`PermissionPolicy`/`CustomToolConfig`/`SecurityMode`/`Severity`/`ApprovalPolicy`/`NotificationType`/`MediaModelConfig`/`EmailConfig`/`AdapterProfile`）。models 与 agent 各有一个 `EffortLevel`，用 schema 重命名避免 `$defs` 撞名。
+- `config_schema.rs`：`config_schema()` = draft 2020-12 根 schema + 派生表达不了的标注：
+  - `x-sinocode-env`（`SINOCODE_PROVIDER` / `SINOCODE_MODEL` / `SINOCODE_CONTEXT_WINDOW` / `SINOCODE_PROJECT_ROOT` / `SINOCODE_APPROVAL_POLICY`，与 `apply_env_overrides` 及沙箱 guard 逐条对齐）；
+  - `x-sinocode-open-map`（`api_keys` / `agent.tool_permissions`，保留 `additionalProperties`）。
+  - 标注表与类型定义漂移时直接 panic（快照测试会失败提醒同步），不会静默丢标注。
+  - `render_catalog()` 由同一 schema 渲染 Markdown 目录（类型/必填/默认/环境变量/说明）。
+- CLI：`sinocode config schema` 输出 JSON（stdout 只放产物，可重定向）；`--catalog` 输出与 `docs/config-catalog.md` 同源的 Markdown。
+- 新鲜度：`docs/config-schema.json` / `docs/config-catalog.md` 由 `crates/sinocode-cli` 快照测试比对；刷新须显式 `SINOCODE_UPDATE_CONFIG_SCHEMA=1 cargo test -p sinocode-cli --bins config_schema_snapshot`，普通测试运行绝不改写文档。
+- 接线契约：`check-wiring.ps1` 新增 `config-schema-cli`（`config_schema::config_schema_pretty(`）与 `config-schema-catalog`（`config_schema::render_catalog(`）。
+- 回归：`cargo test -p sinocode-core --lib config_schema` 7 passed；`cargo test -p sinocode-cli --bins config_schema_snapshot` 2 passed（含刷新模式生成两份文档）。

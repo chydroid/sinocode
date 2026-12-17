@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 生图或视频模型的连接配置。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MediaModelConfig {
     /// 供应商实例名（对应 `general.providers[].name`）
     #[serde(default)]

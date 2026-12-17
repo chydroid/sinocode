@@ -26,6 +26,8 @@ futures = { workspace = true }
 # 序列化
 serde = { workspace = true }
 serde_json = { workspace = true }
+# #12：配置 JSON Schema 导出（`sinocode config schema`）
+schemars = { workspace = true }
 toml = { workspace = true }
 serde_yaml = "0.9"
 

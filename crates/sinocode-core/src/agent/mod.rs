@@ -1738,7 +1738,7 @@ struct InferResult {
 // =============================================================================
 
 /// Agent Loop 配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentLoopConfig {
     /// 最大迭代次数（防止无限循环）
     pub max_iterations: usize,
@@ -2128,7 +2128,9 @@ fn default_channel_progress_interval() -> usize {
 ///
 /// 所有字段均为 `Option`：未设置时沿用全局默认。`retain_ratio` 与 `retain_tokens`
 /// 互斥（DSH 行为）；`headroom_tokens` 为 0 时要求 `retain_tokens` 显式设置。
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(
+    Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, schemars::JsonSchema,
+)]
 pub struct ModelCompactionPolicy {
     /// 精确匹配 provider（如 "deepseek"、"openai"、"ollama"）。
     pub provider: String,

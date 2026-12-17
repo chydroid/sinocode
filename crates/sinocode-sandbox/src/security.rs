@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 信号严重级别。声明顺序即大小顺序：Info < Low < Medium < High < Critical。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Info,
@@ -74,7 +76,9 @@ pub struct SecurityObservation {
 ///
 /// 默认 `LogOnly`：只落证据日志、不阻断工具调用。这符合 safeagents
 /// `--log-only` 的推荐用法——先观测一段时间确认误报率，再切 `Enforce`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SecurityMode {
     #[default]

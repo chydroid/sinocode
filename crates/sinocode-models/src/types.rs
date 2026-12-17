@@ -258,7 +258,7 @@ impl<'de> Deserialize<'de> for MessageContent {
 ///
 /// 参考 Extended Thinking 设计，允许模型在复杂问题上
 /// 有更多"思考时间"，思考过程对用户可见。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExtendedThinkingConfig {
     /// 是否启用扩展思考
     pub enabled: bool,
@@ -270,8 +270,12 @@ pub struct ExtendedThinkingConfig {
 }
 
 /// 思考级别（参考 effort level）
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// schema 名与 `effort::EffortLevel`（Fast/Normal/High/Ultra 四档）不同：
+/// 两者语义不同却同名，若都注册为 `EffortLevel` 会在配置 schema 的 `$defs` 里互相覆盖。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ThinkingEffortLevel")]
 pub enum EffortLevel {
     /// 不推理 - 禁用扩展思考，直接输出
     None,

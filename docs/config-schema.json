@@ -1,0 +1,1471 @@
+{
+  "$defs": {
+    "AdapterProfile": {
+      "description": "命名 LoRA adapter profile（A1）。\n\n`body` 是**原样合并**进 `/chat/completions` 请求体顶层的片段。SinoCode 不猜\n各家推理引擎的字段名（vLLM 认 `model`/`lora`，SGLang 认 `lora_path`，网关各不相同），\n由用户按自己的服务填；这里负责的是「命名 + 版本 + 记录」，不是猜协议。",
+      "properties": {
+        "body": {
+          "default": null,
+          "description": "注入请求体的片段，必须是 JSON object"
+        },
+        "name": {
+          "description": "profile 名（`ProviderEntry.adapter_profile` 引用它）",
+          "type": "string"
+        },
+        "version": {
+          "default": 1,
+          "description": "版本号，从 1 开始；发布新 adapter 时递增，旧轨迹仍能对上旧版本",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "AgentLoopConfig": {
+      "description": "Agent Loop 配置",
+      "properties": {
+        "agent_effort_level": {
+          "$ref": "#/$defs/EffortLevel",
+          "default": "normal",
+          "description": "Agent 努力级别（Velocity 模式）\n控制 Agent 的执行深度和成本，影响模型选择、验证深度等"
+        },
+        "agent_timeout_secs": {
+          "default": 172800,
+          "description": "整个 Agent 运行的总超时时间（秒）\n\n与 `inference_timeout_secs` 解耦：后者保护单次 LLM 调用，本字段保护整个\nagent.run() 的「静止窗口」。语义为**产出感知滚动超时**（默认 172800s = 48h；\n单条命令仍受 run_command 的 8 小时上限约束）：\n只要近期有正文输出或有工具在有效执行，滚动基准 `last_activity_instant`\n就会被重置，持续推进的长任务不会因固定墙钟被误停；仅当整个窗口内既无\n正文、也无工具活动（模型/网络真正卡死）才触发，并先自动注入一次「继续」\n尝试续跑（最多一次），仍无产出才停止。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto_approve_low_risk": {
+          "description": "是否启用自动审批（低风险操作）",
+          "type": "boolean"
+        },
+        "auto_commit_after_task": {
+          "default": false,
+          "description": "是否在任务完成后自动提交 Git 变更（自动提交）\n\n当 Agent 完成一轮对话（进入 Responding 状态）时，自动执行：\n1. `git add -A` 暂存所有变更\n2. `git commit -m \"<message>\"` 提交\n\n提交信息从用户原始消息生成，默认关闭以避免意外提交。",
+          "type": "boolean"
+        },
+        "auto_fix_after_edit": {
+          "default": false,
+          "description": "是否在文件编辑后自动运行 format→lint→re-lint 修复循环\n\n自动修复机制：\n1. 编辑后先运行 formatter（rustfmt / ruff format / prettier / gofmt），\n   仅作用于本次编辑的文件，不会重写整个项目\n2. 再运行 linter 检查剩余问题\n3. 若 lint 失败，再次格式化并重新检查\n4. 最多重试 2 次，避免无限循环；linter 不可用/超时则直接结束\n\n与 auto_lint_after_edit 互补：auto_fix 主动修复格式问题，auto_lint 仅报告。\n启用 auto_fix_after_edit 时，会在 auto_lint 之前运行修复循环。",
+          "type": "boolean"
+        },
+        "auto_lint_after_edit": {
+          "default": false,
+          "description": "是否在文件编辑后自动运行 linter（自动 lint 修复）\n\n编辑文件后自动检测项目类型并运行对应的 linter（只检查，不自动改代码）：\n- Rust: cargo clippy -- -D warnings\n- Python: ruff check\n- JS/TS: npx --no-install eslint\n- Go: go vet ./...\n\nlint 错误会反馈给 Agent 进行自动修复。需要 formatter 自动改写代码时\n应同时开启 `auto_fix_after_edit`。",
+          "type": "boolean"
+        },
+        "auto_review": {
+          "default": false,
+          "description": "任务完成前自动触发代码审查（子 Agent 编排，ModeAgent/PlanCheck）。\n开启后，任务产生最终答复前会自动运行 repo_map + review 子代理校验并把小结回写。\n默认关闭（避免额外模型成本）；开启需配置 SubagentManager。",
+          "type": "boolean"
+        },
+        "auto_test_after_edit": {
+          "default": false,
+          "description": "是否在文件编辑后自动运行测试（自动测试修复）\n\n编辑文件后自动检测项目类型并运行对应的测试命令：\n- Rust: cargo test\n- Python: pytest\n- JS/TS: npm test\n- Go: go test ./...\n\n测试失败会反馈给 Agent 进行自动修复",
+          "type": "boolean"
+        },
+        "autonomous_mode": {
+          "default": false,
+          "description": "无人值守自主模式：任务完成后自动退出循环，不等待用户输入\n\n模式和 MiMo-Code 的 unattended 模式。\n启用后，当 Goal Gate 判定任务完成（Completed/Impossible）时，\nAgent 不再进入 Idle 等待，而是直接退出 run() 循环。\n适用于 CI/CD、定时任务、批处理等无人值守场景。\n安全限制（max_iterations / agent_timeout_secs / cost_cap / token_cap）仍然生效。",
+          "type": "boolean"
+        },
+        "channel_progress_interval": {
+          "default": 5,
+          "description": "渠道任务进度回发间隔（每完成 N 次迭代向消息渠道回发一条进度报告）。\n\n长任务执行中，用户希望通过微信/钉钉等渠道随时知道进展。设为正整数时，\nagent 每跑满该数量的迭代（`InferenceStart` 轮次）就回发一条进度，内容\n含迭代次数、工具调用次数、当前 TODO 进度（如「3/7」）。\n默认 5；设为 0 表示关闭进度回发。\n仅对消息渠道触发的任务生效（GUI 本地会话不受影响）。",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "circuit_breaker_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CircuitBreakerConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "断路器配置（未设置时使用默认值）"
+        },
+        "command_idle_timeout_secs": {
+          "default": 28800,
+          "description": "命令\"空闲超时\"（秒）：仅当连续 N 秒无任何输出且进程仍存活时才判定为\n\"卡死/静默\"，此时 run_command 自动转入后台执行（不硬杀）。默认 28800（8 小时），\n合法区间 60..=28800；与 `run_command` 的单次执行上限对齐。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "compaction_model_policies": {
+          "description": "按 provider/model 精确覆盖压缩策略（对标 DSH `modelPolicies`）。\n\n匹配规则：`provider` 与 `model` 同时精确匹配（忽略大小写）才命中。\n命中时：`threshold_ratio` / `headroom_tokens` / `retain_tokens` 覆盖全局默认；\n未命中时：沿用 `compaction_threshold` / `context_window_override`。\n例：小窗口模型（32K）单独一档 `threshold_ratio: 0.7, headroom_tokens: 4096`，\n避免全局 65K headroom 直接吃掉窗口。",
+          "items": {
+            "$ref": "#/$defs/ModelCompactionPolicy"
+          },
+          "type": "array"
+        },
+        "compaction_summarization_model": {
+          "description": "摘要路由模型（provider/model，可选）。\n\n对标 DSH `compaction-basic` 的 `summarizationProvider` + `summarizationModel`：\n配置后，LLM 摘要调用使用此模型（可以是比主模型窗口更小更便宜的模型），\n避免「摘要用主模型」的浪费。未配置时默认跟随「最近一条 assistant 消息\n的来源模型」（DSH 行为），再回退到当前 provider 默认模型。\n格式：`provider/model`（与 `auto_select_models` 条目同形态）。\nNone = 跟随最近 assistant 来源模型。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compaction_threshold": {
+          "description": "触发上下文压缩的 Token 阈值",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "context_window_override": {
+          "description": "用户在设置中配置的模型上下文窗口（token 数，general.context_window）。\n\n派发子代理时以此值的 **90%** 作为每个子代理的 token 预算\n（见 `subagent::compute_subagent_token_budget`）；\nNone 时回退到模型元数据（router/provider 的 context_window）。",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost_cap": {
+          "description": "费用上限（美元），超过后自动停止推理循环\n\n任务级资源配额：用户可设\"花费超 $X 即停\"\n防止 Agent 失控导致高额 API 费用。None 表示不限制。",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "default_shell": {
+          "default": "git_bash",
+          "description": "Windows 上的默认命令体系：`git_bash`（默认）/ `powershell`。\n由 CLI/GUI 写入 ToolContext；非 Windows 平台忽略。",
+          "type": "string"
+        },
+        "emit_messages_synced": {
+          "default": false,
+          "description": "引擎归一 B0：是否在终态前发送 `AgentStreamEvent::MessagesSynced`（权威历史回灌）。\n\n默认 false —— GUI/REPL 已用 `run()` 返回值与 `install_messages_mirror()`；\nTUI/Server 这类「展示级历史 + 权威历史双副本」前端开启后由 adapter 整体替换。",
+          "type": "boolean"
+        },
+        "emit_tool_call_delta": {
+          "default": false,
+          "description": "引擎归一 B0：是否发送 `AgentStreamEvent::ToolCallDelta`（流式工具参数增量）。\n\n默认 false —— 只有需要「调用中」预览卡片的前端（TUI/Server adapter）开启，\n避免给 GUI/REPL/evals 等既有消费者造成高频事件噪声。",
+          "type": "boolean"
+        },
+        "extended_thinking": {
+          "$ref": "#/$defs/ExtendedThinkingConfig",
+          "default": {
+            "effort_level": "medium",
+            "enabled": true
+          },
+          "description": "扩展思考配置（控制模型的深度思考能力）"
+        },
+        "goal_judge_before_stop": {
+          "default": true,
+          "description": "收尾仲裁开关（默认开启）\n\n启发式规则判定\"可以停止\"、但收尾既不是规范总结（无 `<summary-start>` /\n`## 任务完成`）又较长（≥800 字符）时，用 LLM judge 复核一次是否真的完成：\n- judge 认为未完成 → 注入原因，回到循环继续工作（每轮最多仲裁 2 次）；\n- judge 认为完成 / 调用失败 → 放行（与旧行为一致）。\n\njudge 优先用 `goal_judge_model`，未配置则用当前提供商默认模型。\n关闭后不产生额外模型调用。2026-10-29 21:11 事故：16k 字英文推演被\n启发式默认放行，会话直接 Completed，任务半途而废。",
+          "type": "boolean"
+        },
+        "goal_judge_model": {
+          "description": "Goal Gate 的 LLM Judge 模型名称（可选）\n\n配置后，当 `goal_gate_check` 的启发式规则无法明确判定（返回 NeedsMoreWork）\n时，会调用此模型做独立 judge 评估。None 时仅使用启发式规则。\ngoalGate 独立 judge 模型评审机制。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gui_surface": {
+          "default": false,
+          "description": "是否运行在桌面 GUI 宿主\n\nGUI 用 react-markdown 渲染回复（GFM 表格/任务列表、代码高亮、mermaid 图），\nCLI 是纯终端输出。开启后提示词会说明这些呈现能力，避免模型为终端做\nASCII 排版、或明明能用表格/图却退回纯文本。",
+          "type": "boolean"
+        },
+        "inference_timeout_secs": {
+          "description": "每次推理的超时时间（秒）",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_consecutive_no_content_iterations": {
+          "default": 64,
+          "description": "连续无正文迭代上限：run 循环中连续多少次迭代（Inferring 步骤）\n未产出正文 Token（仅思考/工具调用）即判定为\"工具调用循环\"，\n先尝试切换备用模型，无可切换模型时强制终止循环。\n\n**这是唯一允许因\"没有实质产出\"而自动切换模型的阈值**（用户规则\n2026-12-17）：自动切换只保留两类原因——① 原模型无法提供服务\n（认证失败 / HTTP 429 / 连通性故障 / 模型不可用）；② 连续\n`max_consecutive_no_content_iterations` 次迭代无实质产出。\n低产出空转、首次写操作停滞、单次推理超时、纯思考 13 轮等停滞守卫\n一律只止损、不再切换模型。\n\n旧默认 8 过于激进（思考型模型常常连续多轮\"仅思考 + 换参数工具\"仍在\n正常推进，实测 qwen4-max 在第 8 轮被换掉），现默认 64；0 表示禁用\n（仅依赖墙钟/总超时）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_inline_image_bytes": {
+          "default": 2097152,
+          "description": "图片卸载：单次请求保留图片的 base64 总字节上限（默认 2MB）\n\n与 `max_inline_images` 同时生效，先到者触发卸载；URL 图片按 0 字节计，\n但仍占用图片张数配额。",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_inline_images": {
+          "default": 4,
+          "description": "图片卸载：单次请求最多保留的内联图片数（0 = 全部卸载）\n\n投影只作用于**请求**，`messages` 永远保留原始图片；所以卸载不会让\n`/rewind`、导出或 UI 丢掉图片，只是旧图不再占每轮输入 token。\n默认 4；需要保留更多时显式调大。",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_iterations": {
+          "description": "最大迭代次数（防止无限循环）",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_low_output_iterations": {
+          "default": 16,
+          "description": "连续\"低产出\"迭代上限：run 循环中连续多少次迭代既未调用任何文件改动/\n任务规划工具，正文又短于 `LOW_OUTPUT_CONTENT_THRESHOLD`，即判定为\n\"只读空转\"（反复读文件、反复推导却始终不落笔）并强制终止循环。\n\n与 `max_consecutive_no_content_iterations` 互补：后者依赖\"工具名+完整\n参数\"签名，模型只要换文件、换行范围就被判为\"正常进展\"并清零计数，\n因此\"反复读不同文件、反复得出同一结论\"的高 token 空转完全不受约束\n（实测：72 轮迭代 / 216 次工具调用中 66 次 read_file_lines，同一文件\n反复重读、同一 bug 结论在 iter 34→49→70→71 反复复述，全程无任何干预）。\n本字段只认\"本轮是否真的产生实质产出\"，与工具参数无关。\n升级节奏（用户规则 2026-12-17）：一半阈值注入收敛提示，达到阈值改为\n「必须落地行动」强指令（**不终止任务**），达到 4 倍阈值才硬停。\n判定口径：本轮有**新目标 / 新信息 / 新推理**任一条即算推进并归零；\n纯思考只要有思考的推进就不算空转。\n**只止损、不切模型**（切换只留给\"原模型无法提供服务\"与\"连续 64 次无正文迭代\"）。\n默认 16（v1.0.603 由 64 回调：实证 64 使本会话 26 分钟空转零干预，\n详见 `heuristics::default_max_low_output_iterations` 的说明），\n0 表示禁用（仅依赖其余超时/循环检测）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "no_content_wall_clock_timeout_secs": {
+          "default": 600,
+          "description": "跨迭代\"有效产出\"墙钟超时（秒）：自上次「产出正文」或「工具确实成功推进」\n起，若整个 run 循环超过该时长既无正文输出、也无任何有效工具产出，\n即判定为\"卡死黑洞\"，强制触发模型恢复（切换备用模型），无可切换模型\n时直接止损终止循环。属于用户规则（2026-12-17）里\"原模型无法提供服务\"\n的一类（卡死/连接不上），因此保留自动切换。\n\n正常的长编译/打包/安装（前台阻塞时长会被扣除，后台任务进度会刷新基准）\n以及持续推进的探索性工具调用（read_file/search_files 等）都属于有效产出，\n不会触发切换；只有模型真的只思考不动手、连接卡死、或工具连续失败且\n无任何进展时才会兜底。与 `max_consecutive_no_content_iterations`\n（依赖\"相同工具/无工具\"签名）互补，防止\"思考→换参数工具→再思考\"的\n跨流循环拖到 `agent_timeout_secs` 总超时。默认 600 秒（10 分钟），\n0 表示禁用（仅依赖迭代计数与总超时）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "no_mutation_stall_secs": {
+          "default": 600,
+          "description": "「首次写操作」停滞墙钟（秒）：用户目标明确要求落盘（修改/实现/修复等）\n且不是验证型任务时，自本轮开始若超过该时长仍**一次成功写操作都没有**，\n升级节奏（用户规则 2026-12-17）：达到阈值注入提示，两倍阈值改为\n「本轮必须落最小改动」强指令（不终止），四倍阈值才止损。\n**不切换模型**：只允许\"原模型无法提供服务\"与\"连续 64 次无正文迭代\"\n两类原因触发自动切换。\n\n与 `no_content_wall_clock_timeout_secs` 的区别：后者的基准会被任何成功\n的只读工具刷新，因此「读文件→思考→再读文件」的空转永远不会触发它。\n本字段只认 `MUTATING_TOOL_NAMES` 的成功落盘——2026-12-05 21:26 会话\n40 分钟内 0 次写操作、118 次只读，既有守卫全部被只读成功与 `todo_write`\n绕开。任务一旦出现首次写操作，本守卫在本次 run 内永久关闭，避免对\n「改一点、再读一点」的正常节奏误报。\n\n默认 600 秒；0 表示禁用（仅依赖低产出硬停与总超时）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_style": {
+          "$ref": "#/$defs/OutputStyle",
+          "default": "default",
+          "description": "输出风格"
+        },
+        "permission_mode": {
+          "default": "",
+          "description": "权限模式：strict(严格) / recommended(推荐) / relaxed(宽松) / full(全权)\n\n- strict: 大多数操作需要授权（High 及以上风险均需审批）\n- recommended: 敏感操作需要授权（Dangerous 需审批，等同 auto_approve_low_risk=true）\n- relaxed: 只有危险操作才需要授权（仅 Dangerous 需审批）\n- full: 除删除项目目录和修改沙箱外文件，其它均无须授权",
+          "type": "string"
+        },
+        "plan_mode": {
+          "description": "是否启用 Plan Mode（只读探索，不修改文件）",
+          "type": "boolean"
+        },
+        "reasoning_effort_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningEffort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "推理强度显式覆盖（`reasoning_effort`）\n\n与 `agent_effort_level`（Fast/Normal/High/Ultra 的宏观四档）不同，本字段\n承载 `none|minimal|low|medium|high|xhigh|max` 的完整阶梯，供 TUI `/think`\n之类「按单次会话直接指定强度」的入口使用。\n\n设计取舍：放在 `AgentLoopConfig` 而不是只靠 `session_effort` 注册表，是因为\n注册表键是 `session_id`，而会话存储初始化失败时 TUI 的 `session_id` 为\n`None`——此时注册表路径整条失效。字段随 config 走，「配置即状态」，不依赖\n进程外的会话标识。\n\n`None` = 不覆盖，沿用 `agent_effort_level` 映射（保持旧行为与默认序列化）。\n`effective_reasoning_effort` 仍会做 provider/模型能力与阶梯夹取，非法值不会\n被直接发往端点。"
+        },
+        "show_international_models": {
+          "default": false,
+          "description": "是否显示国际模型提供商（默认隐藏，国内无法直接访问）",
+          "type": "boolean"
+        },
+        "stream_idle_timeout_secs": {
+          "default": 60,
+          "description": "流式推理的 idle 超时（秒）\n\n控制流式响应中两个 chunk 之间的最大间隔时间。\n如果在此时间内没有收到新 chunk，认为连接已断，触发重试或报错。\n与 `inference_timeout_secs`（总超时）解耦：\n- `inference_timeout_secs` 保护单次 LLM 调用的总时长\n- `stream_idle_timeout_secs` 保护流式响应的活跃度\n\n默认 180 秒，0 表示禁用 idle 超时（仅使用总超时）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "strict_tool_param_validation": {
+          "default": false,
+          "description": "P0-2：工具参数运行时校验是否采用严格的 additionalProperties 策略\n\n- false（默认）：按工具 schema 原样校验（Lenient），schema 未声明的额外\n  参数允许透传，保持与既有模型/工具的兼容；\n- true：schema 未显式声明 `additionalProperties` 时注入\n  `additionalProperties: false`，模型传入的未声明参数会在执行前被拒绝，\n  并以可恢复错误回灌模型（对齐 Pi / TypeBox 的默认严格风格）。",
+          "type": "boolean"
+        },
+        "thinking_only_timeout_secs": {
+          "default": 600,
+          "description": "纯思考超时（秒）：流式推理中若仅收到 thinking 增量、\n没有任何 Token/工具调用输出，超过该时长即强制中断本次推理。\n\n防止模型陷入\"无限思考\"死循环（持续输出 reasoning 但从不产出\n实际内容/工具调用），这类场景下 idle 超时与总超时都无法及时\n兜底，导致 Agent 长时间空转、前端被 thinking 事件洪泛而冻结。\n默认 600 秒（配置允许的上限），0 表示禁用（仅依赖 idle/总超时）。\n中断后仅记日志、自动重试下一轮，不打扰用户；跨轮空转由上层护栏\n（4..12 轮递进提醒 → 第 13 轮起强制落地指令 → 连续复述到 40 轮才止损）\n接管。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "token_cap": {
+          "description": "Token 总量上限（输入+输出累计），超过后自动停止推理循环\n\n与 `compaction_threshold`（单次上下文压缩阈值）不同，\n本字段是整个会话的累计 token 配额。None 表示不限制。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tool_permissions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PermissionPolicy"
+          },
+          "default": {},
+          "description": "工具级权限策略（工具名 → 策略）",
+          "type": "object",
+          "x-sinocode-open-map": true
+        },
+        "trusted_tools": {
+          "default": [],
+          "description": "已信任的工具名称列表（跳过审批）",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "max_iterations",
+        "inference_timeout_secs",
+        "compaction_threshold",
+        "auto_approve_low_risk",
+        "plan_mode"
+      ],
+      "type": "object"
+    },
+    "AmbientSettings": {
+      "description": "Ambient 后台循环的默认参数（对应 TOML 的 `[ambient]` 段）",
+      "properties": {
+        "max_tool_calls_per_cycle": {
+          "default": 500,
+          "description": "单轮工具调用预算。\n\n一轮自主推进常要连着读文件、跑命令、再验证，预算过小会把没跑完的轮次\n记成超支；低于 [`crate::ambient::MIN_TOOL_CALLS_PER_CYCLE`]（500）一律按\n该下限生效。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ApiKeyValues": {
+      "anyOf": [
+        {
+          "description": "一把 key（历史形态，也是单 key 时的落盘形态）",
+          "type": "string"
+        },
+        {
+          "description": "多把 key，顺序即优先级（第一把先被使用）",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "`[api_keys]` 中一个提供商对应的凭据：**一把**（历史形态）或**按优先级排序的多把**。\n\n# 为什么要做成 untagged 枚举\n\n一个提供商可以配多把 API Key（运行期由\n[sinocode_models::MultiKeyProvider] 在 429/配额出错时无缝轮换），但落盘格式\n必须做到**读旧写旧**：\n- 旧配置 `openai = \"sk-...\"` 原样解析成 [ApiKeyValues::Single]，不需要迁移脚本；\n- 只有一把时仍序列化成字符串，不会因为升级就把所有人的 config.toml 改写成数组；\n- 要配多把时写成数组 `openai = [\"sk-a\", \"sk-b\"]`，数组顺序就是优先级。\n\n密文仍然只集中在 `[api_keys]` 这一张表里 —— `[[general.providers]]` 条目只存\n环境变量名，避免「两份 key 且可能不一致」的老问题换个地方复现。"
+    },
+    "ApprovalPolicy": {
+      "description": "审批策略\n\n与 DSH 的 `ApprovalPolicy` 语义对齐：`ask` 走应答者链路，`never` 在**派发\n应答者之前**确定性地拒绝所有需要审批的操作——即使 GUI/CLI 已注入 notifier\n也不会弹窗。这样无人值守环境不会静默放行，交互环境也不会绕过显式策略。\n\n默认 `Ask`，保持既有行为不变；切换为 `Never` 会改变 GUI/CLI/headless 的行为，\n因此需要显式开启（配置字段或 `SINOCODE_APPROVAL_POLICY=never`）。",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "交给应答者；无应答者时按既有策略回退（兼容）",
+          "type": "string"
+        },
+        {
+          "const": "never",
+          "description": "不询问任何应答者，所有需审批的操作直接拒绝（fail-closed，权威策略）",
+          "type": "string"
+        }
+      ]
+    },
+    "CircuitBreakerConfig": {
+      "description": "断路器配置",
+      "properties": {
+        "failure_threshold": {
+          "description": "失败次数阈值，超过后进入 Open 状态",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "half_open_max_calls": {
+          "description": "HalfOpen 状态下允许的最大请求数",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "open_duration": {
+          "description": "Open 状态持续时间，超过后进入 HalfOpen 状态\n\nserde 用 `duration_serde` 二进制序列化为秒数（u64），schema 必须同形。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "success_threshold": {
+          "description": "成功次数阈值，超过后回到 Closed 状态",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "failure_threshold",
+        "open_duration",
+        "half_open_max_calls",
+        "success_threshold"
+      ],
+      "type": "object"
+    },
+    "CustomToolConfig": {
+      "description": "自定义工具配置\n\n从配置文件加载的自定义工具定义，允许用户注册自定义的命令行工具。\n配置示例（TOML）：\n```toml\n[[custom_tools]]\nname = \"lint_check\"\ndescription = \"运行项目 linter 检查代码风格\"\ncommand = \"cargo\"\nargs = [\"clippy\", \"--\", \"-D\", \"warnings\"]\nrisk_level = \"low\"\nparallelizable = true\ntimeout_secs = 60\n```",
+      "properties": {
+        "args": {
+          "default": [],
+          "description": "命令参数模板（支持 {{param}} 占位符，会从工具调用参数中替换）",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "description": "执行命令（如 \"cargo\", \"npm\", \"python\" 等）",
+          "type": "string"
+        },
+        "description": {
+          "description": "工具描述（精简为\"何时使用\"）",
+          "type": "string"
+        },
+        "name": {
+          "description": "工具名称（唯一标识）",
+          "type": "string"
+        },
+        "parallelizable": {
+          "default": false,
+          "description": "是否可并发执行",
+          "type": "boolean"
+        },
+        "parameters": {
+          "default": null,
+          "description": "参数 JSON Schema（定义工具接受的参数）"
+        },
+        "risk_level": {
+          "default": "medium",
+          "description": "风险等级（\"low\", \"medium\", \"high\", \"dangerous\"）",
+          "type": "string"
+        },
+        "timeout_secs": {
+          "default": 120,
+          "description": "超时时间（秒）",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "command"
+      ],
+      "type": "object"
+    },
+    "EffortLevel": {
+      "description": "Agent 努力级别 - 控制 Agent 的深度和成本\n\n对标 effort levels：\n- `/fast` (Fast): 2.5x faster, 3x cheaper，使用便宜模型，跳过详细验证\n- `normal` (Normal): 默认模式，标准模型和流程\n- `/xhigh` (High): 最强模型，全面验证\n- `Ultra`: Ultra Code 模式，动态工作流，最多 100 个子代理并行",
+      "oneOf": [
+        {
+          "const": "fast",
+          "description": "快速模式 - 使用便宜的模型、跳过详细验证\n对标 /fast (2.5x faster, 3x cheaper)",
+          "type": "string"
+        },
+        {
+          "const": "normal",
+          "description": "标准模式 - 默认",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "高级模式 - 使用最强模型、全面验证\n对标 /xhigh",
+          "type": "string"
+        },
+        {
+          "const": "ultra",
+          "description": "超级模式 - 动态工作流、多子代理并行\n对标 Ultra Code",
+          "type": "string"
+        }
+      ]
+    },
+    "EmailConfig": {
+      "description": "Email 通知配置",
+      "properties": {
+        "default_recipients": {
+          "default": [],
+          "description": "默认收件人列表",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "description": "是否启用通知",
+          "type": "boolean"
+        },
+        "from_email": {
+          "description": "发件人邮箱",
+          "type": "string"
+        },
+        "from_name": {
+          "description": "发件人名称",
+          "type": "string"
+        },
+        "notify_on": {
+          "default": [],
+          "description": "通知类型过滤",
+          "items": {
+            "$ref": "#/$defs/NotificationType"
+          },
+          "type": "array"
+        },
+        "password": {
+          "description": "SMTP 密码",
+          "type": "string"
+        },
+        "smtp_host": {
+          "description": "SMTP 服务器地址",
+          "type": "string"
+        },
+        "smtp_port": {
+          "description": "SMTP 端口",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "use_tls": {
+          "default": true,
+          "description": "是否启用 TLS",
+          "type": "boolean"
+        },
+        "username": {
+          "description": "SMTP 用户名",
+          "type": "string"
+        }
+      },
+      "required": [
+        "smtp_host",
+        "smtp_port",
+        "from_email",
+        "from_name",
+        "username",
+        "password"
+      ],
+      "type": "object"
+    },
+    "ExtendedThinkingConfig": {
+      "description": "扩展思考配置\n\n参考 Extended Thinking 设计，允许模型在复杂问题上\n有更多\"思考时间\"，思考过程对用户可见。",
+      "properties": {
+        "budget_tokens": {
+          "description": "思考预算（Token 数）",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "effort_level": {
+          "$ref": "#/$defs/ThinkingEffortLevel",
+          "description": "思考级别"
+        },
+        "enabled": {
+          "description": "是否启用扩展思考",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled",
+        "effort_level"
+      ],
+      "type": "object"
+    },
+    "GeneralConfig": {
+      "description": "通用配置",
+      "properties": {
+        "accent_color": {
+          "default": "",
+          "description": "UI 自定义高亮色（#RRGGBB）；空字符串表示使用内置默认青色 #0d9488。",
+          "type": "string"
+        },
+        "adapter_profiles": {
+          "description": "命名 LoRA adapter profile（A1）；由 `ProviderEntry.adapter_profile` 引用",
+          "items": {
+            "$ref": "#/$defs/AdapterProfile"
+          },
+          "type": "array"
+        },
+        "allowed_commands": {
+          "default": [],
+          "description": "命令白名单（可选），用于限制 run_command 可执行的命令",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "auto_fallback_model": {
+          "default": "",
+          "description": "\"让AI自行选择\"模式的兜底模型：列表内所有模型都不可用时使用",
+          "type": "string"
+        },
+        "auto_select_models": {
+          "default": [],
+          "description": "\"让AI自行选择\"模式的模型顺序列表：从上到下依次尝试，前一个不行就换下一个",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "clawbot_credentials": {
+          "default": "",
+          "description": "微信 ClawBot 扫码登录后的凭据（JSON，来自 wechat-ilink Credentials）。",
+          "type": "string"
+        },
+        "clawbot_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "clawbot_webhook": {
+          "default": "",
+          "type": "string"
+        },
+        "collapse_completed_process": {
+          "default": true,
+          "description": "任务完成后是否自动折叠本轮执行过程（仅保留任务完成总结）。\n默认 false：过程始终平铺；true：已完成轮次的中间过程合并为可展开的折叠区。",
+          "type": "boolean"
+        },
+        "complex_model": {
+          "default": "",
+          "description": "复杂任务模型（旧版 AI 自动选择配置，仅用于迁移到 auto_select_models）",
+          "type": "string"
+        },
+        "context_window": {
+          "default": 200000,
+          "description": "上下文窗口大小（Token 数）",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer",
+          "x-sinocode-env": "SINOCODE_CONTEXT_WINDOW"
+        },
+        "default_model": {
+          "default": "",
+          "description": "默认模型",
+          "type": "string",
+          "x-sinocode-env": "SINOCODE_MODEL"
+        },
+        "default_provider": {
+          "default": "",
+          "description": "默认模型提供商",
+          "type": "string",
+          "x-sinocode-env": "SINOCODE_PROVIDER"
+        },
+        "dingtalk_client_id": {
+          "default": "",
+          "type": "string"
+        },
+        "dingtalk_client_secret": {
+          "default": "",
+          "type": "string"
+        },
+        "dingtalk_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "dingtalk_webhook": {
+          "default": "",
+          "type": "string"
+        },
+        "fallback_models": {
+          "default": [],
+          "description": "模型回退链（主模型失败时按顺序尝试）",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "feishu_app_id": {
+          "default": "",
+          "type": "string"
+        },
+        "feishu_app_secret": {
+          "default": "",
+          "type": "string"
+        },
+        "feishu_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "feishu_target_open_id": {
+          "default": "",
+          "type": "string"
+        },
+        "feishu_timeout_minutes": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gui_hotkeys": {
+          "default": "",
+          "description": "全局快捷键自定义绑定（JSON 字符串，Record<action, chord>）；空串表示恢复默认。",
+          "type": "string"
+        },
+        "language": {
+          "default": "zh-CN",
+          "description": "UI 语言（\"zh-CN\" / \"en\"）",
+          "type": "string"
+        },
+        "project_root": {
+          "default": null,
+          "description": "项目根目录（GUI 的「上次打开的项目」状态）\n\nGUI 每次切换项目都会写回全局 config.toml，因此它不代表「用户当前所在的目录」：\nCLI 不拿它当沙箱根（否则在任意目录执行 `sinocode` 都会被拉回上次 GUI 打开的项目）。\nCLI 的沙箱根只取 `--project` / `SINOCODE_PROJECT_ROOT` / 当前目录。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-sinocode-env": "SINOCODE_PROJECT_ROOT"
+        },
+        "providers": {
+          "default": [],
+          "description": "所有配置的提供商",
+          "items": {
+            "$ref": "#/$defs/ProviderEntry"
+          },
+          "type": "array"
+        },
+        "qq_app_id": {
+          "default": "",
+          "type": "string"
+        },
+        "qq_app_secret": {
+          "default": "",
+          "type": "string"
+        },
+        "qq_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "reasoning_preview_len": {
+          "default": 150,
+          "description": "思考过程折叠预览字符数（0 表示不折叠，最大 1000）",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recent_projects": {
+          "default": [],
+          "description": "最近打开的项目列表（完整路径，按最近打开时间倒序）\n\n用于「从历史项目中打开」下拉菜单。每次通过 set_config 打开项目时，\n将该路径前置（去重），最多保留 20 条。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "send_enter_mode": {
+          "default": "enter",
+          "description": "聊天发送键模式：enter = Enter 发送 / Shift+Enter 换行（默认）；ctrl_enter = Ctrl/Cmd+Enter 发送 / Enter 换行。",
+          "type": "string"
+        },
+        "simple_model": {
+          "default": "",
+          "description": "简单任务模型（旧版 AI 自动选择配置，仅用于迁移到 auto_select_models）",
+          "type": "string"
+        },
+        "theme": {
+          "default": "dark",
+          "description": "UI 主题（\"dark\" / \"light\"）",
+          "type": "string"
+        },
+        "wecom_bot_id": {
+          "default": "",
+          "type": "string"
+        },
+        "wecom_bot_secret": {
+          "default": "",
+          "type": "string"
+        },
+        "wecom_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "wecom_webhook": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "MediaModelConfig": {
+      "description": "生图或视频模型的连接配置。",
+      "properties": {
+        "base_url": {
+          "default": "",
+          "description": "生成端点；留空时由 GUI 根据所属 provider 的 base_url 补齐。",
+          "type": "string"
+        },
+        "endpoint": {
+          "default": "",
+          "description": "生成端点路径；为空时按任务类型使用默认路径。",
+          "type": "string"
+        },
+        "extra_body": {
+          "default": null,
+          "description": "额外请求体字段（例如 `response_format`、`size`、`quality`）。"
+        },
+        "model": {
+          "default": "",
+          "description": "生图 / 视频模型名（发送给 API 的 `model` 字段）",
+          "type": "string"
+        },
+        "poll_body": {
+          "default": null,
+          "description": "轮询请求体模板（仅 POST 生效），字符串值支持 `{id}` / `{model}` 占位符。"
+        },
+        "poll_endpoint": {
+          "default": "",
+          "description": "异步任务轮询端点：留空走 OpenAI Videos 兼容的 `GET {生成端点}/{id}`；\n可填完整 URL 或相对 base_url 的路径，支持 `{id}` 占位符。",
+          "type": "string"
+        },
+        "poll_interval_secs": {
+          "default": 0,
+          "description": "轮询间隔（秒），0 回退到 5。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "poll_method": {
+          "default": "",
+          "description": "轮询请求方法（GET / POST），留空为 GET。",
+          "type": "string"
+        },
+        "poll_timeout_secs": {
+          "default": 0,
+          "description": "轮询总预算（秒），0 回退到 600。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provider": {
+          "default": "",
+          "description": "供应商实例名（对应 `general.providers[].name`）",
+          "type": "string"
+        },
+        "timeout_secs": {
+          "default": 0,
+          "description": "生成请求超时（秒）。0 时回退到 300（生图）/ 900（视频）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "MemoryConfig": {
+      "description": "持久记忆配置 `[memory]`\n\n- `auto_capture`：任务正常完成后，把现成任务摘要（≤500 字）自动沉淀为\n  Decision 类记忆（写入 MEMORY.md + FTS 索引），不额外调用 LLM；\n- `recall_budget_chars`：每次检索注入系统提示的记忆字符预算，按 rank\n  从高到低装填，单条超限时截断并标注「…[截断]」。",
+      "properties": {
+        "auto_capture": {
+          "default": true,
+          "description": "任务完成自动沉淀开关（默认开启）",
+          "type": "boolean"
+        },
+        "recall_budget_chars": {
+          "default": 1500,
+          "description": "记忆检索注入字符预算（默认 1500）",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ModelCompactionPolicy": {
+      "description": "按 provider/model 精确覆盖的压缩策略（对标 DSH `modelPolicies`）。\n\n所有字段均为 `Option`：未设置时沿用全局默认。`retain_ratio` 与 `retain_tokens`\n互斥（DSH 行为）；`headroom_tokens` 为 0 时要求 `retain_tokens` 显式设置。",
+      "properties": {
+        "headroom_tokens": {
+          "description": "额外压力余量（token 数）。未设置时沿用全局默认 65536。",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tokens": {
+          "description": "摘要输出上限（token 数）。未设置时沿用 `COMPACTION_SUMMARY_MAX_TOKENS`。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "精确匹配 model（如 \"deepseek-chat\"、\"gpt-4o\"）。",
+          "type": "string"
+        },
+        "provider": {
+          "description": "精确匹配 provider（如 \"deepseek\"、\"openai\"、\"ollama\"）。",
+          "type": "string"
+        },
+        "retain_tokens": {
+          "description": "保留段 token 预算（绝对值）。未设置时沿用全局 `RECENT_TAIL_*` 常量。",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "threshold_ratio": {
+          "description": "压缩阈值占窗口比例（0..=1）。未设置时沿用全局 `compaction_threshold`。",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "model"
+      ],
+      "type": "object"
+    },
+    "NotificationType": {
+      "description": "通知类型",
+      "oneOf": [
+        {
+          "const": "TaskCompleted",
+          "description": "任务完成",
+          "type": "string"
+        },
+        {
+          "const": "TaskFailed",
+          "description": "任务失败",
+          "type": "string"
+        },
+        {
+          "const": "ErrorAlert",
+          "description": "错误告警",
+          "type": "string"
+        },
+        {
+          "const": "OvernightComplete",
+          "description": "Overnight 任务完成",
+          "type": "string"
+        },
+        {
+          "const": "UpdateAvailable",
+          "description": "更新可用",
+          "type": "string"
+        },
+        {
+          "const": "DailySummary",
+          "description": "每日摘要",
+          "type": "string"
+        },
+        {
+          "const": "Custom",
+          "description": "自定义",
+          "type": "string"
+        }
+      ]
+    },
+    "OutputStyle": {
+      "description": "输出风格\n\n控制 Agent 输出的风格和详细程度。",
+      "oneOf": [
+        {
+          "const": "default",
+          "description": "默认风格",
+          "type": "string"
+        },
+        {
+          "const": "explanatory",
+          "description": "详细解释风格",
+          "type": "string"
+        },
+        {
+          "const": "learning",
+          "description": "教学风格",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "自定义风格",
+          "properties": {
+            "custom": {
+              "properties": {
+                "instructions": {
+                  "description": "自定义指令",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "instructions"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "custom"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PermissionPolicy": {
+      "description": "工具权限策略\n\n决定工具在执行时是否需要用户确认：\n- Auto: 自动允许\n- Confirm: 需要确认\n- Deny: 禁止",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "自动允许",
+          "type": "string"
+        },
+        {
+          "const": "confirm",
+          "description": "需要确认",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "禁止",
+          "type": "string"
+        }
+      ]
+    },
+    "ProviderEntry": {
+      "description": "提供商配置条目\n\n对应 TOML 配置中的 `[[general.providers]]` 数组项。\n每个条目定义一个可用的模型提供商及其连接信息。",
+      "properties": {
+        "adapter_profile": {
+          "description": "引用 `[[general.adapter_profiles]]` 里的命名 adapter profile（A1）。\n\n相比手写 `extra_body`，profile 多带一个**版本号**：请求体片段与版本绑定在一起，\n每次推理都会把 `{name}-v{version}` 记进训练轨迹的 metadata，训练侧据此区分\nadapter A/B。切换 profile 是整体替换 provider（见 `resolve_adapter_profiles`），\n不会出现\"一半请求还在旧 adapter\"的中间态。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api": {
+          "description": "协议声明（\"openai\" / \"anthropic\"）：该条目走哪个协议**实现**，与\n`provider_type` 的厂商标识解耦（§8.7 compat 配置化第一步）。\n\n- 缺省（None）：按现有 `provider_type` 映射选实现——未知类型回落\n  OpenAI 兼容（历史行为，完全向后兼容）。\n- `Some(\"anthropic\")`：无论 `provider_type` 是什么（自定义网关名、\n  内建厂商名都行）都走 Anthropic 协议实现——自建 Anthropic 兼容\n  端点（代理/私有部署）从此**零代码**接入，此前唯一的出口是改\n  代码加枚举。base_url/model/keys 照常从本条目取。\n- `Some(\"openai\")`：同理强制 OpenAI 协议。\n- 其他值：配置解析后创建时报错（拼写错误早失败，不静默回落）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_key_env": {
+          "description": "API Key 环境变量名（如 \"OPENAI_API_KEY\"）",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_key_envs": {
+          "description": "额外的 API Key 环境变量名，按优先级排列（如 `[\"KEY_B\", \"KEY_C\"]`）。\n\n与 [ProviderEntry::api_key_env] 合起来构成这个提供商的**环境变量 key 池**：\n`api_key_env` 永远是第一把，本字段是追加的后续把。某一把返回 429/配额错误时，\n运行期由 [sinocode_models::MultiKeyProvider] 无缝切到下一把。\n\n明文多 key 走 `[api_keys]`（见 [ApiKeyValues::Many]），不写在这里 ——\n条目里只放环境变量名，密文集中在一张表，与历史设计一致。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "available_models": {
+          "default": [],
+          "description": "该提供商支持的可用模型列表\n\n对于自定义 OpenAI 格式提供商，由用户在 Settings 中输入并保存。\n为空时表示使用提供商类型的默认模型列表（如 OpenAI 的 GPT 系列）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "base_url": {
+          "description": "自定义 API 基础 URL",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cache_routing_key": {
+          "description": "缓存路由键（Anthropic → `metadata.user_id`，OpenAI → `prompt_cache_key`）。\n\n用于把同一工作区的请求路由到同一缓存区域，提升前缀缓存命中率；\n未配置时不发送任何额外字段（保持各网关兼容性）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cache_ttl": {
+          "description": "Anthropic 缓存断点 TTL（仅 Anthropic 协议生效）。\n\n未配置时保持 Anthropic 默认行为（ephemeral 断点 TTL = 5 分钟）；\n配为 `\"1h\"` 时断点改用 1 小时 TTL，长会话在空闲超过 5 分钟后仍能命中\n前缀缓存，避免整段前缀按写入价（1.25x 基准输入价）重建。\n可选值：`\"5m\"`（显式保持默认）/ `\"1h\"`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compat": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "description": "协议兼容性开关（§8.7 第二段：请求级 compat 覆盖）。\n\n聚合网关对标准字段的兼容性参差——不支持的字段（如 `reasoning_effort`）\n会返回误导性 400。这里按白名单逐提供商关闭：\n- `reasoning_effort = false`：不向该提供商发送推理强度字段\n  （`supports_reasoning_effort` 随之为 false，core 不再选阶梯值）；\n- `stream_options = true|false`：显式控制 `stream_options:{include_usage}`——\n  `true` 压过 host 白名单强制发送，`false` 压过 `send_stream_options`\n  强制不发送（探测降级仍生效，网关拒绝后不会再发）；\n- `cache_points = false`：Bedrock Converse 不发送显式 `cachePoint` 断点\n  （模型/区域不支持时用；探测降级仍生效，被拒后自动停发 6h 再重试）。\n\n白名单外的键在构造 provider 时 `warn!`（拼错的开关名不该静默失效）。\n未配置的键走各字段的既有默认。",
+          "type": "object"
+        },
+        "extra_body": {
+          "description": "透传到 OpenAI 兼容请求体的额外 JSON 对象（TT-003：LoRA adapter / token 捕获）。\n\n用途示例（vLLM `--enable-lora` 场景挂载 Hugging Face harness adapter）：\n```toml\nextra_body = { lora = \"pi-adapter\", return_token_ids = true, logprobs = true }\n```\n字段会**原样合并**到 `/chat/completions` 请求体顶层；未配置（None）时\n请求体字节与旧版完全一致，不影响 prompt 前缀缓存，也不改变任何网关兼容性。\n只接受 JSON object，非 object 在配置加载时忽略并 `warn!`。"
+        },
+        "model": {
+          "description": "默认模型名称",
+          "type": "string"
+        },
+        "name": {
+          "description": "提供商名称（唯一标识，如 \"openai\", \"anthropic\"）",
+          "type": "string"
+        },
+        "provider_type": {
+          "description": "提供商类型（\"openai\", \"anthropic\", \"ollama\", \"deepseek\", \"qwen\", \"zhipu\", \"wenxin\" 等）",
+          "type": "string"
+        },
+        "secret_key_env": {
+          "description": "Secret Key 环境变量名（文心一言需要，如 \"WENXIN_SECRET_KEY\"）",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "send_stream_options": {
+          "default": false,
+          "description": "是否向该提供商发送 `stream_options: { include_usage: true }`。\n国内聚合网关（SCNet/Ecloud 等）通常不识别此参数并返回误导性 400；\n默认 `false`（不发送），需要精确 Token 统计时可显式开启。\n当被网关拒绝时，仍会通过自动探测降级不再发送。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "provider_type",
+        "model"
+      ],
+      "type": "object"
+    },
+    "ReasoningEffort": {
+      "description": "OpenAI Responses API 的推理努力级别\n\n控制 thinking tokens 数量，影响推理深度和成本。",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "不使用 thinking tokens",
+          "type": "string"
+        },
+        {
+          "const": "minimal",
+          "description": "极少 thinking tokens（仅关键步骤）",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "少量 thinking tokens",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "中等 thinking tokens（默认）",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "大量 thinking tokens",
+          "type": "string"
+        },
+        {
+          "const": "xhigh",
+          "description": "超大量 thinking tokens（扩展推理）",
+          "type": "string"
+        },
+        {
+          "const": "max",
+          "description": "最大 thinking tokens（极限推理）",
+          "type": "string"
+        }
+      ]
+    },
+    "SandboxConfig": {
+      "description": "沙箱配置（配置文件级别）\n\n仅包含用户可配置的沙箱选项，运行时沙箱配置由 sinocode-sandbox 管理。",
+      "properties": {
+        "approval_policy": {
+          "$ref": "#/$defs/ApprovalPolicy",
+          "default": "ask",
+          "description": "无应答者时的审批策略\n\n- `ask`（默认）：交给应答者；没有 UI/远程应答者时按既有策略回退（兼容）；\n- `never`：没有应答者时**直接拒绝**（fail-closed），适合 headless/CI。\n\n优先级：环境变量 `SINOCODE_APPROVAL_POLICY` > 本字段 > 默认 `ask`。",
+          "x-sinocode-env": "SINOCODE_APPROVAL_POLICY"
+        },
+        "network_enabled": {
+          "default": true,
+          "description": "是否启用网络访问",
+          "type": "boolean"
+        },
+        "security_block_severity": {
+          "$ref": "#/$defs/Severity",
+          "default": "high",
+          "description": "判定为阻断的最低严重级别（仅 `enforce` 模式生效）"
+        },
+        "security_journal_dir": {
+          "default": null,
+          "description": "安全证据日志目录（缺省 `<SINOCODE_HOME>/security`）",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "security_mode": {
+          "$ref": "#/$defs/SecurityMode",
+          "default": "log_only",
+          "description": "安全判定模式（safeagents 三段式判定链）\n\n- `log_only`（默认）：只把非 Passed 的判定写进证据日志，不阻断工具调用；\n- `enforce`：命中阻断阈值 / 无来源 host / self-protection 时硬拒。\n\n默认 `log_only` 是有意的：新规则先观测一段时间确认误报率，再显式切换。"
+        },
+        "strict_mode": {
+          "default": false,
+          "description": "是否严格模式（所有操作需显式授权）",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "SecurityMode": {
+      "description": "安全策略。\n\n默认 `LogOnly`：只落证据日志、不阻断工具调用。这符合 safeagents\n`--log-only` 的推荐用法——先观测一段时间确认误报率，再切 `Enforce`。",
+      "enum": [
+        "log_only",
+        "enforce"
+      ],
+      "type": "string"
+    },
+    "ServerConfig": {
+      "description": "服务器配置\n\n控制 SinoCode Server 的监听地址和端口。",
+      "properties": {
+        "host": {
+          "default": "127.0.0.1",
+          "description": "监听地址",
+          "type": "string"
+        },
+        "port": {
+          "default": 9876,
+          "description": "监听端口",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "Severity": {
+      "description": "信号严重级别。声明顺序即大小顺序：Info < Low < Medium < High < Critical。",
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "ThinkingEffortLevel": {
+      "description": "思考级别（参考 effort level）\n\nschema 名与 `effort::EffortLevel`（Fast/Normal/High/Ultra 四档）不同：\n两者语义不同却同名，若都注册为 `EffortLevel` 会在配置 schema 的 `$defs` 里互相覆盖。",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "不推理 - 禁用扩展思考，直接输出",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "低 - 快速响应，最少思考",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "中 - 平衡思考深度和速度",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "高 - 深度思考",
+          "type": "string"
+        },
+        {
+          "const": "x_high",
+          "description": "极高 - 最深度推理（Opus 模型专用）",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "SinoCode 全局配置\n\n支持从 TOML 文件加载和序列化，同时支持环境变量覆盖。\n配置文件查找顺序：当前目录/.sinocode/config.toml → ~/.sinocode/config.toml",
+  "properties": {
+    "agent": {
+      "$ref": "#/$defs/AgentLoopConfig",
+      "default": {
+        "agent_effort_level": "normal",
+        "agent_timeout_secs": 172800,
+        "auto_approve_low_risk": true,
+        "auto_commit_after_task": false,
+        "auto_fix_after_edit": false,
+        "auto_lint_after_edit": false,
+        "auto_review": false,
+        "auto_test_after_edit": false,
+        "autonomous_mode": false,
+        "channel_progress_interval": 5,
+        "command_idle_timeout_secs": 28800,
+        "compaction_threshold": 100000,
+        "default_shell": "git_bash",
+        "emit_messages_synced": false,
+        "emit_tool_call_delta": false,
+        "extended_thinking": {
+          "effort_level": "medium",
+          "enabled": true
+        },
+        "goal_judge_before_stop": true,
+        "gui_surface": false,
+        "inference_timeout_secs": 120,
+        "max_consecutive_no_content_iterations": 64,
+        "max_inline_image_bytes": 2097152,
+        "max_inline_images": 4,
+        "max_iterations": 200,
+        "max_low_output_iterations": 16,
+        "no_content_wall_clock_timeout_secs": 600,
+        "no_mutation_stall_secs": 600,
+        "output_style": "default",
+        "permission_mode": "recommended",
+        "plan_mode": false,
+        "show_international_models": false,
+        "stream_idle_timeout_secs": 60,
+        "strict_tool_param_validation": true,
+        "thinking_only_timeout_secs": 600,
+        "tool_permissions": {},
+        "trusted_tools": []
+      },
+      "description": "Agent Loop 配置"
+    },
+    "ambient": {
+      "$ref": "#/$defs/AmbientSettings",
+      "default": {
+        "max_tool_calls_per_cycle": 500
+      },
+      "description": "Ambient 后台循环默认参数（`/ambient start` 使用）"
+    },
+    "api_keys": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ApiKeyValues"
+      },
+      "default": {},
+      "description": "API Keys（提供商名称 → 一把或多把 Key）",
+      "type": "object",
+      "x-sinocode-open-map": true
+    },
+    "custom_tools": {
+      "default": [],
+      "description": "自定义工具配置列表",
+      "items": {
+        "$ref": "#/$defs/CustomToolConfig"
+      },
+      "type": "array"
+    },
+    "email": {
+      "$ref": "#/$defs/EmailConfig",
+      "default": {
+        "default_recipients": [],
+        "enabled": false,
+        "from_email": "",
+        "from_name": "SinoCode",
+        "notify_on": [
+          "TaskCompleted",
+          "TaskFailed",
+          "ErrorAlert"
+        ],
+        "password": "",
+        "smtp_host": "",
+        "smtp_port": 587,
+        "use_tls": true,
+        "username": ""
+      },
+      "description": "邮件通知配置\n\n配置 SMTP 服务器后，任务完成/失败/错误时自动发送邮件通知。\n留空或 `enabled=false` 时不发送任何邮件。"
+    },
+    "general": {
+      "$ref": "#/$defs/GeneralConfig",
+      "default": {
+        "accent_color": "",
+        "allowed_commands": [],
+        "auto_fallback_model": "",
+        "auto_select_models": [],
+        "clawbot_credentials": "",
+        "clawbot_enabled": false,
+        "clawbot_webhook": "",
+        "collapse_completed_process": true,
+        "complex_model": "",
+        "context_window": 200000,
+        "default_model": "",
+        "default_provider": "",
+        "dingtalk_client_id": "",
+        "dingtalk_client_secret": "",
+        "dingtalk_enabled": false,
+        "dingtalk_webhook": "",
+        "fallback_models": [],
+        "feishu_app_id": "",
+        "feishu_app_secret": "",
+        "feishu_enabled": false,
+        "feishu_target_open_id": "",
+        "feishu_timeout_minutes": 30,
+        "gui_hotkeys": "",
+        "language": "zh-CN",
+        "project_root": null,
+        "providers": [],
+        "qq_app_id": "",
+        "qq_app_secret": "",
+        "qq_enabled": false,
+        "reasoning_preview_len": 150,
+        "recent_projects": [],
+        "send_enter_mode": "enter",
+        "simple_model": "",
+        "theme": "dark",
+        "wecom_bot_id": "",
+        "wecom_bot_secret": "",
+        "wecom_enabled": false,
+        "wecom_webhook": ""
+      },
+      "description": "通用配置"
+    },
+    "image_model": {
+      "$ref": "#/$defs/MediaModelConfig",
+      "default": {
+        "base_url": "",
+        "endpoint": "",
+        "extra_body": null,
+        "model": "",
+        "poll_body": null,
+        "poll_endpoint": "",
+        "poll_interval_secs": 0,
+        "poll_method": "",
+        "poll_timeout_secs": 0,
+        "provider": "",
+        "timeout_secs": 0
+      },
+      "description": "生图模型配置（`[image_model]`）"
+    },
+    "memory": {
+      "$ref": "#/$defs/MemoryConfig",
+      "default": {
+        "auto_capture": true,
+        "recall_budget_chars": 1500
+      },
+      "description": "持久记忆配置（FTS5 检索预算 / 任务完成自动沉淀）"
+    },
+    "sandbox": {
+      "$ref": "#/$defs/SandboxConfig",
+      "default": {
+        "approval_policy": "ask",
+        "network_enabled": true,
+        "security_block_severity": "high",
+        "security_journal_dir": null,
+        "security_mode": "log_only",
+        "strict_mode": false
+      },
+      "description": "沙箱配置"
+    },
+    "server": {
+      "$ref": "#/$defs/ServerConfig",
+      "default": {
+        "host": "127.0.0.1",
+        "port": 9876
+      },
+      "description": "服务器配置"
+    },
+    "video_model": {
+      "$ref": "#/$defs/MediaModelConfig",
+      "default": {
+        "base_url": "",
+        "endpoint": "",
+        "extra_body": null,
+        "model": "",
+        "poll_body": null,
+        "poll_endpoint": "",
+        "poll_interval_secs": 0,
+        "poll_method": "",
+        "poll_timeout_secs": 0,
+        "provider": "",
+        "timeout_secs": 0
+      },
+      "description": "视频模型配置（`[video_model]`）"
+    }
+  },
+  "title": "SinoCodeConfig",
+  "type": "object"
+}

@@ -216,6 +216,14 @@ $contracts = @(
         note = 'SessionData.message_feedback 必须在保存时由轨迹派生（按 message_id 取最新），否则会话侧永远为空'
     },
     @{
+        id = 'config-schema-cli'; needle = 'config_schema::config_schema_pretty('; minFiles = 1
+        note = '`sinocode config schema` 必须输出 core 派生的 schema（stdout 只放 JSON）；COM 或手抄 schema 会与配置字段漂移'
+    },
+    @{
+        id = 'config-schema-catalog'; needle = 'config_schema::render_catalog('; minFiles = 1
+        note = '`sinocode config schema --catalog` 必须走同一渲染函数，否则 docs/config-catalog.md 与 CLI 输出两套口径'
+    },
+    @{
         id = 'media-tool-registration'; needle = 'register_media_tools('; minFiles = 5
         note = 'spawn_image / spawn_video 必须在 GUI / CLI 主入口 / provider_factory / headless / server 五个生产装配点注册；缺一路则该前端的文本模型无法协调生图/视频'
     },

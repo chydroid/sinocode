@@ -78,7 +78,7 @@ const PROVIDER_ENV_KEYS: &[(&str, &str)] = &[
 ///
 /// 密文仍然只集中在 `[api_keys]` 这一张表里 —— `[[general.providers]]` 条目只存
 /// 环境变量名，避免「两份 key 且可能不一致」的老问题换个地方复现。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ApiKeyValues {
     /// 一把 key（历史形态，也是单 key 时的落盘形态）
@@ -141,7 +141,7 @@ impl ApiKeyValues {
 ///
 /// 支持从 TOML 文件加载和序列化，同时支持环境变量覆盖。
 /// 配置文件查找顺序：当前目录/.sinocode/config.toml → ~/.sinocode/config.toml
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SinoCodeConfig {
     /// 通用配置
     #[serde(default)]
@@ -192,7 +192,7 @@ pub struct SinoCodeConfig {
 }
 
 /// Ambient 后台循环的默认参数（对应 TOML 的 `[ambient]` 段）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AmbientSettings {
     /// 单轮工具调用预算。
     ///
@@ -216,7 +216,7 @@ fn default_ambient_tool_budget() -> u32 {
 }
 
 /// 通用配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GeneralConfig {
     /// 默认模型提供商
     #[serde(default = "default_provider")]
@@ -364,7 +364,7 @@ pub const AUTO_MODEL_SELECT: &str = "__sinocode_auto__";
 ///   Decision 类记忆（写入 MEMORY.md + FTS 索引），不额外调用 LLM；
 /// - `recall_budget_chars`：每次检索注入系统提示的记忆字符预算，按 rank
 ///   从高到低装填，单条超限时截断并标注「…[截断]」。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemoryConfig {
     /// 任务完成自动沉淀开关（默认开启）
     #[serde(default = "default_memory_auto_capture")]
@@ -396,7 +396,7 @@ fn default_recall_budget_chars() -> usize {
 ///
 /// 对应 TOML 配置中的 `[[general.providers]]` 数组项。
 /// 每个条目定义一个可用的模型提供商及其连接信息。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProviderEntry {
     /// 提供商名称（唯一标识，如 "openai", "anthropic"）
     pub name: String,
@@ -518,7 +518,7 @@ pub struct ProviderEntry {
 /// `body` 是**原样合并**进 `/chat/completions` 请求体顶层的片段。SinoCode 不猜
 /// 各家推理引擎的字段名（vLLM 认 `model`/`lora`，SGLang 认 `lora_path`，网关各不相同），
 /// 由用户按自己的服务填；这里负责的是「命名 + 版本 + 记录」，不是猜协议。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct AdapterProfile {
     /// profile 名（`ProviderEntry.adapter_profile` 引用它）
     pub name: String,
@@ -684,7 +684,7 @@ impl Default for GeneralConfig {
 /// 沙箱配置（配置文件级别）
 ///
 /// 仅包含用户可配置的沙箱选项，运行时沙箱配置由 sinocode-sandbox 管理。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SandboxConfig {
     /// 是否启用网络访问
     #[serde(default = "default_network_enabled")]
@@ -741,7 +741,7 @@ fn default_security_block_severity() -> sinocode_sandbox::security::Severity {
 /// 服务器配置
 ///
 /// 控制 SinoCode Server 的监听地址和端口。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerConfig {
     /// 监听地址
     #[serde(default = "default_server_host")]
@@ -2916,7 +2916,7 @@ fn wrap_key_pool(
 /// 输出风格
 ///
 /// 控制 Agent 输出的风格和详细程度。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputStyle {
     /// 默认风格
