@@ -1,4 +1,39 @@
-## [1.0.665] — 2026-12-16
+## [1.0.666] — 2026-12-17
+
+### 新功能：Agent Harness 对标 16 项改进计划全部落地（第 1–4 批）+ 大图自动降采样补齐
+
+**背景**：对照 DSH 提升计划 `docs/dsh-improvement-plan-2026-12-16.md` 的 16 项候选逐项实施，全部带回归测试与接线契约，默认关闭的新能力不改变旧客户端字节。
+
+**工具与结果通道**
+- #1 搜索超限落盘：`output_spool::spill_list`，`list_grep` / `search_shell` 超限时把完整列表写入 `.sinocode/search-output/` 并附 `read_file` 取回提示（落盘失败降级为原提示，不改展示阈值/措辞）。
+- #2 MCP 资源分页/模板：stdio 与 HTTP 两条传输透传 `cursor` 并回传 `nextCursor`；新增延迟池工具 `list_mcp_resource_templates`。
+- #4 工具结果落盘持久化：`tool_result_store` 超过 1 MB 不再静默拒存，完整落盘并在 `read_tool_result` 内存未命中时回读；含 64 文件 / 24h 清理。
+- #5 工具并发滚动补位：`execute_concurrent_with_limit`（JoinSet 滚动池）取代静态 `chunks()` 分批，`JoinError` 归因到真实槽位与工具名。
+- #3 图片视觉能力门控 + 大图自动降采样：模型明确不支持视觉时降级为文本元信息 + `attachment_id`；`read_file` 超 3 MB 图片改按长边 2048 / 总像素 400 万降采样重编码（带 alpha → PNG，其余 → JPEG q82，最多 8 轮，仍超限才拒绝），元信息附「已从 WxH 缩到 AxB」；读盘前新增 64 MB 硬上限防内存打满；GIF 明确拒绝（重编码会丢帧）。新增 `image = 0.25`（`default-features = false`，仅 png/jpeg/gif/webp）。
+- #14 LSP 代码导航工具：新增延迟池工具 `lsp`（goToDefinition / findReferences / goToImplementation / hover，手写 Content-Length framing，超时经进程树终止），`[lsp]` 配置默认关闭，未配置返回 `LSP_UNAVAILABLE`。
+
+**Agent 循环与调度**
+- #6 软中断崩溃恢复接线：`set_session_id` 调 `restore_persisted_soft_interrupts`，新增 `RESTORED` 幂等集合 + in-flight 快照与 `settle_taken` 结算。
+- #7 RPC/headless opt-in 客户端审批：`set_approval` / `approval_response`，`ApprovalRequest` 出站事件，超时/取消/断开一律 fail-closed（默认关）。
+- #8 子代理结构化输出契约（opt-in）。
+- #9 定时任务投递回执与历史（`schedule`）。
+- #10 `exit_plan_mode` 计划审批模型侧闭环。
+- 修复：子代理批次墙钟 30 分钟 → 1 小时，父层等待同步放宽；停滞守卫改为「提醒→强制行动→止损」，总超时提到 48 小时。
+
+**配置、凭证与持久化**
+- #11 消息级反馈（轨迹 kind + 会话侧存储 + CLI/RPC/GUI 三路入口，不进模型历史）。
+- #12 配置 JSON Schema 导出（draft 2020-12）+ 生成式配置目录。
+- #13 独立凭证存储 `<SINOCODE_HOME>/credentials.toml`（mtime+长度缓存热重读、POSIX 600 拒载、`.env` 解析链、所有写入口同步写凭证文件）。
+- #15 持久化格式指纹门禁（清单 + 规范化样本 SHA-256 + 显式刷新）。
+- #16 重放金样加深（全文/轨迹金样 + 工具失败重试/轨迹 2 个新场景夹具）。
+
+**GUI**
+- 资源管理器与当前文件联动（自动展开目录、高亮当前文件、单分支展开）；修正路径字节/缓存落后与 verbatim 前缀比较问题，项目根外文件不展开。
+- 输入框高度自动感知（>4 行展开、≤4 行及发送后自动收起）；压缩进度提示每 2 秒金色光线扫字动效。
+
+**验证**：各批按 SINOCODE.md 分层验证；收尾 `pwsh ./scripts/preflight.ps1` 12 项全绿，`check-wiring.ps1` 196 条接线契约 0 失败、零引用模块 28/28 基线；`cargo clippy -p sinocode-tools --all-targets -- -D warnings` 通过。
+
+
 
 ### 修复：文件树刷新误报「路径 X 逃逸了项目根目录（安全限制）」反复弹红色提示
 
