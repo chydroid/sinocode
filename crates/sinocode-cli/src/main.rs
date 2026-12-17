@@ -861,6 +861,7 @@ async fn main_inner() -> anyhow::Result<()> {
         &config.agent,
         config.general.allowed_commands.clone(),
         Some(&media_tool_config),
+        &config.lsp,
     );
 
     // 一等扩展（SDK / WASM）工具接线：create_executor 内已建好 registry，

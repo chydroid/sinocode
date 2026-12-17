@@ -197,6 +197,7 @@ impl AgentCore {
             app_config.agent.strict_tool_param_validation,
             &app_config.agent.default_shell,
             Some(&media_tool_config),
+            &app_config.lsp,
         );
 
         // 与其他入口一致：一等扩展（SDK / WASM）工具接线
@@ -630,6 +631,7 @@ fn create_headless_executor(
     strict_param_validation: bool,
     default_shell: &str,
     media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
+    lsp_config: &sinocode_tools::lsp::LspConfig,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
     if let Some(config) = media_config {
@@ -682,6 +684,7 @@ fn create_headless_executor(
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        lsp: lsp_config.clone(),
     };
     let mut executor = ToolExecutor::new_with_policy(
         registry,

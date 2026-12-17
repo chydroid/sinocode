@@ -14,6 +14,7 @@ pub mod file_mutation_queue;
 pub mod gitignore;
 pub mod html_utils;
 pub mod lazy_user_mcp;
+pub mod lsp;
 pub mod mcp;
 pub mod mcp_server;
 pub mod partition;

@@ -1538,6 +1538,12 @@ pub struct ToolContext {
     /// 采用 `Arc<Mutex<HashMap>>` 使所有持有 ToolContext 克隆的执行器共享同一份状态。
     #[serde(skip)]
     pub file_fingerprints: Arc<Mutex<HashMap<String, FileFingerprint>>>,
+
+    /// `[lsp]` 配置段（语言服务器列表）。
+    ///
+    /// 默认关闭：未配置时 `lsp` 工具返回 `LSP_UNAVAILABLE`，旧客户端行为不变。
+    #[serde(default)]
+    pub lsp: crate::lsp::LspConfig,
 }
 
 /// 指纹的**口径标记**：区分「全文哈希」与「窗口+元信息哈希」
@@ -1610,6 +1616,7 @@ impl Default for ToolContext {
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
             file_fingerprints: Arc::new(Mutex::new(HashMap::new())),
+            lsp: crate::lsp::LspConfig::default(),
         }
     }
 }

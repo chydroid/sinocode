@@ -481,6 +481,7 @@ impl AppState {
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
             file_fingerprints: Default::default(),
+            lsp: config.lsp.clone(),
         };
 
         // 创建共享的 MCP 客户端列表（与 ToolExecutor/AgentLoop 共用同一 Arc）

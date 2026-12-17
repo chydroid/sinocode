@@ -1042,6 +1042,7 @@ pub(super) fn test_context(temp_dir: &std::path::Path) -> ToolContext {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        lsp: Default::default(),
     }
 }
 

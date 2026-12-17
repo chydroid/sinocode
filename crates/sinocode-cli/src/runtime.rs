@@ -40,6 +40,7 @@ pub(crate) fn create_executor(
     agent_cfg: &AgentLoopConfig,
     allowed_commands: Vec<String>,
     media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
+    lsp_config: &sinocode_tools::lsp::LspConfig,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
@@ -132,6 +133,7 @@ pub(crate) fn create_executor(
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        lsp: lsp_config.clone(),
     };
     // R13-DEP-009：应用入口显式开启 script store 的跨进程持久化。
     // 必须由应用层决定 —— 库层的 `ToolExecutor::new` 有 100+ 调用点

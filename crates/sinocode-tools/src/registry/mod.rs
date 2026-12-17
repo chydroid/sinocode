@@ -151,6 +151,7 @@ pub const DEFERRED_BUILTIN_TOOLS: &[&str] = &[
     "list_mcp_resource_templates",
     "list_mcp_resources",
     "list_sessions",
+    "lsp",
     "memory_save",
     "memory_search",
     "read_attachment",
@@ -1592,6 +1593,9 @@ impl ToolRegistry {
         // 会话历史工具：无条件注册为延迟工具（此前仅 GUI 注册，CLI 完全没有）。
         // 见 register_session_tools —— 该方法保留仅为兼容既有调用方。
         self.register_session_tools()?;
+        // LSP 代码导航：只读四操作（定义/引用/实现/悬浮），延迟池；
+        // 默认配置关闭，未配置语言服务器时调用返回 LSP_UNAVAILABLE。
+        self.register_lsp_tool()?;
         // 子代理工具：无条件注册为延迟工具（CLI 与 GUI 都已接线）。
         self.register_subagent_tools()?;
         // 子代理控制工具：真正执行在 AgentLoop 层（SubagentManager 只在 core）。
@@ -2067,6 +2071,50 @@ impl ToolRegistry {
         )?;
 
         tracing::debug!("会话历史工具（list_sessions / read_session_history）已在延迟池就位");
+        Ok(())
+    }
+
+    /// 注册 LSP 代码导航工具（延迟池）。
+    ///
+    /// 只读四操作：goToDefinition / findReferences / goToImplementation / hover。
+    /// 需要 `[lsp]` 配置段（`ToolContext::lsp`）；未启用或语言服务器未配置时
+    /// 调用返回 `LSP_UNAVAILABLE`，不影响其他工具。
+    pub fn register_lsp_tool(&self) -> ToolResult<()> {
+        if self.contains("lsp") || self.is_deferred("lsp") {
+            return Ok(());
+        }
+        self.register(
+            Tool::new(
+                "lsp",
+                "LSP 代码导航（只读）：跳转定义/查引用/查实现/悬停类型；需配置语言服务器。",
+                ToolCategory::CodeAnalysis,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_timeout(60)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": ["goToDefinition", "findReferences", "goToImplementation", "hover"],
+                        "description": "操作：goToDefinition / findReferences / goToImplementation / hover"
+                    },
+                    "file_path": {"type": "string", "description": "文件绝对路径（必填）"},
+                    "line": {"type": "integer", "description": "行号（1-based）"},
+                    "column": {"type": "integer", "description": "列号（1-based，默认 1）", "default": 1},
+                    "language": {"type": "string", "description": "语言标识（可选，用于选择语言服务器；缺省按扩展名推断）"}
+                },
+                "required": ["operation", "file_path", "line"]
+            }))
+            .with_system_prompt_snippet("LSP 代码导航：operation（goToDefinition/findReferences/goToImplementation/hover）+ file_path + line（1-based）")
+            .with_usage_guidelines([
+                "查符号定义/引用/实现/悬停类型时用；先 read_file 或 search_files 定位行号再调用",
+                "需要用户在 config.toml 配置 [lsp] enabled = true 与 [[lsp.servers]]；未配置会返回 LSP_UNAVAILABLE"
+            ])
+            .with_deferred(),
+        )?;
+        tracing::debug!("LSP 工具（lsp）已在延迟池就位");
         Ok(())
     }
 

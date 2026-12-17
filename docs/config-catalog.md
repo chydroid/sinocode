@@ -26,6 +26,7 @@ SinoCode 全局配置
 | `email` | [EmailConfig](#emailconfig) | 否 | `{"default_recipients":[],"enabled":false,"from_email":"","fr…` |  | 邮件通知配置 |
 | `general` | [GeneralConfig](#generalconfig) | 否 | `{"accent_color":"","allowed_commands":[],"auto_fallback_mode…` |  | 通用配置 |
 | `image_model` | [MediaModelConfig](#mediamodelconfig) | 否 | `{"base_url":"","endpoint":"","extra_body":null,"model":"","p…` |  | 生图模型配置（`[image_model]`） |
+| `lsp` | [LspConfig](#lspconfig) | 否 | `{"enabled":false,"servers":[],"timeout_secs":30}` |  | LSP 语言服务器配置（`[lsp]`） |
 | `memory` | [MemoryConfig](#memoryconfig) | 否 | `{"auto_capture":true,"recall_budget_chars":1500}` |  | 持久记忆配置（FTS5 检索预算 / 任务完成自动沉淀） |
 | `sandbox` | [SandboxConfig](#sandboxconfig) | 否 | `{"approval_policy":"ask","network_enabled":true,"security_bl…` |  | 沙箱配置 |
 | `server` | [ServerConfig](#serverconfig) | 否 | `{"host":"127.0.0.1","port":9876}` |  | 服务器配置 |
@@ -215,6 +216,28 @@ Email 通知配置
 | `wecom_bot_secret` | 字符串 | 否 | `""` |  |  |
 | `wecom_enabled` | 布尔 | 否 | `false` |  |  |
 | `wecom_webhook` | 字符串 | 否 | `""` |  |  |
+
+## LspConfig
+
+`[lsp]` 配置段（对应 TOML 的 `[lsp]`）。
+
+| 字段 | 类型 | 必填 | 默认 | 环境变量 | 说明 |
+|---|---|---|---|---|---|
+| `enabled` | 布尔 | 否 | `false` |  | 是否启用 `lsp` 工具。默认关闭：未配置语言服务器时调用一律返回 `LSP_UNAVAILABLE`。 |
+| `servers` | 数组[[LspServerConfig](#lspserverconfig)] | 否 | `[]` |  | 语言服务器列表（每个语言一条）。 |
+| `timeout_secs` | 整数 | 否 | `30` |  | 单次调用整体超时（秒），超时即终止整棵进程树。 |
+
+## LspServerConfig
+
+单个语言服务器的启动配置。
+
+| 字段 | 类型 | 必填 | 默认 | 环境变量 | 说明 |
+|---|---|---|---|---|---|
+| `args` | 数组[字符串] | 否 | `[]` |  | 传给服务器的参数（如 `["--stdio"]`）。 |
+| `command` | 字符串 | 否 | `""` |  | 可执行文件名或路径（如 `rust-analyzer`、`typescript-language-server`）。 |
+| `extensions` | 数组[字符串] | 否 | `[]` |  | 该服务器负责的文件扩展名（不带点，如 `rs` / `ts`），用于按文件推断服务器。 |
+| `language` | 字符串 | 否 | `""` |  | 语言标识（如 `rust` / `typescript`），也用于在报错信息中区分服务器。 |
+| `root` | string 或 null | 否 | `null` |  | 工作区根目录；相对路径按 `working_dir` 解析，缺省即 `working_dir`。 |
 
 ## MediaModelConfig
 

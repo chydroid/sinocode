@@ -40,6 +40,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        lsp: Default::default(),
         // v1.0.442：补 v1.0.437 引入但本测试未跟上的两个字段。
         // 用 `..Default::default()` 收尾而非逐个显式赋值 —— 结构体以后再加字段时
         // 这里不会再编译失败（本次全量测试就是被这种「字面量漏字段」卡住的）。
@@ -78,6 +79,7 @@ fn create_plan_mode_executor(working_dir: &std::path::Path) -> ToolExecutor {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        lsp: Default::default(),
         // v1.0.442：补 v1.0.437 引入但本测试未跟上的两个字段。
         // 用 `..Default::default()` 收尾而非逐个显式赋值 —— 结构体以后再加字段时
         // 这里不会再编译失败（本次全量测试就是被这种「字面量漏字段」卡住的）。

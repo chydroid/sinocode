@@ -70,6 +70,7 @@ pub async fn build_provider_and_executor(
         config.agent.strict_tool_param_validation,
         &config.agent.default_shell,
         Some(&media_tool_config),
+        &config.lsp,
     );
 
     // 与主入口一致：一等扩展（SDK / WASM）工具接线
@@ -92,6 +93,7 @@ fn create_executor(
     strict_param_validation: bool,
     default_shell: &str,
     media_config: Option<&sinocode_core::media_tools::MediaToolConfig>,
+    lsp_config: &sinocode_tools::lsp::LspConfig,
 ) -> Arc<ToolExecutor> {
     let registry = Arc::new(ToolRegistry::default());
 
@@ -163,6 +165,7 @@ fn create_executor(
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        lsp: lsp_config.clone(),
     };
     Arc::new(ToolExecutor::new_with_policy(
         registry,

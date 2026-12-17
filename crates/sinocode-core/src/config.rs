@@ -189,6 +189,13 @@ pub struct SinoCodeConfig {
     /// Ambient 后台循环默认参数（`/ambient start` 使用）
     #[serde(default)]
     pub ambient: AmbientSettings,
+
+    /// LSP 语言服务器配置（`[lsp]`）
+    ///
+    /// 默认关闭；配置 `enabled = true` 与 `[[lsp.servers]]` 后，
+    /// `lsp` 工具可做定义/引用/实现/悬停导航。
+    #[serde(default)]
+    pub lsp: sinocode_tools::lsp::LspConfig,
 }
 
 /// Ambient 后台循环的默认参数（对应 TOML 的 `[ambient]` 段）

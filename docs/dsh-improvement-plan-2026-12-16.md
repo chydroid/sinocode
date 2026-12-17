@@ -305,3 +305,16 @@
 - 接线契约：`check-wiring.ps1` 新增 `credentials-resolve`（`credentials::keys_for(` ≥3 文件）、`credentials-write`（`credentials::save_keys(` ≥3 文件）、`credentials-sync`（`credentials::sync_after_upsert(` ≥2 文件）。
 - 回归：`cargo test -p sinocode-core --lib credentials` 8 passed（新增 `adopt_plaintext_moves_legacy_keys_into_credentials_file`、`sync_after_upsert_clears_credentials_when_plaintext_key_cleared`、`sync_after_upsert_moves_renamed_credential_entry`；`insecure_permissions_are_refused` 为 `cfg(unix)`）。
 
+### #14 LSP 代码导航工具（已实施）
+
+落点：`crates/sinocode-tools/src/lsp.rs`（新，895 行）、`registry/mod.rs`（延迟池注册）、`executor/format_helpers.rs`（分派）、`types.rs`（`ToolContext::lsp`）、`crates/sinocode-core/src/config.rs`（`[lsp]` 段）、五处生产入口注入。
+
+- 客户端：手写 LSP `Content-Length` framing 的 stdio JSON-RPC，**不新增 crate 依赖**（复用既有 tokio / serde_json / `process_tree`）。`spawn_with_process_tree` 起语言服务器 → `initialize` → `initialized` → 单次请求 → `shutdown`/`exit`，收尾 `terminate_tree()`；`workspace/configuration` 请求回 null 数组，避免服务端卡在拉配置上。
+- 单工具四操作：`operation` ∈ `goToDefinition` / `findReferences` / `goToImplementation` / `hover`（另有短别名），参数 `file_path` / `line` / `column`（1-based，UTF-16 列）+ 可选 `language`；`select_server` 按 language → 扩展名 → 唯一服务器三级匹配。
+- 双限与错误码：位置结果去重后 `MAX_LOCATIONS=100`（总数按唯一位置计，截断时附「已截断」提示），最终文本再过 `truncate_output_smart`（`maxResultChars`）；`LSP_UNAVAILABLE`（未启用/未配置服务器/程序不存在）、`TIMEOUT`（默认 30s，`kill` 句柄调 `terminate_tree()`）、`EXECUTION_FAILED`、`INVALID_ARGS`、`NOT_FOUND`、`CANCELLED`。服务端 stderr 由 `drain_stderr` 保留尾部 20 行拼进错误信息。
+- 默认关闭：`LspConfig::default()` = `enabled=false, timeout_secs=30, servers=[]`；`ToolContext::lsp` 带 `#[serde(default)]` + `Default`，95 处既有构造点靠默认值兜底，旧客户端字节不变。
+- 接线：`register_builtin_tools` → `register_lsp_tool()`（`ToolCategory::CodeAnalysis`、`RiskLevel::Low`、60s 超时、可并行），`"lsp"` 按名升序插入 `DEFERRED_BUILTIN_TOOLS`（不占 Tier1 前缀）；`format_helpers.rs` 的 `match tool_name` 分派到 `crate::lsp::execute_lsp`；`runtime.rs` / `provider_factory.rs` / `headless.rs` / `server/main.rs` / `gui/state.rs` 五处注入 `config.lsp`。
+- 接线契约：`check-wiring.ps1` 新增 `lsp-tool-dispatch`、`lsp-tool-registry`、`lsp-config-wiring`（≥3 文件）、`lsp-config-wiring-host`（≥2 文件）。
+- 回归：`cargo test -p sinocode-tools --lib lsp` 8 passed（URI 往返、去重截断、hover 两种形态、服务器选择三级、操作别名）；`cargo test -p sinocode-tools --lib registry` 48 passed（含工具清单冻结与延迟池字节稳定性）。
+
+

@@ -358,6 +358,7 @@ pub(super) fn match_tool_and_execute_inner<'a>(
             // 会话历史工具（GUI 入口按需注册，见 registry::register_session_tools）
             "read_session_history" => execute_read_session_history(args, context).await,
             "list_sessions" => execute_list_sessions(args, context).await,
+            "lsp" => crate::lsp::execute_lsp(args, context).await,
             _ => Err(ToolError::ExecutionFailed {
                 tool: tool_name.to_string(),
                 message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),

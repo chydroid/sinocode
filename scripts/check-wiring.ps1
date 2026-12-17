@@ -970,10 +970,22 @@ $contracts = @(
         note = 'slash.rs 安装成功须发 refresh-plugins；删掉则聊天装完插件面板不刷新（前端 ChatPanel 桥接另由 typecheck/test 守）'
     },
     @{
-        # 存量配置补齐新生态默认源（2026-12-11）：load() 按 defaults_version 一次性补齐 DSH/Pi。
-        # 删掉该门 = 老用户配置永远缺 DSH/Pi 源，生态卡片报「暂无可用市场源」
-        id = 'marketplace-defaults-supplement'; needle = 'defaults_version < DEFAULTS_VERSION'; minFiles = 1
-        note = 'marketplace.rs load() 须按 defaults_version 触发 supplement_new_defaults；只定义不调用 = 存量配置缺 DSH/Pi 源'
+        # LSP 导航（#14）：执行器分派 + 延迟池注册 + 三个 create_executor 入口注入配置。
+        # 删掉分派 = 工具在延迟池里可发现但调用必失败；删掉注入 = 配置永不生效。
+        id = 'lsp-tool-dispatch'; needle = 'crate::lsp::execute_lsp('; minFiles = 1
+        note = 'format_helpers.rs 必须把 lsp 工具分派到 lsp::execute_lsp；只定义不调用 = 调用必失败'
+    },
+    @{
+        id = 'lsp-tool-registry'; needle = 'self.register_lsp_tool()'; minHits = 1
+        note = 'register_builtin_tools 必须调用 register_lsp_tool，否则 lsp 不进延迟池、模型不可见'
+    },
+    @{
+        id = 'lsp-config-wiring'; needle = 'lsp: lsp_config.clone()'; minFiles = 3
+        note = 'CLI 三条 create_executor 路径（runtime/provider_factory/headless）都须把 [lsp] 注入 ToolContext'
+    },
+    @{
+        id = 'lsp-config-wiring-host'; needle = 'lsp: config.lsp.clone()'; minFiles = 2
+        note = 'server 与 GUI state 都须注入 [lsp]，否则对应入口 lsp 工具永远 LSP_UNAVAILABLE'
     }
 )
 

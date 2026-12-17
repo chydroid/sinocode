@@ -779,6 +779,72 @@
       },
       "type": "object"
     },
+    "LspConfig": {
+      "description": "`[lsp]` 配置段（对应 TOML 的 `[lsp]`）。",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "是否启用 `lsp` 工具。默认关闭：未配置语言服务器时调用一律返回 `LSP_UNAVAILABLE`。",
+          "type": "boolean"
+        },
+        "servers": {
+          "default": [],
+          "description": "语言服务器列表（每个语言一条）。",
+          "items": {
+            "$ref": "#/$defs/LspServerConfig"
+          },
+          "type": "array"
+        },
+        "timeout_secs": {
+          "default": 30,
+          "description": "单次调用整体超时（秒），超时即终止整棵进程树。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "LspServerConfig": {
+      "description": "单个语言服务器的启动配置。",
+      "properties": {
+        "args": {
+          "default": [],
+          "description": "传给服务器的参数（如 `[\"--stdio\"]`）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "default": "",
+          "description": "可执行文件名或路径（如 `rust-analyzer`、`typescript-language-server`）。",
+          "type": "string"
+        },
+        "extensions": {
+          "default": [],
+          "description": "该服务器负责的文件扩展名（不带点，如 `rs` / `ts`），用于按文件推断服务器。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "language": {
+          "default": "",
+          "description": "语言标识（如 `rust` / `typescript`），也用于在报错信息中区分服务器。",
+          "type": "string"
+        },
+        "root": {
+          "default": null,
+          "description": "工作区根目录；相对路径按 `working_dir` 解析，缺省即 `working_dir`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "MediaModelConfig": {
       "description": "生图或视频模型的连接配置。",
       "properties": {
@@ -1419,6 +1485,15 @@
         "timeout_secs": 0
       },
       "description": "生图模型配置（`[image_model]`）"
+    },
+    "lsp": {
+      "$ref": "#/$defs/LspConfig",
+      "default": {
+        "enabled": false,
+        "servers": [],
+        "timeout_secs": 30
+      },
+      "description": "LSP 语言服务器配置（`[lsp]`）\n\n默认关闭；配置 `enabled = true` 与 `[[lsp.servers]]` 后，\n`lsp` 工具可做定义/引用/实现/悬停导航。"
     },
     "memory": {
       "$ref": "#/$defs/MemoryConfig",

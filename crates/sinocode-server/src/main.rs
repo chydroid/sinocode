@@ -238,6 +238,7 @@ async fn main() -> anyhow::Result<()> {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
+        lsp: config.lsp.clone(),
     };
     let mut executor = ToolExecutor::new_with_policy(
         registry,
@@ -705,6 +706,7 @@ mod tests {
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
             file_fingerprints: Default::default(),
+            lsp: Default::default(),
         };
         let executor = std::sync::Arc::new(sinocode_tools::executor::ToolExecutor::new(
             registry,
