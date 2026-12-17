@@ -313,6 +313,24 @@ pub async fn run_turn(
     sink: &(dyn Fn(&HeadlessEvent) + Send + Sync),
     tool_log: &(dyn Fn(&str) + Send + Sync),
 ) -> TurnOutcome {
+    run_turn_with_client_approval(core, state, prompt, cancel, sink, tool_log, None).await
+}
+
+/// 同 [`run_turn`]，但允许注入 opt-in 的客户端审批裁决器（#7，RPC 模式用）。
+///
+/// `client_approval = None` → 保持默认「无审批 UI 一律批准」；`Some(resolver)`
+/// → 每个审批点把请求交给客户端裁决，超时/断连 fail-closed 拒绝。单发
+/// `-p`（headless）没有双向回包通道，固定传 `None`。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_with_client_approval(
+    core: &AgentCore,
+    state: &mut TurnState,
+    prompt: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: &(dyn Fn(&HeadlessEvent) + Send + Sync),
+    tool_log: &(dyn Fn(&str) + Send + Sync),
+    client_approval: Option<crate::headless_adapter::ApprovalResolver>,
+) -> TurnOutcome {
     let start = std::time::Instant::now();
 
     // ── 1. 装配 core 引擎（router + hook_manager 强制注入）──
@@ -393,6 +411,7 @@ pub async fn run_turn(
         sink,
         tool_log,
         approval_tx,
+        client_approval,
         done_rx,
         &mut stats,
     );

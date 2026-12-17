@@ -25,6 +25,8 @@ sinocode --mode rpc
 | `abort` | — | 取消当前 turn（child token + task abort 双通道） |
 | `get_state` | — | 返回 `model / busy / message_count / iterations / prompt_tokens / completion_tokens` |
 | `get_messages` | — | 返回 `messages: [{role, content}]` |
+| `set_approval` | `enabled: bool`，可选 `timeout_ms: number` | opt-in 客户端审批：`enabled: true` 后审批请求走 `approval_request` 出站行；**默认关**（自动批准，旧客户端字节行为不变） |
+| `approval_response` | `request_id: string`，`decision: allowed_once \| rejected \| cancelled` | 对 `approval_request` 的裁决回包；未知/已失效 `request_id` 返回 `success=false` |
 
 ```json
 {"id":"1","type":"prompt","message":"列出 src 下的文件"}
@@ -39,6 +41,11 @@ sinocode --mode rpc
 
 - `response`：`id`（请求无 id 时省略）、`command`、`success`、`data`（可省略）。
 - `event`：内嵌 `HeadlessEvent`，字段表见 [json.md](json.md) §2。
+- `approval_request`（仅 opt-in 客户端审批后出现）：`request_id`、`kind`（`approval` 风险审批 / `permission` 权限请求）、
+  `tools: [{tool, detail, arguments}]`（`detail`：`approval` 时为风险等级，`permission` 时为拒绝原因）。
+  客户端以 `approval_response` 回包；**超时（默认 300s）/本轮取消/通道断开一律 fail-closed 按拒绝处理**，
+  超时或取消时服务端还会回一条 `command="approval_request", success=false` 的 `response` 告知该请求已失效。
+  审批模式在 `prompt` 开始时快照，turn 中途切换对下一轮生效。
 - `prompt` 的 `response` **异步到达**：请求行只表示受理，等 `done` 事件或
   `command=prompt` 的响应再判定完成。
 
@@ -51,7 +58,9 @@ sinocode --mode rpc
 ### 协议快照测试
 
 `crates/sinocode-cli/src/rpc_mode.rs` 的 `rpc_outbound_jsonl_contract_snapshot`
-锁定 `response` / `event` 两类出站行的字段形状；请求解析另有测试覆盖。
+锁定 `response` / `event` / `approval_request` 出站行的字段形状；请求解析另有测试覆盖。
+客户端审批流程由 `client_approval_*` / `approval_response_for_unknown_request_is_rejected`
+单测覆盖（含 super 超时、本轮取消、拒绝/取消映射与未知 `request_id` 拒绝）。
 
 ---
 

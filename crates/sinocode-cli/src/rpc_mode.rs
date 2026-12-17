@@ -19,15 +19,22 @@
 // 双通道（推理 await 断点 + 工具边界检查）；get_state/get_messages 随时可读。
 // 全部出站经单一 mpsc → 单写 task，事件与响应不会交错撕裂。
 
+use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::headless::{AgentCore, HeadlessConfig, HeadlessEvent, TurnState};
+use crate::headless_adapter::{ApprovalPrompt, ApprovalResolver};
+use sinocode_core::agent::ApprovalDecision;
+
+/// 客户端审批（opt-in）默认等待上限：超时 fail-closed 按拒绝处理。
+pub const DEFAULT_CLIENT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
 
 /// stdin 请求（对标 Pi `RpcCommand`，M1 四命令）
 ///
@@ -54,6 +61,30 @@ pub enum RpcRequestBody {
     GetState,
     /// 消息列表快照
     GetMessages,
+    /// opt-in 客户端审批开关（`type: "set_approval"`；默认关＝旧行为自动批准）
+    SetApproval {
+        enabled: bool,
+        /// 审批等待上限（ms）；省略沿用当前值（默认 300s）
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// 对 `approval_request` 出站行的裁决回包
+    ApprovalResponse {
+        request_id: String,
+        decision: ClientApprovalDecision,
+    },
+}
+
+/// 客户端对 `approval_request` 的裁决（#7）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientApprovalDecision {
+    /// 仅允许本次（→ `ApprovalDecision::Approved`）
+    AllowedOnce,
+    /// 拒绝
+    Rejected,
+    /// 客户端取消（fail-closed，视为拒绝）
+    Cancelled,
 }
 
 /// stdout 出站行
@@ -71,6 +102,24 @@ pub enum RpcOutbound {
     },
     /// Agent 事件透传（HeadlessEvent 同款序列化）
     Event { event: HeadlessEvent },
+    /// 客户端审批请求（#7 opt-in）：仅当客户端 `set_approval` 开启后才会出现；
+    /// 客户端以 `approval_response` 回包；超时/断连/不答一律按拒绝处理。
+    ApprovalRequest {
+        request_id: String,
+        /// `approval`（风险等级审批）或 `permission`（执行器权限请求）
+        kind: String,
+        tools: Vec<ApprovalToolInfo>,
+    },
+}
+
+/// `approval_request` 里的单个待审批工具
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalToolInfo {
+    pub tool: String,
+    /// `approval` 时为风险等级，`permission` 时为拒绝原因
+    pub detail: String,
+    /// 工具参数（JSON 字符串）
+    pub arguments: String,
 }
 
 impl RpcOutbound {
@@ -106,6 +155,14 @@ pub struct RpcSession {
     /// 当前 turn 的取消令牌（只 cancel 本轮的 child token；
     /// 直接 cancel 根令牌会让之后的 child_token 一出生即被取消）
     pub current_cancel: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    /// 客户端审批（#7 opt-in）：默认 false → 保持旧行为（无 UI 一律批准）
+    pub client_approval: Arc<AtomicBool>,
+    /// 客户端审批等待上限（ms），超时 fail-closed
+    pub approval_timeout_ms: Arc<AtomicU64>,
+    /// 等待客户端回包的审批请求：request_id → oneshot
+    pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ClientApprovalDecision>>>>,
+    /// 审批请求 id 序列（approval-1, approval-2 …）
+    next_approval_id: Arc<AtomicU64>,
 }
 
 impl RpcSession {
@@ -117,6 +174,10 @@ impl RpcSession {
             busy: Arc::new(AtomicBool::new(false)),
             current_turn: Arc::new(Mutex::new(None)),
             current_cancel: Arc::new(Mutex::new(None)),
+            client_approval: Arc::new(AtomicBool::new(false)),
+            approval_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_CLIENT_APPROVAL_TIMEOUT_MS)),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            next_approval_id: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -187,7 +248,125 @@ impl RpcSession {
                     })),
                 ));
             }
+            RpcRequestBody::SetApproval {
+                enabled,
+                timeout_ms,
+            } => {
+                self.client_approval.store(enabled, Ordering::SeqCst);
+                if let Some(ms) = timeout_ms {
+                    self.approval_timeout_ms.store(ms.max(1), Ordering::SeqCst);
+                }
+                let _ = out.send(response(
+                    id,
+                    "set_approval",
+                    true,
+                    Some(serde_json::json!({
+                        "enabled": enabled,
+                        "timeout_ms": self.approval_timeout_ms.load(Ordering::SeqCst),
+                    })),
+                ));
+            }
+            RpcRequestBody::ApprovalResponse {
+                request_id,
+                decision,
+            } => {
+                let sender = self.pending_approvals.lock().await.remove(&request_id);
+                let accepted = match sender {
+                    Some(tx) => tx.send(decision).is_ok(),
+                    None => false,
+                };
+                let _ = out.send(response(
+                    id,
+                    "approval_response",
+                    accepted,
+                    Some(serde_json::json!({
+                        "request_id": request_id,
+                        "accepted": accepted,
+                        "message": if accepted {
+                            String::new()
+                        } else {
+                            "没有等待中的审批请求（可能已超时、已取消或已完结）".to_string()
+                        },
+                    })),
+                ));
+            }
         }
+    }
+
+    /// 构造客户端审批裁决器（#7 opt-in）：把审批请求经 `out` 发给客户端，等待
+    /// `approval_response`；超时 / 本轮取消 / 通道断开一律返回 `Rejected`（fail-closed）。
+    fn client_approval_resolver(
+        &self,
+        out: mpsc::UnboundedSender<RpcOutbound>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> ApprovalResolver {
+        let pending = self.pending_approvals.clone();
+        let counter = self.next_approval_id.clone();
+        let timeout_ms = self.approval_timeout_ms.clone();
+        Arc::new(move |prompt: ApprovalPrompt| {
+            let out = out.clone();
+            let pending = pending.clone();
+            let counter = counter.clone();
+            let timeout_ms = timeout_ms.clone();
+            let cancel = cancel.clone();
+            Box::pin(async move {
+                let request_id = format!("approval-{}", counter.fetch_add(1, Ordering::SeqCst) + 1);
+                let (tx, rx) = oneshot::channel();
+                pending.lock().await.insert(request_id.clone(), tx);
+                let sent = out.send(RpcOutbound::ApprovalRequest {
+                    request_id: request_id.clone(),
+                    kind: prompt.kind.as_str().to_string(),
+                    tools: prompt
+                        .tools
+                        .into_iter()
+                        .map(|(tool, detail, arguments)| ApprovalToolInfo {
+                            tool,
+                            detail,
+                            arguments,
+                        })
+                        .collect(),
+                });
+                if sent.is_err() {
+                    pending.lock().await.remove(&request_id);
+                    return ApprovalDecision::Rejected {
+                        reason: "客户端审批通道已关闭".to_string(),
+                    };
+                }
+                let wait = Duration::from_millis(timeout_ms.load(Ordering::SeqCst).max(1));
+                let outcome = tokio::select! {
+                    res = rx => res.ok(),
+                    _ = tokio::time::sleep(wait) => None,
+                    _ = cancel.cancelled() => None,
+                };
+                // 回包正常时条目已被 handle_line 取走（remove 返回 None）；
+                // 超时/取消时由本处清理并告知客户端该请求已失效。
+                let still_pending = pending.lock().await.remove(&request_id).is_some();
+                match outcome {
+                    Some(ClientApprovalDecision::AllowedOnce) => ApprovalDecision::Approved,
+                    Some(ClientApprovalDecision::Rejected) => ApprovalDecision::Rejected {
+                        reason: "客户端拒绝".to_string(),
+                    },
+                    Some(ClientApprovalDecision::Cancelled) => ApprovalDecision::Rejected {
+                        reason: "客户端取消审批".to_string(),
+                    },
+                    None => {
+                        if still_pending {
+                            let _ = out.send(response(
+                                Some(&request_id),
+                                "approval_request",
+                                false,
+                                Some(serde_json::json!({
+                                    "message": "审批等待超时、被取消或连接断开，已按拒绝处理",
+                                })),
+                            ));
+                        }
+                        ApprovalDecision::Rejected {
+                            reason: "未在时限内获得客户端审批，按拒绝处理".to_string(),
+                        }
+                    }
+                }
+            })
+        })
     }
 
     /// prompt：busy 门 + spawn turn（事件透传、完成响应）
@@ -224,6 +403,11 @@ impl RpcSession {
         let out = out.clone();
         let id_owned = id.map(|s| s.to_string());
         *self.current_cancel.lock().await = Some(cancel.clone());
+        // #7 opt-in：开启客户端审批时本轮才注入裁决器；默认 None 保持自动批准
+        let client_approval = self
+            .client_approval
+            .load(Ordering::SeqCst)
+            .then(|| self.client_approval_resolver(out.clone(), cancel.clone()));
 
         let handle = tokio::spawn(async move {
             let sink = |event: &HeadlessEvent| {
@@ -238,13 +422,14 @@ impl RpcSession {
             // 单线程 stdin 循环，排在其后的 abort 也无法被读取。
             let mut local_state = state.lock().await.clone();
             let cancel_ref = &cancel;
-            let outcome = crate::headless::run_turn(
+            let outcome = crate::headless::run_turn_with_client_approval(
                 &core,
                 &mut local_state,
                 &message,
                 cancel_ref,
                 &sink,
                 &tool_log,
+                client_approval,
             )
             .await;
             *state.lock().await = local_state;
@@ -817,6 +1002,236 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&event.to_jsonl().unwrap()).unwrap(),
             json!({"type": "event", "event": {"type": "inference_start", "iteration": 2}})
+        );
+
+        // #7 opt-in 客户端审批请求（仅 set_approval enabled 后才会出现）
+        let approval = RpcOutbound::ApprovalRequest {
+            request_id: "approval-1".to_string(),
+            kind: "approval".to_string(),
+            tools: vec![ApprovalToolInfo {
+                tool: "write_file".to_string(),
+                detail: "Medium".to_string(),
+                arguments: "{\"path\":\"a.txt\"}".to_string(),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&approval.to_jsonl().unwrap()).unwrap(),
+            json!({
+                "type": "approval_request",
+                "request_id": "approval-1",
+                "kind": "approval",
+                "tools": [{"tool": "write_file", "detail": "Medium", "arguments": "{\"path\":\"a.txt\"}"}]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn client_approval_is_off_by_default_and_opt_in_toggles() {
+        let session = session_with(vec![]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(
+            !session.client_approval.load(Ordering::SeqCst),
+            "默认必须关闭（保持旧客户端自动批准行为）"
+        );
+        session
+            .handle_line(r#"{"type":"set_approval","id":"a1","enabled":true}"#, &tx)
+            .await;
+        let items = drain(&mut rx).await;
+        match &items[0] {
+            RpcOutbound::Response {
+                id,
+                command,
+                success,
+                data,
+            } => {
+                assert_eq!(id.as_deref(), Some("a1"));
+                assert_eq!(command, "set_approval");
+                assert!(success);
+                assert_eq!(data.as_ref().unwrap()["enabled"], true);
+                assert_eq!(
+                    data.as_ref().unwrap()["timeout_ms"],
+                    serde_json::json!(DEFAULT_CLIENT_APPROVAL_TIMEOUT_MS)
+                );
+            }
+            other => panic!("应为 set_approval 响应: {other:?}"),
+        }
+        assert!(session.client_approval.load(Ordering::SeqCst));
+
+        session
+            .handle_line(r#"{"type":"set_approval","enabled":false}"#, &tx)
+            .await;
+        drain(&mut rx).await;
+        assert!(!session.client_approval.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn approval_response_for_unknown_request_is_rejected() {
+        let session = session_with(vec![]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        session
+            .handle_line(
+                r#"{"type":"approval_response","id":"r9","request_id":"approval-99","decision":"allowed_once"}"#,
+                &tx,
+            )
+            .await;
+        let items = drain(&mut rx).await;
+        match &items[0] {
+            RpcOutbound::Response {
+                command, success, ..
+            } => {
+                assert_eq!(command, "approval_response");
+                assert!(!success, "未知 request_id 不得被接受");
+            }
+            other => panic!("应为 approval_response 响应: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn client_approval_resolver_routes_request_and_accepts_decision() {
+        let session = Arc::new(session_with(vec![]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let resolver = session.client_approval_resolver(tx.clone(), cancel);
+        let prompt = crate::headless_adapter::ApprovalPrompt {
+            kind: crate::headless_adapter::ApprovalKind::Approval,
+            tools: vec![("write_file".into(), "Medium".into(), "{}".into())],
+        };
+        let ask = tokio::spawn(resolver(prompt));
+        let request_id = loop {
+            match rx.recv().await.expect("out 未关闭") {
+                RpcOutbound::ApprovalRequest {
+                    request_id,
+                    kind,
+                    tools,
+                } => {
+                    assert_eq!(kind, "approval");
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(tools[0].tool, "write_file");
+                    break request_id;
+                }
+                _ => continue,
+            }
+        };
+        session
+            .handle_line(
+                &format!(
+                    r#"{{"type":"approval_response","id":"r1","request_id":"{request_id}","decision":"allowed_once"}}"#
+                ),
+                &tx,
+            )
+            .await;
+        let decision = tokio::time::timeout(Duration::from_secs(5), ask)
+            .await
+            .expect("裁决应被唤醒")
+            .expect("resolver 不应 panic");
+        assert!(matches!(decision, ApprovalDecision::Approved));
+        let items = drain(&mut rx).await;
+        assert!(
+            items.iter().any(|o| matches!(
+                o,
+                RpcOutbound::Response {
+                    command,
+                    success,
+                    ..
+                } if command == "approval_response" && *success
+            )),
+            "应回 approval_response 成功响应"
+        );
+        assert!(session.pending_approvals.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn client_approval_cancelled_and_rejected_map_to_rejected() {
+        for decision in ["rejected", "cancelled"] {
+            let session = Arc::new(session_with(vec![]));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let resolver = session.client_approval_resolver(tx.clone(), cancel);
+            let prompt = crate::headless_adapter::ApprovalPrompt {
+                kind: crate::headless_adapter::ApprovalKind::Permission,
+                tools: vec![("run_command".into(), "需要审批".into(), "{}".into())],
+            };
+            let ask = tokio::spawn(resolver(prompt));
+            let request_id = loop {
+                match rx.recv().await.expect("out 未关闭") {
+                    RpcOutbound::ApprovalRequest { request_id, .. } => break request_id,
+                    _ => continue,
+                }
+            };
+            session
+                .handle_line(
+                    &format!(
+                        r#"{{"type":"approval_response","request_id":"{request_id}","decision":"{decision}"}}"#
+                    ),
+                    &tx,
+                )
+                .await;
+            let got = tokio::time::timeout(Duration::from_secs(5), ask)
+                .await
+                .expect("裁决应被唤醒")
+                .expect("resolver 不应 panic");
+            assert!(
+                matches!(got, ApprovalDecision::Rejected { .. }),
+                "{decision} 必须映射为 Rejected: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_approval_resolver_fails_closed_on_timeout() {
+        let session = Arc::new(session_with(vec![]));
+        session.approval_timeout_ms.store(50, Ordering::SeqCst);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let resolver = session.client_approval_resolver(tx.clone(), cancel);
+        let decision = resolver(crate::headless_adapter::ApprovalPrompt {
+            kind: crate::headless_adapter::ApprovalKind::Approval,
+            tools: vec![("write_file".into(), "High".into(), "{}".into())],
+        })
+        .await;
+        assert!(
+            matches!(decision, ApprovalDecision::Rejected { .. }),
+            "超时必须 fail-closed 拒绝: {decision:?}"
+        );
+        let items = drain(&mut rx).await;
+        assert!(items.iter().any(|o| matches!(
+            o,
+            RpcOutbound::ApprovalRequest { kind, .. } if kind == "approval"
+        )));
+        assert!(items.iter().any(|o| matches!(
+            o,
+            RpcOutbound::Response {
+                command,
+                success,
+                ..
+            } if command == "approval_request" && !success
+        )));
+        assert!(
+            session.pending_approvals.lock().await.is_empty(),
+            "超时后应清理 pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_approval_resolver_fails_closed_on_cancel() {
+        let session = Arc::new(session_with(vec![]));
+        session.approval_timeout_ms.store(60_000, Ordering::SeqCst);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let resolver = session.client_approval_resolver(tx, cancel.clone());
+        let ask = tokio::spawn(resolver(crate::headless_adapter::ApprovalPrompt {
+            kind: crate::headless_adapter::ApprovalKind::Approval,
+            tools: vec![],
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+        let got = tokio::time::timeout(Duration::from_secs(5), ask)
+            .await
+            .expect("取消应唤醒裁决器")
+            .expect("resolver 不应 panic");
+        assert!(
+            matches!(got, ApprovalDecision::Rejected { .. }),
+            "本轮取消时必须 fail-closed 拒绝: {got:?}"
         );
     }
 

@@ -12,11 +12,78 @@
 // `TurnState`，这样 main.rs 的 `-p` 与 rpc_mode.rs 的持久会话都零改动。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use sinocode_core::agent::{AgentOutput, AgentStreamEvent, ApprovalDecision};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::headless::HeadlessEvent;
+
+// ── #7 opt-in 客户端审批（RPC 模式）──
+//
+// 默认（`client_approval = None`）：保持「headless 无审批 UI 一律批准」的旧行为。
+// 客户端显式 `set_approval` 切入 `client` 模式后，事件泵在遇到
+// `ApprovalRequired` / `PermissionRequired` 时把请求交给 `ApprovalResolver`
+// 等待客户端裁决；超时/断连/未知回包由裁决器 fail-closed 返回 `Rejected`。
+// 未 opt-in 的旧客户端字节行为完全不变。
+
+/// 审批请求种类（透传给客户端，`approval` | `permission`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalKind {
+    /// 风险等级审批（`AgentStreamEvent::ApprovalRequired`）
+    Approval,
+    /// 执行器层权限请求（`AgentStreamEvent::PermissionRequired`）
+    Permission,
+}
+
+impl ApprovalKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Permission => "permission",
+        }
+    }
+}
+
+/// 一次客户端审批请求的内容
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovalPrompt {
+    pub kind: ApprovalKind,
+    /// `(工具名, 风险等级或拒绝原因, 参数 JSON)`，与 core 事件同序同形
+    pub tools: Vec<(String, String, String)>,
+}
+
+/// 客户端裁决器：发出审批请求并等待决定。
+///
+/// 实现方必须自行保证 fail-closed：超时 / 断连 / 回包丢失都返回 `Rejected`，
+/// 绝不能以 `Approved` 兜底。
+pub(crate) type ApprovalResolver = Arc<
+    dyn Fn(ApprovalPrompt) -> futures::future::BoxFuture<'static, ApprovalDecision> + Send + Sync,
+>;
+
+/// opt-in 客户端审批拦截：返回 `true` 表示该事件已由客户端通道裁决并已把决定
+/// 交给 core（调用方勿再交给 `handle_event`，否则会再发一次自动 `Approved`）。
+async fn resolve_client_approval(
+    ev: &AgentStreamEvent,
+    approval_tx: &Option<mpsc::Sender<ApprovalDecision>>,
+    client_approval: Option<&ApprovalResolver>,
+) -> bool {
+    let Some(resolve) = client_approval else {
+        return false;
+    };
+    let (kind, tools) = match ev {
+        AgentStreamEvent::ApprovalRequired { tools } => (ApprovalKind::Approval, tools.clone()),
+        AgentStreamEvent::PermissionRequired { tools, .. } => {
+            (ApprovalKind::Permission, tools.clone())
+        }
+        _ => return false,
+    };
+    let decision = resolve(ApprovalPrompt { kind, tools }).await;
+    if let Some(tx) = approval_tx {
+        let _ = tx.send(decision).await;
+    }
+    true
+}
 
 /// 事件泵累积的终态统计（喂给唯一的 `HeadlessEvent::Done`）。
 #[derive(Default)]
@@ -272,6 +339,7 @@ pub(crate) async fn pump_events(
     sink: &(dyn Fn(&HeadlessEvent) + Send + Sync),
     tool_log: &(dyn Fn(&str) + Send + Sync),
     approval_tx: Option<mpsc::Sender<ApprovalDecision>>,
+    client_approval: Option<ApprovalResolver>,
     mut done_rx: oneshot::Receiver<()>,
     stats: &mut TurnStats,
 ) {
@@ -293,19 +361,21 @@ pub(crate) async fn pump_events(
             match tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await {
                 Ok(Some(ev)) => {
                     let mut out = Vec::new();
-                    handle_event(
-                        ev,
-                        tool_log,
-                        &mut out,
-                        &mut pending,
-                        &mut next_seq,
-                        &mut iteration,
-                        stats,
-                        &approval_tx,
-                        &mut tool_call_count,
-                        &mut last_content,
-                    )
-                    .await;
+                    if !resolve_client_approval(&ev, &approval_tx, client_approval.as_ref()).await {
+                        handle_event(
+                            ev,
+                            tool_log,
+                            &mut out,
+                            &mut pending,
+                            &mut next_seq,
+                            &mut iteration,
+                            stats,
+                            &approval_tx,
+                            &mut tool_call_count,
+                            &mut last_content,
+                        )
+                        .await;
+                    }
                     flush(&out, sink);
                     continue;
                 }
@@ -321,10 +391,12 @@ pub(crate) async fn pump_events(
             maybe = rx.recv() => {
                 let Some(ev) = maybe else { break };
                 let mut out = Vec::new();
-                handle_event(
-                    ev, tool_log, &mut out, &mut pending, &mut next_seq, &mut iteration,
-                    stats, &approval_tx, &mut tool_call_count, &mut last_content,
-                ).await;
+                if !resolve_client_approval(&ev, &approval_tx, client_approval.as_ref()).await {
+                    handle_event(
+                        ev, tool_log, &mut out, &mut pending, &mut next_seq, &mut iteration,
+                        stats, &approval_tx, &mut tool_call_count, &mut last_content,
+                    ).await;
+                }
                 flush(&out, sink);
             }
         }
@@ -518,6 +590,66 @@ mod tests {
         )
         .await;
         assert!(matches!(arx.try_recv(), Ok(ApprovalDecision::Approved)));
+    }
+
+    /// #7 opt-in：开启客户端审批后，审批/权限事件交裁决器而不是自动批准；
+    /// 非审批事件不被拦截（`resolve_client_approval` 返回 `false`）。
+    #[tokio::test]
+    async fn client_approval_intercepts_approval_and_permission_events() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen.clone();
+        let resolver: ApprovalResolver = Arc::new(move |prompt: ApprovalPrompt| {
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(prompt.kind.as_str().to_string());
+            Box::pin(async move {
+                ApprovalDecision::Rejected {
+                    reason: "客户端拒绝".to_string(),
+                }
+            })
+        });
+
+        let (atx, mut arx) = mpsc::channel(4);
+        let ev = AgentStreamEvent::ApprovalRequired {
+            tools: vec![(
+                "write_file".to_string(),
+                "Medium".to_string(),
+                "{}".to_string(),
+            )],
+        };
+        let handled = resolve_client_approval(&ev, &Some(atx), Some(&resolver)).await;
+        assert!(handled, "opt-in 后审批事件必须交客户端裁决");
+        assert!(matches!(
+            arx.try_recv(),
+            Ok(ApprovalDecision::Rejected { .. })
+        ));
+
+        let (atx2, mut arx2) = mpsc::channel(4);
+        let ev2 = AgentStreamEvent::PermissionRequired {
+            tools: vec![],
+            grants: vec![],
+        };
+        let handled2 = resolve_client_approval(&ev2, &Some(atx2), Some(&resolver)).await;
+        assert!(handled2, "权限请求走同一客户端审批通道");
+        assert!(matches!(
+            arx2.try_recv(),
+            Ok(ApprovalDecision::Rejected { .. })
+        ));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["approval", "permission"],
+            "两种审批事件都要经过裁决器，且只调一次"
+        );
+
+        // 非审批事件不得被拦截
+        let done = AgentStreamEvent::Done {
+            output: AgentOutput::Text("x".to_string()),
+        };
+        assert!(
+            !resolve_client_approval(&done, &None, Some(&resolver)).await,
+            "非审批事件应返回 false 继续走 handle_event"
+        );
     }
 
     /// B5 全量复查：Done / Error **不再**是泵的终止信号（core 的 Error 可恢复、
@@ -746,7 +878,7 @@ mod tests {
         drop(tx);
         done_tx.send(()).unwrap();
         let mut stats = TurnStats::default();
-        pump_events(rx, &sink, no_log_fn(), None, done_rx, &mut stats).await;
+        pump_events(rx, &sink, no_log_fn(), None, None, done_rx, &mut stats).await;
 
         let events = seen.lock().unwrap().clone();
         let completes: Vec<&HeadlessEvent> = events
