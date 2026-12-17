@@ -37,7 +37,7 @@ pub enum SoftInterruptSource {
 }
 
 /// 软中断条目
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SoftInterrupt {
     /// 消息内容
     pub content: String,
@@ -60,6 +60,26 @@ pub struct InjectedSoftInterrupt {
 
 /// 进程级全局队列：session_id -> Vec<SoftInterrupt>
 static QUEUE: OnceLock<Mutex<HashMap<String, Vec<SoftInterrupt>>>> = OnceLock::new();
+
+/// 本进程内已从磁盘恢复过的会话集合（防重复恢复导致的插话重复注入）。
+/// `AgentLoop::set_session_id` 每次装配/重建/每轮 run 前都会调用，
+/// 而 restore 是向内存队列 extend 追加，不设幂等会在重建时把同一条插话
+/// 反复追加。`clear_session` 时移除，允许清零后重新恢复。
+static RESTORED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn restored() -> &'static Mutex<std::collections::HashSet<String>> {
+    RESTORED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 已从内存队列取出、尚未确认注入的软中断（in-flight）。
+///
+/// `take_*` 只把条目从队列移到 in-flight，持久化快照是「队列 ∪ in-flight」，
+/// 因此「取走后、注入前」崩溃不会丢插话；注入完成后由 `settle_taken` 清除。
+static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Vec<SoftInterrupt>>>> = OnceLock::new();
+
+fn in_flight() -> &'static Mutex<HashMap<String, Vec<SoftInterrupt>>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// 获取全局队列
 fn queue() -> &'static Mutex<HashMap<String, Vec<SoftInterrupt>>> {
@@ -178,6 +198,13 @@ pub fn take_source_soft_interrupt(
     } else {
         *interrupts = remaining;
     }
+    // 取走的条目转入 in-flight：注入确认前仍随持久化快照保留（锁序 queue → in_flight）
+    {
+        let mut f = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        f.entry(session_id.to_string())
+            .or_default()
+            .extend(taken.iter().cloned());
+    }
     drop(q);
 
     debug!(
@@ -204,6 +231,13 @@ pub fn take_post_tool_soft_interrupt(session_id: &str) -> Vec<SoftInterrupt> {
         Some(v) if !v.is_empty() => std::mem::take(v),
         _ => return Vec::new(),
     };
+    // 取走的条目转入 in-flight：注入确认前仍随持久化快照保留（锁序 queue → in_flight）
+    {
+        let mut f = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        f.entry(session_id.to_string())
+            .or_default()
+            .extend(interrupts.iter().cloned());
+    }
     drop(q);
 
     debug!(
@@ -212,10 +246,39 @@ pub fn take_post_tool_soft_interrupt(session_id: &str) -> Vec<SoftInterrupt> {
         session_id
     );
 
-    // 持久化（队列已清空）
+    // 持久化（队列已清空，条目转入 in-flight，仍会写入快照）
     let _ = persist_soft_interrupts(session_id);
 
     interrupts
+}
+
+/// 结算一批已取出的软中断（in-flight）。
+///
+/// - `acked`：已完成注入，从 in-flight 移除（此后崩溃不再恢复，避免重复注入）。
+/// - `requeue`：本次不注入，放回队列尾部等待下一个安全点。
+///
+/// 两步在同一把锁内完成且只持久化一次，杜绝「既在 in-flight 又在队列」的重复窗口。
+pub fn settle_taken(session_id: &str, acked: &[SoftInterrupt], requeue: &[SoftInterrupt]) {
+    {
+        let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = f.get_mut(session_id) {
+            for a in acked.iter().chain(requeue.iter()) {
+                if let Some(pos) = list.iter().position(|i| i == a) {
+                    list.remove(pos);
+                }
+            }
+            if list.is_empty() {
+                f.remove(session_id);
+            }
+        }
+        if !requeue.is_empty() {
+            q.entry(session_id.to_string())
+                .or_default()
+                .extend(requeue.iter().cloned());
+        }
+    }
+    let _ = persist_soft_interrupts(session_id);
 }
 
 /// 检查是否有紧急中断待处理
@@ -237,9 +300,16 @@ pub fn pending_count(session_id: &str) -> usize {
 
 /// 清除指定 session 的所有软中断
 pub fn clear_session(session_id: &str) {
-    let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
-    q.remove(session_id);
-    drop(q);
+    {
+        let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
+        q.remove(session_id);
+        let mut f = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        f.remove(session_id);
+    }
+    {
+        let mut r = restored().lock().unwrap_or_else(|e| e.into_inner());
+        r.remove(session_id);
+    }
 
     // 删除持久化文件
     let path = store_path(session_id);
@@ -253,9 +323,16 @@ pub fn clear_session(session_id: &str) {
 /// 将当前队列快照写入 `~/.sinocode/soft-interrupts/{session_id}.json`。
 /// 崩溃恢复后可通过 `restore_persisted_soft_interrupts` 还原。
 fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
-    let q = queue().lock().unwrap_or_else(|e| e.into_inner());
-    let interrupts = q.get(session_id).cloned().unwrap_or_default();
-    drop(q);
+    // 快照 = 队列 ∪ in-flight：取走后未确认注入的条目也必须落盘（锁序 queue → in_flight）
+    let interrupts = {
+        let q = queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut queued = q.get(session_id).cloned().unwrap_or_default();
+        let f = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(taken) = f.get(session_id) {
+            queued.extend(taken.iter().cloned());
+        }
+        queued
+    };
 
     let dir = store_dir();
     if !dir.exists() {
@@ -303,6 +380,14 @@ fn persist_soft_interrupts(session_id: &str) -> std::io::Result<()> {
 /// # 返回
 /// 恢复的软中断数量
 pub fn restore_persisted_soft_interrupts(session_id: &str) -> usize {
+    // 幂等：同一进程内同一会话只恢复一次（set_session_id 会反复调用）
+    {
+        let mut r = restored().lock().unwrap_or_else(|e| e.into_inner());
+        if !r.insert(session_id.to_string()) {
+            return 0;
+        }
+    }
+
     let path = store_path(session_id);
     let content = match std::fs::read_to_string(&path) {
         Ok(c) => c,
@@ -449,27 +534,44 @@ pub fn parse_injected_message(text: &str) -> Option<Vec<String>> {
 // 单元测试
 // =============================================================================
 
+/// 测试专用的临时存储目录（仅 test 构建可见）。
+///
+/// 在第一次调用时设置环境变量 `SINOCODE_SOFT_INTERRUPT_DIR` 指向临时目录，
+/// 避免写入真实用户目录；所有测试共用一个目录（tempdir 泄漏到进程退出，
+/// 由系统清理），其他模块的测试也调它，保证进程内只有一个目录源。
+#[cfg(test)]
+pub(crate) fn setup_test_dir() {
+    static TEST_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    TEST_DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().ok().map(|t| t.keep());
+        if let Some(ref p) = dir {
+            std::env::set_var("SINOCODE_SOFT_INTERRUPT_DIR", p);
+        }
+        dir
+    });
+}
+
+/// 测试辅助：只清空内存态（队列 / in-flight / 已恢复标记），**保留磁盘快照**，
+/// 用来模拟「取走后、注入前进程崩溃」后的重启。
+#[cfg(test)]
+pub(crate) fn reset_memory_for_test(session_id: &str) {
+    {
+        let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
+        q.remove(session_id);
+    }
+    {
+        let mut f = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        f.remove(session_id);
+    }
+    {
+        let mut r = restored().lock().unwrap_or_else(|e| e.into_inner());
+        r.remove(session_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::OnceLock;
-
-    /// 测试专用的临时目录，避免写入真实用户目录（沙箱限制/测试隔离）
-    static TEST_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-
-    /// 在第一次调用时设置环境变量 `SINOCODE_SOFT_INTERRUPT_DIR`，指向临时目录。
-    /// 后续调用为 no-op。所有测试共享同一临时目录，由操作系统在进程退出时清理。
-    fn setup_test_dir() {
-        TEST_DIR.get_or_init(|| {
-            let dir = tempfile::tempdir().ok().map(|t| t.keep());
-            if let Some(ref p) = dir {
-                // 注意：tempdir 会在 drop 时删除目录，但这里保持路径持久存在
-                // 因为测试结束后整个进程会退出，目录由系统清理
-                std::env::set_var("SINOCODE_SOFT_INTERRUPT_DIR", p);
-            }
-            dir
-        });
-    }
 
     #[test]
     fn test_queue_and_take() {
@@ -756,5 +858,111 @@ mod tests {
 
         clear_session("test_multi_a");
         clear_session("test_multi_b");
+    }
+
+    /// 取走后、注入前崩溃：条目已离开待注入队列，但仍在 in-flight，
+    /// 持久化快照必须保留它，重启后恢复并重注入（否则插话静默丢失）。
+    #[test]
+    fn test_taken_interrupt_survives_crash_until_settled() {
+        setup_test_dir();
+        let sid = "test_taken_survives_crash";
+        clear_session(sid);
+        queue_soft_interrupt(
+            sid,
+            "别动 Cargo.toml".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+
+        let taken = take_post_tool_soft_interrupt(sid);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(pending_count(sid), 0, "已取出的条目不在待注入队列里");
+
+        // 模拟进程崩溃重启：内存清空，磁盘快照保留（含 in-flight）
+        reset_memory_for_test(sid);
+        assert_eq!(restore_persisted_soft_interrupts(sid), 1);
+        assert_eq!(pending_count(sid), 1);
+        let recovered = take_post_tool_soft_interrupt(sid);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].content, "别动 Cargo.toml");
+
+        // 注入确认后 ack：再次崩溃也不再重放
+        settle_taken(sid, &recovered, &[]);
+        reset_memory_for_test(sid);
+        assert_eq!(restore_persisted_soft_interrupts(sid), 0);
+        assert_eq!(pending_count(sid), 0);
+
+        clear_session(sid);
+    }
+
+    /// set_session_id 每轮/重建都会调 restore，进程内必须只恢复一次，
+    /// 否则同一条插话会被反复追加进队列。
+    #[test]
+    fn test_restore_is_idempotent_within_process() {
+        setup_test_dir();
+        let sid = "test_restore_idempotent";
+        clear_session(sid);
+        queue_soft_interrupt(
+            sid,
+            "只恢复一次".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+        reset_memory_for_test(sid);
+
+        assert_eq!(restore_persisted_soft_interrupts(sid), 1);
+        assert_eq!(restore_persisted_soft_interrupts(sid), 0);
+        assert_eq!(pending_count(sid), 1);
+
+        clear_session(sid);
+    }
+
+    /// 非用户来源放回队列时，in-flight 必须同步移除该条目：
+    /// 否则持久化快照会同时含队列与 in-flight 两份，重启后重复注入。
+    #[test]
+    fn test_settle_taken_requeue_keeps_single_copy() {
+        setup_test_dir();
+        let sid = "test_settle_requeue";
+        clear_session(sid);
+        queue_soft_interrupt(
+            sid,
+            "用户 follow-up".to_string(),
+            false,
+            SoftInterruptSource::UserMessage,
+        );
+        queue_soft_interrupt(
+            sid,
+            "系统通知".to_string(),
+            false,
+            SoftInterruptSource::SystemNotification,
+        );
+
+        // 模拟 drain_follow_up_soft_interrupts：只消费 UserMessage，其余放回队列
+        let taken = take_post_tool_soft_interrupt(sid);
+        assert_eq!(taken.len(), 2);
+        let user: Vec<SoftInterrupt> = taken
+            .iter()
+            .filter(|i| i.source == SoftInterruptSource::UserMessage)
+            .cloned()
+            .collect();
+        let others: Vec<SoftInterrupt> = taken
+            .iter()
+            .filter(|i| i.source != SoftInterruptSource::UserMessage)
+            .cloned()
+            .collect();
+        settle_taken(sid, &[], &others);
+        settle_taken(sid, &user, &[]);
+        assert_eq!(pending_count(sid), 1);
+
+        reset_memory_for_test(sid);
+        assert_eq!(
+            restore_persisted_soft_interrupts(sid),
+            1,
+            "重启后应只恢复放回队列的那一条，不得重复"
+        );
+        let recovered = take_post_tool_soft_interrupt(sid);
+        assert_eq!(recovered[0].content, "系统通知");
+
+        clear_session(sid);
     }
 }
