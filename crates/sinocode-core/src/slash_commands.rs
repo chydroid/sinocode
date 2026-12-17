@@ -1630,8 +1630,8 @@ mod tests {
     fn test_builtin_commands() {
         let cmds = SlashCommand::builtin_commands();
         // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit + P0 的 capture
-        // + E6 的 runbook
-        assert_eq!(cmds.len(), 36);
+        // + E6 的 runbook + 消息级反馈的 feedback
+        assert_eq!(cmds.len(), 37);
         assert!(cmds.contains(&SlashCommand::Tests));
         assert!(cmds.contains(&SlashCommand::Docs));
         assert!(cmds.contains(&SlashCommand::Fix));
@@ -1741,8 +1741,8 @@ mod tests {
     fn test_list_commands() {
         let cmds = list_commands();
         // 30 个既有命令 + P4 的 branch/tree/checkout/context-edit + P0 的 capture
-        // + E6 的 runbook
-        assert_eq!(cmds.len(), 36);
+        // + E6 的 runbook + 消息级反馈的 feedback
+        assert_eq!(cmds.len(), 37);
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Tests));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Clear));
         assert!(cmds.iter().any(|(c, _)| *c == SlashCommand::Save));
@@ -1869,7 +1869,8 @@ mod tests {
         assert!(cmds.contains(&SlashCommand::Checkout));
         assert!(cmds.contains(&SlashCommand::ContextEdit));
         assert!(cmds.contains(&SlashCommand::Runbook));
-        assert_eq!(cmds.len(), 36);
+        assert!(cmds.contains(&SlashCommand::Feedback));
+        assert_eq!(cmds.len(), 37);
     }
 
     #[test]
