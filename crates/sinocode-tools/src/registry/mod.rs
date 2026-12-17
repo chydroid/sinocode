@@ -139,6 +139,7 @@ pub const DEFERRED_BUILTIN_TOOLS: &[&str] = &[
     "ask_user",
     "create_goal",
     "enter_worktree",
+    "exit_plan_mode",
     "exit_worktree",
     "get_goal",
     "interrupt_agent",
@@ -147,6 +148,7 @@ pub const DEFERRED_BUILTIN_TOOLS: &[&str] = &[
     "job_output",
     "list_agents",
     "list_directory",
+    "list_mcp_resource_templates",
     "list_mcp_resources",
     "list_sessions",
     "memory_save",
@@ -1608,6 +1610,8 @@ impl ToolRegistry {
         // ask_user 的 schema 广告：真正执行在 AgentLoop 元工具层（有用户输入通道
         // 时才会拦截）；这里只让模型看到参数，含 timed 模式的 timeout_secs。
         self.register_ask_user_tool()?;
+        // 计划模式：呈交计划并请求批准（延迟池；仅计划模式提示会引导调用）。
+        self.register_exit_plan_mode_tool()?;
         // 定时任务改为按需 Skill（skills/scheduled-tasks/SKILL.md）：不再注册 5 个
         // schedule_* 工具，避免常驻 `<deferred_tools>` 索引和 schema 装载成本。
         // 创建任务的自然语言由 Skill 指导模型使用 GUI 面板 / TUI / REPL 原生命令。
@@ -1631,13 +1635,17 @@ impl ToolRegistry {
     /// 执行器的 `mcp_clients`，与 `search_tools` / `list_mcp_servers` 同构。
     /// 两者都是只读能力，进延迟池，不增加 Tier1 前缀字节。
     pub fn register_mcp_resource_tools(&self) -> ToolResult<()> {
-        if self.contains("list_mcp_resources") || self.is_deferred("list_mcp_resources") {
+        if self.contains("list_mcp_resources")
+            || self.is_deferred("list_mcp_resources")
+            || self.contains("list_mcp_resource_templates")
+            || self.is_deferred("list_mcp_resource_templates")
+        {
             return Ok(());
         }
         self.register(
             Tool::new(
                 "list_mcp_resources",
-                "列出已连接 MCP 服务器暴露的资源（uri / 名称 / MIME 类型）。",
+                "列出已连接 MCP 服务器暴露的资源（uri / 名称 / MIME 类型），支持 cursor 分页。",
                 ToolCategory::System,
                 RiskLevel::Low,
             )
@@ -1645,14 +1653,40 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "可选：只看指定 MCP 服务器的资源"}
+                    "server": {"type": "string", "description": "可选：只看指定 MCP 服务器的资源"},
+                    "cursor": {"type": "string", "description": "可选：上一页返回的 nextCursor，需配合 server 使用"}
                 },
                 "required": []
             }))
             .with_system_prompt_snippet("列出 MCP 资源（需要读取服务器提供的文档/数据时）")
             .with_usage_guidelines([
                 "先用本工具拿到资源 uri，再用 read_mcp_resource 读取内容",
+                "结果带 nextCursor 时，原样传回 cursor 并带上同一 server 即可取下一页",
                 "未连接 MCP 服务器时返回空列表",
+            ])
+            .with_deferred(),
+        )?;
+
+        self.register(
+            Tool::new(
+                "list_mcp_resource_templates",
+                "列出已连接 MCP 服务器暴露的资源 URI 模板（uriTemplate），支持 cursor 分页。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(true)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "可选：只看指定 MCP 服务器的资源模板"},
+                    "cursor": {"type": "string", "description": "可选：上一页返回的 nextCursor，需配合 server 使用"}
+                },
+                "required": []
+            }))
+            .with_system_prompt_snippet("列出 MCP 资源 URI 模板（资源按参数化 uri 提供时）")
+            .with_usage_guidelines([
+                "模板是 RFC 6570 形式的 uriTemplate，按模板填参数得到 uri 再用 read_mcp_resource 读取",
+                "结果带 nextCursor 时，原样传回 cursor 并带上同一 server 即可取下一页",
             ])
             .with_deferred(),
         )?;
@@ -1713,6 +1747,38 @@ impl ToolRegistry {
                 "required": ["question"]
             }))
             .with_system_prompt_snippet("向用户提问（需要用户决策时；可设 timeout_secs 限时）")
+            .with_deferred(),
+        )
+    }
+
+    /// 注册 `exit_plan_mode` 的 schema 广告（对标 DSH plan-mode 的 `exit_plan_mode`）。
+    ///
+    /// 执行在 AgentLoop 元工具层：`step_decide` 的计划模式分支拦截本调用，
+    /// 经用户确认通道征询「批准执行 / 继续规划」，批准才退出计划模式并把计划
+    /// 正文交回模型正常循环执行。注册表条目只负责让模型知道该工具与参数。
+    pub fn register_exit_plan_mode_tool(&self) -> ToolResult<()> {
+        if self.contains("exit_plan_mode") || self.is_deferred("exit_plan_mode") {
+            return Ok(());
+        }
+        self.register(
+            Tool::new(
+                "exit_plan_mode",
+                "计划模式下呈交计划并请求用户批准；批准后退出计划模式开始执行。",
+                ToolCategory::System,
+                RiskLevel::Low,
+            )
+            .with_parallelizable(false)
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "plan": {
+                        "type": "string",
+                        "description": "计划正文（markdown）：要改的文件、每处怎么改、如何验证、风险与回滚"
+                    }
+                },
+                "required": ["plan"]
+            }))
+            .with_system_prompt_snippet("计划模式下呈交计划并请求批准（调研完成后再调用）")
             .with_deferred(),
         )
     }

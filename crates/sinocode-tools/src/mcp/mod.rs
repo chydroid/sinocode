@@ -219,6 +219,82 @@ pub struct ResourceInfo {
     pub mime_type: Option<String>,
 }
 
+/// `resources/list` 的一页结果（含分页游标）
+///
+/// DSH `list_mcp_resources` 原样透传 cursor 并回显 nextCursor；此前
+/// SinoCode 每次都发 `{}` 且丢弃 nextCursor，分页服务器只能看到第一页。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourcePage {
+    pub items: Vec<ResourceInfo>,
+    #[serde(rename = "nextCursor")]
+    pub next_cursor: Option<String>,
+}
+
+/// `resources/templates/list` 返回的资源 URI 模板
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceTemplateInfo {
+    #[serde(rename = "uriTemplate")]
+    pub uri_template: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: Option<String>,
+}
+
+/// `resources/templates/list` 的一页结果（含分页游标）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceTemplatePage {
+    pub items: Vec<ResourceTemplateInfo>,
+    #[serde(rename = "nextCursor")]
+    pub next_cursor: Option<String>,
+}
+
+/// 解析 `resources/list` 响应为一页（items + nextCursor）
+fn parse_resource_page(result: &serde_json::Value) -> ToolResult<ResourcePage> {
+    let resources = result
+        .get("resources")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(vec![]));
+    let items: Vec<ResourceInfo> = serde_json::from_value(resources)
+        .map_err(|e| ToolError::Internal(format!("解析资源列表失败: {}", e)))?;
+    Ok(ResourcePage {
+        items,
+        next_cursor: next_cursor(result),
+    })
+}
+
+/// 解析 `resources/templates/list` 响应为一页（items + nextCursor）
+fn parse_resource_template_page(result: &serde_json::Value) -> ToolResult<ResourceTemplatePage> {
+    let templates = result
+        .get("resourceTemplates")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(vec![]));
+    let items: Vec<ResourceTemplateInfo> = serde_json::from_value(templates)
+        .map_err(|e| ToolError::Internal(format!("解析资源模板列表失败: {}", e)))?;
+    Ok(ResourceTemplatePage {
+        items,
+        next_cursor: next_cursor(result),
+    })
+}
+
+/// 从列表中取 `nextCursor`（空串视为无下一页）
+fn next_cursor(result: &serde_json::Value) -> Option<String> {
+    result
+        .get("nextCursor")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 组装资源列表分页请求参数
+fn cursor_params(cursor: Option<&str>) -> serde_json::Value {
+    match cursor {
+        Some(c) if !c.trim().is_empty() => serde_json::json!({ "cursor": c }),
+        _ => serde_json::json!({}),
+    }
+}
+
 /// MCP 资源内容
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceContent {
@@ -1066,17 +1142,23 @@ impl StdioMcpClient {
         }
     }
 
-    /// 列出 MCP 服务器提供的资源
-    async fn list_resources(&mut self) -> ToolResult<Vec<ResourceInfo>> {
+    /// 列出 MCP 服务器提供的资源（支持 cursor 分页）
+    async fn list_resources_page(&mut self, cursor: Option<&str>) -> ToolResult<ResourcePage> {
         let result = self
-            .send_request("resources/list", serde_json::json!({}))
+            .send_request("resources/list", cursor_params(cursor))
             .await?;
-        let resources = result
-            .get("resources")
-            .cloned()
-            .unwrap_or(serde_json::Value::Array(vec![]));
-        serde_json::from_value(resources)
-            .map_err(|e| ToolError::Internal(format!("解析资源列表失败: {}", e)))
+        parse_resource_page(&result)
+    }
+
+    /// 列出 MCP 服务器提供的资源 URI 模板（支持 cursor 分页）
+    async fn list_resource_templates_page(
+        &mut self,
+        cursor: Option<&str>,
+    ) -> ToolResult<ResourceTemplatePage> {
+        let result = self
+            .send_request("resources/templates/list", cursor_params(cursor))
+            .await?;
+        parse_resource_template_page(&result)
     }
 
     /// 读取 MCP 资源
@@ -1964,17 +2046,23 @@ impl McpHttpClient {
         }
     }
 
-    /// 列出资源
-    pub async fn list_resources(&mut self) -> ToolResult<Vec<ResourceInfo>> {
+    /// 列出资源（支持 cursor 分页）
+    pub async fn list_resources_page(&mut self, cursor: Option<&str>) -> ToolResult<ResourcePage> {
         let result = self
-            .send_request("resources/list", serde_json::json!({}))
+            .send_request("resources/list", cursor_params(cursor))
             .await?;
-        let resources = result
-            .get("resources")
-            .cloned()
-            .unwrap_or(serde_json::Value::Array(vec![]));
-        serde_json::from_value(resources)
-            .map_err(|e| ToolError::Internal(format!("解析资源列表失败: {}", e)))
+        parse_resource_page(&result)
+    }
+
+    /// 列出资源模板（支持 cursor 分页）
+    pub async fn list_resource_templates_page(
+        &mut self,
+        cursor: Option<&str>,
+    ) -> ToolResult<ResourceTemplatePage> {
+        let result = self
+            .send_request("resources/templates/list", cursor_params(cursor))
+            .await?;
+        parse_resource_template_page(&result)
     }
 
     /// 读取资源
@@ -2478,11 +2566,22 @@ impl McpClient {
         }
     }
 
-    /// 列出 MCP 服务器提供的资源
-    pub async fn list_resources(&mut self) -> ToolResult<Vec<ResourceInfo>> {
+    /// 列出 MCP 服务器提供的资源（支持 cursor 分页）
+    pub async fn list_resources_page(&mut self, cursor: Option<&str>) -> ToolResult<ResourcePage> {
         match &mut self.inner {
-            McpClientInner::Stdio(client) => client.list_resources().await,
-            McpClientInner::Http(client) => client.list_resources().await,
+            McpClientInner::Stdio(client) => client.list_resources_page(cursor).await,
+            McpClientInner::Http(client) => client.list_resources_page(cursor).await,
+        }
+    }
+
+    /// 列出 MCP 资源模板（支持 cursor 分页）
+    pub async fn list_resource_templates_page(
+        &mut self,
+        cursor: Option<&str>,
+    ) -> ToolResult<ResourceTemplatePage> {
+        match &mut self.inner {
+            McpClientInner::Stdio(client) => client.list_resource_templates_page(cursor).await,
+            McpClientInner::Http(client) => client.list_resource_templates_page(cursor).await,
         }
     }
 

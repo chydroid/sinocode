@@ -1106,6 +1106,12 @@ impl ToolExecutor {
             self.registry.record_usage(tool_name);
             return Ok(result.with_duration(duration));
         }
+        if tool_name == "list_mcp_resource_templates" {
+            let result = self.execute_list_mcp_resource_templates(args).await?;
+            let duration = start.elapsed().as_millis() as u64;
+            self.registry.record_usage(tool_name);
+            return Ok(result.with_duration(duration));
+        }
         if tool_name == "read_mcp_resource" {
             let result = self.execute_read_mcp_resource(args).await?;
             let duration = start.elapsed().as_millis() as u64;
@@ -1751,6 +1757,24 @@ impl ToolExecutor {
         &self,
         calls: &[(String, serde_json::Value)],
     ) -> Vec<ToolResult<ToolExecutionResult>> {
+        self.execute_concurrent_with_limit(calls, usize::MAX).await
+    }
+
+    /// 带并发上限的并发执行（滚动补位池）
+    ///
+    /// 最多 `max_concurrent` 个任务同时在飞：任一个完成立刻补位启动下一个，
+    /// 快工具释放的槽位不会被慢工具占死（静态 `chunks()` 分批 + 整批 `await`
+    /// 存在队头阻塞，慢工具会挡住同批之后所有调用的启动）。
+    ///
+    /// panic/取消的归因：`JoinSet` 只返回 `JoinError`（自带任务 id，不带闭包内
+    /// 的 idx），因此用 `task::Id → idx` 映射把错误填回**它真正的调用槽位**；
+    /// 此前填「第一个空位」且 `tool:"unknown"` 会归因错位（模型看到的是别的
+    /// 工具名，或后续调用被连带写成失败）。
+    pub async fn execute_concurrent_with_limit(
+        &self,
+        calls: &[(String, serde_json::Value)],
+        max_concurrent: usize,
+    ) -> Vec<ToolResult<ToolExecutionResult>> {
         if calls.is_empty() {
             return Vec::new();
         }
@@ -1761,46 +1785,74 @@ impl ToolExecutor {
             return vec![self.execute(tool_name, args).await];
         }
 
-        // 并发执行：每个工具调用在独立的 tokio 任务中运行
-        // 使用 JoinSet 而非手动 Vec<JoinHandle>，JoinSet 在 drop 时自动 abort 所有无完成任务，
+        let limit = max_concurrent.max(1);
+        let mut results: Vec<Option<ToolResult<ToolExecutionResult>>> =
+            (0..calls.len()).map(|_| None).collect();
+        // 使用 JoinSet 而非手动 Vec<JoinHandle>，JoinSet 在 drop 时自动 abort 所有未完成任务，
         // 避免外部取消该 future 时 spawned tasks 仍在后台运行浪费资源。
         let mut join_set: tokio::task::JoinSet<(usize, ToolResult<ToolExecutionResult>)> =
             tokio::task::JoinSet::new();
+        // 在飞任务 id → 调用下标：panic/取消时按真实归属填补错误
+        let mut in_flight: std::collections::HashMap<tokio::task::Id, usize> =
+            std::collections::HashMap::new();
+        let mut next = 0usize;
 
-        for (idx, (tool_name, args)) in calls.iter().enumerate() {
+        // 首批填满（调用数不足上限时全部启动）
+        while next < calls.len() && join_set.len() < limit {
+            let idx = next;
+            next += 1;
+            let (tool_name, args) = &calls[idx];
             let executor = self.clone();
             let tool_name = tool_name.clone();
             let args = args.clone();
-            join_set.spawn(async move { (idx, executor.execute(&tool_name, &args).await) });
+            let handle =
+                join_set.spawn(async move { (idx, executor.execute(&tool_name, &args).await) });
+            in_flight.insert(handle.id(), idx);
         }
 
-        // 等待所有任务完成，按原始顺序收集结果
-        let mut results: Vec<Option<ToolResult<ToolExecutionResult>>> =
-            (0..calls.len()).map(|_| None).collect();
-        while let Some(join_result) = join_set.join_next().await {
-            match join_result {
+        // 滚动补位：完成一个补一个，直到全部完成
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
                 Ok((idx, result)) => {
+                    // 任务已正常结束：按 idx 移除映射（id 已随完成失效）
+                    in_flight.retain(|_, v| *v != idx);
                     results[idx] = Some(result);
                 }
                 Err(e) => {
-                    // 任务 panic 或被取消，找到第一个空位填充错误
-                    if let Some(slot) = results.iter_mut().find(|r| r.is_none()) {
-                        *slot = Some(Err(ToolError::ExecutionFailed {
-                            tool: "unknown".to_string(),
+                    // 任务 panic 或被取消：JoinError 自带任务 id，映射回真实调用槽位
+                    if let Some(idx) = in_flight.remove(&e.id()) {
+                        let tool = calls[idx].0.clone();
+                        results[idx] = Some(Err(ToolError::ExecutionFailed {
+                            tool,
                             message: format!("工具执行异常: {}", e),
                         }));
                     }
                 }
+            }
+            if next < calls.len() && join_set.len() < limit {
+                let idx = next;
+                next += 1;
+                let (tool_name, args) = &calls[idx];
+                let executor = self.clone();
+                let tool_name = tool_name.clone();
+                let args = args.clone();
+                let handle =
+                    join_set.spawn(async move { (idx, executor.execute(&tool_name, &args).await) });
+                in_flight.insert(handle.id(), idx);
             }
         }
         // join_set 在此处 drop，所有未完成任务被 abort
 
         results
             .into_iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(idx, r)| {
                 r.unwrap_or_else(|| {
                     Err(ToolError::ExecutionFailed {
-                        tool: "unknown".to_string(),
+                        tool: calls
+                            .get(idx)
+                            .map(|(n, _)| n.clone())
+                            .unwrap_or_else(|| "unknown".to_string()),
                         message: "工具执行结果丢失".to_string(),
                     })
                 })

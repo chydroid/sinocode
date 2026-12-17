@@ -973,6 +973,17 @@ impl ToolExecutor {
             .get("server")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty());
+        let cursor = args
+            .get("cursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        // cursor 属于单个服务器的分页上下文，多服务器时无从判定归属。
+        if cursor.is_some() && server_filter.is_none() {
+            return Ok(ToolExecutionResult::failure(
+                "list_mcp_resources",
+                "cursor 需要配合 server 参数使用：nextCursor 只对返回它的那个 MCP 服务器有效",
+            ));
+        }
         let mcp_clients = {
             let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -988,6 +999,7 @@ impl ToolExecutor {
         let clients_guard = clients.lock().await;
         let mut entries: Vec<serde_json::Value> = Vec::new();
         let mut text = String::new();
+        let mut next_cursors = serde_json::Map::new();
         for client_arc in clients_guard.iter() {
             let server_name = match client_arc.try_lock() {
                 Ok(guard) => guard.server_name().to_string(),
@@ -997,14 +1009,20 @@ impl ToolExecutor {
                 continue;
             }
             let mut client = client_arc.lock().await;
-            match client.list_resources().await {
-                Ok(resources) => {
-                    for resource in resources {
+            match client.list_resources_page(cursor).await {
+                Ok(page) => {
+                    for resource in page.items {
                         text.push_str(&format!(
                             "- {server_name} | {} | {}\n",
                             resource.uri, resource.name
                         ));
                         entries.push(serde_json::to_value(&resource).unwrap_or_default());
+                    }
+                    if let Some(next) = page.next_cursor {
+                        text.push_str(&format!(
+                            "- {server_name} | 还有更多资源：再次调用并传 server={server_name} cursor={next}\n"
+                        ));
+                        next_cursors.insert(server_name.clone(), serde_json::Value::String(next));
                     }
                 }
                 Err(e) => {
@@ -1018,8 +1036,99 @@ impl ToolExecutor {
             text.push_str("当前没有可用的 MCP 资源。");
         }
         let output = format!("MCP 资源列表（{} 项）：\n{}", entries.len(), text);
-        Ok(ToolExecutionResult::success("list_mcp_resources", output)
-            .with_structured_content(serde_json::json!({ "resources": entries })))
+        Ok(
+            ToolExecutionResult::success("list_mcp_resources", output).with_structured_content(
+                serde_json::json!({
+                    "resources": entries,
+                    "nextCursors": next_cursors
+                }),
+            ),
+        )
+    }
+
+    /// 列出已连接 MCP 服务器暴露的资源 URI 模板（`resources/templates/list`）。
+    ///
+    /// 对标 DSH `list_mcp_resource_templates`：模板含 RFC 6570 形式的
+    /// `uriTemplate`，模型据此填参数构造资源 uri；同样支持 cursor 分页。
+    pub(super) async fn execute_list_mcp_resource_templates(
+        &self,
+        args: &serde_json::Value,
+    ) -> ToolResult<ToolExecutionResult> {
+        let server_filter = args
+            .get("server")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let cursor = args
+            .get("cursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        if cursor.is_some() && server_filter.is_none() {
+            return Ok(ToolExecutionResult::failure(
+                "list_mcp_resource_templates",
+                "cursor 需要配合 server 参数使用：nextCursor 只对返回它的那个 MCP 服务器有效",
+            ));
+        }
+        let mcp_clients = {
+            let guard = self.mcp_clients.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(clients) = mcp_clients else {
+            return Ok(ToolExecutionResult::success(
+                "list_mcp_resource_templates",
+                "当前没有已连接的 MCP 服务器，因此没有可用资源模板。",
+            )
+            .with_structured_content(serde_json::json!({ "resourceTemplates": [] })));
+        };
+
+        let clients_guard = clients.lock().await;
+        let mut entries: Vec<serde_json::Value> = Vec::new();
+        let mut text = String::new();
+        let mut next_cursors = serde_json::Map::new();
+        for client_arc in clients_guard.iter() {
+            let server_name = match client_arc.try_lock() {
+                Ok(guard) => guard.server_name().to_string(),
+                Err(_) => continue,
+            };
+            if server_filter.is_some_and(|filter| filter != server_name) {
+                continue;
+            }
+            let mut client = client_arc.lock().await;
+            match client.list_resource_templates_page(cursor).await {
+                Ok(page) => {
+                    for template in page.items {
+                        text.push_str(&format!(
+                            "- {server_name} | {} | {} | {}\n",
+                            template.uri_template,
+                            template.name,
+                            template.mime_type.as_deref().unwrap_or("-")
+                        ));
+                        entries.push(serde_json::to_value(&template).unwrap_or_default());
+                    }
+                    if let Some(next) = page.next_cursor {
+                        text.push_str(&format!(
+                            "- {server_name} | 还有更多模板：再次调用并传 server={server_name} cursor={next}\n"
+                        ));
+                        next_cursors.insert(server_name.clone(), serde_json::Value::String(next));
+                    }
+                }
+                Err(e) => {
+                    // 某服务器未声明 resources 或未实现 templates/list 时逐服务器降级。
+                    text.push_str(&format!("- {server_name} | 资源模板读取失败: {e}\n"));
+                }
+            }
+        }
+
+        if text.is_empty() {
+            text.push_str("当前没有可用的 MCP 资源模板。");
+        }
+        let output = format!("MCP 资源模板（{} 项）：\n{}", entries.len(), text);
+        Ok(
+            ToolExecutionResult::success("list_mcp_resource_templates", output)
+                .with_structured_content(serde_json::json!({
+                    "resourceTemplates": entries,
+                    "nextCursors": next_cursors
+                })),
+        )
     }
 
     /// 按 uri 读取 MCP 资源内容。

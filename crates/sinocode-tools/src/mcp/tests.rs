@@ -1269,3 +1269,66 @@ fn http_timeouts_are_layered() {
     const { assert!(super::HTTP_TRANSPORT_TIMEOUT_SECS >= 120) };
     const { assert!(super::HTTP_CONTROL_TIMEOUT_SECS < super::HTTP_TRANSPORT_TIMEOUT_SECS) };
 }
+
+// ── 资源分页 / 资源模板（对标 DSH list_mcp_resources 的 cursor 透传） ──
+
+/// 有 nextCursor 时必须原样带出，否则分页服务器只能看到第一页。
+#[test]
+fn resource_page_keeps_next_cursor() {
+    let response = serde_json::json!({
+        "resources": [
+            {"uri": "file:///a.md", "name": "a", "mimeType": "text/markdown"}
+        ],
+        "nextCursor": " page-2 "
+    });
+    let page = super::parse_resource_page(&response).expect("应解析成功");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].uri, "file:///a.md");
+    assert_eq!(page.next_cursor.as_deref(), Some("page-2"), "游标需去空白");
+}
+
+/// 无 nextCursor / 空串 / 缺 resources 字段都视为「没有下一页、零项」。
+#[test]
+fn resource_page_without_cursor_is_last_page() {
+    for response in [
+        serde_json::json!({"resources": []}),
+        serde_json::json!({"resources": [], "nextCursor": ""}),
+        serde_json::json!({}),
+    ] {
+        let page = super::parse_resource_page(&response).expect("应解析成功");
+        assert!(page.items.is_empty());
+        assert!(page.next_cursor.is_none(), "{response}");
+    }
+}
+
+/// 资源模板按 MCP 字段名（uriTemplate / mimeType）解析，并同样带回游标。
+#[test]
+fn resource_template_page_parses_mcp_field_names() {
+    let response = serde_json::json!({
+        "resourceTemplates": [
+            {
+                "uriTemplate": "file:///{path}",
+                "name": "files",
+                "description": "任意文件",
+                "mimeType": "text/plain"
+            }
+        ],
+        "nextCursor": "tpl-2"
+    });
+    let page = super::parse_resource_template_page(&response).expect("应解析成功");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].uri_template, "file:///{path}");
+    assert_eq!(page.items[0].mime_type.as_deref(), Some("text/plain"));
+    assert_eq!(page.next_cursor.as_deref(), Some("tpl-2"));
+}
+
+/// cursor 只在非空时进入请求参数，空串必须退回 `{}` 以免服务端报参数错误。
+#[test]
+fn cursor_params_only_when_non_empty() {
+    assert_eq!(super::cursor_params(None), serde_json::json!({}));
+    assert_eq!(super::cursor_params(Some("   ")), serde_json::json!({}));
+    assert_eq!(
+        super::cursor_params(Some("abc")),
+        serde_json::json!({"cursor": "abc"})
+    );
+}
