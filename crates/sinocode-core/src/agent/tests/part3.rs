@@ -1175,3 +1175,41 @@ async fn job_output_identical_polls_are_suppressed() {
         "完成后的重复读取应提示结果已返回: {exited_again}"
     );
 }
+
+// ── 工具图片视觉能力门控（对标 DSH read-image.ts:136-138） ──
+
+fn mock_provider_with_image_support(supported: bool) -> MockProvider {
+    let mut provider = MockProvider::new();
+    provider.config.supports_images = supported;
+    provider
+}
+
+/// 模型明确不支持图像输入时，工具图片降级为文本元信息，不注入多模态消息。
+#[test]
+fn tool_images_degrade_to_text_when_model_lacks_vision() {
+    let mut agent = create_test_agent(mock_provider_with_image_support(false));
+    agent.push_tool_result_images(
+        "read_file",
+        &[sinocode_tools::types::ToolImage::new("image/png", "QUJD")],
+    );
+    let last = agent.messages.last().expect("应推入一条降级说明");
+    assert_eq!(last.role, "user");
+    let json = serde_json::to_string(last).unwrap();
+    assert!(json.contains("不支持图像输入"), "{json}");
+    assert!(!json.contains("image_url"), "不得注入图像块: {json}");
+    assert!(json.contains("image/png"), "应保留媒体类型元信息: {json}");
+}
+
+/// 支持图像的模型保持原行为：注入多模态 user 消息。
+#[test]
+fn tool_images_attach_multimodal_when_model_supports_vision() {
+    let mut agent = create_test_agent(mock_provider_with_image_support(true));
+    agent.push_tool_result_images(
+        "read_file",
+        &[sinocode_tools::types::ToolImage::new("image/png", "QUJD")],
+    );
+    let last = agent.messages.last().expect("应推入多模态消息");
+    let json = serde_json::to_string(last).unwrap();
+    assert!(json.contains("返回的图片（共 1 张）"), "{json}");
+    assert!(json.contains("image/png"), "{json}");
+}

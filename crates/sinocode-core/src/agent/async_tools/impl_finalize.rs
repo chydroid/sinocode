@@ -1188,13 +1188,62 @@ impl AgentLoop {
         }
     }
 
+    /// 当前模型是否支持图像输入。
+    ///
+    /// 与 CLI 用户附图入口（`repl/run.rs`）同口径：能力位查不到（`None`）
+    /// 按支持处理，只有明确 `false` 才降级。路由模式下优先取最后一次实际
+    /// 路由到的模型，无路由时取 provider 配置。
+    fn current_model_supports_images(&self) -> bool {
+        match &self.router {
+            Some(router) => {
+                let model = router
+                    .get_last_route_info()
+                    .map(|info| info.actual_model)
+                    .unwrap_or_else(|| self.model_name().to_string());
+                router.supports_images(&model).unwrap_or(true)
+            }
+            None => self.provider.supports_images(),
+        }
+    }
+
     /// 把工具返回的图片作为一条 user 多模态消息追加到历史。
     ///
     /// OpenAI 兼容协议规定 tool 角色消息的内容只能是字符串，不能携带图片块；
     /// 因此图片必须紧跟在 tool_result 之后以 user 消息投递（Anthropic 的
     /// tool_result 同样允许后续 user 消息）。图片为空时不产生任何消息。
+    ///
+    /// 能力门控（对标 DSH `read-image.ts:136-138`）：模型明确不支持图像输入时
+    /// 不注入多模态消息（端点会 400 或静默丢图），降级为文本元信息，并把原图
+    /// 存入附件仓库发 id，切到多模态模型后用 `read_attachment` 可重新查看。
     pub(crate) fn push_tool_result_images(&mut self, tool_name: &str, images: &[ToolImage]) {
         if images.is_empty() {
+            return;
+        }
+        if !self.current_model_supports_images() {
+            let model = self.model_name().to_string();
+            let notes: Vec<String> = images
+                .iter()
+                .map(|img| {
+                    match self
+                        .attachment_store
+                        .store_image(&img.media_type, &img.data)
+                    {
+                        Ok(id) => format!(
+                        "- {}（attachment_id=\"{}\"，可切到多模态模型后用 read_attachment 取回）",
+                        img.media_type, id
+                    ),
+                        Err(_) => format!("- {}（无法存入附件仓库）", img.media_type),
+                    }
+                })
+                .collect();
+            let caption = format!(
+                "[{} 返回了 {} 张图片，但当前模型 {} 不支持图像输入，图片未注入上下文。\n{}]",
+                tool_name,
+                images.len(),
+                model,
+                notes.join("\n")
+            );
+            self.messages.push(ChatMessage::user(caption));
             return;
         }
         let caption = format!(
