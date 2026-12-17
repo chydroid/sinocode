@@ -1006,10 +1006,22 @@ fn collect_unknown_keys(value: &toml::Value) -> Vec<String> {
     unknown
 }
 
+/// 已移除的配置键：旧配置文件里残留时静默忽略，不当作拼写错误告警。
+///
+/// 迁移只改内存、不回写用户文件，因此这些键可能在磁盘上长期存在；把它们
+/// 报成「未知键，请检查拼写」会误导用户（2026-12-17）。
+const REMOVED_CONFIG_KEYS: &[&str] = &[
+    // v1.0.666：run 级「单次推理无正文超时」由流式层超时
+    // （stream_idle_timeout_secs / thinking_only_timeout_secs）与
+    // max_consecutive_no_content_iterations 取代。
+    "agent.no_content_timeout_secs",
+];
+
 /// 返回配置文件中未知键的告警文本（这些键会被 serde 静默忽略）
 fn unknown_key_warnings(path: &Path, value: &toml::Value) -> Vec<String> {
     collect_unknown_keys(value)
         .into_iter()
+        .filter(|key| !REMOVED_CONFIG_KEYS.contains(&key.as_str()))
         .map(|key| {
             format!(
                 "配置文件 {:?} 含未知配置键 `{}`，已被忽略（请检查拼写）",
@@ -1357,24 +1369,35 @@ impl SinoCodeConfig {
             );
         }
 
+        // v1.0.666（用户规则 2026-12-17）：模型自动切换只保留"原模型无法提供
+        // 服务"与"连续 64 次无正文迭代"两类原因；历史默认 8 太激进，思考型模型
+        // 在正常推进时就被换掉。磁盘上的显式 8 会覆盖新默认，故做内存迁移。
+        if config.agent.migrate_legacy_no_content_threshold() {
+            warn!(
+                "检测到历史默认 max_consecutive_no_content_iterations=8，已按当前默认 {} 生效\
+                 （仅本次运行内存迁移，未改写配置文件）",
+                config.agent.max_consecutive_no_content_iterations
+            );
+        }
+
         // v1.0.648：run_command 单次执行上限提升到 8 小时（28800s）。
-        // 旧配置里仍是历史默认值（空闲 180s / Agent 总超时 3600s）时，
-        // 若不迁移，用户升级后命令仍会在 3 分钟被移交后台、卡片提前结束，
-        // 与「8 小时内保持运行中」的新语义不符。只在值恰好等于旧默认值时迁移，
-        // 保留用户显式改过的其它值。
-        let mut console_timeout_migrated = false;
+        // 旧配置里仍是历史默认值（空闲 180s）时，若不迁移，用户升级后命令仍会在
+        // 3 分钟被移交后台、卡片提前结束，与「8 小时内保持运行中」的新语义不符。
+        // 只在值恰好等于旧默认值时迁移，保留用户显式改过的其它值。
         if config.agent.command_idle_timeout_secs == 180 {
             config.agent.command_idle_timeout_secs = 28_800;
-            console_timeout_migrated = true;
-        }
-        if config.agent.agent_timeout_secs == 3_600 {
-            config.agent.agent_timeout_secs = 28_800;
-            console_timeout_migrated = true;
-        }
-        if console_timeout_migrated {
             warn!(
-                "检测到历史默认命令超时（空闲 180s / 总超时 3600s），已按 8 小时上限\
-                 （28800s）生效（仅本次运行内存迁移，未改写配置文件）"
+                "检测到历史默认命令空闲超时 180s，已按 8 小时上限（28800s）生效（仅本次运行内存迁移，未改写配置文件）"
+            );
+        }
+
+        // 用户规则（2026-12-17）：Agent 总超时由 8 小时提高到 48 小时。
+        // 历史默认值（3600s 旧版 / 28800s v1.0.648 起）都在迁移范围内，避免
+        // 磁盘上的旧默认把新默认盖回去；显式改过的其它值保持不动。
+        if matches!(config.agent.agent_timeout_secs, 3_600 | 28_800) {
+            config.agent.agent_timeout_secs = 172_800;
+            warn!(
+                "检测到历史默认 Agent 总超时（3600s / 28800s），已按 48 小时（172800s）生效（仅本次运行内存迁移，未改写配置文件）"
             );
         }
     }
@@ -2132,8 +2155,8 @@ api_key_env = "OPENAI_API_KEY"
 max_iterations = 200
 # 推理超时时间（秒）
 inference_timeout_secs = 120
-# Agent 运行总超时（秒，默认 28800=8 小时，包裹整个 agent.run()）
-agent_timeout_secs = 28800
+# Agent 运行总超时（秒，默认 172800=48 小时，包裹整个 agent.run()）
+agent_timeout_secs = 172800
 # 上下文压缩阈值（Token 数，超过此值触发压缩）
 # v1.0.282：150000 → 100000，更早压缩以降低长会话单次推理成本并提升模型聚焦
 compaction_threshold = 100000
@@ -3035,13 +3058,13 @@ mod tests {
 
         assert_eq!(config.agent.max_iterations, 200);
         assert_eq!(config.agent.inference_timeout_secs, 120);
-        assert_eq!(config.agent.agent_timeout_secs, 28_800);
+        assert_eq!(config.agent.agent_timeout_secs, 172_800);
         assert_eq!(config.agent.command_idle_timeout_secs, 28_800);
         assert_eq!(config.agent.compaction_threshold, 100_000);
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
         assert_eq!(config.agent.default_shell, "git_bash");
-        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 28800s 且 0/上限校验合法
+        // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 172800s 且 0/上限校验合法
         assert_eq!(config.agent.no_content_wall_clock_timeout_secs, 600);
         assert!(config.agent.validate().is_ok());
         let mut cfg = config.agent;
@@ -3051,7 +3074,8 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
-    /// 历史默认命令超时（180s / 3600s）应迁移到 8h；其它显式值保持不动
+    /// 历史默认命令空闲超时（180s）迁到 8h；历史默认 Agent 总超时
+    /// （3600s / 28800s）迁到 48h；其它显式值保持不动。
     #[test]
     fn test_legacy_console_timeout_migration() {
         let mut config = SinoCodeConfig::default();
@@ -3059,7 +3083,13 @@ mod tests {
         config.agent.agent_timeout_secs = 3_600;
         SinoCodeConfig::apply_legacy_agent_migrations(&mut config);
         assert_eq!(config.agent.command_idle_timeout_secs, 28_800);
-        assert_eq!(config.agent.agent_timeout_secs, 28_800);
+        assert_eq!(config.agent.agent_timeout_secs, 172_800);
+
+        // v1.0.648 起的旧默认 28800s 同样迁移到 48h
+        let mut prev = SinoCodeConfig::default();
+        prev.agent.agent_timeout_secs = 28_800;
+        SinoCodeConfig::apply_legacy_agent_migrations(&mut prev);
+        assert_eq!(prev.agent.agent_timeout_secs, 172_800);
 
         let mut custom = SinoCodeConfig::default();
         custom.agent.command_idle_timeout_secs = 240;
@@ -3150,6 +3180,38 @@ mod tests {
         assert_eq!(loaded.agent.max_low_output_iterations, 16);
     }
 
+    /// 用户规则（2026-12-17）：历史默认 `max_consecutive_no_content_iterations = 8`
+    /// 在加载时迁移到 64（仅内存）——8 会把仍在正常推进的思考型模型过早换掉。
+    #[test]
+    fn test_legacy_no_content_threshold_migrates_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[agent]\nmax_consecutive_no_content_iterations = 8\n",
+        )
+        .unwrap();
+
+        let config = SinoCodeConfig::load_scope_file(&path);
+        assert_eq!(config.agent.max_consecutive_no_content_iterations, 64);
+
+        // 完整落盘 → 严格解析路径也走同一迁移
+        let mut config = SinoCodeConfig::default();
+        config.agent.max_consecutive_no_content_iterations = 8;
+        config.save_to_file(&path).unwrap();
+        let loaded = SinoCodeConfig::load_from_file(&path).unwrap();
+        assert_eq!(loaded.agent.max_consecutive_no_content_iterations, 64);
+
+        // 用户显式改过的其它值不得被迁移误改
+        std::fs::write(
+            &path,
+            "[agent]\nmax_consecutive_no_content_iterations = 20\n",
+        )
+        .unwrap();
+        let custom = SinoCodeConfig::load_scope_file(&path);
+        assert_eq!(custom.agent.max_consecutive_no_content_iterations, 20);
+    }
+
     /// 历史默认命令超时（180s / 3600s）在配置加载路径上也要迁移到 8h
     #[test]
     fn test_legacy_console_timeouts_migrate_on_load() {
@@ -3166,7 +3228,7 @@ agent_timeout_secs = 3600
 
         let config = SinoCodeConfig::load_scope_file(&path);
         assert_eq!(config.agent.command_idle_timeout_secs, 28_800);
-        assert_eq!(config.agent.agent_timeout_secs, 28_800);
+        assert_eq!(config.agent.agent_timeout_secs, 172_800);
 
         // 用户显式改过的其它值不得被迁移误改
         std::fs::write(
@@ -4281,6 +4343,30 @@ fallback_models = ["c"]
             config.general.fallback_models,
             vec!["c".to_string()],
             "数组应整体覆盖，否则项目级无法表达删除"
+        );
+    }
+
+    /// v1.0.666：已移除的配置键不报「未知键」告警（旧文件残留时静默忽略）。
+    #[test]
+    fn removed_agent_timeout_key_is_not_reported_as_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_temp_config(
+            dir.path(),
+            "config.toml",
+            "[agent]
+no_content_timeout_secs = 180
+",
+        );
+        let value = read_toml_value(&path).unwrap();
+        let unknown = collect_unknown_keys(&value);
+        assert!(
+            unknown.contains(&"agent.no_content_timeout_secs".to_string()),
+            "serde 应把它识别为未被消费的键（否则过滤规则失效）: {unknown:?}"
+        );
+        assert!(
+            unknown_key_warnings(&path, &value).is_empty(),
+            "已移除的键不得作为未知键告警: {:?}",
+            unknown_key_warnings(&path, &value)
         );
     }
 

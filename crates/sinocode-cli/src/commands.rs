@@ -239,7 +239,7 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                 }
                 "agent.agent_timeout_secs" => {
                     config.agent.agent_timeout_secs =
-                        parse_agent_bounded(&value, "agent_timeout_secs", 1, 86400)?;
+                        parse_agent_bounded(&value, "agent_timeout_secs", 1, 172_800)?;
                 }
                 "agent.compaction_threshold" => {
                     config.agent.compaction_threshold =
@@ -2610,7 +2610,9 @@ mod audit_tests {
         assert!(parse_agent_bounded("10001", "max_iterations", 1, 10000usize).is_err());
         assert!(parse_agent_bounded("500", "compaction_threshold", 1000, 2_000_000usize).is_err());
         assert!(parse_agent_bounded("3601", "inference_timeout_secs", 1, 3600u64).is_err());
-        assert!(parse_agent_bounded("0", "agent_timeout_secs", 1, 86400u64).is_err());
+        assert!(parse_agent_bounded("0", "agent_timeout_secs", 1, 172_800u64).is_err());
+        assert!(parse_agent_bounded("172800", "agent_timeout_secs", 1, 172_800u64).is_ok());
+        assert!(parse_agent_bounded("172801", "agent_timeout_secs", 1, 172_800u64).is_err());
     }
 
     #[test]

@@ -851,13 +851,13 @@ impl AgentLoop {
                 StepClassification::ThinkOnly => {
                     let reasoning_only =
                         content.trim().is_empty() && self.last_inference_had_thinking;
-                    // 纯思考轮先判「有没有推理进展」：文本重合度 + 行动意图。
-                    // 只看文本重合会漏掉「改写措辞、重复同一计划」的停滞：
-                    // 2026-12-04 14:48 会话连续 16 轮都在计划派发子代理，每轮
-                    // 措辞不同（8-gram 覆盖率最高仅 0.47），却都以「Let me
-                    // dispatch / I need to ...」收尾。这类轮次没有产生新的分析
-                    // 结论，不能按进展重置，否则第 13 轮上限永远够不到。
-                    // 同时不把「推理很长」本身当作停滞——大规模代码审查本来
+                    // 纯思考轮先判「有没有推理进展」：只认**文本复述**。
+                    // 用户规则（2026-12-17）：纯思考只要有思考的推进就不算空转，
+                    // 只有无效地反复思考才算。因此不再把「以行动意图收尾」
+                    // （Let me dispatch / I need to ...）当成停滞——那可能是
+                    // 强模型在长推理后马上要发起调用；真正重复的方案会被
+                    // `think_only_repeat_streak` 的 8-gram/字符分布判据识别。
+                    // 同时不把「推理很长」本身当作停滞：大规模代码审查本来
                     // 就需要多轮长推理，不能因为暂时没调用工具就判失败。
                     let repeat_streak = if reasoning_only {
                         think_only_repeat_streak(&self.messages)
@@ -877,7 +877,6 @@ impl AgentLoop {
                     if reasoning_only
                         && think_only_current_has_reasoning(&self.messages)
                         && repeat_streak == 0
-                        && !planning_like
                     {
                         // 有推理进展（或本轮的上一轮不是纯思考）：开启一个新的
                         // 连续计数周期。计为 1 而不是 0——本轮本身就是新周期的
@@ -900,33 +899,17 @@ impl AgentLoop {
                     }
 
                     let retry_number = self.state.think_only_retries.saturating_add(1);
-                    if retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
-                        // 用户规则（2026-12-08）：第 13 轮不再直接终止。若本次 run
-                        // 尚未因 think-only 切过模型，先给一次切换机会（仅一次）：
-                        // try_model_recovery 内部已完成「写 override 让下一轮用新模型
-                        // + Warning 提醒用户 + think_only_retries 归零」。
-                        // 与「模型不可用」的 3 轮故障恢复严格区分：这里只切一次。
-                        if !self.think_only_model_switched
-                            && self
-                                .try_model_recovery("连续 13 轮思考未产出可交付结果")
-                                .await
-                        {
-                            self.think_only_model_switched = true;
-                            warn!(
-                                "Think-only 连续 {} 轮无推进，第 13 轮自动切换模型后重新计数继续",
-                                retry_number
-                            );
-                            self.transition_to(AgentState::BuildingPrompt, None);
-                            return Ok(());
-                        }
-
-                        // 到这里：要么已切过一次仍空转，要么没有可切换的备用模型 → 终止。
+                    if retry_number >= THINK_ONLY_HARD_STOP_ROUNDS {
+                        // 用户规则（2026-12-17）：第 13 轮不再终止，改为注入强指令；
+                        // 只有连续复述到 40 轮（`THINK_ONLY_HARD_STOP_ROUNDS`）才止损，
+                        // 且**不自动切换模型**——切换只留给"原模型无法提供服务"与
+                        // "连续 64 次无正文迭代"两类原因。
                         warn!(
-                            "Think-only 连续 {} 轮无推进，达到上限，终止任务（已尝试切换模型：{}）",
-                            retry_number, self.think_only_model_switched
+                            "Think-only 连续 {} 轮无推进（推理反复复述），达到止损上限，终止任务",
+                            retry_number
                         );
                         // 不用 repeat_streak 报轮数：它只统计尾部 8 轮窗口，
-                        // 实际连续 13 轮时最多报 7，会与主句自相矛盾。
+                        // 实际连续 40 轮时最多报 7，会与主句自相矛盾。
                         let stall_detail = if reasoning_only && repeat_streak > 0 {
                             "，推理内容在反复重复，没有产生新结论".to_string()
                         } else if planning_like {
@@ -936,15 +919,9 @@ impl AgentLoop {
                         };
                         let reminder_count =
                             THINK_ONLY_MAX_RECOVERY_RETRIES - THINK_ONLY_FIRST_REMINDER + 1;
-                        let stop_reason = if self.think_only_model_switched {
-                            "已自动切换过一次模型，新模型仍连续 13 轮未产出可交付结果。"
-                        } else {
-                            "当前配置没有可切换的备用模型（自动选择链为空或只有当前模型），无法自动切换。"
-                        };
                         self.handle_event(AgentEvent::ErrorOccurred(
                             format!(
                                 "模型连续 {} 轮未完成响应{stall_detail}（第 {}–{} 轮已静默注入 {} 次递进提醒），任务无法继续。\n\
-                                 说明：{stop_reason}\n\
                                  常见原因：推理没有转化为答复或工具操作，或上下文已偏离任务目标。\n\
                                  建议：把任务拆成更小的步骤重试，或手动更换模型 / 降低思考档位后继续。",
                                 retry_number,
@@ -958,6 +935,28 @@ impl AgentLoop {
                     }
 
                     self.state.think_only_retries = retry_number;
+                    if retry_number > THINK_ONLY_MAX_RECOVERY_RETRIES {
+                        // 13 轮起：可见强指令，要求必须落地一个动作（调用工具或
+                        // 给出结论）；不终止任务、不切换模型。连续复述到
+                        // `THINK_ONLY_HARD_STOP_ROUNDS` 才止损。
+                        if retry_number == THINK_ONLY_MAX_RECOVERY_RETRIES + 1 {
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::System(format!(
+                                    "模型已连续 {} 轮只有思考，已要求其立即落地动作或给出结论（连续 {} 轮仍无动作才会停止）。",
+                                    retry_number, THINK_ONLY_HARD_STOP_ROUNDS
+                                )))
+                                .await;
+                        }
+                        warn!(
+                            "Think-only 连续 {} 轮无推进，注入强制落地指令（止损上限 {} 轮）",
+                            retry_number, THINK_ONLY_HARD_STOP_ROUNDS
+                        );
+                        self.pending_think_only_nudge =
+                            Some(think_only_hard_directive(retry_number));
+                        self.transition_to(AgentState::BuildingPrompt, None);
+                        return Ok(());
+                    }
                     // 前 3 轮完全静默（不注入任何提示），给模型足够自由完成
                     // 多轮推理；第 4..12 轮注入逐步升级的内部提示。所有提示都
                     // 走 system 消息，绝不向用户显示黄字。

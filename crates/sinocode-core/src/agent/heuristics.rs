@@ -10,11 +10,6 @@ use super::*;
 // 语义与档位一致但归属不同；这里用主运行时这份）。
 use crate::agent_runtime::TaskComplexity;
 
-/// `no_content_timeout_secs` 的默认值（供 serde 属性使用）
-pub(super) fn default_no_content_timeout_secs() -> u64 {
-    180
-}
-
 /// v1.0.436 P1：从流式增量中提取思考内容（**两个并列来源**）。
 ///
 /// 背景（2026-10-06 会话实证）：71 次推理中 56 次 `InferenceComplete.content`
@@ -37,24 +32,54 @@ pub(super) fn extract_stream_thinking(
     }
 }
 
-/// `max_consecutive_no_content_iterations` 的默认值（供 serde 属性使用）
+/// `max_consecutive_no_content_iterations` 的默认值（供 serde 属性使用）。
+///
+/// 用户规则（2026-12-17）：自动切换模型只允许两类原因——
+/// ① 原模型无法提供服务（认证失败 / HTTP 429 / 连通性故障 / 模型不可用）；
+/// ② 连续 **64** 次迭代无实质产出。
+///
+/// 旧默认 8 会把仍在正常推进的思考型模型过早换掉（实测 qwen4-max 在第 8 次
+/// 「仅思考/重复工具调用」迭代就被切到 deepseek-v4.1-flash），因此本字段的
+/// 阈值只作为「真正卡死」的兜底，不再承担快速止损。
 pub(super) fn default_max_consecutive_no_content_iterations() -> u64 {
-    8
+    64
 }
+
+/// 历史默认 `max_consecutive_no_content_iterations = 8`（至 v1.0.665）。
+///
+/// 与 [`LEGACY_MAX_LOW_OUTPUT_ITERATIONS`] 同因：GUI/CLI 保存配置时会把整份
+/// `AgentLoopConfig` 写回文件，serde 的 `default` 只对缺失键生效，旧的 8 会
+/// 一直覆盖新默认。配置加载时据此做一次内存迁移（见
+/// `AgentLoopConfig::migrate_legacy_no_content_threshold`）。
+pub(super) const LEGACY_MAX_CONSECUTIVE_NO_CONTENT_ITERATIONS: u64 = 8;
 
 /// Think-only 连续「无推进」轮数达到该值后开始静默注入递进提示。
 ///
-/// 用户规则（2026-12-04）：第 4 轮开始提醒、第 5..12 轮继续提醒，力度逐级
-/// 提升；这些提醒只作为内部 system 消息注入，**不向用户显示黄字**。只有到
-/// 第 13 轮才中止任务并给出红字错误。
+/// 用户规则（2026-12-04 / 2026-12-17）：第 4 轮开始提醒、第 5..12 轮继续
+/// 提醒，力度逐级提升；这些提醒只作为内部 system 消息注入，**不向用户显示
+/// 黄字**。第 13 轮起改为可见强指令（要求落地动作），连续复述到
+/// [`THINK_ONLY_HARD_STOP_ROUNDS`] 才红字终止。
 pub(super) const THINK_ONLY_FIRST_REMINDER: u32 = 4;
 
-/// Think-only 恢复预算：连续无推进 12 轮内只提醒，第 13 轮终止。
+/// Think-only 递进提醒的上限轮数（4..=12 静默递进，13 轮起改为可见强指令）。
 ///
-/// 不再按「总轮数」一刀切：只要本轮推理确有新增内容（非重复，且不再以
-/// 「马上调用工具」这类行动意图收尾），计数立即清零。大规模代码审查需要
-/// 多轮长推理，不能因为某一轮没有立刻调用工具就判定失败。
+/// 用户规则（2026-12-17）：纯思考只要有新增内容就不算空转，只有**反复复述**
+/// 才算。因此 12 轮之后不再终止任务，而是改为每轮注入「必须落地行动」的
+/// 强指令；真正的止损交给 [`THINK_ONLY_HARD_STOP_ROUNDS`]。
 pub(super) const THINK_ONLY_MAX_RECOVERY_RETRIES: u32 = 12;
+
+/// 纯思考连续「复述」达到该轮数才止损（4 倍于提醒上限）。
+///
+/// 旧实现在第 13 轮就红字终止，把仍在推进的强模型（多轮长推理、每轮都有
+/// 新结论）一并打断。新口径只认「本轮推理在复述更早的推理」；只要出现一轮
+/// 新增推理，计数立即清零。40 轮逐字/近似复述已经不可能是在推进任务。
+pub(super) const THINK_ONLY_HARD_STOP_ROUNDS: u32 = 40;
+
+/// 低产出只读空转的止损倍数：提醒阈值 × 该倍数才止损。
+///
+/// 默认 16 轮只提醒 + 强制行动，64 轮仍无任何新目标/新信息才止损——与
+/// 「连续 64 次无正文迭代」同一量级，避免把"探索得慢"当成"卡死"。
+pub(super) const LOW_OUTPUT_STOP_MULTIPLIER: u64 = 4;
 
 /// Recovery prompt for a non-final assistant step.
 ///
@@ -378,6 +403,47 @@ pub(super) fn think_only_repeat_streak(messages: &[ChatMessage]) -> u32 {
     streak
 }
 
+/// 本轮（最新一条 assistant）推理是否带来**新增内容**（未复述更早的推理）。
+///
+/// 用户规则（2026-12-17）：纯思考只要有推进就不算空转，只有"无效地反复思考"
+/// 才算。低产出守卫同样按这个口径判定——工具调用轮若推理确有新增结论，即使
+/// 全是只读工具、正文很短，也不应计入空转。
+///
+/// 返回 `false` 表示：没有推理文本，或在窗口内复述了更早的某一轮（近似逐字，
+/// 或长推理的字符分布高度重合）。
+pub(super) fn reasoning_has_new_content(messages: &[ChatMessage]) -> bool {
+    let mut texts: Vec<&str> = Vec::new();
+    for m in messages.iter().rev() {
+        if m.role == "user" {
+            break;
+        }
+        if m.role != "assistant" {
+            continue;
+        }
+        match m
+            .reasoning_content
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        {
+            Some(reasoning) => {
+                texts.push(reasoning);
+                if texts.len() >= THINK_ONLY_STALLED_HISTORY {
+                    break;
+                }
+            }
+            // 当前轮（最新一条 assistant）没有推理文本：无从判定新增内容。
+            None if texts.is_empty() => return false,
+            // 更早的轮次没有推理文本：比较窗口到此为止。
+            None => break,
+        }
+    }
+    if texts.is_empty() {
+        return false;
+    }
+    let sets = think_only_shingle_sets(&texts);
+    !think_only_round_repeats(&texts, &sets, 0)
+}
+
 /// 本次推理是否属于「纯思考轮」：有 reasoning、无可见正文、无工具调用。
 ///
 /// run_loop 用它把纯思考从「无正文迭代数 / 600s 墙钟」守卫中豁免，交给
@@ -492,7 +558,8 @@ pub(super) fn strip_stalled_reasoning(messages: &mut [ChatMessage]) -> usize {
 /// 的普通纯思考轮（轻提醒、逐步升级）；本函数用于已判定停滞的轮次，文案禁止
 /// 继续分析并要求立即调用工具，把「想清楚」转成「写下来再迭代」。
 pub(super) fn think_only_action_prompt(retry_number: u32) -> Option<&'static str> {
-    // 与普通提醒同一节奏：前 3 轮静默，4..=12 递进，13 轮由调用方终止。
+    // 与普通提醒同一节奏：前 3 轮静默，4..=12 递进；13 轮起由调用方注入
+    // `think_only_hard_directive`。
     if !(THINK_ONLY_FIRST_REMINDER..=THINK_ONLY_MAX_RECOVERY_RETRIES).contains(&retry_number) {
         return None;
     }
@@ -507,6 +574,20 @@ pub(super) fn think_only_action_prompt(retry_number: u32) -> Option<&'static str
             "（系统提示）连续多轮纯思考仍无推进。请立即执行一个明确的工具动作（edit_file / read_file / run_command）或给出可交付结论；不要再输出纯分析，也不要重复既有方案。若确实存在外部阻碍，请用一句话说明。",
         ),
     }
+}
+
+/// 纯思考超过提醒上限（第 13 轮起）的可见强指令：必须落地行动，不再只是提醒。
+///
+/// 用户规则（2026-12-17）：多轮空转本身已经有提醒，继续下去要的是「强制采取
+/// 行动」，而不是终止任务。文案只约束本轮动作，不结束 turn、不改权限。
+pub(super) fn think_only_hard_directive(rounds: u32) -> String {
+    format!(
+        "（系统强指令）你已连续 {rounds} 轮只有思考、没有可见答复或工具调用。\
+         现在必须落地一个动作，二选一：\n\
+         ① 调用工具推进任务（edit_file 写入最小改动 / run_command 验证 / todo_write 落清单后立即执行）；\n\
+         ② 给出可交付的最终结论（含已确认证据与未确认项），结束本轮任务。\n\
+         不要再输出纯分析，也不要重复既有方案；若确有外部阻碍，用一句话说明阻碍与建议。"
+    )
 }
 
 /// `max_low_output_iterations` 的默认值（供 serde 属性使用）。
@@ -592,11 +673,12 @@ pub(super) fn default_shell_kind() -> String {
 /// `agent_timeout_secs` 的默认值函数（供 serde 属性使用）
 ///
 /// 语义是「产出感知滚动超时」：正文输出或工具有效执行都会重置基准，只有
-/// 整个窗口内既无正文也无工具活动才触发。v1.0.648 提高到 28800s（8 小时），
-/// 与 run_command 的单次执行上限对齐——否则设置页显示的「总超时」会小于
-/// 合法的最长命令。真正的卡死仍由 no_content_timeout（600s）等守卫更早收敛。
+/// 整个窗口内既无正文也无工具活动才触发。用户规则（2026-12-17）：由 8 小时
+/// 提高到 172800s（48 小时）——长任务（整仓重构、夜间批处理）不应被 8 小时
+/// 墙钟打断；单条命令仍受 run_command 的 8 小时上限约束，真正的卡死也由停滞
+/// 守卫（64 次无正文迭代 / 600s 无有效产出 / 工具超时）更早收敛，这里只是最后兜底。
 pub(super) fn default_agent_timeout_secs() -> u64 {
-    28_800
+    172_800
 }
 
 /// `goal_judge_before_stop` 的默认值函数（供 serde 属性使用）
@@ -2088,21 +2170,25 @@ pub(super) fn is_background_wait_round(tool_calls: &[ToolCall]) -> bool {
 }
 
 /// 「任务要求落盘、但首次写操作迟迟没有发生」的守卫动作。
+///
+/// 升级节奏（用户规则 2026-12-17：先提醒、再强制行动，最后才止损）：
+/// 1×阈值提示 → 2×阈值强指令（可见警告，不终止）→ 4×阈值止损。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MutationStallAction {
     /// 未到阈值，或本轮无需动作。
     None,
-    /// 到达阈值：注入一次可见警告，要求立即落笔或说明阻碍。
+    /// 到达阈值：注入一次提示，要求立即落笔或说明阻碍。
     Advise,
-    /// 到达两倍阈值：先尝试切换备用模型，失败则止损。
-    Recover,
+    /// 到达两倍阈值：可见强指令，要求本轮必须落最小改动（不终止）。
+    Direct,
+    /// 到达四倍阈值：止损（不再切换模型，见 2026-12-17 切换策略）。
+    Stop,
 }
 
 /// 根据已流逝墙钟与阈值决定首次写操作停滞守卫的动作（纯函数）。
 ///
 /// - `threshold_secs == 0` 表示用户禁用该守卫；
-/// - 先警告、再恢复：与低产出守卫「先提示后硬停」的升级节奏一致；
-/// - 达到 `2 * threshold_secs` 时不再重复警告，直接走模型恢复。
+/// - 1× 提示、2× 强指令、4× 止损：与低产出守卫同一套升级节奏。
 pub(super) fn mutation_stall_action(
     elapsed_secs: u64,
     threshold_secs: u64,
@@ -2111,8 +2197,10 @@ pub(super) fn mutation_stall_action(
     if threshold_secs == 0 {
         return MutationStallAction::None;
     }
-    if elapsed_secs >= threshold_secs.saturating_mul(2) {
-        MutationStallAction::Recover
+    if elapsed_secs >= threshold_secs.saturating_mul(4) {
+        MutationStallAction::Stop
+    } else if elapsed_secs >= threshold_secs.saturating_mul(2) {
+        MutationStallAction::Direct
     } else if elapsed_secs >= threshold_secs && !advisory_sent {
         MutationStallAction::Advise
     } else {
@@ -2228,11 +2316,18 @@ pub(super) fn low_output_nudge_checkpoint(max_consecutive: u64, stage: u8) -> Op
     let stage0 = (max_consecutive / 2).clamp(1, 16);
     let gap = (stage0 / 2).max(2);
     let at = stage0.saturating_add(u64::from(stage).saturating_mul(gap));
-    if at < max_consecutive {
+    // 提示区间一直延伸到止损阈值：`max_consecutive` 轮本身不再止损，而是
+    // 触发 stage 1+ 的「必须落地行动」强指令（用户规则 2026-12-17）。
+    if at < low_output_stop_threshold(max_consecutive) {
         Some(at)
     } else {
         None
     }
+}
+
+/// 低产出只读空转的止损阈值（提醒阈值的 [`LOW_OUTPUT_STOP_MULTIPLIER`] 倍）。
+pub(super) fn low_output_stop_threshold(max_consecutive: u64) -> u64 {
+    max_consecutive.saturating_mul(LOW_OUTPUT_STOP_MULTIPLIER)
 }
 
 /// 生成低产出空转的分阶段收敛提示正文（纯函数，便于单元测试）。

@@ -607,8 +607,6 @@ impl AgentLoop {
 
         // 重置分类系统的重试计数器（新对话轮次开始）
         self.state.think_only_retries = 0;
-        // think-only 的一次性模型切换按 run 重置：新一轮允许再切一次
-        self.think_only_model_switched = false;
         self.state.invalid_retries = 0;
         self.state.text_tool_call_retries = 0;
         self.state.failed_retries = 0;
@@ -854,16 +852,10 @@ impl AgentLoop {
         // 工具上的时间（如 electron-packager / cargo build / pip install，一次可
         // 阻塞数百秒）。扣除后，纯思考/空转/病态循环的时间仍被如实统计。
         let mut wall_tool_blocked = std::time::Duration::ZERO;
-        // 会话级无正文输出超时：每次迭代开始时重置，仅度量单次迭代内的时间。
-        // 超时检查移至推理完成后执行（Inferring 状态处理部分），仅当表现出
-        // 病态行为（相同工具调用或纯思考）且超时才触发。工具调用变化说明模型
-        // 在正常推进任务，即使耗时长也不应判定为超时。
-        let no_content_timeout_secs = self.config.no_content_timeout_secs;
-        let no_content_timeout_enabled = no_content_timeout_secs > 0;
-        let no_content_timeout = std::time::Duration::from_secs(no_content_timeout_secs);
         // 连续无正文迭代计数：Inferring 步骤未产出正文 Token 时递增，
-        // 产出正文时清零。超过 max_consecutive_no_content_iterations 即
-        // 判定为"工具调用循环"，比纯时间超时更快中断（每次迭代数秒~数十秒）。
+        // 产出正文时清零。超过 max_consecutive_no_content_iterations（默认 64）
+        // 才判定为"工具调用循环"——这是唯一允许因"无实质产出"自动切换模型的
+        // 阈值（用户规则 2026-12-17），其余停滞守卫只止损。
         let max_no_content_iterations = self.config.max_consecutive_no_content_iterations;
         let max_no_content_iterations_enabled = max_no_content_iterations > 0;
         let mut consecutive_no_content_iterations: u64 = 0;
@@ -876,8 +868,9 @@ impl AgentLoop {
         // 换文件/换行范围就被判为"正常进展"并清零计数；本守卫改判"本轮是否真的
         // 产生实质产出"，因此换参数的伪进展无法绕过。
         // 分阶段注入收敛提示（首轮=先交付结论+决策并要求同轮开始执行，后续按固定
-        // 步长递进直至硬停），计数继续累积不复位，达阈值硬停。阶段推进由
-        // low_output_nudge_checkpoint 决定。
+        // 步长递进）。计数只在出现新目标/新信息/新推理时归零；达到提醒阈值
+        // （默认 16）起为「必须落地行动」的强指令，4 倍阈值才止损。
+        // 阶段推进由 low_output_nudge_checkpoint 决定。
         let max_low_output_iterations = self.config.max_low_output_iterations;
         let max_low_output_enabled = max_low_output_iterations > 0;
         let mut low_output_iterations: u64 = 0;
@@ -887,6 +880,8 @@ impl AgentLoop {
         // 反复探查同一批文件/查询（哪怕结果很大）仍按空转计数。
         let mut low_output_seen_targets: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // 达到提醒阈值后已向用户发过一次灰色提示（强指令已注入给模型）。
+        let mut low_output_directive_notified = false;
         // ── 首次写操作停滞守卫（v1.0.631）──────────────────────────────────
         // 低产出守卫按「轮数」计数，仍可被成功只读工具、todo_write 和长工具执行
         // 稀释；本守卫改按墙钟判定「任务要求落盘，却迟迟没有第一次成功写操作」。
@@ -902,6 +897,7 @@ impl AgentLoop {
                 || super::heuristics::verification_has_write_followup(&mutation_stall_goal));
         let mut mutation_stall_started = std::time::Instant::now();
         let mut mutation_stall_advisory_sent = false;
+        let mut mutation_stall_directive_sent = false;
         let mut first_mutation_seen = self.task_mutation_observed;
         // §9-5：轮次边界触发标志。true 表示当前迭代的工具结果已落地，
         // 进入 BuildingPrompt 时须触发一次 PrepareNextTurn（对齐 Pi `lastCompletedTurn`
@@ -919,9 +915,9 @@ impl AgentLoop {
                 self.state.iteration, self.state.state
             );
 
-            // 每次迭代开始时重置计时器：确保超时检测仅度量单次迭代内的时间，
-            // 避免模型跨多次正常推理的累积时间误触发超时。
-            let mut last_content_instant = std::time::Instant::now();
+            // 注：单次推理时长由流式层（stream_idle_timeout_secs /
+            // thinking_only_timeout_secs）度量；run 级只保留「无正文迭代次数」
+            // 与「无有效产出墙钟」，不再叠加单轮无正文超时（用户规则 2026-12-17）。
             // §9-5 轮次边界标志：仅在「本迭代工具成功落地」时置位（下方 Executing
             // 成功路径），进入 BuildingPrompt 触发钩子后清零；每迭代顶部清零，
             // 防止上一迭代中止/continue 残留 pending 在本迭代误触。
@@ -953,6 +949,7 @@ impl AgentLoop {
                 // 后台任务完成是有效推进：重新计时，避免把等待/轮询时长算成空转。
                 mutation_stall_started = std::time::Instant::now();
                 mutation_stall_advisory_sent = false;
+                mutation_stall_directive_sent = false;
             }
             // 是否有在飞的后台任务：等待期间模型反复轮询（同样的 check_command /
             // read_tool_result 调用）属于正常行为，不应计入"病态循环/空转"的
@@ -981,14 +978,15 @@ impl AgentLoop {
             }
             if background_in_flight {
                 // 「首次写操作」墙钟守卫保持原语义：后台任务在飞就是真实工作，
-                // 不论本轮是否在轮询都不得按两倍阈值切模型。
+                // 不论本轮是否在轮询都不得据此判定停滞。
                 mutation_stall_started = std::time::Instant::now();
                 mutation_stall_advisory_sent = false;
+                mutation_stall_directive_sent = false;
             }
 
             // ── 首次写操作停滞守卫（墙钟）──────────────────────────────────
             // 只在「明确要求落盘 + 非验证/解释型任务 + 尚无成功写操作」时生效。
-            // 达到阈值先提醒一次；两倍阈值仍无写操作则尝试切备用模型，失败止损。
+            // 达到阈值先提醒一次；两倍阈值改为强制落笔指令（不终止）；四倍阈值才止损。
             //
             // 即将执行工具或等待审批时跳过：这两步可能正是写操作（edit_file 待
             // 执行/待用户批准），此时止损会打断正在落地的修改；墙钟包含用户审批
@@ -1027,18 +1025,49 @@ impl AgentLoop {
                         );
                         self.push_guard_nudge(nudge);
                     }
-                    super::heuristics::MutationStallAction::Recover => {
+                    super::heuristics::MutationStallAction::Direct => {
+                        // 2×阈值：强指令 + 一次灰色提示，要求本轮必须落最小改动。
+                        // 用户规则（2026-12-17）：先提醒、再强制行动，4×阈值才止损。
+                        if !mutation_stall_directive_sent {
+                            mutation_stall_directive_sent = true;
+                            let rounds = self.state.iteration as u64;
+                            let mut nudge =
+                                super::heuristics::build_mutation_stall_reminder(elapsed, rounds);
+                            nudge.push_str(
+                                "
+（系统强指令）本轮必须落地至少一处 edit_file 改动；\
+                                 若确认无需改动，直接给出结论并结束任务。",
+                            );
+                            if let Some(anchor) = build_task_plan_anchor(
+                                &self.state.task_steps,
+                                &self.state.task_step_statuses,
+                                self.state.task_current,
+                            ) {
+                                nudge.push_str(&anchor);
+                            }
+                            warn!(
+                                "首次写操作停滞守卫：已 {}s 未落笔，注入强制落笔指令（止损阈值 {}s）",
+                                elapsed,
+                                mutation_stall_secs.saturating_mul(4)
+                            );
+                            self.push_guard_nudge(nudge);
+                            let _ = self
+                                .event_tx
+                                .send(AgentStreamEvent::System(format!(
+                                    "已连续约 {}s 只读、尚未修改任何文件，已要求模型立即落最小改动。",
+                                    elapsed
+                                )))
+                                .await;
+                        }
+                    }
+                    super::heuristics::MutationStallAction::Stop => {
                         let reason = format!(
                             "任务要求落盘，但连续 {}s 只读探索、尚未修改任何文件",
                             elapsed
                         );
-                        if self.try_model_recovery(&reason).await {
-                            mutation_stall_started = std::time::Instant::now();
-                            mutation_stall_advisory_sent = false;
-                            consecutive_no_content_iterations = 0;
-                            last_no_content_tool_signature = None;
-                            continue;
-                        }
+                        // 只止损、不切模型（用户规则 2026-12-17）：无实质产出类
+                        // 原因不再触发自动切换，切换只留给"原模型无法提供服务"
+                        // 与"连续 64 次无正文迭代"。
                         warn!(
                             "首次写操作停滞守卫：{}，终止推理循环（阈值 {}s）",
                             reason, mutation_stall_secs
@@ -1192,11 +1221,12 @@ impl AgentLoop {
             // 超时检测逻辑见推理完成后的代码（Inferring 状态处理部分）。
 
             // 连续无正文迭代检查：模型连续 N 次迭代仅产出思考/工具调用而无正文
-            // Token 时判定为"工具调用循环"。比纯时间超时更快中断（每次迭代
-            // 数秒~数十秒，N 次通常远小于 no_content_timeout_secs）。
+            // Token 时判定为"工具调用循环"。
             //
-            // 智能恢复：首次检测到工具调用循环时先尝试切换到备选模型，
-            // 若备选模型可用则继续执行；切换后仍失败或备选不可用则停止任务。
+            // 用户规则（2026-12-17）：这是**唯一**允许因"没有实质产出"而自动
+            // 切换模型的阈值，默认 64 次（旧默认 8 太激进——思考型模型常常连续
+            // 多轮只有思考/换参数工具调用仍在正常推进，实测 qwen4-max 第 8 轮
+            // 就被切走）。切换成功则继续执行；无备选可用才停止任务。
             if max_no_content_iterations_enabled
                 && !awaiting_background_work
                 && consecutive_no_content_iterations >= max_no_content_iterations
@@ -1429,16 +1459,13 @@ impl AgentLoop {
                                 .map_or(0, |tcs| tcs.len()),
                             self.last_inference_content.as_deref(),
                         );
-                        let is_pathological;
                         if thinking_only {
                             consecutive_no_content_iterations = 0;
                             last_no_content_tool_signature = None;
                             last_wall_content_instant = std::time::Instant::now();
                             wall_tool_blocked = std::time::Duration::ZERO;
-                            // 单次推理内的纯思考超时仍由 stream 层
-                            // thinking_only_timeout_secs 负责；这里不再叠加
-                            // no_content_timeout（同样只度量单次迭代）。
-                            is_pathological = false;
+                            // 单次推理内的纯思考超时由 stream 层
+                            // thinking_only_timeout_secs 负责。
                         } else {
                             // 非纯思考的无正文轮（工具调用/不完整正文）。
                             // 若模型调用了与上次不同的工具（正在推进任务），视为
@@ -1480,24 +1507,18 @@ impl AgentLoop {
                                         // 正常等待：不计入停滞，保留墙钟/总超时兜底
                                         consecutive_no_content_iterations = 0;
                                         last_no_content_tool_signature = None;
-                                        is_pathological = false;
                                     } else if last_no_content_tool_signature.as_deref()
                                         != Some(sig.as_str())
                                     {
                                         // 工具调用发生变化 → 正常进展，重置计数
                                         consecutive_no_content_iterations = 0;
-                                        // 同步重置会话级无正文超时计时器：工具调用变化说明模型
-                                        // 在积极推进任务（而非陷入循环），不应被时间超时误杀。
-                                        last_content_instant = std::time::Instant::now();
                                         // 注意：不要在这里重置 last_wall_content_instant。
                                         // 墙钟按「工具是否真的成功执行」刷新（见 Executing 分支），
                                         // 而不是按"签名变了"刷新——否则失败的空转也能绕过检测。
-                                        is_pathological = false;
                                         last_no_content_tool_signature = Some(sig);
                                     } else {
                                         // 重复相同工具调用 → 病态循环信号，递增
                                         consecutive_no_content_iterations += 1;
-                                        is_pathological = true;
                                         last_no_content_tool_signature = Some(sig);
                                     }
                                 }
@@ -1505,7 +1526,6 @@ impl AgentLoop {
                                     // 无工具调用、也非纯思考（例如空响应）→ 递增
                                     consecutive_no_content_iterations += 1;
                                     last_no_content_tool_signature = None;
-                                    is_pathological = true;
                                 }
                             }
                         }
@@ -1513,54 +1533,6 @@ impl AgentLoop {
                         // 自适应进度检查 nudge 已在 v1.0.633 移除：它与纯思考提醒、
                         // 重复工具自纠偏、低产出分级提示、无正文硬停四层重复，属于
                         // 用户明确要求削减的「过多干扰」。硬停路径保持不变。
-
-                        // 会话级无正文超时检查：仅当表现出病态行为（相同工具调用
-                        // 或纯思考）时才触发。工具调用变化说明模型在正常推进任务，
-                        // 即使耗时长也不应判定为超时。
-                        if no_content_timeout_enabled
-                            && is_pathological
-                            && last_content_instant.elapsed() >= no_content_timeout
-                        {
-                            let timeout_reason = format!(
-                                "连续 {}s 未输出实际内容（{}次迭代）",
-                                no_content_timeout_secs, consecutive_no_content_iterations
-                            );
-                            if self.try_model_recovery(&timeout_reason).await {
-                                // 模型切换成功，重置超时计数器
-                                consecutive_no_content_iterations = 0;
-                                last_no_content_tool_signature = None;
-                                // 通知用户模型已切换
-                                continue;
-                            }
-                            warn!(
-                                "Agent 连续 {}s 未产出正文 Token（仅思考/工具调用），终止推理循环",
-                                no_content_timeout_secs
-                            );
-                            let _ = self
-                                .event_tx
-                                .send(AgentStreamEvent::Warning(format!(
-                                    "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止任务。请简化任务或更换模型后重试。",
-                                    no_content_timeout_secs
-                                )))
-                                .await;
-                            let _ = self
-                                .event_tx
-                                .send(AgentStreamEvent::Error(format!(
-                                    "任务已自动停止：模型连续 {}s 未输出实际内容（仅思考/工具调用）",
-                                    no_content_timeout_secs
-                                )))
-                                .await;
-                            // v1.0.447：提前退出也要收口，别让占位停在「后台执行中」
-                            self.settle_all_async_tools("任务已停止，不再等待后台任务")
-                                .await;
-                            return Ok((
-                                AgentOutput::Error(format!(
-                                    "模型连续 {}s 未输出实际内容（仅思考/工具调用），已自动停止。",
-                                    no_content_timeout_secs
-                                )),
-                                self.messages.clone(),
-                            ));
-                        }
                     }
                     if max_low_output_enabled {
                         let iter_tools: Vec<(&str, bool)> = self
@@ -1625,6 +1597,7 @@ impl AgentLoop {
                             low_output_iterations = 0;
                             low_output_nudge_stage = 0;
                             low_output_seen_targets.clear();
+                            low_output_directive_notified = false;
                         } else if is_low_output_iteration_with(
                             &iter_tools,
                             content_chars,
@@ -1636,7 +1609,7 @@ impl AgentLoop {
                             //    非重复占位）。
                             // 两者同时成立才暂停累计——大型项目的有效探索不应被
                             // 打断；只满足其一的（重复目标，或结果为空/无命中）仍计数。
-                            // 只暂停、不归零：持续空转仍会推过阈值并触发换模型。
+                            // 只暂停、不归零：持续空转仍会推过阈值并硬停（不切模型）。
                             let iter_targets: Vec<String> = self
                                 .last_inference_tool_calls
                                 .as_ref()
@@ -1658,7 +1631,17 @@ impl AgentLoop {
                                 super::heuristics::recent_tool_results_are_informative(
                                     &self.messages,
                                 );
-                            if !(novel_target && informative) {
+                            // 用户规则（2026-12-17）：推理只要有推进就不算空转。
+                            // 本轮推理带来新内容（未复述更早的推理）时，即使全是
+                            // 只读工具、正文很短，也按"有效推进"处理并归零。
+                            let reasoning_progress =
+                                super::heuristics::reasoning_has_new_content(&self.messages);
+                            if reasoning_progress {
+                                low_output_iterations = 0;
+                                low_output_nudge_stage = 0;
+                                low_output_seen_targets.clear();
+                                low_output_directive_notified = false;
+                            } else if !(novel_target && informative) {
                                 low_output_iterations += 1;
                             }
                             low_output_seen_targets.extend(iter_targets);
@@ -1666,24 +1649,24 @@ impl AgentLoop {
                             low_output_iterations = 0;
                             low_output_nudge_stage = 0;
                             low_output_seen_targets.clear();
+                            low_output_directive_notified = false;
                         }
 
-                        // 硬停：已给过一次收敛提示仍连续只读空转 → 判定为打转
-                        if low_output_iterations >= max_low_output_iterations {
+                        // 硬停：提醒与强制行动都已给过，仍连续只读空转且**没有
+                        // 任何新目标/新信息/新推理** → 判定为真打转。
+                        // 用户规则（2026-12-17）：阈值（默认 16）只提醒并强制行动，
+                        // 4 倍阈值（默认 64）才止损；与"连续 64 次无正文迭代"同量级。
+                        let low_output_stop =
+                            super::heuristics::low_output_stop_threshold(max_low_output_iterations);
+                        if low_output_iterations >= low_output_stop {
                             let reason = format!(
                                 "连续 {} 轮只读探索且无实质产出（未修改任何文件，正文过短）",
                                 low_output_iterations
                             );
-                            // 先尝试切换备用模型（排障兜底），失败才真正止损
-                            if self.try_model_recovery(&reason).await {
-                                low_output_iterations = 0;
-                                low_output_nudge_stage = 0;
-                                low_output_seen_targets.clear();
-                                continue;
-                            }
+                            // 只止损、不切模型（用户规则 2026-12-17）。
                             warn!(
-                                "低产出空转守卫：{}，终止推理循环（阈值 {}）",
-                                reason, max_low_output_iterations
+                                "低产出空转守卫：{}，终止推理循环（阈值 {}，提醒阈值 {}）",
+                                reason, low_output_stop, max_low_output_iterations
                             );
                             let _ = self
                                 .event_tx
@@ -1737,6 +1720,18 @@ impl AgentLoop {
                                 // 01:08 会话：nudge 以 user 入史后目标回溯被污染）。
                                 // 走一次性守卫通道：只投递一轮，不留进历史被逐轮复读。
                                 self.push_guard_nudge(nudge);
+                                if low_output_iterations >= max_low_output_iterations
+                                    && !low_output_directive_notified
+                                {
+                                    low_output_directive_notified = true;
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentStreamEvent::System(format!(
+                                            "已连续 {} 轮只读探查且没有新信息，已要求模型立即落地改动或给出结论（阈值 {} 轮才停止）。",
+                                            low_output_iterations, low_output_stop
+                                        )))
+                                        .await;
+                                }
                                 low_output_nudge_stage = low_output_nudge_stage.saturating_add(1);
                                 info!(
                                     "低产出空转守卫：连续低产出迭代达 {}，已注入第 {} 阶段收敛提示（累计 {}）",
@@ -1912,7 +1907,9 @@ impl AgentLoop {
                         low_output_iterations = 0;
                         low_output_nudge_stage = 0;
                         low_output_seen_targets.clear();
+                        low_output_directive_notified = false;
                         mutation_stall_advisory_sent = false;
+                        mutation_stall_directive_sent = false;
                         // 已投递/待投递的"尚未落笔"族提示全部作废。
                         self.clear_guard_nudges();
                     }

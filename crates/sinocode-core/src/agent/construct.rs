@@ -225,7 +225,6 @@ impl AgentLoop {
             guard_nudges_emitted: std::collections::HashSet::new(),
             guard_nudges_delivered: 0,
             last_delivered_guard_nudge: None,
-            think_only_model_switched: false,
             compaction_summary_carried: false,
             messages_mirror: None,
             entry_tree: crate::session_tree::RuntimeEntryTree::default(),

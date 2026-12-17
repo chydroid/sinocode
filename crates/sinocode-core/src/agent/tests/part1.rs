@@ -1134,14 +1134,20 @@ async fn test_repair_moves_system_note_after_tool_result() {
     );
 }
 
-/// v1.0.603 回归：默认阈值从 64 回调到 16（64 使 26 分钟空转零干预）。
+/// v1.0.603 回归：默认提醒阈值 16（64 使 26 分钟空转零干预）。
+/// 用户规则（2026-12-17）：16 轮只提醒 + 强制行动，4 倍（64 轮）才止损。
 #[test]
 fn test_default_max_low_output_iterations_is_actionable() {
     let max = default_max_low_output_iterations();
-    assert_eq!(max, 16, "默认阈值必须能让真实空转在合理轮数内触发");
+    assert_eq!(max, 16, "默认提醒阈值必须能让真实空转在合理轮数内触发");
     // stage-0 提示应在第 8 轮出现（而不是 32 轮）
     assert_eq!(low_output_nudge_checkpoint(max, 0), Some(8));
     assert_eq!(low_output_nudge_checkpoint(max, 1), Some(12));
+    assert_eq!(
+        low_output_stop_threshold(max),
+        64,
+        "止损阈值必须是提醒阈值的 4 倍，与「连续 64 次无正文迭代」同量级"
+    );
 }
 
 /// 首次写操作停滞守卫：先警告、两倍阈值才恢复，0 表示禁用。
@@ -1161,9 +1167,19 @@ fn test_mutation_stall_action_escalates() {
         mutation_stall_action(900, 600, true),
         MutationStallAction::None
     );
+    // 2× 阈值只强制行动（可见提示），不终止
     assert_eq!(
         mutation_stall_action(1200, 600, true),
-        MutationStallAction::Recover
+        MutationStallAction::Direct
+    );
+    // 4× 阈值才止损
+    assert_eq!(
+        mutation_stall_action(2399, 600, true),
+        MutationStallAction::Direct
+    );
+    assert_eq!(
+        mutation_stall_action(2400, 600, true),
+        MutationStallAction::Stop
     );
     // 0 = 用户显式禁用
     assert_eq!(
@@ -1398,20 +1414,24 @@ fn test_low_output_nudge_checkpoint_stages() {
     // 2026-11-29：历史配置 max=64 的 stage-0 从 32 轮提前到 16 轮。
     // 2026-12-05：stage-1 不再等到 3/4（48 轮），改为按固定步长递进，
     // 避免 16→48 之间 32 轮零干预（该会话模型因此又空转 16 轮）。
+    // 2026-12-17：提示区间延伸到 4 倍阈值（止损点），阈值本身不再是终点。
     assert_eq!(low_output_nudge_checkpoint(64, 0), Some(16));
     assert_eq!(low_output_nudge_checkpoint(64, 1), Some(24));
     assert_eq!(low_output_nudge_checkpoint(64, 2), Some(32));
     assert_eq!(low_output_nudge_checkpoint(64, 5), Some(56));
-    assert_eq!(low_output_nudge_checkpoint(64, 6), None);
+    assert_eq!(low_output_nudge_checkpoint(64, 6), Some(64));
+    assert_eq!(low_output_nudge_checkpoint(64, 30), None); // 256 = 4×64 止损点
     assert_eq!(low_output_nudge_checkpoint(32, 0), Some(16));
     assert_eq!(low_output_nudge_checkpoint(32, 1), Some(24));
-    assert_eq!(low_output_nudge_checkpoint(32, 2), None);
+    assert_eq!(low_output_nudge_checkpoint(32, 2), Some(32));
+    assert_eq!(low_output_nudge_checkpoint(32, 14), None); // 128 = 4×32
     assert_eq!(low_output_nudge_checkpoint(16, 0), Some(8));
     assert_eq!(low_output_nudge_checkpoint(16, 1), Some(12));
-    assert_eq!(low_output_nudge_checkpoint(16, 2), None);
+    assert_eq!(low_output_nudge_checkpoint(16, 2), Some(16));
+    assert_eq!(low_output_nudge_checkpoint(16, 14), None); // 64 = 4×16
     assert_eq!(low_output_nudge_checkpoint(8, 0), Some(4));
     assert_eq!(low_output_nudge_checkpoint(8, 1), Some(6));
-    assert_eq!(low_output_nudge_checkpoint(8, 2), None);
+    assert_eq!(low_output_nudge_checkpoint(8, 2), Some(8));
     assert_eq!(low_output_nudge_checkpoint(1, 0), None);
 }
 
@@ -6721,6 +6741,188 @@ async fn test_model_recovery_writes_non_explicit_override() {
     assert!(
         !router.user_override_is_explicit(),
         "自动恢复的 override 不得被标记为用户显式选择（否则绕过冷却/钉住提供商）"
+    );
+}
+
+// =============================================================================
+// 用户规则（2026-12-17）：自动切换模型只保留两类原因
+//   ① 原模型无法提供服务（认证 / 429 / 连通性 / 模型不可用）
+//   ② 连续 64 次迭代无实质产出
+// 其余"没有实质产出"类守卫（低产出空转 / 首写停滞 / 单次推理超时 / 13 轮纯思考）
+// 一律只止损、不再切模型。
+// =============================================================================
+
+/// 无正文迭代阈值：默认 64，且磁盘上历史默认 8 必须被内存迁移到 64。
+///
+/// serde 的 `default` 只对缺失键生效，而 GUI/CLI 保存配置会把整份结构写回，
+/// 旧机器上留下 `max_consecutive_no_content_iterations = 8`；不迁移就等于升级后
+/// 仍按 8 运行（2026-12-17 会话：qwen4-max 在第 8 轮被切到备用模型）。
+#[test]
+fn no_content_iteration_threshold_defaults_to_64_and_migrates_legacy_8() {
+    assert_eq!(
+        AgentLoopConfig::default().max_consecutive_no_content_iterations,
+        64,
+        "无正文迭代阈值默认必须是 64"
+    );
+
+    let mut legacy = AgentLoopConfig {
+        max_consecutive_no_content_iterations: 8,
+        ..Default::default()
+    };
+    assert!(
+        legacy.migrate_legacy_no_content_threshold(),
+        "历史默认 8 必须迁移到当前默认"
+    );
+    assert_eq!(legacy.max_consecutive_no_content_iterations, 64);
+
+    let mut custom = AgentLoopConfig {
+        max_consecutive_no_content_iterations: 20,
+        ..Default::default()
+    };
+    assert!(
+        !custom.migrate_legacy_no_content_threshold(),
+        "用户显式选择的值不得被迁移改写"
+    );
+    assert_eq!(custom.max_consecutive_no_content_iterations, 20);
+}
+
+/// 回归（用户规则 2026-12-17）：低产出空转硬停只止损，即使链上有备选模型
+/// 也不得自动切换——"没有实质产出"不再是换模型的条件。
+#[tokio::test]
+async fn low_output_hard_stop_no_longer_switches_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("probe.txt");
+    std::fs::write(&target, "hello").unwrap();
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    );
+    executor.set_doom_loop_threshold(99);
+    let executor = Arc::new(executor);
+    let args = serde_json::json!({ "file_path": target.to_string_lossy() }).to_string();
+    let mut responses = Vec::new();
+    // 阈值 2 → 止损在 4 倍阈值（第 8 轮）。
+    for _ in 0..10 {
+        responses.push(MockQueueProvider::tool_call_response("read_file", &args));
+    }
+    responses.push(MockQueueProvider::text_response("完成"));
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    // 链上确有备选模型：旧实现会在这里切走。
+    agent.set_router(auto_select_chain_router());
+    agent.last_inference_model = Some("m1".to_string());
+    agent.config.max_iterations = 40;
+    // 隔离变量：只看低产出守卫，无正文守卫另行覆盖。
+    agent.config.max_consecutive_no_content_iterations = 0;
+    agent.config.max_low_output_iterations = 2;
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    let (output, _) = agent
+        .run_turn("看看这个文件".to_string())
+        .await
+        .expect("run_turn 不应返回 Err");
+
+    assert!(
+        matches!(&output, AgentOutput::Error(msg) if msg.contains("只读探索")),
+        "低产出守卫应在 4 倍阈值（8 轮）处止损，实际: {output:?}"
+    );
+    assert!(
+        agent.router().and_then(|r| r.user_override()).is_none(),
+        "低产出空转不得自动切换模型（用户规则 2026-12-17）"
+    );
+    let mut warnings = Vec::new();
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::Warning(text) = event {
+                warnings.push(text);
+            }
+        }
+    }
+    assert!(
+        !warnings.iter().any(|w| w.contains("自动切换到")),
+        "不得向用户报「自动切换」，实际警告：{:?}",
+        warnings
+    );
+}
+
+/// 用户规则（2026-12-17）：达到提醒阈值只注入强指令并继续执行，不终止任务。
+#[tokio::test]
+async fn low_output_threshold_only_directs_and_continues() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("probe.txt");
+    std::fs::write(&target, "hello").unwrap();
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    );
+    executor.set_doom_loop_threshold(99);
+    let executor = Arc::new(executor);
+    let args = serde_json::json!({ "file_path": target.to_string_lossy() }).to_string();
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        responses.push(MockQueueProvider::tool_call_response("read_file", &args));
+    }
+    responses.push(MockQueueProvider::text_response(
+        "完成
+<summary-start>
+## 任务完成
+**结论**：已读取
+</summary-end>",
+    ));
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 40;
+    agent.config.max_consecutive_no_content_iterations = 0;
+    agent.config.max_low_output_iterations = 2;
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    let (output, _) = agent
+        .run_turn("看看这个文件".to_string())
+        .await
+        .expect("run_turn 不应返回 Err");
+
+    assert!(
+        matches!(output, AgentOutput::Text(_)),
+        "达到提醒阈值（2 轮）不得终止任务，实际: {output:?}"
+    );
+}
+
+/// 用户规则（2026-12-17）：推理只要有推进就不算空转——只有反复复述才算。
+#[test]
+fn reasoning_has_new_content_distinguishes_progress_from_repetition() {
+    let mut messages = Vec::new();
+    let mut first = ChatMessage::assistant("");
+    first.reasoning_content = Some("先读 a.rs 确认调用点，再决定是否修改。".to_string());
+    messages.push(first);
+    assert!(
+        reasoning_has_new_content(&messages),
+        "首轮推理没有历史可比，按有新增内容处理"
+    );
+
+    let mut repeat = ChatMessage::assistant("");
+    repeat.reasoning_content = Some("先读 a.rs 确认调用点，再决定是否修改。".to_string());
+    messages.push(repeat);
+    assert!(
+        !reasoning_has_new_content(&messages),
+        "逐字复述不得算新增内容"
+    );
+
+    let mut novel = ChatMessage::assistant("");
+    novel.reasoning_content =
+        Some("结论：问题在 entry_tree 投影，改为按会话 id 过滤后跑定向测试。".to_string());
+    messages.push(novel);
+    assert!(reasoning_has_new_content(&messages), "新结论必须算推进");
+
+    messages.push(ChatMessage::assistant(""));
+    assert!(
+        !reasoning_has_new_content(&messages),
+        "没有推理文本的轮次不算新增内容"
     );
 }
 

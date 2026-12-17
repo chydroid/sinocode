@@ -1749,8 +1749,8 @@ pub struct AgentLoopConfig {
     /// 整个 Agent 运行的总超时时间（秒）
     ///
     /// 与 `inference_timeout_secs` 解耦：后者保护单次 LLM 调用，本字段保护整个
-    /// agent.run() 的「静止窗口」。语义为**产出感知滚动超时**（默认 28800s = 8h，
-    /// 与 run_command 单次上限对齐）：
+    /// agent.run() 的「静止窗口」。语义为**产出感知滚动超时**（默认 172800s = 48h；
+    /// 单条命令仍受 run_command 的 8 小时上限约束）：
     /// 只要近期有正文输出或有工具在有效执行，滚动基准 `last_activity_instant`
     /// 就会被重置，持续推进的长任务不会因固定墙钟被误停；仅当整个窗口内既无
     /// 正文、也无工具活动（模型/网络真正卡死）才触发，并先自动注入一次「继续」
@@ -1944,31 +1944,25 @@ pub struct AgentLoopConfig {
     /// 兜底，导致 Agent 长时间空转、前端被 thinking 事件洪泛而冻结。
     /// 默认 600 秒（配置允许的上限），0 表示禁用（仅依赖 idle/总超时）。
     /// 中断后仅记日志、自动重试下一轮，不打扰用户；跨轮空转由上层护栏
-    /// （4..12 轮递进提醒 → 第 13 轮红字终止 → 模型切换兜底）接管。
+    /// （4..12 轮递进提醒 → 第 13 轮起强制落地指令 → 连续复述到 40 轮才止损）
+    /// 接管。
     #[serde(default = "default_thinking_only_timeout_secs")]
     pub thinking_only_timeout_secs: u64,
 
-    /// 会话级无正文输出超时（秒）：整个 run 循环中若持续执行工具调用
-    /// 但超过该时长未产出任何正文 Token（仅 thinking/工具调用），即强制
-    /// 终止循环。
-    ///
-    /// 与 `thinking_only_timeout_secs`（单次流式推理内）互补：模型可能
-    /// 陷入"思考→工具调用→再思考"的跨流循环，每个流都很短（以工具调用
-    /// 结束），单流超时无法触发，导致循环直到总超时（默认 8h）才被中断，
-    /// 期间前端被事件洪泛冻结、停止按钮无效。本字段在 run 循环层面兜底。
-    /// 默认 180 秒（3 分钟），0 表示禁用（仅依赖总超时）。
-    #[serde(default = "default_no_content_timeout_secs")]
-    pub no_content_timeout_secs: u64,
-
     /// 连续无正文迭代上限：run 循环中连续多少次迭代（Inferring 步骤）
-    /// 未产出正文 Token（仅思考/工具调用）即判定为"工具调用循环"并强制
-    /// 终止循环。
+    /// 未产出正文 Token（仅思考/工具调用）即判定为"工具调用循环"，
+    /// 先尝试切换备用模型，无可切换模型时强制终止循环。
     ///
-    /// 与 `no_content_timeout_secs`（纯时间兜底）互补：模型陷入
-    /// "思考→工具调用→再思考"循环时，每次迭代通常只有数秒~数十秒，
-    /// 纯时间超时（180s）仍会让用户等待较久。按迭代计数可在更短时间
-    /// 内识别循环（每次迭代都包含一次完整模型往返）。默认 8 次，
-    /// 0 表示禁用（仅依赖时间超时）。
+    /// **这是唯一允许因"没有实质产出"而自动切换模型的阈值**（用户规则
+    /// 2026-12-17）：自动切换只保留两类原因——① 原模型无法提供服务
+    /// （认证失败 / HTTP 429 / 连通性故障 / 模型不可用）；② 连续
+    /// `max_consecutive_no_content_iterations` 次迭代无实质产出。
+    /// 低产出空转、首次写操作停滞、单次推理超时、纯思考 13 轮等停滞守卫
+    /// 一律只止损、不再切换模型。
+    ///
+    /// 旧默认 8 过于激进（思考型模型常常连续多轮"仅思考 + 换参数工具"仍在
+    /// 正常推进，实测 qwen4-max 在第 8 轮被换掉），现默认 64；0 表示禁用
+    /// （仅依赖墙钟/总超时）。
     #[serde(default = "default_max_consecutive_no_content_iterations")]
     pub max_consecutive_no_content_iterations: u64,
 
@@ -1982,7 +1976,11 @@ pub struct AgentLoopConfig {
     /// （实测：72 轮迭代 / 216 次工具调用中 66 次 read_file_lines，同一文件
     /// 反复重读、同一 bug 结论在 iter 34→49→70→71 反复复述，全程无任何干预）。
     /// 本字段只认"本轮是否真的产生实质产出"，与工具参数无关。
-    /// 达到该值一半时先注入收敛提示（可恢复），达到该值硬停。
+    /// 升级节奏（用户规则 2026-12-17）：一半阈值注入收敛提示，达到阈值改为
+    /// 「必须落地行动」强指令（**不终止任务**），达到 4 倍阈值才硬停。
+    /// 判定口径：本轮有**新目标 / 新信息 / 新推理**任一条即算推进并归零；
+    /// 纯思考只要有思考的推进就不算空转。
+    /// **只止损、不切模型**（切换只留给"原模型无法提供服务"与"连续 64 次无正文迭代"）。
     /// 默认 16（v1.0.603 由 64 回调：实证 64 使本会话 26 分钟空转零干预，
     /// 详见 `heuristics::default_max_low_output_iterations` 的说明），
     /// 0 表示禁用（仅依赖其余超时/循环检测）。
@@ -1992,7 +1990,8 @@ pub struct AgentLoopConfig {
     /// 跨迭代"有效产出"墙钟超时（秒）：自上次「产出正文」或「工具确实成功推进」
     /// 起，若整个 run 循环超过该时长既无正文输出、也无任何有效工具产出，
     /// 即判定为"卡死黑洞"，强制触发模型恢复（切换备用模型），无可切换模型
-    /// 时直接止损终止循环。
+    /// 时直接止损终止循环。属于用户规则（2026-12-17）里"原模型无法提供服务"
+    /// 的一类（卡死/连接不上），因此保留自动切换。
     ///
     /// 正常的长编译/打包/安装（前台阻塞时长会被扣除，后台任务进度会刷新基准）
     /// 以及持续推进的探索性工具调用（read_file/search_files 等）都属于有效产出，
@@ -2006,7 +2005,10 @@ pub struct AgentLoopConfig {
 
     /// 「首次写操作」停滞墙钟（秒）：用户目标明确要求落盘（修改/实现/修复等）
     /// 且不是验证型任务时，自本轮开始若超过该时长仍**一次成功写操作都没有**，
-    /// 先注入一次可见警告；达到两倍时长仍未落笔则尝试切换备用模型，失败止损。
+    /// 升级节奏（用户规则 2026-12-17）：达到阈值注入提示，两倍阈值改为
+    /// 「本轮必须落最小改动」强指令（不终止），四倍阈值才止损。
+    /// **不切换模型**：只允许"原模型无法提供服务"与"连续 64 次无正文迭代"
+    /// 两类原因触发自动切换。
     ///
     /// 与 `no_content_wall_clock_timeout_secs` 的区别：后者的基准会被任何成功
     /// 的只读工具刷新，因此「读文件→思考→再读文件」的空转永远不会触发它。
@@ -2232,7 +2234,6 @@ impl Default for AgentLoopConfig {
             autonomous_mode: false,
             stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
             thinking_only_timeout_secs: default_thinking_only_timeout_secs(),
-            no_content_timeout_secs: default_no_content_timeout_secs(),
             max_consecutive_no_content_iterations: default_max_consecutive_no_content_iterations(),
             max_low_output_iterations: default_max_low_output_iterations(),
             no_content_wall_clock_timeout_secs: default_no_content_wall_clock_timeout_secs(),
@@ -2266,6 +2267,29 @@ impl AgentLoopConfig {
     pub fn migrate_legacy_low_output_threshold(&mut self) -> bool {
         if self.max_low_output_iterations == LEGACY_MAX_LOW_OUTPUT_ITERATIONS {
             self.max_low_output_iterations = default_max_low_output_iterations();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 把历史默认 `max_consecutive_no_content_iterations = 8` 迁移到当前默认 64。
+    ///
+    /// 用户规则（2026-12-17）：只有"原模型无法提供服务"（认证/429/连通性/
+    /// 模型不可用）与"连续 64 次迭代无实质产出"两类原因才允许自动切换模型。
+    /// 旧默认 8 太激进——思考型模型常常连续多轮只有思考或换参数的工具调用，
+    /// 仍在正常推进却被换掉（实测 qwen4-max 在第 8 轮被切到 deepseek 备用模型）。
+    ///
+    /// 与 [`Self::migrate_legacy_low_output_threshold`] 同口径：GUI/CLI 保存
+    /// 配置时会把整份结构写回，serde 的 `default` 只对缺失键生效，磁盘上的
+    /// `max_consecutive_no_content_iterations = 8` 会一直覆盖新默认。
+    /// **只改内存，不直接改写用户文件**；返回是否发生了迁移，供调用方告警。
+    pub fn migrate_legacy_no_content_threshold(&mut self) -> bool {
+        if self.max_consecutive_no_content_iterations
+            == LEGACY_MAX_CONSECUTIVE_NO_CONTENT_ITERATIONS
+        {
+            self.max_consecutive_no_content_iterations =
+                default_max_consecutive_no_content_iterations();
             true
         } else {
             false
@@ -2311,9 +2335,9 @@ impl AgentLoopConfig {
                     .to_string(),
             ));
         }
-        if self.agent_timeout_secs > 86400 {
+        if self.agent_timeout_secs > 172_800 {
             return Err(ContextError(format!(
-                "AgentLoopConfig.agent_timeout_secs 过大（{}s），最大允许 86400s（24h）",
+                "AgentLoopConfig.agent_timeout_secs 过大（{}s），最大允许 172800s（48h）",
                 self.agent_timeout_secs
             )));
         }
@@ -2368,13 +2392,6 @@ impl AgentLoopConfig {
             return Err(ContextError(format!(
                 "AgentLoopConfig.thinking_only_timeout_secs 过大（{}s），最大允许 600s（10分钟）",
                 self.thinking_only_timeout_secs
-            )));
-        }
-        // no_content_timeout_secs 校验（0 表示禁用，允许；过大则警告）
-        if self.no_content_timeout_secs > 3600 {
-            return Err(ContextError(format!(
-                "AgentLoopConfig.no_content_timeout_secs 过大（{}s），最大允许 3600s（1小时）",
-                self.no_content_timeout_secs
             )));
         }
         // max_consecutive_no_content_iterations 校验（0 表示禁用，允许；过大则警告）
@@ -3109,13 +3126,6 @@ pub struct AgentLoop {
 
     /// 最近一条已投递的守卫提示原文（诊断用；不参与提示词组装）。
     last_delivered_guard_nudge: Option<String>,
-
-    /// 本次 run 内 think-only 是否已触发过一次自动模型切换。
-    ///
-    /// 与「模型不可用」的顺序链 3 轮故障恢复严格区分：think-only 是模型有正常
-    /// 响应但空转，只在第 13 轮给一次换模型机会；换过之后新模型若再次空转到
-    /// 第 13 轮，直接终止，不再切换。每次 run 入口重置为 false。
-    think_only_model_switched: bool,
 
     /// 本次引擎装配时是否**从外部带入**了压缩摘要（上下文快照 / 历史信封）。
     ///

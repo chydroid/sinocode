@@ -521,7 +521,7 @@ export default function Settings({ onClose }: SettingsProps) {
     default_model: "",
     context_window: 200000,
     inference_timeout_secs: 120,
-    agent_timeout_secs: 28_800,
+    agent_timeout_secs: 172_800,
     compaction_threshold: 150000,
   });
   const [testingConnection, setTestingConnection] = useState(false);
@@ -779,7 +779,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             default_model: cardDefaultModel,
             context_window: result.context_window ?? 200000,
             inference_timeout_secs: result.inference_timeout_secs ?? 120,
-            agent_timeout_secs: result.agent_timeout_secs ?? 28_800,
+            agent_timeout_secs: result.agent_timeout_secs ?? 172_800,
             compaction_threshold: result.compaction_threshold ?? 150000,
           });
           setAutoSelectModels(result.auto_select_models ?? []);
@@ -2663,7 +2663,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
               <SettingField
                 label="Agent 无产出超时"
-                description="连续多久没有任何正文输出或工具有效执行才判定卡死（秒）；默认 28800（8 小时），与 run_command 单次执行上限对齐"
+                description="连续多久没有任何正文输出或工具有效执行才判定卡死（秒）；默认 172800（48 小时），单条命令仍受 run_command 的 8 小时上限约束"
               >
                 <input
                   type="number"

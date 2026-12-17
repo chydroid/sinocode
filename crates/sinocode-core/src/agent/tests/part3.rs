@@ -418,11 +418,12 @@ fn test_is_thinking_only_round_requires_no_content_and_no_tools() {
     );
 }
 
-/// 用户规则（2026-12-04）：纯思考连续无推进时，前 3 轮静默；第 4..12 轮
-/// 静默注入逐级加强的内部提示（不向用户显示黄字）；第 13 轮红字终止。
-/// 只要本轮推理有新增内容（非重复），计数立即重置，给多轮审查足够自由。
+/// 用户规则（2026-12-17）：纯思考前 3 轮静默；第 4..12 轮静默注入逐级加强的
+/// 内部提示（不向用户显示黄字）；第 13 轮起改为可见强指令，要求必须落地一个
+/// 动作；只有连续复述到 40 轮才红字终止。只要本轮推理有新增内容（非重复），
+/// 计数立即重置，给多轮审查足够自由。
 #[tokio::test]
-async fn think_only_reminders_escalate_silently_and_stop_on_thirteenth() {
+async fn think_only_reminders_escalate_silently_then_directive_and_stop_at_fortieth() {
     let provider = MockProvider::new_with_text_response("unused");
     let mut agent = create_test_agent(provider);
     agent.last_inference_model = Some("test-model".to_string());
@@ -463,7 +464,7 @@ async fn think_only_reminders_escalate_silently_and_stop_on_thirteenth() {
         }
     }
 
-    // 第 13 轮：红字错误终止，不再注入提醒。
+    // 第 13 轮：改为强指令，继续执行（不终止）。
     agent.state.state = AgentState::Deciding;
     agent.last_inference_tool_calls = Some(Vec::new());
     agent.last_inference_content = Some(String::new());
@@ -473,12 +474,27 @@ async fn think_only_reminders_escalate_silently_and_stop_on_thirteenth() {
     msg.reasoning_content = Some(reasoning.to_string());
     agent.messages.push(msg);
 
-    agent.step_decide().await.expect("恢复耗尽应以明确错误收尾");
+    agent
+        .step_decide()
+        .await
+        .expect("第 13 轮应注入强指令并继续，而不是终止");
     assert_eq!(
-        agent.state.think_only_retries, THINK_ONLY_MAX_RECOVERY_RETRIES,
-        "第 13 轮不应把计数写成 13"
+        agent.state.think_only_retries,
+        THINK_ONLY_MAX_RECOVERY_RETRIES + 1
     );
-    assert_eq!(agent.state.state, AgentState::Error);
+    assert_eq!(
+        agent.state.state,
+        AgentState::BuildingPrompt,
+        "第 13 轮只强制行动，不得终止任务"
+    );
+    let directive = agent
+        .pending_think_only_nudge
+        .take()
+        .expect("第 13 轮必须注入强制落地指令");
+    assert!(
+        directive.contains("必须落地一个动作"),
+        "强指令必须要求落地动作: {directive}"
+    );
 
     // 提醒覆盖第 4..12 轮，共 9 条，且力度逐级提升。
     assert_eq!(
@@ -489,7 +505,7 @@ async fn think_only_reminders_escalate_silently_and_stop_on_thirteenth() {
     assert!(prompts.iter().any(|p| p.contains("任务没有推进")));
     assert!(prompts.last().unwrap().contains("仍无推进"));
 
-    // 这些提醒绝不向用户显示黄字。
+    // 4..12 轮的提醒绝不向用户显示黄字（第 13 轮起只发灰色 System 提示）。
     let warnings: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
             AgentStreamEvent::Warning(message) => Some(message),
@@ -499,6 +515,30 @@ async fn think_only_reminders_escalate_silently_and_stop_on_thirteenth() {
     assert!(
         warnings.is_empty(),
         "Think-only 提醒必须静默，不应发出用户可见 Warning: {warnings:?}"
+    );
+
+    // 连续复述到第 40 轮才终止。
+    agent.state.think_only_retries = THINK_ONLY_HARD_STOP_ROUNDS - 1;
+    agent.state.state = AgentState::Deciding;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("stop".to_string());
+    agent.last_inference_had_thinking = true;
+    let mut msg = ChatMessage::assistant("");
+    msg.reasoning_content = Some(reasoning.to_string());
+    agent.messages.push(msg);
+
+    agent.step_decide().await.expect("恢复耗尽应以明确错误收尾");
+    assert_eq!(agent.state.state, AgentState::Error);
+    assert!(
+        agent
+            .state
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("反复重复"),
+        "终止原因必须说明是反复复述: {:?}",
+        agent.state.error_message
     );
 }
 
@@ -591,7 +631,7 @@ async fn think_only_nudge_lands_only_in_tier3_dynamic_suffix() {
 
 /// 回归：`last_inference_had_thinking` 为 true、但思考没有落进消息历史时，
 /// `think_only_repeat_streak` 恒为 0。不能把这种轮次当成「有推理进展」反复
-/// 重置计数，否则第 4..12 轮提醒与第 13 轮硬停都永远不会发生。
+/// 重置计数，否则 4..12 轮提醒与 40 轮止损都永远不会发生。
 #[tokio::test]
 async fn think_only_missing_reasoning_text_still_reaches_hard_stop() {
     let provider = MockProvider::new_with_text_response("unused");
@@ -621,15 +661,24 @@ async fn think_only_missing_reasoning_text_still_reaches_hard_stop() {
     agent.last_inference_had_thinking = true;
     agent.messages.push(ChatMessage::assistant(""));
 
+    // 跳到止损前一轮：第 40 轮才终止。
+    agent.state.think_only_retries = THINK_ONLY_HARD_STOP_ROUNDS - 1;
+    agent.state.state = AgentState::Deciding;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("stop".to_string());
+    agent.last_inference_had_thinking = true;
+    agent.messages.push(ChatMessage::assistant(""));
+
     agent.step_decide().await.expect("恢复耗尽应以明确错误收尾");
     assert_eq!(agent.state.state, AgentState::Error);
 }
 
-/// 回归（2026-12-04 14:48 会话）：模型每轮都换一种说法重复「马上派发子代理」，
-/// 却从不真正发起工具调用。文本 8-gram 覆盖率很低（< 0.7），只靠文本重合会
-/// 被误判为「有推理进展」而无限重置；行动意图收尾必须仍计入停滞并走到第 13 轮。
+/// 用户规则（2026-12-17）：纯思考只要有思考的推进就不算空转。模型每轮都换一种
+/// 说法推进同一个计划（8-gram 覆盖率很低），属于**新增推理**，不得计入停滞，
+/// 更不该在第 13 轮被打断。
 #[tokio::test]
-async fn think_only_paraphrased_action_intent_still_reaches_hard_stop() {
+async fn think_only_paraphrased_new_plan_counts_as_progress() {
     let provider = MockProvider::new_with_text_response("unused");
     let mut agent = create_test_agent(provider);
     agent.last_inference_model = Some("test-model".to_string());
@@ -661,24 +710,22 @@ async fn think_only_paraphrased_action_intent_still_reaches_hard_stop() {
         agent.messages.push(msg);
 
         agent.step_decide().await.expect("应继续下一轮");
-        let expected = (idx as u32 + 1).min(THINK_ONLY_MAX_RECOVERY_RETRIES);
         assert_eq!(
             agent.state.think_only_retries,
-            expected,
-            "第 {} 轮改写措辞重复行动计划，不得被当作推理进展重置",
+            1,
+            "第 {} 轮是新推理（只是改写措辞），必须按新周期第 1 轮处理",
             idx + 1
         );
+        assert_eq!(agent.state.state, AgentState::BuildingPrompt);
+        assert!(
+            agent.pending_think_only_nudge.is_none(),
+            "有推进的轮次不得注入提醒"
+        );
     }
-
-    assert_eq!(
-        agent.state.state,
-        AgentState::Error,
-        "连续 13 轮只重复行动计划、从不调用工具，必须红字终止"
-    );
 }
 
 // ===================================================================
-// Think-only 第 13 轮一次性模型切换（用户 2026-12-08 规则）
+// Think-only 第 13 轮只止损、不切模型（用户 2026-12-17 规则）
 // ===================================================================
 
 /// 构造带备选模型的路由器：当前 m1，自动选择链 m1→m2，兜底 fb。
@@ -715,10 +762,11 @@ fn drive_think_only_round(agent: &mut AgentLoop, reasoning: &str) {
     agent.messages.push(msg);
 }
 
-/// 用户规则（2026-12-08）：第 13 轮有备选模型时切一次（仅一次），提醒用户、
-/// 重置计数后用新模型继续推进，而不是直接终止。
+/// 用户规则（2026-12-17）：13 轮纯思考只注入强指令、继续执行；即使自动选择链
+/// 上有备选模型，也不得自动切换模型（切换只留给"原模型无法提供服务"与"连续
+/// 64 次无正文迭代"）。连续复述到 40 轮才止损。
 #[tokio::test]
-async fn think_only_thirteenth_switches_model_once_and_resets_counter() {
+async fn think_only_directive_then_stop_at_fortieth_without_switching_model() {
     let provider = MockProvider::new_with_text_response("unused");
     let mut agent = create_test_agent(provider);
     agent.set_router(think_only_switch_router());
@@ -734,28 +782,45 @@ async fn think_only_thirteenth_switches_model_once_and_resets_counter() {
         agent.pending_think_only_nudge.take();
     }
 
-    // 第 13 轮：切模型继续，不终止
+    // 第 13 轮：强指令继续，不终止、不切模型。
     drive_think_only_round(&mut agent, reasoning);
-    agent.step_decide().await.expect("切模型后应回到构建提示");
+    agent
+        .step_decide()
+        .await
+        .expect("第 13 轮应注入强指令并继续");
+    assert_eq!(agent.state.state, AgentState::BuildingPrompt);
+    assert!(
+        agent
+            .pending_think_only_nudge
+            .take()
+            .is_some_and(|n| n.contains("必须落地一个动作")),
+        "第 13 轮必须注入强制落地指令"
+    );
+    assert!(
+        agent.router().and_then(|r| r.user_override()).is_none(),
+        "13 轮纯思考不得写入模型 override（不得自动切换模型）"
+    );
+
+    // 连续复述到第 40 轮：止损，仍不切模型。
+    agent.state.think_only_retries = THINK_ONLY_HARD_STOP_ROUNDS - 1;
+    drive_think_only_round(&mut agent, reasoning);
+    agent.step_decide().await.expect("终止应以明确错误收尾");
 
     assert_eq!(
         agent.state.state,
-        AgentState::BuildingPrompt,
-        "有备选模型时第 13 轮应切模型继续，不应终止"
+        AgentState::Error,
+        "连续复述到 {} 轮才止损",
+        THINK_ONLY_HARD_STOP_ROUNDS
     );
     assert!(
-        agent.think_only_model_switched,
-        "必须标记 think-only 已切过一次模型"
+        agent.router().and_then(|r| r.user_override()).is_none(),
+        "止损时不得写入模型 override（不得自动切换模型）"
     );
-    assert_eq!(
-        agent.state.think_only_retries, 0,
-        "切模型后计数必须归零，新模型重新计数"
+    let err = agent.state.error_message.as_deref().unwrap_or("");
+    assert!(
+        err.contains("轮未完成响应"),
+        "终止原因必须说明连续空转轮数: {err}"
     );
-    let chosen = agent
-        .router()
-        .and_then(|r| r.user_override())
-        .expect("必须写入新模型 override 让下一轮生效");
-    assert_ne!(chosen, "m1", "应切到不同于当前的模型");
 
     let warnings: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
@@ -764,45 +829,14 @@ async fn think_only_thirteenth_switches_model_once_and_resets_counter() {
         })
         .collect();
     assert!(
-        warnings.iter().any(|w| w.contains("自动切换")),
-        "必须提醒用户模型已自动切换: {warnings:?}"
+        !warnings.iter().any(|w| w.contains("自动切换")),
+        "纯思考空转不得触发自动切换模型: {warnings:?}"
     );
 }
 
-/// 切过一次后，新模型再次空转到第 13 轮：不再切，直接终止并说清原因。
+/// 没有可切换模型（无 router）时，连续复述到 40 轮才终止，并说清终止原因。
 #[tokio::test]
-async fn think_only_second_thirteenth_after_switch_terminates() {
-    let provider = MockProvider::new_with_text_response("unused");
-    let mut agent = create_test_agent(provider);
-    agent.set_router(think_only_switch_router());
-    agent.last_inference_model = Some("m1".to_string());
-    agent.think_only_model_switched = true; // 模拟第一次第 13 轮已切过
-
-    let reasoning = "核对现有实现但不落地，反复思考下一步该怎么改。";
-    for _ in 1..=THINK_ONLY_MAX_RECOVERY_RETRIES {
-        drive_think_only_round(&mut agent, reasoning);
-        agent.step_decide().await.expect("前 12 轮应继续下一轮");
-        agent.pending_think_only_nudge.take();
-    }
-
-    drive_think_only_round(&mut agent, reasoning);
-    agent.step_decide().await.expect("终止应以明确错误收尾");
-
-    assert_eq!(agent.state.state, AgentState::Error);
-    let err = agent.state.error_message.as_deref().unwrap_or("");
-    assert!(
-        err.contains("已自动切换过一次模型"),
-        "应说明已切过一次仍无进展: {err}"
-    );
-    assert!(
-        agent.router().and_then(|r| r.user_override()).is_none(),
-        "第二次第 13 轮不得再次切换模型"
-    );
-}
-
-/// 没有可切换模型（无 router）时第 13 轮终止，并说清终止原因。
-#[tokio::test]
-async fn think_only_thirteenth_without_alternative_terminates_with_reason() {
+async fn think_only_hard_stop_without_alternative_terminates_with_reason() {
     let provider = MockProvider::new_with_text_response("unused");
     let mut agent = create_test_agent(provider); // 不设 router
     agent.last_inference_model = Some("m1".to_string());
@@ -814,14 +848,15 @@ async fn think_only_thirteenth_without_alternative_terminates_with_reason() {
         agent.pending_think_only_nudge.take();
     }
 
+    agent.state.think_only_retries = THINK_ONLY_HARD_STOP_ROUNDS - 1;
     drive_think_only_round(&mut agent, reasoning);
     agent.step_decide().await.expect("终止应以明确错误收尾");
 
     assert_eq!(agent.state.state, AgentState::Error);
     let err = agent.state.error_message.as_deref().unwrap_or("");
     assert!(
-        err.contains("没有可切换的备用模型"),
-        "无备选时必须说清终止原因: {err}"
+        err.contains("轮未完成响应") && err.contains("建议"),
+        "终止时必须说清轮数与可行出路: {err}"
     );
 }
 
