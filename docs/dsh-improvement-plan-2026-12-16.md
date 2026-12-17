@@ -26,7 +26,7 @@
 |---|---|---|---|---|---|
 | 1 | 搜索工具超限结果落盘（不再永久丢失） | `packages/fs/tool-fs-search/src/glob.ts:399`、`grep.ts:371-385`（post-execute `trySaveFormattedResult`） | `executor/list_grep.rs:441` `take(100)`、`search_shell.rs:183` `MAX_SHOWN=500`；`output_spool::spill_text` 仅 `run_command` 用 | P0 | 第一批（已实施） |
 | 2 | MCP 资源列表 cursor 分页 + `resources/templates/list` | `packages/mcp/mcp-resources/src/tools.ts:17,41-53` | `mcp/mod.rs:1968-1978` 发 `{}`、丢弃 `nextCursor`；grep `resource_templates` 空 | P0 | 第一批（已实施） |
-| 3 | 工具图片视觉能力门控 + 大图自动降采样 | `packages/fs/tool-fs/src/read-image.ts:136-138,179-189`、`attachment-local/src/store.ts:61,110-120` | `executor/read_file.rs:426,454-465` >3MB 直接拒绝；`impl_finalize.rs:1196-1211` 无条件注入；`supports_images` 仅 `sinocode-cli/src/repl/run.rs:388` 用 | P1 | 第一批（门控已实施，降采样待做） |
+| 3 | 工具图片视觉能力门控 + 大图自动降采样 | `packages/fs/tool-fs/src/read-image.ts:136-138,179-189`、`attachment-local/src/store.ts:61,110-120` | `executor/read_file.rs:426,454-465` >3MB 直接拒绝；`impl_finalize.rs:1196-1211` 无条件注入；`supports_images` 仅 `sinocode-cli/src/repl/run.rs:388` 用 | P1 | 第一批（已实施） |
 | 4 | 工具结果取回通道落盘持久化（>1MB 不再静默拒存） | `packages/spill/spill-policy/src/index.ts:104-131` | `tool_result_store.rs:81-84` >1MB `return`；提示文案 `args_truncate.rs:416` 仍承诺可取回 | P1 | 第二批（已实施） |
 | 5 | 工具并发滚动补位 + 错误归因（不再整批栅栏/`unknown`） | `packages/core/tools/src/batch.ts:186-218`、`agent-loop/src/agent.ts:350-375` | `parallelism_budget.rs:322-336` `chunks()`；`impl_step.rs:621-627` 整批 await；`impl_core.rs:1767-1798` Err 填第一个空位 | P1 | 第二批（已实施） |
 | 6 | 排队插话崩溃恢复接线（`restore_persisted_soft_interrupts` 零生产调用） | DSH 持久化投递机制 | `soft_interrupt.rs:305` 仅测试调用（`:644,660`）；`:201-219` 取走即清持久化 | P1 | 第二批（已实施） |
@@ -64,7 +64,7 @@
 - **SinoCode**：`read_file.rs:426` `IMAGE_READ_MAX_BYTES=3MB`，超限直接报错让模型「自行压缩」；`impl_finalize.rs:1196-1211` `push_tool_result_images` 无条件注入多模态消息，能力门控只在 CLI 用户附图入口（`repl/run.rs:388`）。非视觉模型会收到 `image_url` 导致 400 或静默丢图。
 - **做法**：a) 工具结果注入前查 `router.supports_images(model)`（已有 API `sinocode-models/src/router.rs:2210`），能力位未知时与 CLI 现有口径一致放行、明确 `false` 时降级为文本元信息并附提示；b) 超限图片用 `image` crate 按长边/总像素降采样重编码，元信息附「已从 WxH 缩到 …」换算说明，仅降采样后仍超限才拒绝。
 - **风险/约束**：不改 `read_file` 现有 3MB 常量语义（降采样后仍超限才拒绝）；`image` 依赖需评估体积与 `extension-wasm` feature 组合；门控口径必须与 `repl/run.rs:388` 一致，避免两处行为分叉。
-- **本次实施情况**：门控部分实施；降采样留到第二批（避免新增依赖进本次验证面）。
+- **本次实施情况**：门控与降采样均已实施。降采样用 `image` 0.25（`default-features = false`，仅开 png/jpeg/gif/webp），放在 `tokio::task::spawn_blocking` 里解码重编码；长边 >2048 或总像素 >400 万时缩小，带 alpha 输出 PNG、其余输出 JPEG（质量 82），最多重试 8 轮，仍超 3 MB 才按原错误拒绝；GIF 重编码会丢帧，不做自动降采样；元信息附「已从 WxH 缩到 AxB」与 `downsampled/downsample_note` details。
 
 ### 4. 工具结果取回通道落盘持久化（已实施）
 - **DSH**：spillStore 是 session 归属的持久存储，覆盖所有工具文本，失败 fail-open。
@@ -165,6 +165,8 @@
   - 回归：`mcp::tests::resource_page_keeps_next_cursor` / `resource_page_without_cursor_is_last_page` / `resource_template_page_parses_mcp_field_names` / `cursor_params_only_when_non_empty`。
 - **#3 图片视觉门控**：`agent/async_tools/impl_finalize.rs` 增加 `current_model_supports_images`（路由模式取最后一次实际路由到的模型，`None` 按支持处理，与 CLI 附图入口同口径）；`push_tool_result_images` 在模型明确不支持时改为注入文本元信息并把原图存入附件仓库发 `attachment_id`，不再发多模态消息。大图自动降采样仍留在第二批（未新增 `image` 依赖）。
   - 回归：`agent::tests::part3::tool_images_degrade_to_text_when_model_lacks_vision` / `tool_images_attach_multimodal_when_model_supports_vision`。
+- **#3 大图自动降采样（补齐）**：`executor/read_file.rs` 新增 `downsample_image`（长边 2048 / 总像素 400 万；带 alpha → PNG、其余 → JPEG q82；最多 8 轮缩放，降采样后仍超 3 MB 才拒绝；GIF 明确拒绝并说明丢帧）；超限读取改走 `spawn_blocking` 避免阻塞异步执行器；3 MB 常量语义与原有错误文案保持不变。
+  - 回归：`executor::tests::part1::downsample_image_shrinks_oversized_image` / `downsample_image_keeps_alpha_as_png` / `downsample_image_refuses_gif` / `read_file_downsamples_oversized_image`（端到端）。
 
 本次验证结果：`cargo check -p sinocode-tools --all-targets` 通过；`cargo clippy -p sinocode-tools -p sinocode-core --all-targets -- -D warnings` 通过；`cargo test -p sinocode-tools --lib` 866 passed / 0 failed；core 靶向 `tool_images_` 2 passed；`check-wiring.ps1`（178 条契约、零引用 28/28）、`check-file-sizes.ps1`、`check-docs.ps1` 通过。未执行 `preflight.ps1` 全量（尚未提交/推送）。
 

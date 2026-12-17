@@ -39,6 +39,10 @@ tracing = { workspace = true }
 # 文件搜索
 glob = { workspace = true }
 
+# read_file 大图降采样：只启用视觉模型可消费的四种静态格式，
+# 关闭默认 formats/rayon 以免把无关编解码器带进核心二进制。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
 # 正则表达式（search_files 内容搜索 + 危险命令检测）
 regex = { workspace = true }
 

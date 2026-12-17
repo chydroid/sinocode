@@ -437,6 +437,87 @@ fn image_media_type(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// 降采样的长边上限与总像素上限。
+///
+/// 视觉模型通常会把超大图切块处理，既费 token 也容易丢上下文细节；
+/// 2048 长边 / 400 万像素覆盖常见截图与照片，同时把重编码体积压进 3 MB 以内。
+const IMAGE_MAX_DIMENSION: u32 = 2048;
+const IMAGE_MAX_PIXELS: u64 = 4_000_000;
+
+/// 把超限图片按长边/总像素降采样并重编码。
+///
+/// 返回 `(重编码字节, 输出 media_type, 尺寸说明)`。说明写进元信息，
+/// 让模型知道看到的是缩小后的图、并给出 WxH 换算。
+///
+/// GIF 动图重编码会丢掉后续帧，因此不做自动降采样，仍按超限拒绝。
+pub(super) fn downsample_image(
+    raw: &[u8],
+    media_type: &str,
+) -> Result<(Vec<u8>, &'static str, String), String> {
+    if media_type == "image/gif" {
+        return Err("GIF 动图不做自动降采样（重编码会丢帧）".to_string());
+    }
+
+    let img = image::load_from_memory(raw).map_err(|e| format!("解码失败：{e}"))?;
+    let (orig_w, orig_h) = (img.width(), img.height());
+    // 带透明通道的图输出 PNG 保留 alpha；其余用 JPEG 才能把照片压到 3 MB 以内。
+    let keep_alpha = img.color().has_alpha();
+
+    let mut scale = 1.0f64;
+    let long_edge = orig_w.max(orig_h) as f64;
+    if long_edge > IMAGE_MAX_DIMENSION as f64 {
+        scale = IMAGE_MAX_DIMENSION as f64 / long_edge;
+    }
+    let pixels = orig_w as f64 * orig_h as f64;
+    if pixels > IMAGE_MAX_PIXELS as f64 {
+        scale = scale.min((IMAGE_MAX_PIXELS as f64 / pixels).sqrt());
+    }
+    let mut scale = scale.min(1.0);
+
+    // 尺寸上限是经验值：噪点多的图重编码后仍可能超限，逐轮再缩。
+    // 最多 8 轮（0.7^8 ≈ 5.8%），带 alpha 的 PNG 压缩率低时也能压进上限。
+    for _ in 0..8 {
+        let nw = ((orig_w as f64 * scale).round() as u32).max(1);
+        let nh = ((orig_h as f64 * scale).round() as u32).max(1);
+        let resized = img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3);
+
+        let (bytes, out_media_type) = if keep_alpha {
+            let mut buf = Vec::new();
+            resized
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .map_err(|e| format!("PNG 编码失败：{e}"))?;
+            (buf, "image/png")
+        } else {
+            let mut buf = Vec::new();
+            let rgb = resized.to_rgb8();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82);
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(|e| format!("JPEG 编码失败：{e}"))?;
+            (buf, "image/jpeg")
+        };
+
+        if bytes.len() as u64 <= IMAGE_READ_MAX_BYTES {
+            let note = format!(
+                "已从 {orig_w}×{orig_h} 缩到 {nw}×{nh}（超过 {} MB 自动降采样）",
+                IMAGE_READ_MAX_BYTES / (1024 * 1024)
+            );
+            return Ok((bytes, out_media_type, note));
+        }
+        scale *= 0.7;
+    }
+
+    Err(format!(
+        "降采样后仍超过 {} MB 单图上限",
+        IMAGE_READ_MAX_BYTES / (1024 * 1024)
+    ))
+}
+
 /// 把图片文件读成多模态结果。
 ///
 /// `content` 只放一行元信息（文件名、格式、大小），图片本体挂在 `images` 上；
@@ -451,45 +532,73 @@ async fn read_image_file(
         .await
         .map_err(|e| file_io_error("read_file", "读取图片", &display_path, &e))?;
     let size_mb = meta.len() as f64 / (1024.0 * 1024.0);
-    if meta.len() > IMAGE_READ_MAX_BYTES {
-        return Err(ToolError::ExecutionFailed {
-            tool: "read_file".to_string(),
-            message: format!(
-                "图片 '{}' 大小约 {:.1} MB，超过 {} MB 单图上限。请先压缩/缩小分辨率后重试，\
-                 或改用 script 处理该文件。",
-                full_path.display(),
-                size_mb,
-                IMAGE_READ_MAX_BYTES / (1024 * 1024)
-            ),
-        });
-    }
-
     let raw = tokio::fs::read(full_path)
         .await
         .map_err(|e| file_io_error("read_file", "读取图片", &display_path, &e))?;
-    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw);
+
+    // 超限时先尝试降采样；降采样后仍超限才拒绝（3 MB 常量语义不变）。
+    let (bytes, media_type, downsample_note) = if meta.len() > IMAGE_READ_MAX_BYTES {
+        let raw_for_task = raw;
+        let (bytes, out_media_type, note) =
+            tokio::task::spawn_blocking(move || downsample_image(&raw_for_task, media_type))
+                .await
+                .map_err(|e| ToolError::ExecutionFailed {
+                    tool: "read_file".to_string(),
+                    message: format!("图片降采样任务异常：{e}"),
+                })?
+                .map_err(|reason| ToolError::ExecutionFailed {
+                    tool: "read_file".to_string(),
+                    message: format!(
+                "图片 '{}' 大小约 {:.1} MB，超过 {} MB 单图上限，且{}。请先压缩/缩小分辨率后重试，\
+                         或改用 script 处理该文件。",
+                full_path.display(),
+                size_mb,
+                IMAGE_READ_MAX_BYTES / (1024 * 1024),
+                reason
+            ),
+                })?;
+        (bytes, out_media_type, Some(note))
+    } else {
+        (raw, media_type, None)
+    };
+
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
     let file_name = full_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("unknown");
 
-    Ok(ToolExecutionResult::success(
-        "read_file",
-        format!(
-            "[IMAGE_READ_META: file='{}', media_type={}, bytes={}]\n\
-                 图片已作为多模态内容随本次结果返回，可直接查看。",
-            file_name,
-            media_type,
-            raw.len()
-        ),
-    )
-    .with_image(ToolImage::new(media_type, data))
-    .with_details(serde_json::json!({
+    let note_line = downsample_note
+        .as_deref()
+        .map(|n| format!("\n[{n}]"))
+        .unwrap_or_default();
+
+    let mut details = serde_json::json!({
         "kind": "image",
         "path": display_path.as_ref(),
         "media_type": media_type,
-        "bytes": raw.len(),
-    })))
+        "bytes": bytes.len(),
+    });
+    if let Some(note) = &downsample_note {
+        details["downsampled"] = serde_json::json!(true);
+        details["downsample_note"] = serde_json::json!(note);
+    }
+
+    Ok(ToolExecutionResult::success(
+        "read_file",
+        format!(
+            "[IMAGE_READ_META: file='{}', media_type={}, bytes={}]{}",
+            file_name,
+            media_type,
+            bytes.len(),
+            format_args!(
+                "{}\n图片已作为多模态内容随本次结果返回，可直接查看。",
+                note_line
+            )
+        ),
+    )
+    .with_image(ToolImage::new(media_type, data))
+    .with_details(details))
 }
 
 /// read_file 的统一收尾：格式化行号 + 元信息头 + **分页续读信号**

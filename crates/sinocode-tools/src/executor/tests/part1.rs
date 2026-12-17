@@ -430,6 +430,104 @@ async fn read_file_returns_images_as_multimodal_result() {
     assert_eq!(details["kind"], "image");
 }
 
+/// 造一张指定尺寸、带噪点的 RGB 图（噪点保证 PNG 压不小，才能触发降采样路径）。
+fn noise_png(width: u32, height: u32) -> Vec<u8> {
+    let mut img = image::RgbImage::new(width, height);
+    let mut seed: u32 = 0x1234_5678;
+    for px in img.pixels_mut() {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *px = image::Rgb([(seed >> 16) as u8, (seed >> 8) as u8, seed as u8]);
+    }
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .unwrap();
+    buf
+}
+
+/// 超限图片必须自动降采样，而不是直接报错让模型「自行压缩」。
+#[test]
+fn downsample_image_shrinks_oversized_image() {
+    let raw = noise_png(3000, 2400);
+    assert!(
+        raw.len() as u64 > 3 * 1024 * 1024,
+        "夹具本身要超过 3 MB 才能触发降采样，实际 {} 字节",
+        raw.len()
+    );
+
+    let (bytes, media_type, note) =
+        super::super::read_file::downsample_image(&raw, "image/png").expect("大图应能降采样");
+    assert_eq!(media_type, "image/jpeg", "无透明通道的照片类图应转 JPEG");
+    assert!(
+        bytes.len() as u64 <= 3 * 1024 * 1024,
+        "降采样后仍超限：{} 字节",
+        bytes.len()
+    );
+    assert!(
+        note.contains("已从 3000×2400 缩到"),
+        "说明应带原尺寸，实际：{note}"
+    );
+
+    // 重编码结果必须仍是可解码的合法图片
+    let decoded = image::load_from_memory(&bytes).expect("降采样输出应可解码");
+    assert!(decoded.width().max(decoded.height()) <= 2048);
+    assert!((decoded.width() as u64 * decoded.height() as u64) <= 4_000_000);
+}
+
+/// 带 alpha 的图降采样后仍保留 PNG，避免透明区域被填黑。
+#[test]
+fn downsample_image_keeps_alpha_as_png() {
+    let mut img = image::RgbaImage::new(2600, 2600);
+    let mut seed: u32 = 0x9e37_79b9;
+    for px in img.pixels_mut() {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *px = image::Rgba([(seed >> 16) as u8, seed as u8, (seed >> 8) as u8, 128]);
+    }
+    let mut raw = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
+        .unwrap();
+
+    let (bytes, media_type, _) = super::super::read_file::downsample_image(&raw, "image/png")
+        .expect("带 alpha 的图也应降采样");
+    assert_eq!(media_type, "image/png");
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert!(decoded.color().has_alpha(), "透明通道不能被丢掉");
+}
+
+/// GIF 重编码会丢帧，因此明确拒绝而不是悄悄破坏动图。
+#[test]
+fn downsample_image_refuses_gif() {
+    let err = super::super::read_file::downsample_image(b"GIF89a", "image/gif").unwrap_err();
+    assert!(
+        err.contains("GIF"),
+        "错误信息应说明 GIF 不做降采样，实际：{err}"
+    );
+}
+
+/// 端到端：read_file 读到超限大图时应降采样并成功返回，元信息里给出换算说明。
+#[tokio::test]
+async fn read_file_downsamples_oversized_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("big.png");
+    std::fs::write(&p, noise_png(3000, 2400)).unwrap();
+
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let r = ex
+        .execute("read_file", &serde_json::json!({"file_path": "big.png"}))
+        .await
+        .unwrap();
+
+    assert!(r.success, "超限大图应降采样成功，而不是直接报错");
+    assert_eq!(r.images.len(), 1);
+    let content = r.content.unwrap_or_default();
+    assert!(content.contains("已从 3000×2400 缩到"), "实际：{content}");
+    let details = r.details.expect("降采样结果应带 details");
+    assert_eq!(details["downsampled"], true);
+    assert!(details["bytes"].as_u64().unwrap() <= 3 * 1024 * 1024);
+}
+
 /// 空文件与「只有空行」的文件，行为与分页改造前一致
 ///
 /// # 这条锁的是什么
