@@ -444,6 +444,12 @@ fn image_media_type(path: &Path) -> Option<&'static str> {
 const IMAGE_MAX_DIMENSION: u32 = 2048;
 const IMAGE_MAX_PIXELS: u64 = 4_000_000;
 
+/// 允许读入内存做降采样的原始文件上限。
+///
+/// 降采样必须先解码整图，64 MB 已覆盖 8K 级截图/照片（含无损 PNG）；
+/// 更大的文件基本是误用或伪装格式，直接拒绝而不是把内存打满。
+const IMAGE_DOWNSAMPLE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 /// 把超限图片按长边/总像素降采样并重编码。
 ///
 /// 返回 `(重编码字节, 输出 media_type, 尺寸说明)`。说明写进元信息，
@@ -532,6 +538,22 @@ async fn read_image_file(
         .await
         .map_err(|e| file_io_error("read_file", "读取图片", &display_path, &e))?;
     let size_mb = meta.len() as f64 / (1024.0 * 1024.0);
+
+    // 读盘前先卡硬上限：降采样需要整文件进内存，伪装成图片的超大文件
+    // 若先读盘再判断，会把进程内存打满（旧行为是元数据超限即拒绝、不读盘）。
+    if meta.len() > IMAGE_DOWNSAMPLE_MAX_BYTES {
+        return Err(ToolError::ExecutionFailed {
+            tool: "read_file".to_string(),
+            message: format!(
+                "图片 '{}' 大小约 {:.1} MB，超过 {} MB 自动降采样上限，拒绝读入内存。\
+                 请先压缩/缩小分辨率后重试，或改用 script 处理该文件。",
+                full_path.display(),
+                size_mb,
+                IMAGE_DOWNSAMPLE_MAX_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+
     let raw = tokio::fs::read(full_path)
         .await
         .map_err(|e| file_io_error("read_file", "读取图片", &display_path, &e))?;

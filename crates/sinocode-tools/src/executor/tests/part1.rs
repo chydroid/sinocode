@@ -528,6 +528,27 @@ async fn read_file_downsamples_oversized_image() {
     assert!(details["bytes"].as_u64().unwrap() <= 3 * 1024 * 1024);
 }
 
+/// 超过 64 MB 的「图片」必须在读盘前就被拒绝，不能先整文件读进内存。
+#[tokio::test]
+async fn read_file_refuses_image_over_downsample_hard_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("huge.png");
+    // set_len 造稀疏文件，不会真的写 64 MB 磁盘
+    let f = std::fs::File::create(&p).unwrap();
+    f.set_len(65 * 1024 * 1024).unwrap();
+
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let err = ex
+        .execute("read_file", &serde_json::json!({"file_path": "huge.png"}))
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("自动降采样上限"), "实际：{msg}");
+}
+
 /// 空文件与「只有空行」的文件，行为与分页改造前一致
 ///
 /// # 这条锁的是什么
