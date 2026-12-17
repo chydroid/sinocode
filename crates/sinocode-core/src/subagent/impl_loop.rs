@@ -131,12 +131,18 @@ impl SubagentManager {
         })?;
 
         let cancel_token = config.cancellation_token.clone();
-        // Fork 模式超时：优先使用 config.timeout_secs，为 0 时使用默认 900 秒（v1.0.345 与 Inline 对齐）。
+        // Fork 模式超时：优先使用 config.timeout_secs，为 0 时使用默认 3600 秒
+        // （2026-12-17：900s → 3600s，与批墙钟 `SUBAGENT_BATCH_WALL_SECS` 对齐）。
         // 修复：此前误将 max_iterations（迭代次数）当作秒数使用，导致复杂任务过早超时。
+        //
+        // 注：当前没有生产路径会创建 Fork 模式（内置工具全部走 Inline，Fork 仅 SDK/
+        // 集成测试可达），因此本默认值只影响嵌入侧。若将来把 Fork 放进
+        // `run_subagents_parallel`，应改成 3900s（批墙钟 + 300s），保证批墙钟先生效、
+        // 已完成 worker 的结果照常保留。
         let timeout_secs = if config.timeout_secs > 0 {
             config.timeout_secs
         } else {
-            900
+            3600
         };
         let effective_timeout = std::time::Duration::from_secs(timeout_secs);
 

@@ -577,10 +577,11 @@ pub struct SubagentConfig {
     /// 执行模式
     #[serde(default)]
     pub execution_mode: SubagentExecutionMode,
-    /// Fork 模式下子代理的最大执行时长（秒）
+    /// 子代理的最大执行时长（秒），Inline / Fork 共用
     ///
     /// 与 `max_iterations` 解耦：`max_iterations` 控制推理循环次数，
-    /// `timeout_secs` 控制总执行时间。0 表示使用默认值（600 秒）。
+    /// `timeout_secs` 控制总执行时间。0 表示使用默认值：Inline 3900s
+    /// （略大于批墙钟 3600s，让批次墙钟先生效）、Fork 3600s。
     #[serde(default)]
     pub timeout_secs: u64,
     /// 费用上限（美元），超过后终止子代理防止失控消耗
