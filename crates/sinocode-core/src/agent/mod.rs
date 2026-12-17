@@ -3377,6 +3377,12 @@ pub struct AgentLoop {
     /// 待处理的 ask_user 工具调用 ID（WaitingApproval 处理时使用）
     pending_user_input: Option<String>,
 
+    /// 待结算的 `exit_plan_mode` 调用：(tool_call_id, 计划正文)。
+    ///
+    /// 计划模式下模型调用 `exit_plan_mode` 后进入 WaitingApproval，等待用户
+    /// 「批准执行 / 继续规划」；批准才退出计划模式并把计划正文交回模型。
+    pending_exit_plan: Option<(String, String)>,
+
     /// 当前 ask_user 的可选等待时长（对标 DSH timed 模式）。
     /// `None` 表示阻塞等用户；`Some` 表示超时后返回 pending 结果并继续。
     pending_user_input_timeout: Option<std::time::Duration>,

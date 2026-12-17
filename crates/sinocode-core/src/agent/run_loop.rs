@@ -83,6 +83,10 @@ impl AgentLoop {
             return;
         }
         let Some(msg) = crate::soft_interrupt::format_injected_message(&interrupts) else {
+            // 无可注入正文：直接结算，避免条目卡在 in-flight 直到进程重启
+            if let Some(sid) = self.session_id.clone() {
+                crate::soft_interrupt::settle_taken(&sid, &interrupts, &[]);
+            }
             return;
         };
         let all_user = interrupts
@@ -136,6 +140,11 @@ impl AgentLoop {
         } else {
             self.messages.push(ChatMessage::system(&msg));
         }
+        // 注入完成才确认结算：此后崩溃不再恢复这批条目，避免重复注入；
+        // 注入前崩溃则由持久化快照（队列 ∪ in-flight）在下次启动时恢复。
+        if let Some(sid) = self.session_id.clone() {
+            crate::soft_interrupt::settle_taken(&sid, &interrupts, &[]);
+        }
     }
 
     /// v1.0.456：判定最终回复是否为「压缩摘要回显」（纯函数，便于单测）。
@@ -174,42 +183,39 @@ impl AgentLoop {
             .cloned()
             .collect();
         if user_follow_ups.len() != interrupts.len() {
-            for it in interrupts
+            // 非用户来源放回队列尾部（保留到下一个安全点），并从 in-flight 移除，
+            // 否则持久化快照会同时包含队列与 in-flight 两份相同条目。
+            let others: Vec<crate::soft_interrupt::SoftInterrupt> = interrupts
                 .into_iter()
                 .filter(|i| i.source != crate::soft_interrupt::SoftInterruptSource::UserMessage)
-            {
-                crate::soft_interrupt::queue_soft_interrupt(
-                    sid,
-                    it.content,
-                    it.urgent,
-                    it.source.clone(),
-                );
-            }
+                .collect();
+            crate::soft_interrupt::settle_taken(sid, &[], &others);
         }
         user_follow_ups
     }
 
     pub(super) async fn handle_manual_compact(&mut self) -> CoreResult<bool> {
-        let Some(sid) = self.session_id.as_deref() else {
+        let Some(sid) = self.session_id.clone() else {
             return Ok(false);
         };
         let interrupts = crate::soft_interrupt::take_source_soft_interrupt(
-            sid,
+            &sid,
             crate::soft_interrupt::SoftInterruptSource::ManualCompact,
         );
         if interrupts.is_empty() {
             return Ok(false);
         }
         let directives = interrupts
-            .into_iter()
-            .next()
-            .map(|i| i.content)
+            .first()
+            .map(|i| i.content.clone())
             .unwrap_or_default();
         info!(
             "ManualCompact: 手动压缩请求已到达，执行 step_compact (directives={})",
             directives.len()
         );
         self.step_compact_with(&directives).await?;
+        // 压缩成功才算消费完成：失败时条目留在 in-flight，重启后可重试
+        crate::soft_interrupt::settle_taken(&sid, &interrupts, &[]);
         Ok(true)
     }
 
@@ -2534,42 +2540,66 @@ impl AgentLoop {
                                 Some(answer) => {
                                     let answer_trimmed = answer.trim().to_string();
                                     info!("收到 ask_user 用户输入: {}", answer_trimmed);
-                                    // 把回答写回 tool_result，替代 `[等待用户输入]` 占位。
-                                    // 这既让本轮模型看到结构化答案，也让跨进程投影
-                                    // （ask_user_projection）据此判定问题已 settled，
-                                    // 重开会话后不会再显示为可回答卡片。
-                                    for msg in &mut self.messages {
-                                        if msg.role == "tool"
-                                            && msg.tool_call_id.as_deref()
-                                                == Some(ask_call_id.as_str())
-                                        {
-                                            msg.content =
-                                                sinocode_models::types::MessageContent::text(
-                                                    answer_trimmed.clone(),
-                                                );
-                                            break;
+                                    // `exit_plan_mode` 的确认答复走专用结算：批准则退出计划模式
+                                    // 并把计划正文交回模型，其余作为继续规划的反馈。
+                                    // 结算后不再把确认语当自由提问答案追加 user 消息。
+                                    if self.settle_exit_plan_answer(&ask_call_id, &answer_trimmed) {
+                                        self.transition_to(AgentState::BuildingPrompt, None);
+                                    } else {
+                                        // 把回答写回 tool_result，替代 `[等待用户输入]` 占位。
+                                        // 这既让本轮模型看到结构化答案，也让跨进程投影
+                                        // （ask_user_projection）据此判定问题已 settled，
+                                        // 重开会话后不会再显示为可回答卡片。
+                                        for msg in &mut self.messages {
+                                            if msg.role == "tool"
+                                                && msg.tool_call_id.as_deref()
+                                                    == Some(ask_call_id.as_str())
+                                            {
+                                                msg.content =
+                                                    sinocode_models::types::MessageContent::text(
+                                                        answer_trimmed.clone(),
+                                                    );
+                                                break;
+                                            }
                                         }
+                                        // 发送工具调用完成事件（前端据此将卡片标记为已回答）
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentStreamEvent::ToolCallFinished {
+                                                call_id: ask_call_id.clone(),
+                                                tool_name: "ask_user".to_string(),
+                                                success: true,
+                                                duration_ms: 0,
+                                                error_message: None,
+                                                recoverable: false,
+                                            })
+                                            .await;
+                                        // 将用户回答作为 user 消息注入，模型据此继续
+                                        self.messages.push(ChatMessage::user(&answer_trimmed));
+                                        self.transition_to(AgentState::BuildingPrompt, None);
                                     }
-                                    // 发送工具调用完成事件（前端据此将卡片标记为已回答）
-                                    let _ = self
-                                        .event_tx
-                                        .send(AgentStreamEvent::ToolCallFinished {
-                                            call_id: ask_call_id.clone(),
-                                            tool_name: "ask_user".to_string(),
-                                            success: true,
-                                            duration_ms: 0,
-                                            error_message: None,
-                                            recoverable: false,
-                                        })
-                                        .await;
-                                    // 将用户回答作为 user 消息注入，模型据此继续
-                                    self.messages.push(ChatMessage::user(&answer_trimmed));
-                                    self.transition_to(AgentState::BuildingPrompt, None);
                                 }
                                 None => {
                                     // 用户取消或通道关闭：结束本轮（取消令牌已触发时，
                                     // 主循环顶部会检测到并优雅返回）
                                     info!("ask_user 等待被取消或通道关闭，结束本轮");
+                                    // 计划确认被取消：清掉待结算标记，计划模式保持开启。
+                                    if let Some((plan_call_id, _)) = self.pending_exit_plan.take() {
+                                        if plan_call_id == ask_call_id {
+                                            for msg in &mut self.messages {
+                                                if msg.role == "tool"
+                                                    && msg.tool_call_id.as_deref()
+                                                        == Some(ask_call_id.as_str())
+                                                {
+                                                    msg.content =
+                                                        sinocode_models::types::MessageContent::text(
+                                                            "[Plan Mode] 计划确认被取消，计划模式保持开启。",
+                                                        );
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                     let _ = self
                                         .event_tx
                                         .send(AgentStreamEvent::ToolCallFinished {

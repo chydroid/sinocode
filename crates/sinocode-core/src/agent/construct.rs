@@ -272,6 +272,7 @@ impl AgentLoop {
             scheduler: None,
             worktree: None,
             pending_user_input: None,
+            pending_exit_plan: None,
             pending_user_input_timeout: None,
             pending_timed_question: None,
             project_root: PathBuf::from("."),
@@ -356,8 +357,21 @@ impl AgentLoop {
     /// 即时取消飞行中的推理，无需获取 agent 锁。
     ///
     /// 应在 `run` 之前调用。会话结束时调用 `forget_session` 清理注册项。
+    ///
+    /// 同时是「排队插话/手动压缩崩溃恢复」的生产接线点：会话绑定到引擎时
+    /// 从磁盘还原上次进程遗留的未消费软中断。restore 自带进程内幂等
+    /// （同一 session 只恢复一次），所以每轮/重建反复调用无副作用。
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
-        self.session_id = Some(session_id.into());
+        let session_id = session_id.into();
+        let restored = crate::soft_interrupt::restore_persisted_soft_interrupts(&session_id);
+        if restored > 0 {
+            tracing::info!(
+                "已恢复 {} 条持久化的软中断: session={}",
+                restored,
+                session_id
+            );
+        }
+        self.session_id = Some(session_id);
     }
 
     /// 缓存路由键（每实例稳定，惰性生成；优先取 session_id）

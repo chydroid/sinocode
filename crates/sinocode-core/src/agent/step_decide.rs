@@ -1492,6 +1492,15 @@ impl AgentLoop {
             // 批次里只要含一个变更类调用就整批记录、不执行——避免半个批次已落地、
             // 计划与实际状态错位。
             if self.config.plan_mode && !Self::plan_mode_batch_all_readonly(&tool_calls) {
+                // `exit_plan_mode`：模型主动呈交计划并请求批准。它本身不含变更，
+                // 不能记成计划步骤；这里改为经问答通道征询「批准执行 / 继续规划」，
+                // 回答在 run_loop 的 WaitingApproval 分支结算。
+                if let Some(exit_tc) = tool_calls
+                    .iter()
+                    .find(|tc| tc.function.name == "exit_plan_mode")
+                {
+                    return self.handle_exit_plan_mode(exit_tc, &tool_calls).await;
+                }
                 for tc in &tool_calls {
                     let tool_name = tc.function.name.clone();
                     let tool_args = tc.function.arguments.clone();

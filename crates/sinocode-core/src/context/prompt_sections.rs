@@ -90,4 +90,6 @@ pub(crate) const PLAN_MODE_SECTION: &str = r#"=== Plan Mode ===
 - Read-only tools (read_file / search_files / list_directory / web_search, etc.) run normally; survey the current state before planning.
 - Write operations (file edits, commands) do not execute; they are recorded only as plan steps, so do not retry them repeatedly.
 - Once you have enough information, output a plan: files to change (absolute paths), what to change in each, how to verify (test/build commands), main risks and rollback.
+- Submit it with the `exit_plan_mode` tool (plan = the markdown plan body) to request approval; the user replies "approve" or gives feedback to keep planning.
+- If the user keeps planning, revise the plan per their feedback and call `exit_plan_mode` again.
 - Then stop and wait for user confirmation; do not assume approval or proceed on your own."#;

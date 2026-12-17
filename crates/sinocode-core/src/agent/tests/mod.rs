@@ -750,6 +750,128 @@ fn test_plan_mode_readonly_batch_detection() {
     );
 }
 
+fn exit_plan_tc(id: &str, plan: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "exit_plan_mode".to_string(),
+            arguments: serde_json::json!({ "plan": plan }).to_string(),
+        },
+    }
+}
+
+#[test]
+fn test_plan_approval_answer_is_fail_closed() {
+    assert!(AgentLoop::plan_approval_from_answer("批准执行"));
+    assert!(AgentLoop::plan_approval_from_answer("批准"));
+    assert!(AgentLoop::plan_approval_from_answer("Approved"));
+    assert!(!AgentLoop::plan_approval_from_answer("继续规划"));
+    assert!(!AgentLoop::plan_approval_from_answer(
+        "先别急，改一下第 2 步"
+    ));
+    assert!(!AgentLoop::plan_approval_from_answer(""));
+}
+
+#[tokio::test]
+async fn test_exit_plan_mode_without_channel_keeps_plan_mode() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("计划"));
+    agent.config.plan_mode = true;
+    // 夹具默认带交互通道；显式置空模拟 headless / 子代理环境。
+    agent.user_input_rx = None;
+    assert!(agent.user_input_rx.is_none(), "应模拟无交互通道环境");
+
+    let tc = exit_plan_tc("call_exit_no_channel", "1. 改 a.rs");
+    agent
+        .handle_exit_plan_mode(&tc, std::slice::from_ref(&tc))
+        .await
+        .unwrap();
+
+    assert!(
+        agent.config.plan_mode,
+        "无交互确认通道时必须 fail-closed，保持计划模式"
+    );
+    assert!(
+        agent.pending_exit_plan.is_none(),
+        "未进入等待态时不应残留待结算标记"
+    );
+    let msg = agent
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_exit_no_channel"))
+        .expect("应为 exit_plan_mode 写入 tool_result");
+    assert!(
+        msg.content.as_text().contains("计划模式保持开启"),
+        "应把 fail-closed 原因回报给模型: {}",
+        msg.content.as_text()
+    );
+}
+
+#[tokio::test]
+async fn test_exit_plan_mode_approval_exits_plan_mode() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("计划"));
+    agent.config.plan_mode = true;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+    agent.user_input_rx = Some(rx);
+
+    let tc = exit_plan_tc("call_exit_approve", "1. 改 a.rs");
+    agent
+        .handle_exit_plan_mode(&tc, std::slice::from_ref(&tc))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(agent.state.state, AgentState::WaitingApproval),
+        "有交互通道时应进入等待确认态"
+    );
+    assert_eq!(
+        agent.pending_user_input.as_deref(),
+        Some("call_exit_approve")
+    );
+    assert!(agent.pending_exit_plan.is_some());
+
+    assert!(agent.settle_exit_plan_answer("call_exit_approve", "批准执行"));
+    assert!(!agent.config.plan_mode, "批准后应退出计划模式");
+    assert!(agent.pending_exit_plan.is_none());
+    let msg = agent
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_exit_approve"))
+        .expect("tool_result 应被结算文案替换");
+    assert!(
+        msg.content.as_text().contains("计划已获批准"),
+        "批准文案应写回 tool_result: {}",
+        msg.content.as_text()
+    );
+}
+
+#[tokio::test]
+async fn test_exit_plan_mode_feedback_keeps_plan_mode() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("计划"));
+    agent.config.plan_mode = true;
+    let (_tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+    agent.user_input_rx = Some(rx);
+
+    let tc = exit_plan_tc("call_exit_feedback", "1. 改 a.rs");
+    agent
+        .handle_exit_plan_mode(&tc, std::slice::from_ref(&tc))
+        .await
+        .unwrap();
+    assert!(agent.settle_exit_plan_answer("call_exit_feedback", "继续规划：第 2 步先写测试"));
+
+    assert!(agent.config.plan_mode, "非批准回答必须保持计划模式");
+    let msg = agent
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_exit_feedback"))
+        .expect("tool_result 应被反馈文案替换");
+    assert!(
+        msg.content.as_text().contains("继续规划"),
+        "反馈应写回 tool_result: {}",
+        msg.content.as_text()
+    );
+}
+
 #[tokio::test]
 async fn test_build_prompt_injects_plan_mode_guidance() {
     let mut agent = create_test_agent(MockProvider::new_with_text_response("计划如下"));

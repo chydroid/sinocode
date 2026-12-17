@@ -60,6 +60,7 @@ impl AgentLoop {
                     cancellation_token: self.child_cancellation_token(),
                     parent_id: None,
                     nesting_level: 0,
+                    output_schema: None,
                 };
 
                 // v1.0.410：触发 SubagentStart 生命周期 hook（Observer）
@@ -407,6 +408,7 @@ impl AgentLoop {
                     cancellation_token: self.child_cancellation_token(),
                     parent_id: None,
                     nesting_level: 0,
+                    output_schema: None,
                 };
 
                 match manager
@@ -1191,6 +1193,145 @@ impl AgentLoop {
             return None;
         }
         Some(cell.to_string())
+    }
+
+    /// 计划模式下模型调用 `exit_plan_mode`：呈交计划并征询用户批准。
+    ///
+    /// - 有交互通道（GUI / REPL 的 `user_input_rx`）：发 `ToolCallStarted`（复用
+    ///   ask_user 卡片渲染选项「批准执行 / 继续规划」）并进入 WaitingApproval，
+    ///   回答由 `settle_exit_plan_answer` 结算。
+    /// - 无交互通道（headless / 子代理）：不自动放行（fail-closed），保持计划模式，
+    ///   把计划正文原样回报给模型，让它直接输出计划文本等待用户确认。
+    pub(super) async fn handle_exit_plan_mode(
+        &mut self,
+        exit_tc: &ToolCall,
+        batch: &[ToolCall],
+    ) -> CoreResult<()> {
+        let plan_text = serde_json::from_str::<serde_json::Value>(&exit_tc.function.arguments)
+            .ok()
+            .and_then(|v| {
+                v.get("plan")
+                    .and_then(|p| p.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
+        if plan_text.trim().is_empty() {
+            for tc in batch {
+                let text = if tc.id == exit_tc.id {
+                    "[Plan Mode] exit_plan_mode 需要非空的 plan 参数（计划正文）。"
+                } else {
+                    "[Plan Mode] 本批工具调用未执行：请先补全 exit_plan_mode 的 plan 参数。"
+                };
+                self.messages.push(ChatMessage::tool_result(&tc.id, text));
+            }
+            self.state.iteration += 1;
+            self.transition_to(AgentState::BuildingPrompt, None);
+            return Ok(());
+        }
+        if self.user_input_rx.is_none() {
+            for tc in batch {
+                let text = if tc.id == exit_tc.id {
+                    format!(
+                        "[Plan Mode] 当前环境没有交互确认通道，计划模式保持开启。计划正文：\n{}",
+                        plan_text
+                    )
+                } else {
+                    "[Plan Mode] 本批工具调用未执行（计划模式，无交互确认通道）。".to_string()
+                };
+                self.messages.push(ChatMessage::tool_result(&tc.id, text));
+            }
+            self.state.iteration += 1;
+            self.transition_to(AgentState::BuildingPrompt, None);
+            return Ok(());
+        }
+
+        // 占位 tool_result（避免孤儿 tool_calls 导致 API 400），回答后替换。
+        for tc in batch {
+            let text = if tc.id == exit_tc.id {
+                "[Plan Mode] 等待用户确认计划…"
+            } else {
+                "[Plan Mode] 本批工具调用未执行：等待用户确认计划后继续。"
+            };
+            self.messages.push(ChatMessage::tool_result(&tc.id, text));
+        }
+        let _ = self
+            .event_tx
+            .send(AgentStreamEvent::ToolCallStarted {
+                call_id: exit_tc.id.clone(),
+                // 复用 ask_user 卡片：前端从 arguments 解析 question / options
+                tool_name: "ask_user".to_string(),
+                arguments: serde_json::json!({
+                    "question": format!("计划已就绪，是否批准执行？\n\n{}", plan_text),
+                    "options": ["批准执行", "继续规划"]
+                })
+                .to_string(),
+            })
+            .await;
+        self.pending_timed_question = None;
+        self.pending_user_input_timeout = None;
+        self.pending_user_input = Some(exit_tc.id.clone());
+        self.pending_exit_plan = Some((exit_tc.id.clone(), plan_text));
+        self.transition_to(AgentState::WaitingApproval, None);
+        Ok(())
+    }
+
+    /// `exit_plan_mode` 的用户回答分类：true = 批准执行，false = 继续规划。
+    ///
+    /// 只认明确的批准措辞（选项文本「批准执行」或 approve / yes）；自由输入
+    /// 一律按「继续规划」处理——fail-closed，含糊输入不会被当成执行授权。
+    pub(super) fn plan_approval_from_answer(answer: &str) -> bool {
+        let a = answer.trim().to_ascii_lowercase();
+        matches!(
+            a.as_str(),
+            "批准" | "批准执行" | "approve" | "approved" | "yes" | "y" | "ok"
+        )
+    }
+
+    /// 结算 `exit_plan_mode` 的问答结果：返回 true 表示本次答复属于计划确认
+    /// 且已处理（调用方跳过 ask_user 的通用处理）。
+    ///
+    /// 批准：退出计划模式、发 `PlanApproved`、清空旧 `planned_steps`（模型将按
+    /// 计划正文在正常循环里自行执行，避免 `/approve` 再执行一遍）。
+    /// 其余回答：保持计划模式，把用户反馈写回 tool_result 让模型修订计划。
+    pub(super) fn settle_exit_plan_answer(&mut self, call_id: &str, answer: &str) -> bool {
+        let Some((plan_call_id, _plan_text)) = self.pending_exit_plan.take() else {
+            return false;
+        };
+        if plan_call_id != call_id {
+            self.pending_exit_plan = Some((plan_call_id, _plan_text));
+            return false;
+        }
+        let approved = Self::plan_approval_from_answer(answer);
+        let text = if approved {
+            self.config.plan_mode = false;
+            let steps = self.planned_steps.len();
+            self.planned_steps.clear();
+            let _ = self
+                .event_tx
+                .try_send(AgentStreamEvent::PlanApproved { steps });
+            "[Plan Mode] 计划已获批准，已退出计划模式。现在开始按计划执行（计划正文见上一条工具调用参数）。"
+                .to_string()
+        } else {
+            format!(
+                "[Plan Mode] 用户选择继续规划。用户反馈：{}\n请据此修订计划，准备好后再次调用 exit_plan_mode。",
+                answer
+            )
+        };
+        for msg in &mut self.messages {
+            if msg.role == "tool" && msg.tool_call_id.as_deref() == Some(call_id) {
+                msg.content = sinocode_models::types::MessageContent::text(text.clone());
+                break;
+            }
+        }
+        let _ = self.event_tx.try_send(AgentStreamEvent::ToolCallFinished {
+            call_id: call_id.to_string(),
+            tool_name: "exit_plan_mode".to_string(),
+            success: true,
+            duration_ms: 0,
+            error_message: None,
+            recoverable: false,
+        });
+        true
     }
 
     /// 批准当前计划，切换到执行模式并逐步执行计划步骤
