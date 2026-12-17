@@ -224,6 +224,18 @@ $contracts = @(
         note = '`sinocode config schema --catalog` 必须走同一渲染函数，否则 docs/config-catalog.md 与 CLI 输出两套口径'
     },
     @{
+        id = 'credentials-resolve'; needle = 'credentials::keys_for('; minFiles = 3
+        note = '凭证文件是取 key 的第一优先级来源：config 解析链 / CLI 密钥来源展示 / GUI set_config 补池三处都必须读它'
+    },
+    @{
+        id = 'credentials-write'; needle = 'credentials::save_keys('; minFiles = 3
+        note = '所有 key 写入口（CLI config set、CLI provider add/remove、GUI save_provider/set_config）必须写凭证文件，否则「改了不生效」'
+    },
+    @{
+        id = 'credentials-sync'; needle = 'credentials::sync_after_upsert('; minFiles = 2
+        note = 'provider upsert 后必须走同一同步函数（清明文/改名迁移/迁入凭证文件），CLI 与 GUI 缺一路就会出现残留旧 key'
+    },
+    @{
         id = 'media-tool-registration'; needle = 'register_media_tools('; minFiles = 5
         note = 'spawn_image / spawn_video 必须在 GUI / CLI 主入口 / provider_factory / headless / server 五个生产装配点注册；缺一路则该前端的文本模型无法协调生图/视频'
     },

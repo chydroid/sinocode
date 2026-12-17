@@ -1601,6 +1601,8 @@ impl Default for ToolContext {
                 ".git/config".to_string(),
                 ".ssh/".to_string(),
                 ".aws/".to_string(),
+                // #13：独立凭证文件（<SINOCODE_HOME>/credentials.toml）
+                "credentials.toml".to_string(),
             ],
             runtime_overrides: Arc::new(RwLock::new(HashSet::new())),
             path_allowlist: Arc::new(RwLock::new(Vec::new())),

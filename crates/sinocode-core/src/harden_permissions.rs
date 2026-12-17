@@ -188,6 +188,8 @@ pub fn harden_sinocode_home() -> HardenResult {
         sinocode_dir.join("secrets.json"),
         sinocode_dir.join("api_keys.json"),
         sinocode_dir.join("auth.json"),
+        // #13：独立凭证文件（`[keys]` 段）
+        sinocode_dir.join("credentials.toml"),
         sinocode_dir.join(".env"),
     ];
     for secret in &secrets {

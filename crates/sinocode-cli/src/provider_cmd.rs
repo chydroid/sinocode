@@ -377,6 +377,21 @@ fn handle_list() -> Result<()> {
 /// 多把 key 时只报把数与变量名/掩码，值一律不外泄 —— 用户需要知道「池里有几把、
 /// 哪一路没就位」，但不需要（也不能）在终端里看到 key 本身。
 fn describe_key_source(config: &SinoCodeConfig, entry: &ProviderEntry) -> Option<String> {
+    // 0. 凭证文件优先级最高（#13）：只看有没有，不读值
+    let credential_keys = sinocode_core::credentials::keys_for(&entry.name);
+    if !credential_keys.is_empty() {
+        let masked = credential_keys
+            .iter()
+            .map(|k| mask_secret(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let pool = if credential_keys.len() > 1 {
+            format!("，共 {} 把可轮换", credential_keys.len())
+        } else {
+            String::new()
+        };
+        return Some(format!("凭证文件 {}（credentials.toml{}）", masked, pool));
+    }
     let names = entry.env_var_names();
     if !names.is_empty() {
         // 只说「环境变量已配置/未配置」，不读值 —— 少一处泄露面
@@ -540,6 +555,9 @@ fn handle_add(args: ProviderAddArgs) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!(e))?;
 
+    // #13：明文 key 迁到凭证文件（优先级最高），config.toml 不再保留明文
+    sinocode_core::credentials::sync_after_upsert(&mut config, &outcome)
+        .map_err(|e| anyhow::anyhow!("写入凭证文件失败: {}", e))?;
     save_to(&config, &path)?;
 
     if outcome.created {
@@ -621,6 +639,10 @@ fn handle_remove(name: &str, yes: bool) -> Result<()> {
     }
     let dropped = remove_provider(&mut config.general, &mut config.api_keys, name)
         .map_err(|e| anyhow::anyhow!(e))?;
+    // #13：凭证明文已迁到凭证文件，删 provider 时一并清掉
+    if let Err(e) = sinocode_core::credentials::save_keys(name, &[]) {
+        eprintln!("⚠️  删除凭证文件中的 {} 失败: {}", name, e);
+    }
     save_to(&config, &path)?;
     println!("✅ 已删除 provider: {}", name);
     println!("   配置文件: {}", path.display());

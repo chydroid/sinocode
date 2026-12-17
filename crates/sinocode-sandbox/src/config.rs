@@ -115,6 +115,8 @@ impl Default for SandboxConfig {
                 set.insert(".git/config".to_string());
                 set.insert(".ssh/".to_string());
                 set.insert(".aws/".to_string());
+                // #13：独立凭证文件（<SINOCODE_HOME>/credentials.toml）
+                set.insert("credentials.toml".to_string());
                 set
             },
             allowed_domains: vec![

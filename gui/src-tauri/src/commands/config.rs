@@ -106,11 +106,16 @@ pub(crate) async fn get_config(
     // 用户看不到自己配过什么密钥、也无法编辑已有密钥。
     // 前端本身就能通过 save_config 提交明文密钥，read 回明文不是新安全漏洞。
     // 摊平成数组：一个提供商可配多把 key，前端只处理一种形态。
-    let api_keys: HashMap<String, Vec<String>> = config
+    // #13：凭证文件优先级最高，覆盖同名的旧 `[api_keys]` 值（否则界面显示的
+    // 仍是旧明文，用户看到的与实际生效的不一致）。
+    let mut api_keys: HashMap<String, Vec<String>> = config
         .api_keys
         .iter()
         .map(|(k, v)| (k.clone(), v.keys()))
         .collect();
+    for (name, keys) in sinocode_core::credentials::all_keys() {
+        api_keys.insert(name, keys);
+    }
     Ok(AppConfig {
         model: config.general.default_model.clone(),
         default_model: config.general.default_model.clone(),
@@ -557,7 +562,7 @@ pub(crate) async fn save_provider(
             let default_provider = &mut cfg.general.default_provider;
             let default_model = &mut cfg.general.default_model;
 
-            sinocode_core::provider_config::upsert_provider(
+            let outcome = sinocode_core::provider_config::upsert_provider(
                 providers,
                 key_store,
                 default_provider,
@@ -577,7 +582,11 @@ pub(crate) async fn save_provider(
                     // GUI 保存提供商时恒设为默认（与原实现一致）
                     set_as_default: true,
                 },
-            )
+            )?;
+            // #13：明文 key 迁到凭证文件，config.toml 不再保留明文
+            sinocode_core::credentials::sync_after_upsert(config, &outcome)
+                .map_err(|e| format!("写入凭证文件失败: {}", e))?;
+            Ok(outcome)
         })
         .await?;
 
@@ -603,6 +612,10 @@ pub(crate) async fn remove_custom_provider(
             // 从 api_keys 中移除（v1.0.375: api_keys 键统一用小写，兼容历史数据先查小写再查原始）
             config.api_keys.remove(&name.to_lowercase());
             config.api_keys.remove(&name);
+            // #13：凭证明文已迁到凭证文件，删 provider 时一并清掉
+            if let Err(e) = sinocode_core::credentials::save_keys(&name, &[]) {
+                tracing::warn!("删除凭证文件中的 {} 失败: {}", name, e);
+            }
 
             // 如果删除的是 default_provider，则重置为第一个
             if config.general.default_provider == name {
@@ -1681,26 +1694,37 @@ pub(crate) async fn set_config_impl(
             _ if key.starts_with("api_key.") => {
                 let provider_name = key.strip_prefix("api_key.").unwrap();
                 let slot = provider_name.to_lowercase();
+                // #13：明文 key 写凭证文件（config.toml 不再保留明文）；空值 = 删除
                 if value.is_empty() {
                     config.api_keys.remove(&slot);
+                    if let Err(e) = sinocode_core::credentials::save_keys(&slot, &[]) {
+                        return Err(format!("删除凭证文件中的 {} 失败: {}", slot, e));
+                    }
                 } else {
                     // 替换**首把**并保留 2..N：这个入口一次只写一把（GUI 的
                     // 「API 密钥管理」每行就是一个提供商的首把密钥）。直接写成
                     // Single 会把已配好的多把池压成一把 —— 用户只是改了密钥，
                     // 却悄悄丢掉了 429 轮换能力。整池编辑走 save_provider。
+                    // 现有池优先取凭证文件（优先级最高），没有再回退旧 [api_keys]。
                     let mut pool: Vec<String> = vec![value];
-                    pool.extend(
-                        config
-                            .api_keys
-                            .get(&slot)
-                            .map(|values| values.keys())
-                            .unwrap_or_default()
-                            .into_iter()
-                            .skip(1),
-                    );
-                    if let Some(values) = ApiKeyValues::from_keys(&pool) {
-                        config.api_keys.insert(slot, values);
+                    let existing = {
+                        let from_credentials = sinocode_core::credentials::keys_for(&slot);
+                        if from_credentials.is_empty() {
+                            config
+                                .api_keys
+                                .get(&slot)
+                                .map(|values| values.keys())
+                                .unwrap_or_default()
+                        } else {
+                            from_credentials
+                        }
+                    };
+                    pool.extend(existing.into_iter().skip(1));
+                    if let Err(e) = sinocode_core::credentials::save_keys(&slot, &pool) {
+                        return Err(format!("写入凭证文件失败: {}", e));
                     }
+                    // 清掉 config.toml 里的旧明文，避免同一把 key 留在两处
+                    config.api_keys.remove(&slot);
                 }
             }
             "simple_model" => {

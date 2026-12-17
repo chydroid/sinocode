@@ -36,6 +36,7 @@ pub mod context_rebuilder;
 pub mod context_reference;
 pub mod conversation_export;
 pub mod crash_recovery;
+pub mod credentials;
 pub mod decision_journal;
 pub mod distill;
 pub mod dreaming;

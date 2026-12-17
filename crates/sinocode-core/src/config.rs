@@ -1745,14 +1745,19 @@ impl SinoCodeConfig {
 
     /// 获取指定提供商**全部**可用的 API Key（按优先级排序）
     ///
-    /// 查找优先级（与历史单 key 行为逐条一致，只是最后一步从「一把」变成「一池」）：
-    /// 1. 提供商条目里显式声明的环境变量名（`api_key_env` 打头 + `api_key_envs` 追加）
-    ///    ——意图最明确，优先级最高。v1.0.324 修复：此前该字段保存后运行时完全未被
-    ///    读取，导致「用环境变量配置的提供商」重建路由器时拿不到 key。
-    /// 2. 提供商类型对应的隐式环境变量（`OPENAI_API_KEY` / `{PROVIDER}_API_KEY`）
-    /// 3. 配置文件 `[api_keys]` 里的明文池——不推荐，有泄露风险
+    /// 查找优先级（#13 起，凭证文件排在最前）：
+    /// 1. `<SINOCODE_HOME>/credentials.toml` 的 `[keys]` 段——独立凭证文件，
+    ///    按 mtime + 长度热重读，轮换后下一次解析即生效（见
+    ///    [`crate::credentials`]）
+    /// 2. 提供商条目里显式声明的环境变量名（`api_key_env` 打头 + `api_key_envs` 追加）
+    ///    ——v1.0.324 修复：此前该字段保存后运行时完全未被读取，导致「用环境变量
+    ///    配置的提供商」重建路由器时拿不到 key。
+    /// 3. 提供商类型对应的隐式环境变量（`OPENAI_API_KEY` / `{PROVIDER}_API_KEY`）
+    /// 4. `.env` 分层（项目 `.env` → 用户 `.env`），变量名同 2/3；只在内存解析，
+    ///    不写入进程环境
+    /// 5. 配置文件 `[api_keys]` 里的明文池——历史兼容，不推荐，有泄露风险
     ///
-    /// 只要有任何一把来自环境变量，就只用环境变量这一路：把 env 与明文混在一个池里
+    /// 只要有任何一把来自更高优先级来源，就只用那一路：把不同来源混在一个池里
     /// 会重现「两份 key 且可能不一致」的老问题，`upsert_provider` 也是按这个前提
     /// 在设置 env 名时清除同名的明文。
     ///
@@ -1777,6 +1782,17 @@ impl SinoCodeConfig {
     /// 条目还没登记时，隐式环境变量与明文仍按 `provider` 名字查，与历史行为一致。
     pub fn api_keys_for(&self, provider: &str, entry: Option<&ProviderEntry>) -> Vec<String> {
         let provider_lower = provider.to_lowercase();
+
+        // 0. 独立凭证文件（最高优先级；文件被改写后按 mtime 热重读）
+        let credential_keys = crate::credentials::keys_for(&provider_lower);
+        if !credential_keys.is_empty() {
+            debug!(
+                "从凭证文件为 {} 取到 {} 把 API Key",
+                provider,
+                credential_keys.len()
+            );
+            return credential_keys;
+        }
 
         // 1. 条目里显式声明的环境变量名
         //    v1.0.325：env_var_current 含注册表兜底，刚 setx 的变量无需重启即可读到
@@ -1815,11 +1831,28 @@ impl SinoCodeConfig {
             return vec![key];
         }
 
-        // 3. 从配置文件查找（不推荐，有泄露风险）——仅为启动时打 debug，避免每启动刷屏
+        // 3. `.env` 分层（项目 .env → 用户 .env）：变量名与上面两条同口径
+        let mut dotenv_names: Vec<String> =
+            entry.map(|entry| entry.env_var_names()).unwrap_or_default();
+        if let Some((_, env_key)) = PROVIDER_ENV_KEYS
+            .iter()
+            .find(|(name, _)| *name == provider_lower)
+        {
+            dotenv_names.push((*env_key).to_string());
+        }
+        dotenv_names.push(format!("{}_API_KEY", provider_lower.to_uppercase()));
+        for name in dotenv_names {
+            if let Some(key) = crate::credentials::dotenv_value(&name) {
+                debug!("从 .env 的 {} 获取 {} 的 API Key", name, provider);
+                return vec![key];
+            }
+        }
+
+        // 4. 从配置文件查找（历史兼容，不推荐）——仅为启动时打 debug，避免每启动刷屏
         let keys = self.plaintext_api_keys(provider);
         if !keys.is_empty() {
             debug!(
-                "从配置文件获取 {} 的 {} 把 API Key（建议改用环境变量，更安全）",
+                "从配置文件获取 {} 的 {} 把 API Key（建议迁移到 credentials.toml 或环境变量，更安全）",
                 provider,
                 keys.len()
             );
@@ -2196,7 +2229,9 @@ port = 9876
 [api_keys]
 # API Key 配置（优先使用环境变量，更安全）
 # 推荐方式: 设置环境变量 OPENAI_API_KEY、ANTHROPIC_API_KEY 等
-# 备用方式: 在下方直接填写（不推荐，有泄露风险）
+# 更安全的文件方式: 写入独立凭证文件 ~/.sinocode/credentials.toml（POSIX 600），
+#   它的优先级最高（高于环境变量），`sinocode config set api_keys.<provider>` 会写到这里
+# 备用方式: 在下方直接填写（不推荐，有泄露风险；已废弃，读取时会提示迁移）
 # openai = "sk-..."
 # anthropic = "sk-ant-..."
 # deepseek = "sk-..."

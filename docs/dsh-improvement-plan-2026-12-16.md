@@ -288,3 +288,20 @@
 - 新鲜度：`docs/config-schema.json` / `docs/config-catalog.md` 由 `crates/sinocode-cli` 快照测试比对；刷新须显式 `SINOCODE_UPDATE_CONFIG_SCHEMA=1 cargo test -p sinocode-cli --bins config_schema_snapshot`，普通测试运行绝不改写文档。
 - 接线契约：`check-wiring.ps1` 新增 `config-schema-cli`（`config_schema::config_schema_pretty(`）与 `config-schema-catalog`（`config_schema::render_catalog(`）。
 - 回归：`cargo test -p sinocode-core --lib config_schema` 7 passed；`cargo test -p sinocode-cli --bins config_schema_snapshot` 2 passed（含刷新模式生成两份文档）。
+
+### #13 独立凭证存储 + `.env` 分层 + 热轮换（已实施）
+
+落点：`crates/sinocode-core/src/credentials.rs`（新）、`config.rs` 取 key 解析链、CLI `commands.rs` / `provider_cmd.rs`、GUI `gui/src-tauri/src/commands/config.rs`、沙箱/加固清单。
+
+- 存储：`<SINOCODE_HOME>/credentials.toml` 的 `[keys]` 段，与 `ApiKeyValues` 同形（单把=字符串，多把=数组）；原子写（同目录临时文件 + rename），POSIX 以 `600` 创建；读时权限宽于 `600` 直接拒载并回落到下一优先级来源（Windows 不做权限判断，与 `check_config_permissions` 口径一致）。
+- 热轮换：按 `mtime + 长度` 缓存，文件被改写后下一次取 key 即重读，无需重启（`invalidate_cache()` 供测试/显式刷新）。
+- 优先级：凭证文件 > 显式 `api_key_env` > 提供商隐式环境变量 > 项目 `.env` > 用户 `.env` > 旧 `[api_keys]` 明文（读时 debug 提示迁移）。`.env` 只在内存解析（`parse_dotenv` / `dotenv_value`），**不写入进程环境**，避免污染子进程与并发会话。
+- 写入口一致性（红线：凭证文件优先级最高 ⇒ 写 config 而不写凭证文件会「改了不生效」）：
+  - `credentials::save_keys`（CLI `config set api_keys.*`、CLI `provider remove`、GUI `set_config` 的 `api_key.*` 分支、GUI `remove_custom_provider`）；
+  - `credentials::adopt_plaintext` / `sync_after_upsert`（`provider add`、GUI `save_provider`）：`plaintext_key_cleared` 时删除凭证条目，改名时迁移旧名条目，其余把 `config.api_keys` 明文迁入并清出 config。
+  - GUI `set_config` 替换首把时保留 2..N 的既有池，且优先取凭证文件里的池，避免把多把池压成一把。
+- 展示：CLI `config show` 分列「凭证文件」「config.toml 明文（建议迁移）」并打印凭证文件路径；`provider show` 的 `describe_key_source` 首位报告「凭证文件 …（掩码 + 把数）」；GUI `get_config` 用凭证文件覆盖同名 `api_keys`。
+- 保护：凭证文件进 `protected_files`（sandbox / tools）与 `harden_permissions` 的 secrets 清单；`config init` 模板的 `[api_keys]` 注释改为提示迁移到 `credentials.toml`。
+- 接线契约：`check-wiring.ps1` 新增 `credentials-resolve`（`credentials::keys_for(` ≥3 文件）、`credentials-write`（`credentials::save_keys(` ≥3 文件）、`credentials-sync`（`credentials::sync_after_upsert(` ≥2 文件）。
+- 回归：`cargo test -p sinocode-core --lib credentials` 8 passed（新增 `adopt_plaintext_moves_legacy_keys_into_credentials_file`、`sync_after_upsert_clears_credentials_when_plaintext_key_cleared`、`sync_after_upsert_moves_renamed_credential_entry`；`insecure_permissions_are_refused` 为 `cfg(unix)`）。
+

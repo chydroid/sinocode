@@ -3,7 +3,6 @@
 // =============================================================================
 
 use super::*;
-use sinocode_core::config::ApiKeyValues;
 use sinocode_core::session_store::SessionMetadata;
 
 /// 校验媒体生成端点的 base_url（与 GUI `validate_webhook_url` 同口径）。
@@ -143,19 +142,36 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
             }
 
             // 显示 API Key 配置状态（不显示实际值）
+            // #13：明文优先看独立凭证文件（优先级最高），再回退旧 `[api_keys]`
+            let credential_keys = sinocode_core::credentials::all_keys();
             println!("   API Keys:");
-            if config.api_keys.is_empty() {
+            if credential_keys.is_empty() && config.api_keys.is_empty() {
                 println!("     (未在配置文件中设置，使用环境变量)");
-            } else {
-                for (name, values) in &config.api_keys {
-                    // 多把 key 只报把数，值绝不外泄
-                    let count = values.keys().len();
-                    let pool = if count > 1 {
-                        format!("（共 {} 把可轮换）", count)
-                    } else {
-                        String::new()
-                    };
-                    println!("     {}: 已配置{}", name, pool);
+            }
+            for (name, keys) in &credential_keys {
+                let pool = if keys.len() > 1 {
+                    format!("（共 {} 把可轮换）", keys.len())
+                } else {
+                    String::new()
+                };
+                println!("     {}: 已配置{}（凭证文件）", name, pool);
+            }
+            for (name, values) in &config.api_keys {
+                // 多把 key 只报把数，值绝不外泄
+                let count = values.keys().len();
+                let pool = if count > 1 {
+                    format!("（共 {} 把可轮换）", count)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "     {}: 已配置{}（config.toml 明文，建议迁移）",
+                    name, pool
+                );
+            }
+            if !credential_keys.is_empty() {
+                if let Some(path) = sinocode_core::credentials::credentials_path() {
+                    println!("   凭证文件: {}", path.display());
                 }
             }
 
@@ -489,17 +505,42 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                     let provider_name = k
                         .strip_prefix("api_keys.")
                         .expect("starts_with 保证前缀存在");
-                    // 统一小写存储，与 config 加载时的规范化逻辑和 GUI 的存储方式保持一致
+                    // #13：密钥不再写进 config.toml（会被整份重写/可能进仓库），
+                    // 统一落到 `<SINOCODE_HOME>/credentials.toml` 的 `[keys]` 段；
+                    // 解析优先级里凭证文件最高，写后下一次请求即生效（热轮换）。
                     //
                     // 逗号分隔 = 一个提供商多把 key（顺序即优先级，429 时按序轮换）；
                     // 只有一把时仍存成字符串，不会把别人的配置改写成数组。
-                    let keys: Vec<String> = value.split(',').map(|s| s.to_string()).collect();
-                    let Some(values) = ApiKeyValues::from_keys(&keys) else {
+                    let keys: Vec<String> = value
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if keys.is_empty() {
                         return Err(anyhow::anyhow!(
                             "API Key 不能为空（逗号分隔可配多把轮换 key）"
                         ));
-                    };
-                    config.api_keys.insert(provider_name.to_lowercase(), values);
+                    }
+                    // 顺手清掉 config.toml 里的旧明文，避免同一条 key 留在两处
+                    if config
+                        .api_keys
+                        .remove(&provider_name.to_lowercase())
+                        .is_some()
+                    {
+                        crate::provider_cmd::save_to(&config, &path)?;
+                    }
+                    let written = sinocode_core::credentials::save_keys(provider_name, &keys)?;
+                    if !quiet {
+                        println!(
+                            "🔑 已写入凭证文件: {}（提供商 {}，{} 把 key）",
+                            written.display(),
+                            provider_name.to_lowercase(),
+                            keys.len()
+                        );
+                        println!(
+                            "   提示：credentials.toml 权限应为 600（POSIX），该文件已加入沙箱保护清单"
+                        );
+                    }
                 }
                 _ => {
                     // 未知键 fail-fast：旧版只警告并以 0 退出，脚本无法感知拼写错误。
