@@ -28,10 +28,19 @@ export function getActiveFileLink(): string | null {
   return activeFileLink;
 }
 
-/// 比较用的路径归一化：统一分隔符、去掉重复/末尾斜杠；Windows 盘符路径按大小写不敏感处理
-/// （Linux 路径保留大小写敏感性）。
+/// 去除 Windows canonicalize 产生的 verbatim 前缀（`\\?\D:\...` / `\\?\UNC\...`），
+/// 统一成 `D:/...` / `//server/share/...` 形式。
+function stripVerbatimPrefix(p: string): string {
+  if (p.startsWith("//?/UNC/")) return `//${p.slice(8)}`;
+  if (p.startsWith("//?/")) return p.slice(4);
+  return p;
+}
+
+/// 比较用的路径归一化：统一分隔符、去掉重复/末尾斜杠、去 verbatim 前缀；
+/// Windows 盘符路径按大小写不敏感处理（Linux 路径保留大小写敏感性）。
 export function normalizePathForCompare(path: string): string {
   let p = path.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  p = stripVerbatimPrefix(p);
   if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
   if (/^[A-Za-z]:\//.test(p) || p.startsWith("//")) p = p.toLowerCase();
   return p;

@@ -208,6 +208,87 @@ describe("资源管理器与当前文件联动", () => {
     expect(rowOf("docs")).toHaveAttribute("aria-expanded", "true");
   });
 
+  it("项目根之外的文件（其它项目 / 目录）不展开、不残留高亮", async () => {
+    setupTree();
+    render(<FileTree />);
+    await screen.findByText("src");
+    await waitFor(() => expect(agentEventCb).not.toBeNull());
+
+    // 先在本项目内建立联动，确认高亮正常
+    act(() => {
+      agentEventCb!({
+        payload: {
+          event_type: "tool_call_started",
+          data: {
+            tool_name: "edit_file",
+            arguments: { file_path: "D:/proj/src/run_command.rs" },
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(isRowActive("run_command.rs")).toBe(true));
+
+    // LLM 改到另一个项目里的文件：本项目的树不能展开别的目录，也不能留着旧高亮
+    act(() => {
+      agentEventCb!({
+        payload: {
+          event_type: "tool_call_started",
+          data: {
+            tool_name: "edit_file",
+            arguments: { file_path: "E:/other-project/src/elsewhere.rs" },
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.queryByText("run_command.rs")).not.toBeInTheDocument());
+    expect(rowOf("src")).toHaveAttribute("aria-expanded", "false");
+    expect(rowOf("docs")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByRole("button").some((el) => el.getAttribute("data-active-file") === "true"))
+      .toBe(false);
+    // 也不应为了根外文件去拉它的目录
+    expect(invoke).not.toHaveBeenCalledWith("list_files", { path: "E:/other-project/src" });
+  });
+
+  it("编辑区切到项目根外的文件时同样不展开", async () => {
+    setupTree();
+    render(<FileTree />);
+    await screen.findByText("src");
+
+    act(() => {
+      setActiveFileLink("C:/outside/config.toml");
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(rowOf("src")).toHaveAttribute("aria-expanded", "false");
+    expect(invoke).not.toHaveBeenCalledWith("list_files", { path: "C:/outside" });
+  });
+
+  it("文件树隐藏（卸载）期间不展开，重新显示时才补齐当前文件", async () => {
+    setupTree();
+    const { unmount } = render(<FileTree />);
+    await screen.findByText("src");
+    await waitFor(() => expect(agentEventCb).not.toBeNull());
+
+    // 隐藏文件树 = Layout 不再渲染 <FileTree/>（不是 CSS 隐藏）
+    unmount();
+    vi.mocked(invoke).mockClear();
+
+    // 隐藏期间 LLM 改文件：仍会更新「当前文件」信号，但没有任何树在工作
+    act(() => {
+      setActiveFileLink("D:/proj/docs/guide.md");
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(invoke).not.toHaveBeenCalledWith("list_files", { path: "D:/proj/docs" });
+
+    // 重新显示：挂载时从信号补齐，展开唯一分支并高亮
+    render(<FileTree />);
+    await screen.findByText("docs");
+    await waitFor(() => expect(screen.getByText("guide.md")).toBeInTheDocument());
+    expect(rowOf("docs")).toHaveAttribute("aria-expanded", "true");
+    expect(rowOf("src")).toHaveAttribute("aria-expanded", "false");
+    expect(isRowActive("guide.md")).toBe(true);
+  });
+
   it("后端返回反斜杠路径（Windows）时同样能展开并高亮", async () => {
     // 真实后端 entry.path() 在 Windows 上是 `D:\proj\src`，与前端拼出的
     // `D:/proj/src` 字节不同；展开集合必须存后端原始路径，否则 has() 恒为假。

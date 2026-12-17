@@ -584,9 +584,11 @@ export default function FileTree() {
     const targetAbs = resolvePathForLink(rawPath, root);
     if (!targetAbs) return;
     const relParts = relativePathUnderRoot(targetAbs, root);
-    // 项目根之外的文件（全局配置、其它仓库）不在本树里：清掉可能残留的高亮，
-    // 避免继续指着上一棵树里已不存在的行。
+    // 项目根之外的文件（其它项目 / 目录、全局配置）不在本树里：
+    // 不展开任何目录、不拉它们的 list_files，并清掉此前可能残留的展开与高亮，
+    // 避免树继续指着上一个文件所在的目录分支。
     if (!relParts) {
+      setExpandedDirs(new Set());
       setActiveFileKey(null);
       return;
     }
