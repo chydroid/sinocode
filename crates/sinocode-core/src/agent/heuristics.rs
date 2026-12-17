@@ -1118,6 +1118,7 @@ pub(super) fn failed_subagent_result(name: String, err: String) -> crate::subage
         duration_ms: 0,
         files_written: Vec::new(),
         write_failures: 0,
+        structured: None,
     }
 }
 

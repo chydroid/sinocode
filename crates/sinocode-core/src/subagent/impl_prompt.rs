@@ -62,17 +62,52 @@ impl SubagentManager {
         // 拼接自定义前缀
         let prefix = config.system_prompt_prefix.as_deref().unwrap_or("");
 
+        // 声明了 output_schema 才追加结构化提交指令：未声明时提示字节与旧版完全一致
+        let schema_note = if config.output_schema.is_some() {
+            format!(
+                "\n\n【结构化输出契约】\n\
+                 调用方要求最终结论必须符合给定 JSON Schema。完成任务后**不要**用普通文字收尾，\
+                 而应调用 `{}` 工具，参数为符合该 schema 的 JSON 对象；校验失败会返回错误，\
+                 请按错误修正后重新提交。schema 见该工具的参数定义。",
+                STRUCTURED_OUTPUT_TOOL_NAME
+            )
+        } else {
+            String::new()
+        };
+
         if prefix.is_empty() {
             format!(
-                "{}{}{}",
-                type_prompt, SUBAGENT_COMMON_NOTES, permission_prompt
+                "{}{}{}{}",
+                type_prompt, SUBAGENT_COMMON_NOTES, permission_prompt, schema_note
             )
         } else {
             format!(
-                "{}\n\n{}{}{}",
-                prefix, type_prompt, SUBAGENT_COMMON_NOTES, permission_prompt
+                "{}\n\n{}{}{}{}",
+                prefix, type_prompt, SUBAGENT_COMMON_NOTES, permission_prompt, schema_note
             )
         }
+    }
+
+    /// 按调用方声明的 JSON Schema 校验子代理提交的结构化结论。
+    ///
+    /// 复用 `sinocode-models` 的 provider 级校验器（同一份 `jsonschema` 语义），
+    /// 避免子代理层与 provider 层对同一 schema 给出相反结论。
+    pub(super) fn validate_structured_output(
+        schema: &serde_json::Value,
+        value: &serde_json::Value,
+    ) -> sinocode_models::structured_output::ValidationResult {
+        let parser = sinocode_models::structured_output::StructuredOutputParser::new(
+            sinocode_models::structured_output::StructuredOutputConfig::with_schema(
+                sinocode_models::structured_output::JsonSchemaDefinition {
+                    name: "subagent_output".to_string(),
+                    description: String::new(),
+                    strict: false,
+                    schema: schema.clone(),
+                },
+            ),
+        );
+        let text = serde_json::to_string(value).unwrap_or_default();
+        parser.parse(&text)
     }
 
     /// 根据配置过滤可用工具
@@ -101,6 +136,14 @@ impl SubagentManager {
         // 注入黑板工具（子代理专有，不受 allowed_tools 限制）
         tools.push(tool_to_definition(&create_blackboard_read_tool()));
         tools.push(tool_to_definition(&create_blackboard_write_tool()));
+
+        // 仅在声明了 output_schema 时注入结构化输出工具：
+        // schema 会占 tool schema 字节，未声明时不得给基线会话增负担。
+        if let Some(schema) = &config.output_schema {
+            tools.push(tool_to_definition(&create_structured_output_tool(
+                schema.clone(),
+            )));
+        }
 
         tools
     }

@@ -5611,6 +5611,7 @@ fn test_build_subagent_batch_text_reports_each_task() {
         duration_ms: 1_500,
         files_written: Vec::new(),
         write_failures: 0,
+        structured: None,
     };
     let bad = SubagentResult {
         id: "sa-2".to_string(),
@@ -5626,6 +5627,7 @@ fn test_build_subagent_batch_text_reports_each_task() {
         duration_ms: 900,
         files_written: Vec::new(),
         write_failures: 0,
+        structured: None,
     };
     let (text, input, output) = AgentLoop::build_subagent_batch_text(
         &[ok, bad],
@@ -5672,6 +5674,7 @@ fn test_build_subagent_batch_text_reports_write_ledger() {
         duration_ms: 1,
         files_written: files,
         write_failures: fails,
+        structured: None,
     };
 
     let (text, _, _) = AgentLoop::build_subagent_batch_text(

@@ -516,6 +516,9 @@ impl AgentLoop {
             .get("agent_type")
             .and_then(|v| v.as_str())
             .unwrap_or("general");
+        // 结构化输出契约（可选）：只接受 JSON Schema 对象，其它形态忽略，
+        // 保证未声明时子代理行为与提示字节完全不变。
+        let output_schema = args.get("output_schema").filter(|v| v.is_object()).cloned();
 
         // v1.0.413：与 run_subagents_parallel 一致，单任务子代理也追加交付物合同，
         // 防止触顶/长任务时只交回探索过程（调用方已自带合同时不重复追加）。
@@ -588,6 +591,7 @@ impl AgentLoop {
                 cancellation_token: self.child_cancellation_token(),
                 parent_id: None,
                 nesting_level: 0,
+                output_schema: output_schema.clone(),
             },
             "plan" => SubagentConfig {
                 agent_type: SubagentType::Plan,
@@ -607,6 +611,7 @@ impl AgentLoop {
                 cancellation_token: self.child_cancellation_token(),
                 parent_id: None,
                 nesting_level: 0,
+                output_schema: output_schema.clone(),
             },
             _ => SubagentConfig {
                 agent_type: SubagentType::General,
@@ -630,6 +635,7 @@ impl AgentLoop {
                 cancellation_token: self.child_cancellation_token(),
                 parent_id: None,
                 nesting_level: 0,
+                output_schema: output_schema.clone(),
             },
         };
 
@@ -962,6 +968,8 @@ impl AgentLoop {
                 .get("agent_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("general");
+            // 每个子任务可单独声明结构化输出契约（JSON Schema 对象）。
+            let output_schema = task.get("output_schema").filter(|v| v.is_object()).cloned();
 
             if prompt.is_empty() {
                 let received: Vec<&str> = task
@@ -1009,6 +1017,7 @@ impl AgentLoop {
                     cancellation_token: self.child_cancellation_token(),
                     parent_id: None,
                     nesting_level: 0,
+                    output_schema: output_schema.clone(),
                 },
                 "plan" => SubagentConfig {
                     agent_type: SubagentType::Plan,
@@ -1027,6 +1036,7 @@ impl AgentLoop {
                     cancellation_token: self.child_cancellation_token(),
                     parent_id: None,
                     nesting_level: 0,
+                    output_schema: output_schema.clone(),
                 },
                 _ => SubagentConfig {
                     agent_type: SubagentType::General,
@@ -1045,6 +1055,7 @@ impl AgentLoop {
                     cancellation_token: self.child_cancellation_token(),
                     parent_id: None,
                     nesting_level: 0,
+                    output_schema: output_schema.clone(),
                 },
             };
 

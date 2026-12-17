@@ -47,6 +47,7 @@ impl SubagentManager {
             files_written,
             write_failures,
             abort_reason: Some(err.to_string()),
+            structured: None,
         }
     }
 
@@ -234,11 +235,12 @@ impl SubagentManager {
                         .error
                         .unwrap_or_else(|| "未知错误".to_string()),
                 ),
+                structured: None,
             });
         }
 
         let (input_used, output_used) = Self::fork_token_split(&subagent_result);
-        // Fork 子进程已把落盘账本随结论 JSON 回传，直接沿用
+        // Fork 子进程已把落盘账本与结构化结论随结论 JSON 回传，直接沿用
         Ok(SubagentRunOutcome {
             output: subagent_result.output,
             input_tokens: input_used,
@@ -247,6 +249,7 @@ impl SubagentManager {
             files_written: subagent_result.files_written,
             write_failures: subagent_result.write_failures,
             abort_reason: None,
+            structured: subagent_result.structured,
         })
     }
 
@@ -908,6 +911,7 @@ impl SubagentManager {
                         files_written,
                         write_failures,
                         abort_reason: None,
+                        structured: None,
                     });
                 }
 
@@ -1018,6 +1022,68 @@ impl SubagentManager {
                     let result_content = self.execute_blackboard_tool(&tool_name, &args).await;
                     debug!("子代理 [{}] 执行黑板工具: {}", id, tool_name);
                     messages.push(ChatMessage::tool_result(&call_id, &result_content));
+                    continue;
+                }
+
+                // 结构化输出工具：子代理专有（仅声明 output_schema 时注入），
+                // 与黑板工具同理绕过权限/允许列表——调用方声明 schema 即代表授权。
+                // 校验通过立即结束本子代理并把 JSON 作为结论回传；校验失败把错误
+                // 作为工具结果回给模型，允许修正后重提。
+                if tool_name == STRUCTURED_OUTPUT_TOOL_NAME {
+                    let Some(schema) = config.output_schema.as_ref() else {
+                        messages.push(ChatMessage::tool_result(
+                            &call_id,
+                            "structured_output 不可用：调用方未声明 output_schema，请直接用文字给出结论。",
+                        ));
+                        continue;
+                    };
+                    // 工具定义经 `tool_to_definition` 后必带框架注入的 `intent` 字段
+                    // （UI 展示用，所有工具统一）。调用方 schema 通常
+                    // `additionalProperties: false`，若不剥离，模型按工具定义
+                    // 乖乖填了 intent 反而会被自己的 schema 判非法——校验前去掉，
+                    // 且调用方 schema 自己声明了 intent 时保持原样不删。
+                    let mut payload = args.clone();
+                    let schema_declares_intent = schema
+                        .get("properties")
+                        .and_then(|p| p.get("intent"))
+                        .is_some();
+                    if !schema_declares_intent {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.remove("intent");
+                        }
+                    }
+                    let validation = Self::validate_structured_output(schema, &payload);
+                    if validation.valid {
+                        let value = validation.extracted.unwrap_or_else(|| payload.clone());
+                        let output = serde_json::to_string_pretty(&value)
+                            .unwrap_or_else(|_| value.to_string());
+                        debug!("子代理 [{}] 提交结构化结论并通过校验，任务结束", id);
+                        messages.push(ChatMessage::tool_result(
+                            &call_id,
+                            "结构化结论已通过校验，本子代理任务结束。",
+                        ));
+                        return Ok(SubagentRunOutcome {
+                            output,
+                            input_tokens: total_input_tokens,
+                            output_tokens: total_output_tokens,
+                            iterations: iterations + 1,
+                            files_written,
+                            write_failures,
+                            abort_reason: None,
+                            structured: Some(value),
+                        });
+                    }
+                    let msg = format!(
+                        "结构化结论校验失败：{}。请严格按 output_schema 修正参数后重新调用 {}。",
+                        if validation.errors.is_empty() {
+                            "参数不是合法 JSON".to_string()
+                        } else {
+                            validation.errors.join("; ")
+                        },
+                        STRUCTURED_OUTPUT_TOOL_NAME
+                    );
+                    warn!("子代理 [{}] 结构化结论校验失败: {}", id, msg);
+                    messages.push(ChatMessage::tool_result(&call_id, &msg));
                     continue;
                 }
 
@@ -1221,6 +1287,7 @@ impl SubagentManager {
                     files_written,
                     write_failures,
                     abort_reason: None,
+                    structured: None,
                 });
             }
         }
@@ -1232,6 +1299,7 @@ impl SubagentManager {
             files_written,
             write_failures,
             abort_reason: None,
+            structured: None,
         })
     }
 }

@@ -607,6 +607,14 @@ pub struct SubagentConfig {
     /// 当前嵌套深度（0 = 顶层，1 = 子代理，2 = 孙子代理，3 = 曾孙代理）
     #[serde(default)]
     pub nesting_level: u32,
+    /// 结构化输出契约（JSON Schema，可选）
+    ///
+    /// 声明后：子代理工具集额外注入 `structured_output` 工具，提示词追加
+    /// 「完成前必须调用它」的指令；子代理调用后按此 schema 校验参数，
+    /// 校验通过即结束并以 JSON 作为结论返回（`SubagentResult::structured`）。
+    /// 未声明时保持纯文本行为，不注入任何额外工具或提示字节。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl Default for SubagentConfig {
@@ -628,6 +636,7 @@ impl Default for SubagentConfig {
             cancellation_token: CancellationToken::new(),
             parent_id: None,
             nesting_level: 0,
+            output_schema: None,
         }
     }
 }
@@ -741,6 +750,9 @@ pub struct SubagentResult {
     /// 与 `files_written` 合看：非零且账本为空 = 「只报告未落盘」，是最需要主代理警惕的形态。
     #[serde(default)]
     pub write_failures: usize,
+    /// 声明的结构化输出（子代理调用 `structured_output` 且通过 schema 校验时回填）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<serde_json::Value>,
 }
 
 /// 子代理单次运行的原始产出（内部流转用，v1.0.464）
@@ -764,6 +776,8 @@ struct SubagentRunOutcome {
     /// 「什么都没干」，只能整批重做（2026-11-06 15:00 会话实证）。
     /// 因此中断也要把真实账本带回来，失败原因改用这个字段传递。
     abort_reason: Option<String>,
+    /// 结构化的最终结论（声明了 `output_schema` 且校验通过时）
+    structured: Option<serde_json::Value>,
 }
 
 /// 并行批次内的进度事件（v1.0.425 P2）。
@@ -1126,6 +1140,24 @@ fn create_blackboard_read_tool() -> Tool {
         }
     }))
     .with_parallelizable(true)
+}
+
+/// 子代理结构化输出工具名（仅在声明 `output_schema` 时注入）。
+pub const STRUCTURED_OUTPUT_TOOL_NAME: &str = "structured_output";
+
+/// 创建结构化输出工具定义
+///
+/// 参数 schema 直接用调用方声明的 `output_schema`：模型提交的 JSON 对象
+/// 就是最终结论本体，框架按同一 schema 校验，不再二次包裹一层字段。
+fn create_structured_output_tool(schema: serde_json::Value) -> Tool {
+    Tool::new(
+        STRUCTURED_OUTPUT_TOOL_NAME,
+        "提交本次任务的结构化最终结论。参数必须是符合调用方 output_schema 的 JSON 对象；\
+         校验通过后任务立即结束，校验失败会返回具体错误供修正后重提。",
+        ToolCategory::System,
+        RiskLevel::Low,
+    )
+    .with_parameters(schema)
 }
 
 /// 创建黑板写入工具定义

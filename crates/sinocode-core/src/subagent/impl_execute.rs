@@ -175,6 +175,7 @@ impl SubagentManager {
                     files_written,
                     write_failures,
                     abort_reason,
+                    structured,
                 } = outcome;
                 let tokens_used = input_tokens_used.saturating_add(output_tokens_used);
                 // v1.0.554：中断（推理超时/重试失败）路径带回了真实账本。
@@ -197,6 +198,7 @@ impl SubagentManager {
                         duration_ms,
                         files_written,
                         write_failures,
+                        structured: None,
                     };
                     if let Some(cb) = self.progress_callback_ref() {
                         Self::emit_progress(Some(&cb), 0, &failed, 1, 1);
@@ -225,6 +227,7 @@ impl SubagentManager {
                         duration_ms,
                         files_written,
                         write_failures,
+                        structured: None,
                     });
                 }
                 info!(
@@ -254,6 +257,7 @@ impl SubagentManager {
                     duration_ms,
                     files_written,
                     write_failures,
+                    structured,
                 };
                 // v1.0.425 P6：单个子代理的完整结论**独立落盘**，
                 // 以子代理自身 id 为键（UUID，与父层 tool_call_id 不冲突）。
@@ -301,6 +305,7 @@ impl SubagentManager {
                     // 失败路径无落盘账本可言
                     files_written: Vec::new(),
                     write_failures: 0,
+                    structured: None,
                 };
                 // v1.0.436 P1：失败也必须上报完成事件，否则 UI 上只有
                 // 「已中断」而没有原因（`task` 工具的失败路径同样经过这里）。
@@ -372,6 +377,7 @@ impl SubagentManager {
             duration_ms: 0,
             files_written: Vec::new(),
             write_failures: 0,
+            structured: None,
         }
     }
 
@@ -788,6 +794,7 @@ impl SubagentManager {
                         // 墙钟超时中止，未走完循环，无落盘账本可采信
                         files_written: Vec::new(),
                         write_failures: 0,
+                        structured: None,
                     },
                 );
             }

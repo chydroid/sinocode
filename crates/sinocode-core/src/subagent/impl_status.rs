@@ -107,6 +107,7 @@ impl SubagentManager {
                 cancellation_token: CancellationToken::new(),
                 parent_id: None,
                 nesting_level: 0,
+                output_schema: None,
             },
             // Plan: 规划代理
             SubagentConfig {
@@ -126,6 +127,7 @@ impl SubagentManager {
                 cancellation_token: CancellationToken::new(),
                 parent_id: None,
                 nesting_level: 0,
+                output_schema: None,
             },
             // General: 通用代理
             SubagentConfig {
@@ -145,6 +147,7 @@ impl SubagentManager {
                 cancellation_token: CancellationToken::new(),
                 parent_id: None,
                 nesting_level: 0,
+                output_schema: None,
             },
             // Code Reviewer: 优先级代码审查代理
             SubagentConfig {
@@ -166,6 +169,7 @@ impl SubagentManager {
                 cancellation_token: CancellationToken::new(),
                 parent_id: None,
                 nesting_level: 0,
+                output_schema: None,
             },
         ]
     }

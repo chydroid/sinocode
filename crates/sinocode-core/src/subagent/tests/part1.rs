@@ -310,6 +310,7 @@ fn test_subagent_config_serialization() {
         cancellation_token: CancellationToken::new(),
         parent_id: None,
         nesting_level: 0,
+        output_schema: None,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -397,6 +398,7 @@ fn test_subagent_result_serialization() {
         duration_ms: 1234,
         files_written: vec!["src/a.rs".to_string()],
         write_failures: 0,
+        structured: None,
     };
 
     let json = serde_json::to_string(&result).unwrap();
@@ -433,6 +435,7 @@ fn test_subagent_result_failure_serialization() {
         duration_ms: 5000,
         files_written: Vec::new(),
         write_failures: 1,
+        structured: None,
     };
 
     let json = serde_json::to_string(&result).unwrap();

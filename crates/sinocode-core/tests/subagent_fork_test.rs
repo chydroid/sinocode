@@ -53,6 +53,7 @@ fn test_subagent_config_serde_roundtrip() {
         cancellation_token: CancellationToken::new(),
         parent_id: None,
         nesting_level: 0,
+        output_schema: None,
     };
 
     let json = serde_json::to_string(&original).expect("序列化失败");
@@ -105,6 +106,7 @@ async fn test_fork_worker_not_found() {
         cancellation_token: CancellationToken::new(),
         parent_id: None,
         nesting_level: 0,
+        output_schema: None,
     };
 
     let result = manager.execute(config, "echo hello".to_string()).await;
@@ -147,6 +149,7 @@ async fn test_inline_mode_unaffected_by_worker_command() {
         cancellation_token: cancel.clone(),
         parent_id: None,
         nesting_level: 0,
+        output_schema: None,
     };
 
     // 立即取消避免长时间等待 provider 失败
@@ -190,6 +193,7 @@ async fn test_fork_cancellation_propagates() {
         cancellation_token: cancel_token.clone(),
         parent_id: None,
         nesting_level: 0,
+        output_schema: None,
     };
 
     // 立即取消

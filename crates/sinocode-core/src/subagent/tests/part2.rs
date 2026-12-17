@@ -442,6 +442,7 @@ async fn test_progress_callback_fires_per_completed_subagent() {
         duration_ms: 1234,
         files_written: Vec::new(),
         write_failures: 0,
+        structured: None,
     };
     // v1.0.436：回调改为内部可变后，旧测试里的 `m.progress_callback.as_ref()`
     // 需改用读取快照接口
@@ -486,6 +487,7 @@ fn test_emit_progress_is_noop_without_callback() {
         duration_ms: 1,
         files_written: Vec::new(),
         write_failures: 0,
+        structured: None,
     };
     SubagentManager::emit_progress(None, 0, &result, 4, 1); // 不应panic
 }
@@ -1242,4 +1244,276 @@ async fn subagent_control_inbox_roundtrip_and_errors() {
 
     // 已完成/不存在的子代理无法 interrupt
     assert!(manager.cancel("agent-1").await.is_err());
+}
+
+// ── 子代理结构化输出契约（#8） ──
+
+/// 未声明 schema 时不得给基线会话增加任何提示字节。
+#[test]
+fn test_structured_contract_absent_without_schema() {
+    let manager = super::part1::create_test_manager();
+    let plain = SubagentConfig::default();
+    let prompt = manager.build_system_prompt(&plain);
+    assert!(!prompt.contains("结构化输出契约"));
+    let names: Vec<String> = manager
+        .filter_tools(&plain)
+        .into_iter()
+        .map(|t| t.function.name)
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == STRUCTURED_OUTPUT_TOOL_NAME),
+        "未声明 schema 时不得注入 structured_output: {:?}",
+        names
+    );
+}
+
+/// 声明 schema 后：注入工具 + 提示词追加提交指令，且工具参数就是调用方 schema。
+#[test]
+fn test_structured_contract_injected_with_schema() {
+    let manager = super::part1::create_test_manager();
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {"name": {"type": "string"}}
+    });
+    let config = SubagentConfig {
+        output_schema: Some(schema.clone()),
+        ..Default::default()
+    };
+    assert!(manager
+        .build_system_prompt(&config)
+        .contains("结构化输出契约"));
+    let tool = manager
+        .filter_tools(&config)
+        .into_iter()
+        .find(|t| t.function.name == STRUCTURED_OUTPUT_TOOL_NAME)
+        .expect("声明 schema 必须注入 structured_output 工具");
+    let params = serde_json::to_value(&tool.function.parameters).unwrap();
+    // 工具定义会统一注入框架的 intent 必填字段（UI 展示用），但调用方 schema
+    // 的字段与 required 必须原样保留。
+    assert_eq!(params["properties"]["name"]["type"], "string");
+    assert!(params["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "name"));
+    assert_eq!(params["properties"]["intent"]["type"], "string");
+}
+
+/// schema 校验器与 provider 层共用同一套语义：缺必填/类型不符必须失败。
+#[test]
+fn test_validate_structured_output_accepts_and_rejects() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["name", "count"],
+        "additionalProperties": false,
+        "properties": {"name": {"type": "string"}, "count": {"type": "integer"}}
+    });
+    let ok = SubagentManager::validate_structured_output(
+        &schema,
+        &serde_json::json!({"name": "alpha", "count": 2}),
+    );
+    assert!(ok.valid, "合法对象必须通过: {:?}", ok.errors);
+    assert_eq!(ok.extracted.unwrap()["name"], "alpha");
+
+    let missing =
+        SubagentManager::validate_structured_output(&schema, &serde_json::json!({"name": "alpha"}));
+    assert!(!missing.valid, "缺必填字段必须失败");
+
+    let wrong_type = SubagentManager::validate_structured_output(
+        &schema,
+        &serde_json::json!({"name": "alpha", "count": "two"}),
+    );
+    assert!(!wrong_type.valid, "类型不符必须失败");
+}
+
+/// 端到端：模型调用 structured_output 且参数合法 → 立即结束、回传 JSON，不再请求下一轮。
+#[tokio::test]
+async fn test_structured_output_tool_ends_subagent_with_json() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StructuredProvider {
+        config: ProviderConfig,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for StructuredProvider {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<ChatResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(n, 0, "结构化提交后不得再发第二轮请求");
+            Ok(ChatResponse {
+                capture: Default::default(),
+                id: "structured-id".to_string(),
+                model: "structured-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant_with_tools(
+                        "",
+                        vec![ToolCall {
+                            id: "call-structured".to_string(),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name: STRUCTURED_OUTPUT_TOOL_NAME.to_string(),
+                                arguments: serde_json::json!({
+                                    "name": "alpha",
+                                    "count": 2,
+                                    "intent": "提交结构化结论"
+                                })
+                                .to_string(),
+                            },
+                        }],
+                    ),
+                    finish_reason: "tool_calls".to_string(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let provider = Arc::new(StructuredProvider {
+        config: ProviderConfig::openai("mock-key"),
+        calls: AtomicUsize::new(0),
+    });
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let manager = SubagentManager::new(provider, executor);
+    let config = SubagentConfig {
+        name: "structured-test".to_string(),
+        output_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["name", "count"],
+            "additionalProperties": false,
+            "properties": {"name": {"type": "string"}, "count": {"type": "integer"}}
+        })),
+        ..Default::default()
+    };
+
+    let result = manager
+        .execute(config, "产出结构化结论".to_string())
+        .await
+        .unwrap();
+    assert!(result.success, "合法结构化结论应判成功: {:?}", result.error);
+    let structured = result.structured.expect("必须回填 structured");
+    assert_eq!(structured["name"], "alpha");
+    assert!(
+        result.output.contains("\"name\": \"alpha\""),
+        "文本结论也应携带 JSON，实际: {}",
+        result.output
+    );
+}
+
+/// 端到端：首次提交不合 schema → 校验错误作为工具结果回给模型，修正后可成功。
+#[tokio::test]
+async fn test_structured_output_validation_error_allows_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RetryProvider {
+        config: ProviderConfig,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for RetryProvider {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<ChatResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Ok(ChatResponse {
+                    capture: Default::default(),
+                    id: "retry-1".to_string(),
+                    model: "retry-model".to_string(),
+                    choices: vec![Choice {
+                        index: 0,
+                        message: ChatMessage::assistant_with_tools(
+                            "",
+                            vec![ToolCall {
+                                id: "call-bad".to_string(),
+                                call_type: "function".to_string(),
+                                function: FunctionCall {
+                                    name: STRUCTURED_OUTPUT_TOOL_NAME.to_string(),
+                                    // 缺必填 count
+                                    arguments: serde_json::json!({"name": "alpha"}).to_string(),
+                                },
+                            }],
+                        ),
+                        finish_reason: "tool_calls".to_string(),
+                    }],
+                    usage: Usage::default(),
+                    thinking: None,
+                });
+            }
+            // 第二轮必须能看到上一轮的校验错误
+            let flattened = format!("{:?}", request.messages);
+            assert!(
+                flattened.contains("校验失败"),
+                "模型必须收到校验错误反馈，实际请求: {}",
+                flattened
+            );
+            Ok(ChatResponse {
+                capture: Default::default(),
+                id: "retry-2".to_string(),
+                model: "retry-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant_with_tools(
+                        "",
+                        vec![ToolCall {
+                            id: "call-good".to_string(),
+                            call_type: "function".to_string(),
+                            function: FunctionCall {
+                                name: STRUCTURED_OUTPUT_TOOL_NAME.to_string(),
+                                arguments: serde_json::json!({"name": "alpha", "count": 1})
+                                    .to_string(),
+                            },
+                        }],
+                    ),
+                    finish_reason: "tool_calls".to_string(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let provider = Arc::new(RetryProvider {
+        config: ProviderConfig::openai("mock-key"),
+        calls: AtomicUsize::new(0),
+    });
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+    let manager = SubagentManager::new(provider, executor);
+    let config = SubagentConfig {
+        name: "structured-retry".to_string(),
+        output_schema: Some(serde_json::json!({
+            "type": "object",
+            "required": ["name", "count"],
+            "properties": {"name": {"type": "string"}, "count": {"type": "integer"}}
+        })),
+        ..Default::default()
+    };
+
+    let result = manager
+        .execute(config, "产出结构化结论".to_string())
+        .await
+        .unwrap();
+    assert!(result.success, "修正后应成功: {:?}", result.error);
+    let structured = result.structured.expect("修正后必须回填 structured");
+    assert_eq!(structured["count"], 1);
 }
