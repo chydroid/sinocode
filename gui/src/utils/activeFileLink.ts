@@ -50,7 +50,14 @@ export function normalizePathForCompare(path: string): string {
   } else {
     p = p.replace(/\/+/g, "/");
   }
-  if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+  // 盘符根（`D:/`）与文件系统根（`/`）保留末尾斜杠：先截斜杠再判盘符会让
+  // `"D:/"` 变成 `"D:"`，正则不再命中、rootKey 失去分隔符，`startsWith`
+  // 前缀匹配整体失效——根目录内任何文件都联动失败。
+  const isDriveRoot = /^[A-Za-z]:\/$/.test(p);
+  const isFsRoot = p === "/";
+  if (p.length > 1 && p.endsWith("/") && !isDriveRoot && !isFsRoot) {
+    p = p.slice(0, -1);
+  }
   if (/^[A-Za-z]:\//.test(p) || p.startsWith("//")) p = p.toLowerCase();
   return p;
 }
@@ -120,7 +127,10 @@ export function relativePathUnderRoot(
   const fileKey = normalizePathForCompare(fileAbs);
   const rootKey = normalizePathForCompare(rootAbs);
   if (fileKey === rootKey) return [];
-  if (!fileKey.startsWith(`${rootKey}/`)) return null;
+  // rootKey 可能自带末尾斜杠（盘符根 "d:/" / 文件系统根 "/"）：
+  // 直接 `${rootKey}/` 会拼出 "d://" 永不匹配，先统一分隔符再比较。
+  const rootPrefix = rootKey.endsWith("/") ? rootKey : `${rootKey}/`;
+  if (!fileKey.startsWith(rootPrefix)) return null;
   const fileParts = fileAbs.split("/").filter(Boolean);
   const rootParts = rootAbs.split("/").filter(Boolean);
   return fileParts.slice(rootParts.length);

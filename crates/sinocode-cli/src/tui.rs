@@ -4766,6 +4766,19 @@ impl App {
                                 let _ = tx.send(AppEvent::CommandNotice(notice));
                             });
                         }
+                        // 删的是当前会话：App 状态必须一并清空，否则骨架（ titles）/
+                        // 清理成功后，persist_session_to 会把新状态原样写回
+                        // 复活文件（v1.0.669 修复）。删除失败也不复活——状态已清，
+                        // 下一轮 /save 生成新 ID，与磁盘删除结果一致。
+                        if self.session_id.as_deref() == Some(id.as_str()) {
+                            self.reset_conversation_state();
+                            self.session_id = None;
+                            self.session_title = None;
+                            crate::terminal_title::sync_terminal_title(
+                                crate::terminal_title::CliSurface::Tui,
+                                None,
+                            );
+                        }
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                         picker.prompt = None;

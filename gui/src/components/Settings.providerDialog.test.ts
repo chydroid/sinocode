@@ -85,3 +85,34 @@ describe("provider 编辑对话框：只能通过关闭按钮关闭", () => {
     ).toBe(1);
   });
 });
+
+/**
+ * save_provider invoke 必须有错误处理（v1.0.669）
+ *
+ * 旧实现 invoke 抛错时静默中止：用户看不到失败原因，对话框也不会关闭。
+ * 供应商只能在测试通过后保存——保存失败（后端 IO/校验错误）时用户必须知道，
+ * 且对话框保持打开以便重试。
+ *
+ * 同文件其它 invoke（set_provider_as_default 等）都有 toast 错误处理，
+ * 此处对齐同口径。断言「save_provider 前面必须紧跟 try 包裹」，
+ * 位置由 providerDialogJsx 截断点覆盖不到，用整段源码正则锚定。
+ */
+describe("save_provider invoke：必须有错误处理", () => {
+  it("save_provider 调用被 try 包裹，失败时 toast + 保持对话框打开", () => {
+    // invoke("save_provider" 之前必须存在 try {（同文件模式，试多种锚点）
+    const invokeIdx = source.indexOf('invoke("save_provider"');
+    expect(invokeIdx, "应能找到 save_provider invoke").toBeGreaterThan(-1);
+    const prefix = source.slice(Math.max(0, invokeIdx - 200), invokeIdx);
+    expect(prefix, "save_provider invoke 前 200 字符内必须有 try {").toMatch(/\btry \{/);
+
+    // invoke("save_provider" 之后必须闭合 catch 分支并 toast 报错
+    const suffix = source.slice(invokeIdx, invokeIdx + 1200);
+    expect(
+      suffix,
+      "invoke 之后必须紧跟 catch + toast(\"error\" + 保存提供商失败)"
+    ).toMatch(/catch \(err\)[^]{0,400}toast\("error", `保存提供商失败/);
+
+    // catch 分支必须恢复 testing 态（对话框保持打开）
+    expect(suffix).toMatch(/setProviderDialogTesting\(false\)/);
+  });
+});

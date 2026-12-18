@@ -1773,19 +1773,28 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     }
 
     // 测试成功后保存（新增或更新提供商，保存完整模型列表）
-    await invoke("save_provider", {
-      name: name.trim(),
-      // v1.0.284 修复：编辑时允许改名，需传入原始名称，后端据此更新而非新增
-      originalName: editingProvider?.name ?? null,
-      providerType: provider_type,
-      baseUrl: base_url,
-      model,
-      availableModels: effectiveModels,
-      apiKey: use_env ? null : (api_key.trim() || null),
-      apiKeyEnv: use_env ? api_key_env.trim() : null,
-      // 多把凭据池（第 2..N 把）；null 表示「这次没碰这一项」，后端保持原值
-      ...dialogCredentialPool(),
-    });
+    // v1.0.669：旧实现无 try/catch——save_provider invoke 抛错时静默中止，
+    // 用户看不到失败原因，对话框也不会关闭。同文件其它 invoke（set_provider_as_default
+    // 等）都有 toast 错误处理，此处补齐同口径。
+    try {
+      await invoke("save_provider", {
+        name: name.trim(),
+        // v1.0.284 修复：编辑时允许改名，需传入原始名称，后端据此更新而非新增
+        originalName: editingProvider?.name ?? null,
+        providerType: provider_type,
+        baseUrl: base_url,
+        model,
+        availableModels: effectiveModels,
+        apiKey: use_env ? null : (api_key.trim() || null),
+        apiKeyEnv: use_env ? api_key_env.trim() : null,
+        // 多把凭据池（第 2..N 把）；null 表示「这次没碰这一项」，后端保持原值
+        ...dialogCredentialPool(),
+      });
+    } catch (err) {
+      toast("error", `保存提供商失败：${String(err)}`, 4000);
+      setProviderDialogTesting(false);
+      return;
+    }
 
     toast("success", editingProvider ? `提供商「${name.trim()}」已更新` : `提供商「${name.trim()}」已添加`);
 

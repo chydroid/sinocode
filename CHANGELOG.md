@@ -1,3 +1,44 @@
+## [1.0.669] — 2026-12-18
+
+全面 bug 审计（4 个并行子代理广扫 + 主会话逐条复核，`docs/bug-audit-2026-12-18.md`
+为完整记录）。口径「确定是 bug 才修」：以下 7 项全部确证并修复、逐项配回归测试；
+另有 8 项存疑/设计取舍（G/H/I/J/L/N/O/P）只记录不改（macOS sandbox 参数因无法在
+Linux 开发机验证留待实机确认）。
+
+### 修复项
+
+- **A（GUI 联动失效）**：`gui/src/utils/activeFileLink.ts` 归一化先截末尾斜杠再判盘符，
+  `"D:/"` 变 `"D:"` 使 rootKey 失去分隔符，根目录内文件的前缀匹配整体失效。
+  盘符根/文件系统根保留尾斜杠；`relativePathUnderRoot` 的 `${rootKey}/` 拼接同步改为
+  按 rootKey 是否自带尾斜杠统一（否则拼出 `"d://"` 永不匹配）。
+- **C（TUI 安全）**：`/reload` 与 `/config set agent.permission_mode` 重载后只更新显示源
+  不写回执行器句柄，UI 显示档位与实际审批档位相反。reload_config 把新 cfg 值写回
+  `executor.context().permission_mode`（抽为 `sync_permission_mode_to_executor_handle`）。
+- **D（TUI 数据复活）**：会话选择器删除当前会话后不清 `session_id/title`，
+  磁盘文件已删 → `persist_session_to` 把清空后的状态当新会话写回。删当前会话时
+  同步 `reset_conversation_state()` 清状态。
+- **E（TUI 导出）**：`/export --html` 被当文件名写出 `--html.md`；相对路径按进程 cwd
+  解析与 `/import`（项目根）分叉。旗标解析抽为纯函数 `parse_export_args` /
+  `infer_export_format` / `resolve_export_target_path`，相对目标统一按项目根解析。
+- **F（数据丢失）**：CLI `session import` 与 TUI `/import` 用 `.is_ok()` 判「同 ID
+  已存在」，文件损坏/IO 失败也被判为「不存在」后整份覆盖。两处改为 `load_existing`
+  三态 match，读取失败拒绝导入并提示（不覆盖），与 v1.0.662 护栏口径一致。
+- **K（GUI 静默失败）**：`Settings.tsx` `save_provider` invoke 无 try/catch，
+  保存失败静默 rejection。补 try/catch：失败 toast + 对话框保持打开。
+- **M（日志误导）**：`harden_directory` 聚合子项后恒返回 Hardened/Failed，
+  `AlreadySecure` 在目录级不可达，每次启动误报「已加固」。改为无失败且无实际
+  变更时返回 `AlreadySecure`（`#[cfg(unix)]`）。
+
+本版同时包含此前已提交但未发布的两项改动：TUI 启动耗时 0.65s → 0.034s（b9b9827a）、
+新安装/缺键配置的权限模式默认「推荐」（7ce18924）。
+
+**验证**：`cargo fmt --all` 通过；CLI 回归 11/11、CLI 全量 789 通过 0 失败；
+core `harden_*` 13/13（含新增幂等回归）；CI 同参 clippy
+（`--workspace --all-targets --exclude sinocode-gui -- -D warnings`）0 error；
+`npm run typecheck` + `npm run test` 890 通过 / 1 skipped（含 activeFileLink 6 条、
+save_provider 契约）；存疑项与既存告警（`gui/src-tauri/src/lib.rs:1095`
+clippy::useless_format，CI 不含 sinocode-gui，不阻塞）见审计文档。
+
 ## [Unreleased] — 新安装/缺键配置的权限模式默认落为「推荐」
 
 **问题**：`AgentLoopConfig.permission_mode` 用的是 `#[serde(default)]`，对 `String` 即空串 `""`。

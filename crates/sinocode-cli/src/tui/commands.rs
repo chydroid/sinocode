@@ -110,6 +110,74 @@ pub(super) fn split_trailing_scope(tail: &str) -> (&str, &str) {
     (trimmed, "")
 }
 
+/// 解析 `/export` 的旗标与文件名。纯函数便于回归测试。
+///
+/// 旗标（`--json` / `--jsonl` / `--html` / `--htm`，大小写不敏感）与裸文件名
+/// 的区分：旗标没跟文件名时应「选格式 + 用默认名」，而不是写出一个名为
+/// `--html` 的 markdown 文件。非 `--` 开头的多词参数按「多余参数忽略」处理。
+pub(super) fn parse_export_args(args: &str) -> (Option<&'static str>, String) {
+    let mut flag: Option<&'static str> = None;
+    let mut target_word: Option<&str> = None;
+    for w in args.split_whitespace() {
+        if w.starts_with("--") {
+            let lowered = w.to_ascii_lowercase();
+            if lowered == "--json" {
+                flag = Some("json");
+            } else if lowered == "--jsonl" {
+                flag = Some("jsonl");
+            } else if lowered == "--html" || lowered == "--htm" {
+                flag = Some("html");
+            }
+            continue;
+        }
+        if target_word.is_none() {
+            target_word = Some(w);
+        }
+    }
+    (flag, target_word.unwrap_or("").to_string())
+}
+
+/// 导出格式优先级：显式旗标 > 扩展名推断（大小写不敏感）> markdown 兜底。
+pub(super) fn infer_export_format(
+    flag: Option<&'static str>,
+    target: &str,
+) -> Option<&'static str> {
+    if let Some(f) = flag {
+        return Some(f);
+    }
+    let t = target.to_ascii_lowercase();
+    if t.ends_with(".jsonl") {
+        Some("jsonl")
+    } else if t.ends_with(".json") {
+        Some("json")
+    } else if t.ends_with(".html") || t.ends_with(".htm") {
+        Some("html")
+    } else {
+        None
+    }
+}
+
+/// 计算导出落点：空文件名 → 项目根下的默认名；绝对路径（含 verbatim 前缀
+/// `\\\\?\\D:\\...`，本身就是绝对路径）原样放行；其余一律按**项目根**解析
+/// （与 `/import` 对齐——注释此前写「与默认落点同源」但按进程 cwd 解析，
+/// TUI 以 `-P <根>` 启动时两者分叉：用户在 A 目录看到导出失败、
+/// B 目录冒出文件）。
+pub(super) fn resolve_export_target_path(
+    target: &str,
+    project_root: &std::path::Path,
+    default_name: &str,
+) -> PathBuf {
+    if target.is_empty() {
+        return PathBuf::from(project_root).join(default_name);
+    }
+    let rel = PathBuf::from(target);
+    if rel.is_absolute() {
+        rel
+    } else {
+        PathBuf::from(project_root).join(rel)
+    }
+}
+
 // =============================================================================
 // 分发入口
 // =============================================================================
@@ -430,7 +498,11 @@ impl App {
         let model = self.model_name.clone();
         let project_root = self.executor.context().working_dir.clone();
         let context_snapshot = self.context_snapshot.clone();
-        let target = args.trim().to_string();
+        // REPL 惯例旗标（`--json` / `--jsonl` / `--html` / `--htm`）与裸文件名
+        // 的区分：旗标没跟文件名时应「选格式 + 用默认名」，而不是写出一个名为
+        // `--html` 的 markdown 文件（大小写不敏感地认，避免 `--HTML` 漏判）。
+        // 非 `--` 开头的多词参数按「多余参数忽略」处理（与本文件其它命令同口径）。
+        let (flag, target) = parse_export_args(args);
 
         spawn_notice(tx, async move {
             let mut data = match SessionStore::default_path() {
@@ -460,17 +532,21 @@ impl App {
             // 导出的会话文件必须带上当前压缩状态，否则导入/恢复后摘要丢失。
             data.context_snapshot = context_snapshot;
 
-            let (content, default_name) = if target.ends_with(".jsonl") {
+            // 格式优先级：显式旗标（`--json/--jsonl/--html/--htm`）> 扩展名
+            // 推断 > markdown 兜底。此前只看扩展名：只敲 `/export --html` 会写出
+            // 一个名叫 `--html` 的 markdown 文件。
+            let chosen = infer_export_format(flag, &target);
+            let (content, default_name) = if chosen == Some("jsonl") {
                 match SessionStore::export_jsonl(&data) {
                     Ok(text) => (text, format!("sinocode-session-{id}.jsonl")),
                     Err(e) => return format!("导出失败：{e}"),
                 }
-            } else if target.ends_with(".json") {
+            } else if chosen == Some("json") {
                 match SessionStore::export_json(&data) {
                     Ok(text) => (text, format!("sinocode-session-{id}.json")),
                     Err(e) => return format!("导出失败：{e}"),
                 }
-            } else if target.ends_with(".html") || target.ends_with(".htm") {
+            } else if chosen == Some("html") {
                 (
                     SessionStore::export_html(&data),
                     format!("sinocode-session-{id}.html"),
@@ -482,11 +558,15 @@ impl App {
                 )
             };
 
-            let path = if target.is_empty() {
-                PathBuf::from(&project_root).join(default_name)
-            } else {
-                PathBuf::from(&target)
-            };
+            // 落点口径：相对路径一律按**项目根**解析（与 `/import` 对齐，
+            // 注释此前写「与默认落点同源」但按进程 cwd 解析，TUI 以 `-P <根>`
+            // 启动时两者分叉，用户在 A 目录看到导出失败、B 目录冒出文件）。
+            // verbatim 前缀（`\\\\?\\D:\\...`）本身就是绝对路径，直接放行。
+            let path = resolve_export_target_path(
+                &target,
+                std::path::Path::new(&project_root),
+                &default_name,
+            );
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     if let Err(e) = std::fs::create_dir_all(parent) {
@@ -536,12 +616,23 @@ impl App {
             // 导出再导回），覆盖会销毁本机那份的后续内容。要覆盖请先删再导。
             let id = data.id.clone();
             let count = data.messages.len();
-            if store.load_existing(&id).await.ok().flatten().is_some() {
-                return format!(
-                    "会话 {id} 已存在，未覆盖。如需替换，先 `sinocode session delete {id}` 再导入，\
-                     或改用 CLI `sinocode session import {} --id <新会话ID>`。",
-                    path.display()
-                );
+            // v1.0.669：读取失败（文件损坏/IO 错误）**不得**当作「会话不存在」
+            // ——覆盖会销毁可能可修复的数据。Err 直接拒绝导入并提示，与
+            // persist_session_to 的 v1.0.662 护栏同口径。
+            match store.load_existing(&id).await {
+                Ok(Some(_existing)) => {
+                    return format!(
+                        "会话 {id} 已存在，未覆盖。如需替换，先 `sinocode session delete {id}` 再导入，\
+                         或改用 CLI `sinocode session import {} --id <新会话ID>`。",
+                        path.display()
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return format!(
+                        "读取已存在会话 {id} 失败（{e}），为避免覆盖可能可修复的数据，已拒绝导入。"
+                    );
+                }
             }
             match store.save_data(&data).await {
                 Ok(()) => format!("已导入会话 {id}（{count} 条消息）。用 /resume 打开。"),
@@ -2734,6 +2825,14 @@ impl App {
             .plan_mode
             .write()
             .unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
+        // `permission_mode` 同样有三处派生（显示源 `App.config`、工具层
+        // `executor.context().permission_mode` 句柄、`self.config` 副本）。
+        // 只改前两者会让 UI 显示档位与实际审批档位相反（真实审批源是句柄，
+        // 见 executor/approval.rs）；`/reload` 与 `/config set
+        // agent.permission_mode` 必须把句柄一并写回。
+        // 注意必须写 `cfg` 的新值：`self.config` 此时还是旧副本（替换在下面），
+        // 写旧值等于没同步。
+        self.sync_permission_mode_to_executor_handle(&cfg.agent.permission_mode);
         // 主题跟随配置：`/config set general.theme light` 后立即生效，不再等重启。
         self.theme = theme::Theme::from_config_and_env(Some(cfg.general.theme.as_str()));
         self.config = cfg.clone();
@@ -2753,6 +2852,19 @@ impl App {
         // 值；此前这里无条件置 `None`，等于用户 `reload` 一次就丢掉刚设的强度。
         // 需要回到 `agent_effort_level` 四档映射时，用 `/think auto` 显式清除。
         // 权限/沙箱规则已在各自命令里直接落盘，这里只刷新引用
+    }
+
+    /// 把 `permission_mode` 同步到工具层句柄（`/reload` / `/config set` 共用）。
+    ///
+    /// 抽成独立方法便于回归测试直接断言「配置变化 → 执行器句柄变化」——
+    /// `reload_config` 会读真实用户配置，不适合单测直接驱动。
+    pub(crate) fn sync_permission_mode_to_executor_handle(&self, mode: &str) {
+        *self
+            .executor
+            .context()
+            .permission_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = mode.to_string();
     }
 
     /// 用给定配置把 `agent.default_shell` 同步到执行器上下文（`/config set` 后立即生效）。

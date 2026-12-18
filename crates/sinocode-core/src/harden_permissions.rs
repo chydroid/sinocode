@@ -100,25 +100,33 @@ pub fn harden_directory(path: impl AsRef<Path>) -> HardenResult {
 
     // 递归硬化所有子项
     let mut failed: Vec<String> = Vec::new();
+    // 聚合口径（v1.0.669）：目录本身与所有子项都未发生实际变更（没有任何
+    // HardenResult::Hardened）时才返回 AlreadySecure，否则 HardenResult::Hardened。
+    // 旧实现两轮聚合后恒返回 Hardened，AlreadySecure 在目录级不可达，
+    // 调用方（lib.rs 的 debug 日志分支）永远走不到「已安全无需修改」分支。
+    let mut changed = !matches!(dir_result, HardenResult::AlreadySecure);
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
             let entry_path = entry.path();
-            if entry_path.is_dir() {
-                if let HardenResult::Failed(e) = harden_directory(&entry_path) {
-                    failed.push(format!("{:?}: {}", entry_path, e))
-                }
+            let entry_result = if entry_path.is_dir() {
+                harden_directory(&entry_path)
             } else {
-                if let HardenResult::Failed(e) = harden_file_owner_only(&entry_path) {
-                    failed.push(format!("{:?}: {}", entry_path, e))
-                }
+                harden_file_owner_only(&entry_path)
+            };
+            if let HardenResult::Failed(e) = entry_result {
+                failed.push(format!("{:?}: {}", entry_path, e))
+            } else if matches!(entry_result, HardenResult::Hardened) {
+                changed = true;
             }
         }
     }
 
-    if failed.is_empty() {
+    if !failed.is_empty() {
+        HardenResult::Failed(format!("部分子项硬化失败: {}", failed.join("; ")))
+    } else if changed {
         HardenResult::Hardened
     } else {
-        HardenResult::Failed(format!("部分子项硬化失败: {}", failed.join("; ")))
+        HardenResult::AlreadySecure
     }
 }
 
@@ -412,6 +420,33 @@ mod tests {
 
         let result = harden_directory(&dir);
         assert!(result.is_ok(), "目录硬化应成功: {:?}", result);
+
+        // 清理
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1.0.669：目录级 AlreadySecure 聚合口径。旧实现第二轮聚合后恒返回
+    /// Hardened，AlreadySecure 在目录级不可达（lib.rs 的 debug 日志分支死掉）。
+    /// Unix 平台：第二轮调用时目录与子项都已 0o700/0o600，必须返回
+    /// AlreadySecure；Windows 未实现真硬化，返回 Skipped，不适用本断言。
+    #[cfg(unix)]
+    #[test]
+    fn test_harden_directory_second_call_already_secure() {
+        let dir = std::env::temp_dir().join("sinocode_harden_idem_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), "{}").unwrap();
+
+        let first = harden_directory(&dir);
+        assert!(first.is_ok(), "首次硬化应成功: {:?}", first);
+
+        let second = harden_directory(&dir);
+        assert_eq!(
+            second,
+            HardenResult::AlreadySecure,
+            "二次调用应已安全返回 AlreadySecure 而非空转 Hardened: {:?}",
+            second
+        );
 
         // 清理
         let _ = std::fs::remove_dir_all(&dir);

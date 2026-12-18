@@ -61,4 +61,29 @@ describe("activeFileLink 路径工具", () => {
     ]);
     expect(ancestorChainOfPath("D:\\proj\\src", 5)).toEqual([]);
   });
+
+  // v1.0.669：归一化必须先截末尾斜杠再判盘符，会让 `"D:/"` 变成 `"D:"`、
+  // 正则不再命中、rootKey 失去分隔符——根目录内任何文件的前缀匹配整体失效。
+  // 盘符根与文件系统根必须保留末尾斜杠。
+  it("盘符根 / 文件系统根保留末尾斜杠，其余仍去尾斜杠", () => {
+    expect(normalizePathForCompare("D:/")).toBe("d:/");
+    expect(normalizePathForCompare("d:/")).toBe("d:/");
+    expect(normalizePathForCompare("D:/proj/")).toBe("d:/proj");
+    expect(normalizePathForCompare("/")).toBe("/");
+    expect(normalizePathForCompare("/proj/")).toBe("/proj");
+    expect(normalizePathForCompare("//server/share/")).toBe("//server/share");
+  });
+
+  it("根目录内文件的 relativePathUnderRoot 不因根斜杠丢失而失效", () => {
+    // 根是盘符根：rootKey 必须带尾斜杠，否则 startsWith(`${rootKey}/`) 匹配不到
+    expect(relativePathUnderRoot("D:/a.rs", "D:/")).toEqual(["a.rs"]);
+    expect(relativePathUnderRoot("D:/proj/a.rs", "D:/")).toEqual([
+      "proj",
+      "a.rs",
+    ]);
+    // 根是文件系统根
+    expect(relativePathUnderRoot("/a.rs", "/")).toEqual(["a.rs"]);
+    // 根自身返回空数组
+    expect(relativePathUnderRoot("D:/", "D:/")).toEqual([]);
+  });
 });

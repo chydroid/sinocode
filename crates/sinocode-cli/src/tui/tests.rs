@@ -6724,26 +6724,28 @@ fn session_picker_ctrl_r_renames_selected_session() {
     );
 }
 
+/// 会话选择器测试用的最小 SessionMetadata 构造器
+fn picker_meta(id: &str) -> sinocode_core::session_store::SessionMetadata {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    let dt = chrono::Utc.timestamp_opt(1, 0).unwrap();
+    sinocode_core::session_store::SessionMetadata {
+        id: id.into(),
+        title: Some(id.into()),
+        created_at: dt,
+        updated_at: dt,
+        status: SessionStatus::Completed,
+        message_count: 1,
+        model: "m".into(),
+        parent_session_id: None,
+        project_root: None,
+    }
+}
+
 /// 会话选择器：Ctrl+D 需二次确认（n 取消不动、y 确认移除）
 #[test]
 fn session_picker_ctrl_d_requires_confirmation_before_delete() {
-    use chrono::TimeZone;
-    use sinocode_core::session::SessionStatus;
-    use sinocode_core::session_store::SessionMetadata;
-    fn m(id: &str) -> SessionMetadata {
-        let dt = chrono::Utc.timestamp_opt(1, 0).unwrap();
-        SessionMetadata {
-            id: id.into(),
-            title: Some(id.into()),
-            created_at: dt,
-            updated_at: dt,
-            status: SessionStatus::Completed,
-            message_count: 1,
-            model: "m".into(),
-            parent_session_id: None,
-            project_root: None,
-        }
-    }
+    let m = picker_meta;
     let mut app = test_app();
     app.handle_app_event(AppEvent::SessionPickerReady {
         sessions: vec![m("s1"), m("s2")],
@@ -6772,6 +6774,46 @@ fn session_picker_ctrl_d_requires_confirmation_before_delete() {
     assert!(picker.prompt.is_none());
     assert_eq!(picker.sessions.len(), 1);
     assert_eq!(picker.visible.len(), 1);
+}
+
+/// 删除的是当前会话：App 状态必须同步清空，否则骨架（ titles）/清理成功后
+/// persist_session_to 会把新状态原样写回复活文件（v1.0.669 修复）。
+#[test]
+fn session_picker_delete_resets_current_session_state() {
+    use sinocode_models::types::ChatMessage;
+    let m = picker_meta;
+    let mut app = test_app();
+    app.session_id = Some("s1".into());
+    app.session_title = Some("当前".into());
+    app.messages.push(ChatMessage::user("待删对话正文"));
+
+    app.handle_app_event(AppEvent::SessionPickerReady {
+        sessions: vec![m("s1"), m("s2")],
+    });
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.handle_key_event(ctrl(KeyCode::Char('d')), &tx);
+    app.handle_key_event(key(KeyCode::Char('y')), &tx);
+
+    assert_eq!(app.session_id, None, "当前会话被删后 session_id 必须清空");
+    assert_eq!(app.session_title, None);
+    assert!(app.messages.is_empty(), "删除当前会话后消息历史必须清空");
+
+    // 删除非当前会话：状态不受影响
+    let mut app2 = test_app();
+    app2.session_id = Some("s2".into());
+    app2.messages.push(ChatMessage::user("当前对话正文"));
+    app2.handle_app_event(AppEvent::SessionPickerReady {
+        sessions: vec![m("s1"), m("s2")],
+    });
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app2.handle_key_event(ctrl(KeyCode::Char('d')), &tx);
+    app2.handle_key_event(key(KeyCode::Char('y')), &tx);
+    assert_eq!(
+        app2.session_id,
+        Some("s2".into()),
+        "删的是当前会话时才清状态"
+    );
+    assert_eq!(app2.messages.len(), 1, "当前对话不受影响");
 }
 
 /// HTML 导出：独立文档、正文转义、思考与工具调用折进 details
@@ -7073,6 +7115,95 @@ fn reload_config_syncs_plan_mode_to_executor_handle() {
             .read()
             .unwrap_or_else(|e| e.into_inner()),
         "工具层句柄必须与 App 字段同源"
+    );
+}
+
+/// `/reload` / `/config set` 后 permission_mode 必须同步到工具层句柄。
+/// v1.0.669：旧实现 reload_config 不写回句柄，运行中改权限要重启才生效。
+#[test]
+fn sync_permission_mode_to_executor_handle_updates_handle() {
+    let app = test_app();
+    let before = app
+        .executor
+        .context()
+        .permission_mode
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    app.sync_permission_mode_to_executor_handle("unlimited");
+    let after = app
+        .executor
+        .context()
+        .permission_mode
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(after, "unlimited");
+    assert_ne!(after, before, "句柄必须真的被改写，而不是保持旧值");
+}
+
+/// `/export` 只敲 `--html`：选格式 + 用默认名，不得写出名叫 `--html` 的
+/// markdown 文件；扩展名推断大小写不敏感；多余参数忽略。
+#[test]
+fn parse_export_args_selects_flag_format_without_filename() {
+    use super::commands::{infer_export_format, parse_export_args};
+    let (flag, target) = parse_export_args("--html");
+    assert_eq!(flag, Some("html"));
+    assert_eq!(target, "", "旗标没跟文件名时 target 应为空（用默认名）");
+    assert_eq!(infer_export_format(flag, &target), Some("html"));
+
+    let (flag, target) = parse_export_args("--HTML out.html");
+    assert_eq!(flag, Some("html"), "旗标大小写不敏感");
+    assert_eq!(target, "out.html");
+
+    let (flag, target) = parse_export_args("backup.JSONL");
+    assert_eq!(flag, None);
+    assert_eq!(target, "backup.JSONL");
+    assert_eq!(
+        infer_export_format(None, &target),
+        Some("jsonl"),
+        "扩展名推断大小写不敏感"
+    );
+
+    let (flag, _) = parse_export_args("--json extra words");
+    assert_eq!(flag, Some("json"), "多余参数忽略，旗标仍生效");
+}
+
+/// 导出落点：相对路径按项目根解析（不再按进程 cwd），绝对路径原样放行。
+#[test]
+fn resolve_export_target_uses_project_root_not_cwd() {
+    use super::commands::resolve_export_target_path;
+    let root = std::path::Path::new("D:/proj");
+    assert_eq!(
+        resolve_export_target_path("", root, "sinocode-session-s.jsonl"),
+        std::path::PathBuf::from("D:/proj/sinocode-session-s.jsonl"),
+        "空文件名应落在项目根下"
+    );
+    assert_eq!(
+        resolve_export_target_path("exports/x.html", root, "d.html"),
+        std::path::PathBuf::from("D:/proj/exports/x.html"),
+        "相对路径按项目根解析，不按进程 cwd"
+    );
+}
+
+/// v1.0.669：`/import` 读取失败（文件损坏/IO 错误）不得当「会话不存在」覆盖。
+/// cmd_import 直连真实 SessionStore，无法端到端单测，走源码契约：导入分支
+/// 必须用 load_existing 三态 match，不得再 `load().is_ok()`。
+#[test]
+fn tui_import_uses_load_existing_not_load_is_ok() {
+    let source = include_str!("commands.rs");
+    let import_block = &source[source.find("fn cmd_import").expect("应能找到 cmd_import")..];
+    assert!(
+        import_block.contains("load_existing"),
+        "cmd_import 必须走 load_existing 三态而不是 load().is_ok()"
+    );
+    assert!(
+        !import_block.contains("store.load(&data.id)"),
+        "导入分支不得再用 store.load 判存在"
+    );
+    assert!(
+        import_block.contains("已存在，未覆盖"),
+        "Err 分支必须明确拒绝而不是静默继续"
     );
 }
 

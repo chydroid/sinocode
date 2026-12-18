@@ -1452,12 +1452,26 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
             }
             match SessionStore::default_path() {
                 Ok(store) => {
-                    if store.load(&data.id).await.is_ok() {
-                        println!(
-                            "[错误] 会话 {} 已存在，未覆盖。请用 --id 指定新的会话 ID。",
-                            data.id
-                        );
-                        return Ok(());
+                    // v1.0.669：`load().is_ok()` 把「文件不存在」与「文件损坏/IO
+                    // 失败」混为一谈——损坏时 Err 会被当成不存在而覆盖写入，销毁
+                    // 可能可修复的数据。改用 `load_existing` 三态：Err 一律拒绝。
+                    match store.load_existing(&data.id).await {
+                        Ok(Some(_existing)) => {
+                            println!(
+                                "[错误] 会话 {} 已存在，未覆盖。请用 --id 指定新的会话 ID。",
+                                data.id
+                            );
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            println!(
+                                "[错误] 读取已存在会话 {} 失败（{}），为避免覆盖可能可修复的数据，已拒绝导入。",
+                                data.id,
+                                e
+                            );
+                            return Ok(());
+                        }
                     }
                     match store.save_data(&data).await {
                         Ok(()) => {
@@ -2752,5 +2766,33 @@ mod audit_tests {
         assert!(validate_permission_mode("full").is_ok());
         assert!(validate_permission_mode("recommended").is_ok());
         assert!(validate_permission_mode("yolo").is_err());
+    }
+
+    /// v1.0.669：`session import` 读取失败（文件损坏/IO 错误）不得当
+    ///「会话不存在」覆盖——会销毁可能可修复的数据。`handle_session` 直连
+    /// 真实 SessionStore，无法端到端单测，走源码契约：导入分支必须用
+    /// `load_existing` 三态 match，不得再 `load().is_ok()`。
+    #[test]
+    fn session_import_uses_load_existing_not_load_is_ok() {
+        let source = include_str!("commands.rs");
+        let start = source
+            .find("SessionAction::Import")
+            .expect("应能找到 Import 分支");
+        let end = source[start..]
+            .find("SessionAction::Tree")
+            .expect("应能找到 Tree 分支结束锚点");
+        let import_block = &source[start..start + end];
+        assert!(
+            import_block.contains("load_existing"),
+            "导入分支必须走 load_existing 三态而不是 load().is_ok()"
+        );
+        assert!(
+            !import_block.contains("store.load(&data.id)"),
+            "导入分支不得再用 store.load 判存在"
+        );
+        assert!(
+            import_block.contains("已拒绝导入"),
+            "Err 分支必须明确拒绝导入而不是静默覆盖"
+        );
     }
 }
