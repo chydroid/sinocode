@@ -2201,7 +2201,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               <p className="text-xs text-text-secondary">
                 {configuredProviders.length === 0
                   ? "欢迎使用 SinoCode！请通过下方向导完成首次模型配置（仅需 3 步）。"
-                  : "修改配置后点击底部「保存」按钮，系统会先测试连接，连接成功才会保存配置。"}
+                  : "文本模型是本项目运行的必要条件，至少要配置一个可用的文本大模型。"}
               </p>
             </div>
 
@@ -4725,6 +4725,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               </button>
             </div>
             <div className="p-5 space-y-4">
+              {/* 保存流程提示：放在本对话框而非模型设置页——它描述的是这里「保存修改」按钮的行为 */}
+              <p className="text-2xs text-text-tertiary">
+                修改配置后点击底部「保存」按钮，系统会先测试连接，连接成功才会保存配置。
+              </p>
               {/* 提供商类型 */}
               <div>
                 <label className="block text-xs text-text-secondary mb-1">提供商类型</label>
