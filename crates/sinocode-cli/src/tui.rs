@@ -7667,9 +7667,11 @@ pub async fn run_tui(
         std::path::Path::new(&executor.context().working_dir),
     );
     let keymap_diagnostics = keymap.diagnostics.clone();
+    sinocode_core::startup_profile::mark("tui_keymap_loaded");
 
     // 初始化终端
     let _guard = TerminalGuard::init()?;
+    sinocode_core::startup_profile::mark("tui_terminal_ready");
     // 窗口标题：启动时还没有会话标题，显示 TUI 默认标题。
     crate::terminal_title::sync_terminal_title(crate::terminal_title::CliSurface::Tui, None);
 
@@ -7818,6 +7820,7 @@ pub async fn run_tui(
     } else {
         tracing::warn!("TUI 无法初始化会话存储，跳过任务图");
     }
+    sinocode_core::startup_profile::mark("tui_app_assembled");
 
     // 创建事件 channel
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
@@ -7916,6 +7919,7 @@ pub async fn run_tui(
     // 全量重建」降到「事件驱动」。触发重绘的时机：终端事件（键/粘贴/鼠标/resize）、
     // 应用事件（流式/工具/审批）、任务图推送、排队消息被提交。
     let mut dirty = true; // 首帧必画
+    let mut first_frame_drawn = false;
     loop {
         if dirty {
             // 终端程序状态：只在状态映射变化时写 OSC（draw 之外，避免与
@@ -7939,6 +7943,12 @@ pub async fn run_tui(
                 frame_info = render::ui(f, &app);
             })?;
             app.note_frame(frame_info);
+            if !first_frame_drawn {
+                first_frame_drawn = true;
+                sinocode_core::startup_profile::mark("tui_first_frame");
+                sinocode_core::startup_profile::report_to_log();
+                sinocode_core::startup_profile::report_to_file();
+            }
             dirty = false;
         }
 

@@ -97,6 +97,19 @@ pub fn report_to_log() {
     }
 }
 
+/// 把启动性能报告写到一个文件（TUI 模式下日志缓冲可能因强杀丢失，
+/// 启动耗时诊断需要一份确定落盘的副本）。
+///
+/// 路径固定 `~/.sinocode/startup-timing.log`，每次启动覆盖（只关心最近一次）。
+pub fn report_to_file() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let dir = home.join(".sinocode");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("startup-timing.log"), report());
+}
+
 /// 获取启动总耗时（秒）
 pub fn total_elapsed_secs() -> Option<f64> {
     let profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());

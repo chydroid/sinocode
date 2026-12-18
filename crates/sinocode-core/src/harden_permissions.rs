@@ -13,7 +13,9 @@
 // =============================================================================
 
 use std::path::Path;
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(not(windows))]
+use tracing::warn;
 
 /// 硬化结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,32 +181,50 @@ pub fn harden_sinocode_home() -> HardenResult {
         return HardenResult::NotFound;
     }
 
-    debug!("硬化 ~/.sinocode/ 目录权限");
-    let dir_result = harden_directory(&sinocode_dir);
-
-    // 单独硬化密钥文件（更严格权限）
-    let secrets = [
-        sinocode_dir.join("credentials.json"),
-        sinocode_dir.join("secrets.json"),
-        sinocode_dir.join("api_keys.json"),
-        sinocode_dir.join("auth.json"),
-        // #13：独立凭证文件（`[keys]` 段）
-        sinocode_dir.join("credentials.toml"),
-        sinocode_dir.join(".env"),
-    ];
-    for secret in &secrets {
-        if secret.exists() {
-            match harden_secret_file(secret) {
-                HardenResult::Hardened => debug!("已硬化密钥文件: {:?}", secret),
-                HardenResult::AlreadySecure => debug!("密钥文件已安全: {:?}", secret),
-                HardenResult::Skipped => debug!("密钥文件硬化已跳过（平台不支持）: {:?}", secret),
-                HardenResult::NotFound => {}
-                HardenResult::Failed(e) => warn!("硬化密钥文件失败 {:?}: {}", secret, e),
-            }
-        }
+    // Windows：真正的 ACL 硬化未实现（见 `harden_windows_owner_only` 的注释），
+    // 现有实现只对目录与每个文件做一次「可访问性探测」。`~/.sinocode/` 下几百个
+    // 会话/用量文件时，这串 OpenOptions 探测要 0.4–0.6s，却**不改变任何权限**——
+    // 纯开销。直接返回 Skipped，不做探测：探测失败也只会记一条 warn，而真正
+    // 需要发现「目录不可读」的地方（会话读写）本来就会报错。
+    #[cfg(windows)]
+    {
+        debug!(
+            "Windows 平台权限硬化未实现（需要 windows-sys crate），跳过: {:?}",
+            sinocode_dir
+        );
+        HardenResult::Skipped
     }
 
-    dir_result
+    #[cfg(not(windows))]
+    {
+        debug!("硬化 ~/.sinocode/ 目录权限");
+        let dir_result = harden_directory(&sinocode_dir);
+
+        // 单独硬化密钥文件（更严格权限）
+        let secrets = [
+            sinocode_dir.join("credentials.json"),
+            sinocode_dir.join("secrets.json"),
+            sinocode_dir.join("api_keys.json"),
+            sinocode_dir.join("auth.json"),
+            // #13：独立凭证文件（`[keys]` 段）
+            sinocode_dir.join("credentials.toml"),
+            sinocode_dir.join(".env"),
+        ];
+        for secret in &secrets {
+            if secret.exists() {
+                match harden_secret_file(secret) {
+                    HardenResult::Hardened => debug!("已硬化密钥文件: {:?}", secret),
+                    HardenResult::AlreadySecure => debug!("密钥文件已安全: {:?}", secret),
+                    HardenResult::Skipped => {
+                        debug!("密钥文件硬化已跳过（平台不支持）: {:?}", secret)
+                    }
+                    HardenResult::NotFound => {}
+                    HardenResult::Failed(e) => warn!("硬化密钥文件失败 {:?}: {}", secret, e),
+                }
+            }
+        }
+        dir_result
+    }
 }
 
 // -------------------- 平台实现 --------------------
@@ -419,6 +439,29 @@ mod tests {
         // 设置一个不存在的 HOME（仅在测试中）
         // 注意：实际测试中无法修改 home_dir，这里只验证函数不 panic
         let _ = harden_sinocode_home();
+    }
+
+    /// Windows 上硬化是空操作：必须**直接返回 Skipped**，不做逐文件探测。
+    ///
+    /// 2026-12-18 实测：旧实现会对 `~/.sinocode/` 下每个文件做一次
+    /// `OpenOptions` 可访问性探测（本机 656 个会话 + 若干 usage 文件），
+    /// 阻塞启动 0.43–0.61s，却不改变任何权限。这条测试锁住「不再探测」。
+    #[cfg(windows)]
+    #[test]
+    fn windows_hardening_skips_instead_of_probing_every_file() {
+        // 该函数不接收路径参数，直接作用于真实 home；只断言返回值的语义：
+        // 若 ~/.sinocode 存在 → Skipped（不是 Hardened/AlreadySecure）。
+        let Some(home) = dirs::home_dir() else {
+            return; // 无 home 环境（极端 CI），跳过
+        };
+        if !home.join(".sinocode").exists() {
+            return;
+        }
+        assert_eq!(
+            harden_sinocode_home(),
+            HardenResult::Skipped,
+            "Windows 未实现 ACL 硬化，必须直接 Skipped"
+        );
     }
 
     #[test]

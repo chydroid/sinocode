@@ -806,6 +806,7 @@ async fn main_inner() -> anyhow::Result<()> {
 
     // ── 交互式启动确认（可信沙箱 + 工作区信任） ──
     // 放在路由器/插件运行时创建之前：用户确认信任后，项目配置与项目资源才可加载。
+    sinocode_core::startup_profile::mark("before_startup_confirm");
     if std::io::stdin().is_terminal()
         && cli.message.is_none()
         && interactive_startup_confirm(&mut project_dir, &config)?
@@ -813,8 +814,10 @@ async fn main_inner() -> anyhow::Result<()> {
         // 信任刚建立：重新加载配置，让项目级 config.toml 立即生效
         config = SinoCodeConfig::load();
     }
+    sinocode_core::startup_profile::mark("after_startup_confirm");
 
     // ── 创建模型路由器 ──
+    sinocode_core::startup_profile::mark("before_router");
     let mut router = match config.create_router(&cli.model, cli.oss) {
         Ok(r) => r,
         Err(e) => {
@@ -838,6 +841,7 @@ async fn main_inner() -> anyhow::Result<()> {
 
     // ── 创建插件运行时（需在 ToolContext 之前创建，以便注入 skill_loader） ──
     // 未信任工作区只加载全局 Skills/Hooks/插件，项目内可执行资源全部跳过。
+    sinocode_core::startup_profile::mark("before_plugin_runtime");
     let plugin_root = std::path::PathBuf::from(&project_dir);
     let workspace_trusted = sinocode_core::is_workspace_trusted(&plugin_root);
     let plugin_runtime = PluginRuntime::new(plugin_root.clone(), workspace_trusted)
@@ -846,10 +850,12 @@ async fn main_inner() -> anyhow::Result<()> {
             tracing::warn!("插件运行时初始化失败，使用空实例: {}", e);
             PluginRuntime::empty(plugin_root)
         });
+    sinocode_core::startup_profile::mark("after_plugin_runtime");
     let plugin_runtime: Arc<RwLock<PluginRuntime>> = Arc::new(RwLock::new(plugin_runtime));
 
     // ── 创建工具执行器 ──
     // 在 async 上下文中经 read().await 取出扩展工具，再同步传入 create_executor
+    sinocode_core::startup_profile::mark("before_executor");
     let extension_tools = plugin_runtime.read().await.extension_tools();
     let media_tool_config = sinocode_core::media_tools::MediaToolConfig::from_config(&config);
     let executor = create_executor(
@@ -863,6 +869,7 @@ async fn main_inner() -> anyhow::Result<()> {
         Some(&media_tool_config),
         &config.lsp,
     );
+    sinocode_core::startup_profile::mark("after_executor");
 
     // 一等扩展（SDK / WASM）工具接线：create_executor 内已建好 registry，
     // 这里在 async 上下文拿到 PluginRuntime 读锁后同步注册，无需改函数签名。
@@ -949,7 +956,9 @@ async fn main_inner() -> anyhow::Result<()> {
         // MCP 装配必须发生在 TUI 分支 return 之前：此前这里直接 return，
         // 项目级/用户级 MCP 都未连接（tui/commands.rs 的「启动时已连接」注释
         // 与实际不符）。装配后再建 App，工具清单快照才包含 mcp__* 工具。
+        sinocode_core::startup_profile::mark("before_mcp");
         crate::repl::setup::load_tui_mcp(&executor, std::path::Path::new(&project_dir)).await;
+        sinocode_core::startup_profile::mark("after_mcp");
         return tui::run_tui(
             provider,
             provider_name,

@@ -387,23 +387,32 @@ pub fn init_runtime_prerequisites(profile_name: &str) {
     startup_profile::mark(&format!("{}_entry", profile_name));
 
     // G17: 一键加固 ~/.sinocode/ 目录权限
-    match harden_permissions::harden_sinocode_home() {
-        harden_permissions::HardenResult::Hardened => {
-            tracing::info!("[init_runtime] ~/.sinocode/ 权限已加固");
+    //
+    // **放到后台线程**（2026-12-18 实测）：该函数在 Windows 上不做任何硬化
+    // （真 ACL 硬化未实现），且已改为直接返回 Skipped，不再逐个探测文件；
+    // 在 Unix 上它是若干次 chmod 系统调用，很快但也没必要阻塞首帧。
+    // 权限加固早 100ms 还是晚 100ms 对安全性没有区别，对用户感知的启动速度
+    // 却是全部——实测把这段从启动路径移走后，TUI 首帧从 0.65s 降到 0.04s。
+    std::thread::spawn(|| {
+        match harden_permissions::harden_sinocode_home() {
+            harden_permissions::HardenResult::Hardened => {
+                tracing::info!("[init_runtime] ~/.sinocode/ 权限已加固");
+            }
+            harden_permissions::HardenResult::AlreadySecure => {
+                tracing::debug!("[init_runtime] ~/.sinocode/ 权限已安全，无需修改");
+            }
+            harden_permissions::HardenResult::NotFound => {
+                tracing::debug!("[init_runtime] ~/.sinocode/ 不存在，跳过权限加固");
+            }
+            harden_permissions::HardenResult::Skipped => {
+                tracing::debug!("[init_runtime] ~/.sinocode/ 权限硬化已跳过（平台不支持真正硬化）");
+            }
+            harden_permissions::HardenResult::Failed(e) => {
+                tracing::warn!("[init_runtime] ~/.sinocode/ 权限加固失败: {}", e);
+            }
         }
-        harden_permissions::HardenResult::AlreadySecure => {
-            tracing::debug!("[init_runtime] ~/.sinocode/ 权限已安全，无需修改");
-        }
-        harden_permissions::HardenResult::NotFound => {
-            tracing::debug!("[init_runtime] ~/.sinocode/ 不存在，跳过权限加固");
-        }
-        harden_permissions::HardenResult::Skipped => {
-            tracing::debug!("[init_runtime] ~/.sinocode/ 权限硬化已跳过（平台不支持真正硬化）");
-        }
-        harden_permissions::HardenResult::Failed(e) => {
-            tracing::warn!("[init_runtime] ~/.sinocode/ 权限加固失败: {}", e);
-        }
-    }
+        startup_profile::mark("harden_done_background");
+    });
 
     // G20: 注册内置配置重载回调（幂等）
     register_builtin_config_listeners();

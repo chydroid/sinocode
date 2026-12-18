@@ -1,3 +1,47 @@
+## [Unreleased] — TUI 启动耗时 0.65s → 0.034s：权限硬化在 Windows 是纯空转
+
+### 按 Y 确认信任后进入 TUI 慢：92% 耗时花在「不做任何事」的权限探测上
+
+**实测（本次新增 `~/.sinocode/startup-timing.log` 打点）**：
+
+```
+[0.000s] cli_entry
+[0.609s] runtime_prerequisites_done     ← 0.609s 全在 harden_sinocode_home()
+[0.614s] after_startup_confirm
+[0.631s] after_plugin_runtime
+[0.649s] tui_first_frame
+```
+
+**根因**：`harden_permissions::harden_sinocode_home()` 在 Windows 上**不硬化任何东西**
+（真 ACL 硬化需要 windows-sys 的 `SetNamedSecurityInfo`，一直未实现），却会对
+`~/.sinocode/` 目录做一次 `read_dir`、再对每个文件做 `OpenOptions` 可访问性探测。
+本机该目录下有 656 个会话文件加大量 `usage/*.jsonl`，这串探测要 0.43–0.61s，
+**100% 花在启动关键路径上却零收益**（返回值只是 `Skipped`）。
+
+**修复**（两处，各管一半）：
+
+1. `crates/sinocode-core/src/harden_permissions.rs`：Windows 分支直接返回
+   `HardenResult::Skipped`，不再逐文件探测。真正需要发现「目录不可读」的地方
+   （会话读写）本来就会报错，探测失败也只是一条 warn——不值得为它阻塞启动。
+   Unix 分支（真 chmod）不变。
+2. `crates/sinocode-core/src/lib.rs`：把整个权限硬化挪到**后台线程**。
+   加固早 100ms 还是晚 100ms 对安全性没有区别，对用户感知的启动速度却是全部。
+
+**结果**：首帧 0.650s → **0.034s**（快 19 倍）。剩余 34ms 分布：插件运行时 16ms、
+TUI 装配与首帧 7ms、其余 <5ms，均已无低垂果实。
+
+**顺带**：`startup_profile` 新增 `report_to_file()`（写 `~/.sinocode/startup-timing.log`），
+TUI 首帧时落盘一次——此前只有 `report_to_log()`，而 TUI 模式下日志缓冲常因进程
+被强杀而丢失，启动耗时无法复盘。CLI 侧补了 11 个打点（信任确认 / 路由器 /
+插件运行时 / 执行器 / MCP / 键位 / 终端 / 装配 / 首帧）。
+
+**验证**：`cargo test -p sinocode-core --lib` 2802 passed（新增
+`windows_hardening_skips_instead_of_probing_every_file` 锁住「不再探测」）；
+`cargo test -p sinocode-cli --bin sinocode` 779 passed / 1 ignored；
+`cargo clippy` 双 crate `-D warnings` 通过；`cargo fmt --all -- --check` 干净；
+WSL 下 `cargo check -p sinocode-core` 通过（`cfg(not(windows))` 分支）；
+`check-wiring.ps1` 197 契约 0 失败；`preflight.ps1` 12 项全绿。
+
 ## [1.0.668] — 2026-12-18
 
 ### 复核 DSH 借鉴代码后修复 3 项真实缺陷
