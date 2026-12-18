@@ -323,6 +323,48 @@ describe("资源管理器与当前文件联动", () => {
     expect(isRowActive("run_command.rs")).toBe(true);
   });
 
+  it("后端返回 Windows verbatim 路径时，普通路径与 verbatim 路径都能展开并高亮", async () => {
+    // 真实后端 list_files 经 validate_path_within_root canonicalize 后，
+    // entry.path() 在 Windows 上是 `\\?\D:\proj\src`（带 verbatim 前缀），
+    // 而项目根 / 编辑器标签可能是普通路径。两者必须归一化成同一个比较键。
+    const dirs: Record<string, Array<{ name: string; is_dir: boolean; path: string }>> = {
+      "D:/proj": [
+        dir("\\\\?\\D:\\proj\\src"),
+        dir("\\\\?\\D:\\proj\\docs"),
+      ],
+      "\\\\?\\D:\\proj\\src": [file("\\\\?\\D:\\proj\\src\\run_command.rs")],
+      "\\\\?\\D:\\proj\\docs": [file("\\\\?\\D:\\proj\\docs\\guide.md")],
+    };
+    vi.mocked(invoke).mockImplementation(((cmd: string, args?: unknown) => {
+      if (cmd === "get_config") return { project_root: ROOT, recent_projects: [] };
+      if (cmd === "list_files") {
+        const path = (args as { path?: string } | undefined)?.path ?? "";
+        return dirs[path] ?? [];
+      }
+      return undefined;
+    }) as never);
+
+    render(<FileTree />);
+    await screen.findByText("src");
+
+    act(() => {
+      setActiveFileLink("D:/proj/src/run_command.rs");
+    });
+
+    await waitFor(() => expect(screen.getByText("run_command.rs")).toBeInTheDocument());
+    expect(rowOf("src")).toHaveAttribute("aria-expanded", "true");
+    expect(isRowActive("run_command.rs")).toBe(true);
+
+    // 从文件树点击文件时编辑器标签带的就是 verbatim 路径
+    act(() => {
+      setActiveFileLink("\\\\?\\D:\\proj\\docs\\guide.md");
+    });
+    await waitFor(() => expect(screen.getByText("guide.md")).toBeInTheDocument());
+    expect(rowOf("docs")).toHaveAttribute("aria-expanded", "true");
+    expect(rowOf("src")).toHaveAttribute("aria-expanded", "false");
+    expect(isRowActive("guide.md")).toBe(true);
+  });
+
   it("目标目录尚未创建时仍展开已存在的祖先目录", async () => {
     // src 已存在、src/newdir 还没有：不能因为叶子目录缺失就整体丢弃展开集合，
     // 否则 src 也会被收起，用户看不到任何上下文。

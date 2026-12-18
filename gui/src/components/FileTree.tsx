@@ -339,10 +339,20 @@ const FileTreeNode = memo(function FileTreeNode({
     !entry.is_dir &&
     activeFileKey !== null &&
     normalizePathForCompare(entry.path) === activeFileKey;
+  const rowRef = useRef<HTMLDivElement | null>(null);
+
+  // 当前文件行滚动到可见区域：目录展开后目标行可能在可视区外，
+  // 仅靠展开 + 高亮仍要用户手动找，长目录尤其明显。
+  useEffect(() => {
+    if (isActiveFile) {
+      rowRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [isActiveFile]);
 
   return (
     <div key={entry.path}>
       <div
+        ref={rowRef}
         className={`group flex items-center gap-1.5 px-2 py-[3px] cursor-pointer text-[13px] ${
           isActiveFile
             ? "file-tree-active-file"
@@ -378,7 +388,7 @@ const FileTreeNode = memo(function FileTreeNode({
             {getFileIcon(entry.name)}
           </>
         )}
-        <span className="truncate ml-1 text-text group-hover:text-text">{entry.name}</span>
+        <span className="truncate ml-1">{entry.name}</span>
       </div>
       {/* 递归渲染子目录 */}
       {entry.is_dir && isExpanded && dirChildren.has(entry.path) && (
@@ -1250,10 +1260,9 @@ export default function FileTree() {
 
   return (
     <div className="flex flex-col h-full">
-      {/* 标题栏 */}
+      {/* 标题栏（不显示「资源管理器」标题文字，只保留右侧操作按钮） */}
       <div className="panel-header">
-        <span>资源管理器</span>
-        <div className="flex gap-1">
+        <div className="flex gap-1 ml-auto">
           <button
             className="rounded-md p-1.5 text-text-tertiary hover:text-text hover:bg-surface-hover transition-colors"
             title="新建文件"

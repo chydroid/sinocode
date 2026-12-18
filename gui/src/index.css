@@ -74,9 +74,9 @@
   --gold-sweep-base: #facc15;
   --gold-sweep-highlight: #fff8d6;
 
-  /* 文件树当前文件高亮（深色主题：深青色） */
+  /* 文件树当前文件高亮（深色主题：深青底 + 白字） */
   --file-tree-active-bg: #0f4c46;
-  --file-tree-active-fg: #ccfbf1;
+  --file-tree-active-fg: #ffffff;
   --file-tree-active-border: #14b8a6;
 }
 

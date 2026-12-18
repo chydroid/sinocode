@@ -39,8 +39,17 @@ function stripVerbatimPrefix(p: string): string {
 /// 比较用的路径归一化：统一分隔符、去掉重复/末尾斜杠、去 verbatim 前缀；
 /// Windows 盘符路径按大小写不敏感处理（Linux 路径保留大小写敏感性）。
 export function normalizePathForCompare(path: string): string {
-  let p = path.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  let p = path.trim().replace(/\\/g, "/");
+  // 必须在折叠重复斜杠之前去 verbatim 前缀：`\\?\D:\...` 先变成 `//?/D:/...`，
+  // 若先折叠就会被压成 `/?/D:/...`，前缀识别失效，导致后端 canonicalize 产出的
+  // 条目路径（`\\?\D:\...`）与前端普通路径永远不相等。
   p = stripVerbatimPrefix(p);
+  if (p.startsWith("//")) {
+    // UNC 根保留开头的 `//`，只折叠其余重复斜杠
+    p = "//" + p.slice(2).replace(/\/+/g, "/");
+  } else {
+    p = p.replace(/\/+/g, "/");
+  }
   if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
   if (/^[A-Za-z]:\//.test(p) || p.startsWith("//")) p = p.toLowerCase();
   return p;
@@ -56,17 +65,35 @@ function isAbsolutePath(path: string): boolean {
 
 /// 把任意路径解析成绝对路径（统一 `/` 分隔符并消解 `.` / `..`）。
 /// 相对路径基于 basePath 解析；缺少 basePath 时返回 null。
+/// 兼容 Windows verbatim 前缀（`\\?\D:\...` / `\\?\UNC\...`）与 UNC 根。
 export function resolvePathForLink(path: string, basePath?: string): string | null {
   let s = path.trim().replace(/\\/g, "/");
   if (!s) return null;
+  s = stripVerbatimPrefix(s);
   if (!isAbsolutePath(s)) {
     if (!basePath) return null;
-    s = `${basePath.trim().replace(/\\/g, "/").replace(/\/+$/, "")}/${s}`;
+    const base = stripVerbatimPrefix(
+      basePath.trim().replace(/\\/g, "/")
+    ).replace(/\/+$/, "");
+    if (!base) return null;
+    s = `${base}/${s}`;
   }
   let prefix = "";
+  let rootSlash = false;
   if (/^[A-Za-z]:\//.test(s)) {
     prefix = s.slice(0, 2);
     s = s.slice(2);
+  } else if (s.startsWith("//")) {
+    const rest = s.slice(2).split("/").filter(Boolean);
+    if (rest.length >= 2) {
+      prefix = `//${rest[0]}/${rest[1]}`;
+      s = `/${rest.slice(2).join("/")}`;
+    } else {
+      prefix = `//${rest.join("/")}`;
+      s = "";
+    }
+  } else if (s.startsWith("/")) {
+    rootSlash = true;
   }
   const parts: string[] = [];
   for (const seg of s.split("/")) {
@@ -77,7 +104,8 @@ export function resolvePathForLink(path: string, basePath?: string): string | nu
     }
     parts.push(seg);
   }
-  return `${prefix}/${parts.join("/")}`;
+  if (prefix) return `${prefix}/${parts.join("/")}`;
+  return `${rootSlash ? "/" : ""}${parts.join("/")}`;
 }
 
 /// 返回 filePath 相对 rootPath 的路径段（含文件名）；不在根目录内时返回 null。
@@ -104,19 +132,24 @@ export function relativePathUnderRoot(
 /// 缓存可能落后（LLM 刚建目录、树还没刷新），靠缓存遍历会拿不到祖先，
 /// 展开集合里只剩目标目录本身，子行因为没有展开的父行而不可见。
 ///
-/// 分隔符沿用 path 自身的写法（后端 `entry.path()` 在 Windows 上是 `\`），
+/// 通过从尾部逐段截断原字符串生成结果，保留原始前缀与分隔符
+/// （`\\?\D:\...`、`D:\...`、`/home/...`、`//server/share/...`），
 /// 这样产出的字符串能直接命中 `expandedDirs.has(entry.path)`。
 export function ancestorChainOfPath(path: string, depth: number): string[] {
   if (depth <= 0) return [];
-  const sep = path.includes("\\") ? "\\" : "/";
-  const parts = path.split(/[\\/]+/).filter(Boolean);
-  if (parts.length < depth) return [];
-  const splitAt = parts.length - depth;
-  let acc = parts.slice(0, splitAt).join(sep);
-  const chain: string[] = [];
-  for (const seg of parts.slice(splitAt)) {
-    acc = `${acc}${sep}${seg}`;
-    chain.push(acc);
+  const isSep = (ch: string) => ch === "\\" || ch === "/";
+  let i = path.length;
+  while (i > 0 && isSep(path[i - 1])) i--;
+  const ends: number[] = [];
+  let count = 0;
+  while (i > 0 && count < depth) {
+    const segEnd = i;
+    while (i > 0 && !isSep(path[i - 1])) i--;
+    if (i === segEnd) break;
+    ends.push(segEnd);
+    count++;
+    while (i > 0 && isSep(path[i - 1])) i--;
   }
-  return chain;
+  if (count < depth) return [];
+  return ends.reverse().map((end) => path.slice(0, end));
 }
