@@ -4,7 +4,7 @@
       "id": "session_data",
       "path": "~/.sinocode/sessions/<session_id>.json",
       "schema_version": 2,
-      "sha256": "25769f8b30d7f8f74aa002fff301e47ca15c62f97183c9749f05e073694db51b",
+      "sha256": "cb9c52c8d65a86665956a52e89d99f3eb55290728d8ddf5fd132e8018f35e4c1",
       "version_const": "crates/sinocode-core/src/session_store/mod.rs:SESSION_JSONL_VERSION"
     },
     {

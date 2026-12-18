@@ -1,3 +1,41 @@
+## [1.0.667] — 2026-12-18
+
+### 修复：持久化格式指纹门禁实红——`session_data` 样本过期 + TUI 收尾修正
+
+**根因（实测，非推测）**：`cargo test -p sinocode-core --test persistence_fingerprint` 失败，
+`session_data` 指纹与清单不一致（清单 `25769f8b…` / 实际 `cb9c52c8…`）。清单最近一次刷新是
+`b8b3913e`（#11 消息级反馈），此后 `b6dcde3d`（停滞守卫改写）从 `AgentLoopConfig` 删除了
+`no_content_timeout_secs` 字段，而该类型内嵌在 `SessionConfig` → `SessionData` 的持久化样本里。
+门禁按设计拦截了「形状变了、清单没刷新」——这正是 #15 要防的静默漂移。
+
+**修复与判定**：删除的是配置字段而非条目结构，双向兼容（旧文件多出的键被 serde 忽略；
+新文件被旧版本读取时该字段带 `serde(default = ...)` 自动取默认），`SESSION_JSONL_VERSION`
+（条目日志交换版本 2）语义不变、不递增；仅以显式刷新更新 `docs/persistence-schema.json`
+的 `session_data.sha256`，`schema_version` 保持 2。刷新后门禁 2/2 通过。
+
+**TUI 收尾修正（本轮未提交批次）**：
+- 归档段缓存签名补 `hide_thinking` 与主题明暗：此前 `Ctrl+T` / `/theme` 后只有实时段换外观，
+  压缩过的归档前缀仍按旧样式渲染（同一屏两种外观）。
+- `/fork` 选择器：生成/压缩在途时拒绝打开（避免与后台任务收尾抢历史）；选中**第一条**用户消息时
+  改为本地清空 + 正文回填，不再落盘 0 条消息的会话文件（`/resume`/`/sessions` 会按
+  `message_count > 0` 过滤掉，成为不可见垃圾）。
+- 派生前置校验：空对话拒绝派生；生成中拒绝派生（半轮消息缺 tool 配对）。
+- 打断选择器双重滚动：行已在渲染层按 `scroll_top` 跳过，`Paragraph` 不再重复 `scroll`，
+  否则光标行被顶出视口（新增 `fork_picker_scrolls_from_scroll_top_without_double_offset` 锁定）。
+- `reset_conversation_state` 清 `expanded_cards`/`focused_card`/`local_commands`/`interjections`，
+  避免跨会话残留已不存在的卡片焦点与本端回显。
+- `/import` 同 ID 已存在时拒绝覆盖（先删再导），不再静默销毁本机同名会话。
+- 会话树正文索引加上限（单会话 64 KB 正文、>400 条整份跳过，按字符边界截断），防巨型会话撑爆内存。
+- `/reload` 把 `plan_mode` 同步写回工具层句柄（三处同源）；`/theme` 在项目级覆盖时明确提示
+  「重启后可能仍按项目级生效」。生成/压缩在途时 `/reload` 拒绝执行。
+- HTML 导出：未知角色来源的 `class` 值只保留安全字符，防属性注入。
+
+**验证**：`pwsh ./scripts/preflight.ps1` 12 项全绿（169 s，含 Linux cfg clippy）；
+`cargo test -p sinocode-cli --bins tui::` 473 passed；core 靶向
+`message_feedback` 6 / `credentials` 8 / `scheduler::` 36 / `soft_interrupt` 22 /
+`replay` 2 / `persistence_fingerprint` 2 passed；tools `lsp` 8 / `tool_result_store` 17 /
+`executor::tests::part1` 134 passed；`config_schema_snapshot` 2 passed。
+
 ## [Unreleased] — TUI 对标 Pi 第二轮：Ctrl+R 历史搜索、HTML 导出、会话树正文索引、fork-at-message
 
 ### P1/P2 补齐（承接上一轮 8 项）
