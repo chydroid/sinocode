@@ -14,6 +14,7 @@
 //    而不是笼统的「暂不支持」。
 // =============================================================================
 
+use super::ForkSnapshot;
 use super::*;
 use chrono::Utc;
 use sinocode_core::session_store::{SessionData, SessionStore};
@@ -37,6 +38,25 @@ pub(super) fn help_text() -> String {
     // 底栏不再常驻键位串，完整键位表的入口必须在这里指得到。
     // 不写死具体键名：重绑后 /hotkeys 才是唯一真相。
     s.push_str("\n键位表见 /hotkeys（含权限模式循环键）。");
+    // TUI 视角的使用说明：不只列命令，也把双模式、输入/排队、本机命令、
+    // 选区复制与自定义键位这些常用操作写清楚。以下键名均为默认键位，
+    // 用户重绑后以 /hotkeys 的生效表为准（故标题里显式提示）。
+    s.push_str(
+        "\n使用技巧（默认键位，改键后以 /hotkeys 为准）：\
+         \n  · 输入框双模式：Esc 在「编辑」与「普通」间切换；普通态按 i 或 Enter 进入编辑，q 退出 TUI。\
+         \n  · 命令与参数：输入 / 开头按 Tab 补全；/help <命令> 查看单条用法与别名。\
+         \n  · 常用切换：Shift+Tab 循环权限模式；Ctrl+P 切换 Plan 模式；Ctrl+T 显示/隐藏思考块；Tab 补全（无候选时切换右侧面板）。\
+         \n  · 生成中继续输入：Enter 发送（生成中进入排队）；Ctrl+Enter 立即插话，输入为空时升级排队最早一条。\
+         \n  · 编辑按键：Delete 删后一个字符、Alt+D 删后一个词、Ctrl+W 删前一个词；Ctrl+Y 粘贴剪切内容、Alt+Y 轮换更早的剪切；Ctrl+Z 撤销。\
+         \n  · 换行：Alt+Enter 或 Ctrl+J（支持 kitty 键盘协议的终端 Shift+Enter 也可）。\
+         \n  · 本机命令：!命令 执行后结果进入模型上下文；!!命令 仅本端可见、不进上下文。\
+         \n  · 长文本：Ctrl+G 用外部编辑器编辑输入；Ctrl+V 或 Shift+Insert 粘贴（大段内容自动折叠为标记）。\
+         \n  · 选择与复制：鼠标拖选对话或输入文本，Ctrl+C 或 Ctrl+Insert 复制；Ctrl+A 全选输入框。\
+         \n  · 历史与回看：空输入时 ↑/↓ 翻输入历史；Ctrl+R 搜索历史；Ctrl+Home / Ctrl+End 跳对话首尾；/find 搜索对话。\
+         \n  · 会话选择器（/resume）：直接输入即搜索；Ctrl+R 重命名、Ctrl+D 删除（需确认）、回车载入。\
+         \n  · 派生与导出：/fork 选一条用户消息从它之前分叉（正文回填输入框）；/export x.html 导出可读网页。\
+         \n  · 自定义键位：改 ~/.sinocode/keybindings.json 或项目 .sinocode/keybindings.json，/reload 重载。",
+    );
     s
 }
 
@@ -49,6 +69,22 @@ pub(super) fn command_help(name: &str) -> Option<String> {
         if spec.name == "tasks" {
             return Some(format!(
                 "/tasks — 查看当前任务清单（todo_write 维护）\n用法：/tasks\n分类：{}\n执行：TUI 本地只读弹窗（不进模型上下文、不排队消息）\n别名：/task、/todos；同视图：/todolist（/todo）",
+                spec.category.label()
+            ));
+        }
+        // `/import` 在目录里是 Guidance（GUI 无导入入口），但 TUI 已能直接读
+        // JSONL 落盘，故详情按 TUI 的真实行为写，不让用户以为还要跳 CLI。
+        if spec.name == "import" {
+            return Some(format!(
+                "/import — 导入 JSONL 会话\n用法：/import <文件.jsonl>\n分类：{}\n执行：TUI 本地执行（相对路径按当前项目根解析；同 ID 已存在时覆盖写入；导入后用 /resume 打开）\n支持：SinoCode 导出的 JSONL 与 Pi v1–v3 会话文件",
+                spec.category.label()
+            ));
+        }
+        // `/fork` 无参在 TUI 是用户消息选择器（Pi 同款），与目录里「整段派生」
+        // 的描述不同，按 TUI 真实行为重写。
+        if spec.name == "fork" {
+            return Some(format!(
+                "/fork — 派生新会话\n用法：/fork（打开用户消息选择器，↑↓ 选、Enter 从该消息之前派生并把正文填回输入框）\n　　　/fork <标题>（整段历史派生并指定标题）\n分类：{}\n执行：TUI 本地执行（保留源会话；父会话 ID 记入会话树）",
                 spec.category.label()
             ));
         }
@@ -167,6 +203,7 @@ impl App {
             "new" => self.cmd_new(),
             "save" => self.cmd_save(args, tx),
             "export" => self.cmd_export(args, tx),
+            "import" => self.cmd_import(args, tx),
             "sessions" => self.cmd_sessions(args, tx),
             "resume" => self.cmd_resume(args, tx),
             "session" => self.push_notice(&self.session_text()),
@@ -425,6 +462,11 @@ impl App {
                     Ok(text) => (text, format!("sinocode-session-{id}.json")),
                     Err(e) => return format!("导出失败：{e}"),
                 }
+            } else if target.ends_with(".html") || target.ends_with(".htm") {
+                (
+                    SessionStore::export_html(&data),
+                    format!("sinocode-session-{id}.html"),
+                )
             } else {
                 (
                     SessionStore::export_markdown(&data),
@@ -450,6 +492,47 @@ impl App {
             }
         });
         self.push_notice("正在导出会话 …");
+    }
+
+    fn cmd_import(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
+        let target = args.trim().to_string();
+        if target.is_empty() {
+            self.push_notice(
+                "用法：/import <文件.jsonl>\n\
+                 支持 SinoCode 导出的 JSONL 与 Pi v1–v3 会话文件；导入后可用 /resume 打开。",
+            );
+            return;
+        }
+        // 相对路径按当前项目根解析（与 /export 默认落点同源）
+        let root = PathBuf::from(&self.executor.context().working_dir);
+        let path = if Path::new(&target).is_absolute() {
+            PathBuf::from(&target)
+        } else {
+            root.join(&target)
+        };
+        spawn_notice(tx, async move {
+            let text = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(e) => return format!("读取 {} 失败：{e}", path.display()),
+            };
+            let data = match SessionStore::import_jsonl(&text) {
+                Ok(data) => data,
+                Err(e) => return format!("导入失败（{}）：{e}", path.display()),
+            };
+            let store = match SessionStore::default_path() {
+                Ok(store) => store,
+                Err(e) => return format!("无法初始化会话存储：{e}"),
+            };
+            // 与 CLI `session import` 同语义：保留原 ID 与工作目录；同 ID 已存在
+            // 时按覆盖写入（save_data 本身幂等），不另生成新会话。
+            let id = data.id.clone();
+            let count = data.messages.len();
+            match store.save_data(&data).await {
+                Ok(()) => format!("已导入会话 {id}（{count} 条消息）。用 /resume 打开。"),
+                Err(e) => format!("导入后保存失败：{e}"),
+            }
+        });
+        self.push_notice("正在导入会话 …");
     }
 
     fn cmd_sessions(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
@@ -679,46 +762,23 @@ impl App {
     }
 
     fn cmd_fork(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
-        let new_id = sinocode_core::generate_session_id(None);
-        let parent = self.session_id.clone();
-        let title = if args.trim().is_empty() {
-            self.session_title
-                .clone()
-                .or_else(|| default_title(&self.messages))
-                .map(|t| format!("{t} (fork)"))
-        } else {
-            Some(args.trim().to_string())
+        // 无参 = 用户消息选择器（对标 Pi `/fork`）：选一条消息，从它之前派生，
+        // 并把该消息正文填回输入框。有参 = 保留旧语义（整段历史派生 + 指定标题）。
+        if args.trim().is_empty() {
+            self.open_fork_picker();
+            return;
+        }
+        let snapshot = ForkSnapshot {
+            messages: self.messages.clone(),
+            parent_session_id: self.session_id.clone(),
+            title: Some(args.trim().to_string()),
+            model: self.model_name.clone(),
+            project_root: self.executor.context().working_dir.clone(),
+            // fork 继承父会话的压缩状态：否则新分支带着压缩后的消息列表却没有
+            // 摘要信封，模型看不到被折叠的旧上下文，等于凭空丢掉一半历史。
+            context_snapshot: self.context_snapshot.clone(),
         };
-        let messages = self.messages.clone();
-        let model = self.model_name.clone();
-        let project_root = self.executor.context().working_dir.clone();
-        // fork 继承父会话的压缩状态：否则新分支带着压缩后的消息列表却没有
-        // 摘要信封，模型看不到被折叠的旧上下文，等于凭空丢掉一半历史。
-        let context_snapshot = self.context_snapshot.clone();
-        let new_id_for_task = new_id.clone();
-        spawn_notice(tx, async move {
-            let store = match SessionStore::default_path() {
-                Ok(store) => store,
-                Err(e) => return format!("派生失败：无法初始化会话存储（{e}）"),
-            };
-            let mut data = make_session_data(
-                &new_id_for_task,
-                title,
-                messages,
-                &model,
-                &project_root,
-                context_snapshot,
-            );
-            data.parent_session_id = parent;
-            match store.save_data(&data).await {
-                Ok(()) => format!(
-                    "已派生新会话 {}（保留当前会话）。用 /resume {} 打开。",
-                    new_id_for_task, new_id_for_task
-                ),
-                Err(e) => format!("派生失败：{e}"),
-            }
-        });
-        self.push_notice(&format!("正在派生会话 {new_id} …"));
+        spawn_fork_at(&snapshot, tx);
     }
 
     fn cmd_tree(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
@@ -731,22 +791,53 @@ impl App {
         }
         let tx = tx.clone();
         tokio::spawn(async move {
-            let sessions = match SessionStore::default_path() {
-                Ok(store) => match store.list().await {
-                    Ok(list) => list,
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::CommandNotice(format!("读取会话列表失败：{e}")));
-                        return;
-                    }
-                },
+            let store = match SessionStore::default_path() {
+                Ok(store) => store,
                 Err(e) => {
                     let _ = tx.send(AppEvent::CommandNotice(format!("无法初始化会话存储：{e}")));
                     return;
                 }
             };
-            let _ = tx.send(AppEvent::SessionTreeReady { sessions });
+            let sessions = match store.list().await {
+                Ok(list) => list,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::CommandNotice(format!("读取会话列表失败：{e}")));
+                    return;
+                }
+            };
+            // 先把树交给 UI（打开不等待正文索引），再后台建消息正文索引。
+            let _ = tx.send(AppEvent::SessionTreeReady {
+                sessions: sessions.clone(),
+            });
+
+            // 消息正文索引：按最近更新取前 N 个会话，拼小写正文供 type-to-search。
+            // 上限沿用跨会话检索的预热门槛（100），避免一次性读上千份会话卡住后台。
+            const INDEX_LIMIT: usize = 100;
+            let mut metas = sessions;
+            metas.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+            let mut index: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for meta in metas.into_iter().take(INDEX_LIMIT) {
+                if let Ok(data) = store.load(&meta.id).await {
+                    let joined: String = data
+                        .messages
+                        .iter()
+                        .map(|m| m.content.as_text())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .to_lowercase();
+                    if !joined.is_empty() {
+                        index.insert(meta.id.clone(), joined);
+                    }
+                }
+                // 每读几份就让出一次，避免长任务独占 runtime 线程
+                tokio::task::yield_now().await;
+            }
+            let _ = tx.send(AppEvent::SessionTreeMessagesReady { index });
         });
-        self.push_notice("正在打开会话树浏览器 …（输入即搜索，↑↓ 导航，Enter 载入，Esc 退出）");
+        self.push_notice(
+            "正在打开会话树浏览器 …（输入即搜索标题/ID/模型/正文，↑↓ 导航，Enter 载入，Esc 退出）",
+        );
     }
 
     /// `/tree --text`：旧的大段文本树（保留给脚本/习惯，数据路径与浏览器一致）
@@ -939,17 +1030,9 @@ impl App {
                 return;
             }
             let current = self.qualified_current_model();
-            let cursor = candidates
-                .iter()
-                .position(|(provider, model)| self.qualified_model(provider, model) == current)
-                .unwrap_or(0);
-            self.model_picker = Some(super::ModelPicker {
-                providers: candidates.iter().map(|(p, _)| p.clone()).collect(),
-                models: candidates.into_iter().map(|(_, m)| m).collect(),
-                current,
-                cursor,
-                num: 0,
-            });
+            let providers: Vec<String> = candidates.iter().map(|(p, _)| p.clone()).collect();
+            let models: Vec<String> = candidates.into_iter().map(|(_, m)| m).collect();
+            self.model_picker = Some(super::ModelPicker::new(models, providers, current));
             return;
         }
         self.apply_model_choice(name);
@@ -2593,6 +2676,8 @@ impl App {
         self.sync_router_model_override();
         self.context_window = cfg.general.context_window;
         self.plan_mode = cfg.agent.plan_mode;
+        // 主题跟随配置：`/config set general.theme light` 后立即生效，不再等重启。
+        self.theme = theme::Theme::from_config_and_env(Some(cfg.general.theme.as_str()));
         self.config = cfg.clone();
         // 默认命令体系热重载：`/config set agent.default_shell ...` 后执行器必须立即
         // 换 Shell。否则系统提示已按新值描述（step_prompt 读的是 self.config），
@@ -2739,8 +2824,11 @@ impl App {
         let keymap = keymap::Keymap::load(dirs::home_dir().as_deref(), Path::new(&root));
         let diagnostics = keymap.diagnostics.len();
         self.keymap = keymap;
+        // 配置一并重载（此前 /reload 只刷键位）：改过 config.toml 后不必重启，
+        // 权限模式 / 模型 / 主题 / Shell / 媒体槽位都按新文件生效。
+        self.reload_config();
         self.push_notice(&format!(
-            "键位配置已重新加载（诊断 {diagnostics} 条）。用 /hotkeys 查看生效值。"
+            "已重新加载配置与键位（键位诊断 {diagnostics} 条）。用 /hotkeys 查看生效键位。"
         ));
     }
 
@@ -2755,7 +2843,30 @@ impl App {
         } else {
             "深色"
         };
-        self.push_notice(&format!("主题已切换为{name}。"));
+        // 落盘到 config.toml 的 `[general].theme`（与 GUI 设置页同一份），
+        // 否则重启后主题回到默认，用户的切换等于白做。
+        let value = if self.theme == theme::Theme::light() {
+            "light"
+        } else {
+            "dark"
+        };
+        let persisted = match crate::commands::handle_config(
+            Some(crate::cli_args::ConfigAction::Set {
+                key: "general.theme".to_string(),
+                value: value.to_string(),
+                scope: crate::cli_args::ScopeArg::User,
+            }),
+            true,
+        ) {
+            Ok(()) => true,
+            Err(e) => {
+                self.push_notice(&format!("主题已切换为{name}，但写入配置失败：{e}"));
+                return;
+            }
+        };
+        if persisted {
+            self.push_notice(&format!("主题已切换为{name}并写入配置（重启后保持）。"));
+        }
     }
 
     fn cmd_history(&mut self, args: &str) {
@@ -2945,6 +3056,43 @@ impl App {
             tracing::warn!("TUI 退出保存会话 {id} 失败: {e}");
         }
     }
+}
+
+/// `/fork` 派生：从给定快照（消息前缀 + 标题/模型/压缩状态/父会话）落盘新会话
+///
+/// `/fork`（整段历史）与 `/fork` 选择器（消息之前）共用这一条路径：只改快照里
+/// 的 `messages`，落盘逻辑不重复。父会话 ID 记录为分支来源，`/tree` 据此成树。
+pub(crate) fn spawn_fork_at(snapshot: &super::ForkSnapshot, tx: &mpsc::UnboundedSender<AppEvent>) {
+    let new_id = sinocode_core::generate_session_id(None);
+    let snapshot = snapshot.clone();
+    let new_id_for_task = new_id.clone();
+    // 单测 / 无 runtime 场景没有主循环可推送，跳过后台落盘（输入框回填等
+    // 交互语义已由调用方完成）；生产环境总有 tokio runtime。
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    spawn_notice(tx, async move {
+        let store = match SessionStore::default_path() {
+            Ok(store) => store,
+            Err(e) => return format!("派生失败：无法初始化会话存储（{e}）"),
+        };
+        let mut data = make_session_data(
+            &new_id_for_task,
+            snapshot.title,
+            snapshot.messages,
+            &snapshot.model,
+            &snapshot.project_root,
+            snapshot.context_snapshot,
+        );
+        data.parent_session_id = snapshot.parent_session_id;
+        match store.save_data(&data).await {
+            Ok(()) => format!(
+                "已派生新会话 {}（保留当前会话）。用 /resume {} 打开。",
+                new_id_for_task, new_id_for_task
+            ),
+            Err(e) => format!("派生失败：{e}"),
+        }
+    });
 }
 
 pub(crate) fn make_session_data(
@@ -3188,10 +3336,6 @@ fn ok(condition: bool) -> &'static str {
 fn guidance_text(name: &str, args: &str) -> String {
     let args = args.trim();
     match name {
-        "import" => format!(
-            "/import 需要 CLI 的会话导入能力：\n  sinocode session import {}\n（TUI 内可用 /resume 打开已导入会话）",
-            if args.is_empty() { "<文件.jsonl>" } else { args }
-        ),
         "share" => "/share 需要分享服务；本地可先导出可读文本自行分发：\n  sinocode session export <会话ID> markdown\nTUI 内也可用 /export <文件.md> 直接落盘。".to_string(),
         "approve" | "reject" | "showplan" => format!(
             "/{name} 依赖 REPL 的计划审批通道；TUI 目前只支持 /plan 切换只读模式。\n请在 CLI/REPL 模式中使用该命令。"

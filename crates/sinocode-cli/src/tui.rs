@@ -254,6 +254,10 @@ pub(crate) enum AppEvent {
     SessionTreeReady {
         sessions: Vec<sinocode_core::session_store::SessionMetadata>,
     },
+    /// `/tree` 的消息正文索引就绪：会话 id → 小写化正文（type-to-search 可搜正文）
+    SessionTreeMessagesReady {
+        index: std::collections::HashMap<String, String>,
+    },
     /// `@` 补全的目录扫描池就绪：后台 `spawn_blocking` 完成，主线程回填缓存
     /// 并按当前 token 补开/刷新补全菜单（见 `App::at_candidates_cached`）
     CompletionPoolReady {
@@ -455,6 +459,8 @@ struct ChatCacheKey {
     /// diff 全量开关（Ctrl+O）：卡片 diff 折叠态由它决定，漏列会让切换后
     /// 对话区仍渲染截断的旧行。
     diff_full: bool,
+    /// 隐藏思考块（Ctrl+T）：实时思考区可见性由它决定
+    hide_thinking: bool,
     /// 思考动画帧号：spinner 帧由它选取，生成期间每帧推进都要重建实时段。
     animation_frame: u64,
     /// 对话区内宽（折行宽度）：resize 触发一次重折，其余时候内容签名
@@ -475,6 +481,8 @@ struct LiveHistoryKey {
     focused: Option<String>,
     theme_light: bool,
     diff_full: bool,
+    /// 隐藏思考块（Ctrl+T）：历史思考块可见性变化要重建行
+    hide_thinking: bool,
     width: u16,
     /// 实时段首条展示消息的下标（= 归档段条数）：卡片挂靠位置由它换算
     msg_index_base: usize,
@@ -734,6 +742,9 @@ pub struct App {
     interjections: Vec<String>,
     /// 剪切环：`Ctrl+K` / `Ctrl+U` / `Ctrl+W` 剪掉的片段，`Ctrl+Y` 取回最近一条
     kill_ring: tui_edit::KillRing,
+    /// 上一次 Ctrl+Y 插入的片段范围与剪切环下标（Alt+Y 轮换粘贴用）。
+    /// 复用前会核对范围内容仍等于该片段，避免其它编辑后误替换。
+    last_yank: Option<(std::ops::Range<usize>, usize)>,
     /// 撤销栈：每个会改动文本的操作前压一帧
     undo_stack: tui_edit::UndoStack,
     /// 粘贴折叠（§9.23）：大段粘贴的原文，缓冲里只留占位符标记
@@ -917,6 +928,8 @@ pub struct App {
     search_current: usize,
     /// `/find`（无参）交互式搜索 overlay；Some 时占用键盘
     search_overlay: Option<SearchOverlay>,
+    /// `Ctrl+R` 反向历史搜索 overlay；Some 时占用键盘
+    history_search: Option<HistorySearch>,
 
     // ── 瞬时状态反馈 ──
     /// 一次性提示（如「已复制 N 字符」）：显示在快捷栏，下次输入即清除。
@@ -951,6 +964,9 @@ pub struct App {
     /// 关闭即回到截断态。与单卡展开态正交：它只解「diff 被折叠」这一件事，
     /// 不影响非写文件类卡片（无 diff 段，零开销）。
     diff_full: bool,
+    /// 隐藏思考块（Ctrl+T 切换）：开启后对话流与实时区不渲染思考内容，
+    /// 只保留「思考中」状态行。模型仍照常推理，仅展示层折叠。
+    hide_thinking: bool,
 
     /// 思考动画帧计数器（每帧递增，用于 spinner 帧选取）
     ///
@@ -1009,6 +1025,9 @@ pub struct App {
 
     /// `/model`（无参）模型选择器：Some 时按键被拦截，↑↓/数字/Enter 切换
     model_picker: Option<ModelPicker>,
+
+    /// `/fork`（无参）用户消息选择器：Some 时按键被拦截，Enter 选中消息处派生
+    fork_picker: Option<ForkPicker>,
 
     /// `/tasks`（别名 `/task` `/todos`）与 `/todolist` 的只读清单弹窗：
     /// Some 时按键全部归它（Esc/Ctrl+C 关闭、↑↓ 滚动），不写会话历史
@@ -1196,14 +1215,84 @@ impl InputSelection {
 /// Claude 同款：列出历史会话，↑/↓ 移动光标、直接输数字跳转、回车载入选中项、
 /// Esc 取消。默认光标落在第 0 条（最近会话），故「不做任何移动直接回车」即载入
 /// 上一次最新会话。渲染层读 `App.session_picker`，键位在 `handle_key_event` 拦截。
+///
+/// 对标 Pi `session-selector.ts` 的三项常用能力（此前只有纯列表）：
+/// - **type-to-search**：可打印字符进查询串，按标题/ID/模型过滤；Esc 先清查询、
+///   再按一次才关闭；
+/// - **Ctrl+R 重命名**：内联输入新标题并立即落盘（当前会话同步窗口标题）；
+/// - **Ctrl+D 删除**：内联确认（y/回车确认，n/Esc 取消），删完留在选择器里。
 #[derive(Debug, Clone)]
 struct SessionPicker {
-    /// 会话列表（按 `updated_at` 降序，第 0 条即最近）
+    /// 全部会话（按 `updated_at` 降序，第 0 条即最近）
     sessions: Vec<sinocode_core::session_store::SessionMetadata>,
-    /// 光标下标
+    /// 过滤后的可见会话（查询串为空时与 `sessions` 同序同长）
+    visible: Vec<sinocode_core::session_store::SessionMetadata>,
+    /// 光标下标（指向 `visible`）
     cursor: usize,
     /// 累积输入的数字（1 起）；按数字键即跳选，↑/↓/重置时清空
     num: u32,
+    /// type-to-search 查询串（大小写不敏感，匹配标题/ID/模型）
+    query: String,
+    /// 内联输入态：重命名新标题 / 删除确认
+    prompt: Option<SessionPickerPrompt>,
+}
+
+/// 会话选择器的内联输入态
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionPickerPrompt {
+    /// 重命名：输入缓冲（回车提交、Esc 取消）
+    Rename(String),
+    /// 删除确认：待删除会话 ID
+    ConfirmDelete(String),
+}
+
+impl SessionPicker {
+    fn new(sessions: Vec<sinocode_core::session_store::SessionMetadata>) -> Self {
+        let visible = sessions.clone();
+        Self {
+            sessions,
+            visible,
+            cursor: 0,
+            num: 0,
+            query: String::new(),
+            prompt: None,
+        }
+    }
+
+    /// 按查询串重建 `visible`，并尽量把光标停在原来那条会话上
+    fn rebuild_visible(&mut self) {
+        let previous = self.visible.get(self.cursor).map(|m| m.id.clone());
+        let query = self.query.trim().to_lowercase();
+        self.visible = if query.is_empty() {
+            self.sessions.clone()
+        } else {
+            self.sessions
+                .iter()
+                .filter(|m| {
+                    m.title
+                        .as_deref()
+                        .is_some_and(|t| t.to_lowercase().contains(&query))
+                        || m.id.to_lowercase().contains(&query)
+                        || m.model.to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect()
+        };
+        self.cursor = previous
+            .and_then(|id| self.visible.iter().position(|m| m.id == id))
+            .unwrap_or(0)
+            .min(self.visible.len().saturating_sub(1));
+    }
+
+    fn selected(&self) -> Option<&sinocode_core::session_store::SessionMetadata> {
+        self.visible.get(self.cursor)
+    }
+
+    /// 把某条会话从列表里移除（删除成功后保持选择器打开）
+    fn remove_session(&mut self, id: &str) {
+        self.sessions.retain(|m| m.id != id);
+        self.rebuild_visible();
+    }
 }
 
 /// `/find`（无参）交互式搜索 overlay（对标 Pi `alt-screen-search.ts`）：
@@ -1216,6 +1305,35 @@ struct SearchOverlay {
     query: String,
     /// 字节光标（只在行尾追加/退格，但也支持左右移）
     cursor: usize,
+}
+
+/// `Ctrl+R` 反向历史搜索（编辑态内联浮层，readline 风格）
+///
+/// 输入过滤 `App.history`（最新在前）；↑↓（或再按 Ctrl+R / Ctrl+S）切换命中，
+/// Enter 填入输入框，Esc 还原进入搜索前的草稿。
+#[derive(Debug, Clone)]
+struct HistorySearch {
+    /// 查询串（大小写不敏感子串）
+    query: String,
+    /// 命中的 `App.history` 下标（倒序：最新优先）
+    matches: Vec<usize>,
+    /// 当前选中（`matches` 下标）
+    cursor: usize,
+    /// 进入搜索前的输入与光标（Esc 取消时还原）
+    saved_input: String,
+    saved_cursor: usize,
+}
+
+/// 按查询串从新到旧过滤输入历史，返回 `history` 下标
+fn history_matches(history: &[String], query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, entry)| q.is_empty() || entry.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// `/tasks`（别名 `/task` `/todos`）与 `/todolist`（别名 `/todo`）共用的
@@ -1231,6 +1349,9 @@ struct TaskOverlay {
 }
 
 /// `/model`（无参）模型选择器（Claude Code 同款交互）：↑↓/数字/Enter 切换
+///
+/// 对标 Pi `model-selector.ts` 的搜索：直接输入即可按模型名/提供商模糊过滤，
+/// 光标落在过滤后的第一项；Esc 先清查询再关闭（分层退出）。
 #[derive(Debug, Clone)]
 struct ModelPicker {
     /// 候选模型名（各 provider 声明顺序，provider 名排序）
@@ -1239,10 +1360,95 @@ struct ModelPicker {
     providers: Vec<String>,
     /// 当前模型的规范化限定名 `provider/model`（列表内标记 ✔）
     current: String,
-    /// 光标下标
+    /// 过滤后的可见下标（指向 `models`/`providers`）；查询为空时即 `0..len`
+    visible: Vec<usize>,
+    /// 搜索查询串（大小写不敏感，匹配模型名与提供商名）
+    query: String,
+    /// 光标下标（指向 `visible`）
     cursor: usize,
     /// 累积输入的数字（1 起）；按数字键即跳选，↑/↓/重置时清空
     num: u32,
+}
+
+impl ModelPicker {
+    fn new(models: Vec<String>, providers: Vec<String>, current: String) -> Self {
+        let cursor = models
+            .iter()
+            .enumerate()
+            .position(|(i, m)| qualified_name(&providers[i], m) == current)
+            .unwrap_or(0);
+        let visible = (0..models.len()).collect();
+        Self {
+            models,
+            providers,
+            current,
+            visible,
+            query: String::new(),
+            cursor,
+            num: 0,
+        }
+    }
+
+    /// 按查询串重建可见下标，并把光标停在原来的模型上（找不到则回到首项）
+    fn rebuild_visible(&mut self) {
+        let previous = self.visible.get(self.cursor).copied();
+        let query = self.query.trim().to_lowercase();
+        self.visible = if query.is_empty() {
+            (0..self.models.len()).collect()
+        } else {
+            (0..self.models.len())
+                .filter(|&i| {
+                    let model = self.models[i].to_lowercase();
+                    let provider = self.providers[i].to_lowercase();
+                    // 子序列匹配（`dsp` 能命中 `deepseek-v4-pro`），与补全同口径
+                    complete::fuzzy_match(&model, &query)
+                        || complete::fuzzy_match(&provider, &query)
+                        || complete::fuzzy_match(&format!("{provider}/{model}"), &query)
+                })
+                .collect()
+        };
+        self.cursor = previous
+            .and_then(|idx| self.visible.iter().position(|&v| v == idx))
+            .unwrap_or(0)
+            .min(self.visible.len().saturating_sub(1));
+    }
+
+    /// 光标处模型在 `models`/`providers` 里的真实下标
+    fn selected_index(&self) -> Option<usize> {
+        self.visible.get(self.cursor).copied()
+    }
+}
+
+/// `provider/model` 规范化名（模型自带该前缀时不重复添加）
+fn qualified_name(provider: &str, model: &str) -> String {
+    if provider.is_empty() || model.starts_with(&format!("{provider}/")) {
+        model.to_string()
+    } else {
+        format!("{provider}/{model}")
+    }
+}
+
+/// `/fork`（无参）的用户消息选择器（对标 Pi `user-message-selector.ts`）
+///
+/// 列出当前会话里的用户消息（排除注入/本端通知），回车从该消息**之前**派生
+/// 新会话，并把该消息正文填入输入框供修改重发（Pi 的 `/fork` `position: "before"`）。
+#[derive(Debug, Clone)]
+struct ForkPicker {
+    /// (self.messages 下标, 单行预览)
+    entries: Vec<(usize, String)>,
+    /// 选中下标（默认最后一条 = 最近一条用户消息）
+    cursor: usize,
+}
+
+/// `/fork` 派生新会话所需的快照（与 `App` 解耦，便于异步任务持有）
+#[derive(Debug, Clone)]
+pub(crate) struct ForkSnapshot {
+    pub messages: Vec<ChatMessage>,
+    pub parent_session_id: Option<String>,
+    pub title: Option<String>,
+    pub model: String,
+    pub project_root: String,
+    pub context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
 }
 
 /// Diff 行
@@ -1357,6 +1563,7 @@ impl App {
             interject_armed: false,
             interjections: Vec::new(),
             kill_ring: tui_edit::KillRing::default(),
+            last_yank: None,
             undo_stack: tui_edit::UndoStack::default(),
             pasted: tui_edit::PasteStore::default(),
             total_prompt_tokens: 0,
@@ -1423,6 +1630,7 @@ impl App {
             search_matches: Vec::new(),
             search_current: 0,
             search_overlay: None,
+            history_search: None,
             status_flash: None,
             update_notice: None,
             update_installed: None,
@@ -1430,6 +1638,7 @@ impl App {
             task_current: 0,
             last_osc_state: None,
             diff_full: false,
+            hide_thinking: false,
             animation_frame: 0,
             animation_clock: std::time::Instant::now(),
             splash: crate::pixel_logo::SplashAnim::new(std::time::Instant::now()),
@@ -1449,6 +1658,7 @@ impl App {
             session_picker: None,
             session_tree: None,
             model_picker: None,
+            fork_picker: None,
             task_overlay: None,
             keymap: keymap::Keymap::default_map(),
             chat_cache: ChatCache {
@@ -1471,6 +1681,7 @@ impl App {
                     // 与 App 自身的初始态同源（上方字段初始化处）：并发会话
                     // 为 Ctrl+O diff 全量开关与思考动画帧补的键位维度
                     diff_full: false,
+                    hide_thinking: false,
                     animation_frame: 0,
                     width: 0,
                 },
@@ -3719,6 +3930,16 @@ impl App {
             return self.handle_model_picker_key(key);
         }
 
+        // /fork（无参）用户消息选择器：占用键盘，回车在选中消息前派生
+        if self.fork_picker.is_some() {
+            return self.handle_fork_picker_key(key, tx);
+        }
+
+        // Ctrl+R 历史搜索浮层（编辑态）：自带查询缓冲，占用键盘直到 Enter/Esc
+        if self.history_search.is_some() {
+            return self.handle_history_search_key(key);
+        }
+
         // Ctrl+A：编辑态全选输入框（审批挂起时审批层吞掉一切，不抢）
         if self.input_mode == InputMode::Editing
             && self.pending_approval.is_none()
@@ -3990,6 +4211,7 @@ impl App {
             focused: self.focused_card.clone(),
             theme_light: self.theme == theme::Theme::light(),
             diff_full: self.diff_full,
+            hide_thinking: self.hide_thinking,
             width,
             msg_index_base,
         }
@@ -4040,6 +4262,7 @@ impl App {
                     .sum(),
             ),
             theme_light: self.theme == theme::Theme::light(),
+            hide_thinking: self.hide_thinking,
             diff_full: self.diff_full,
             animation_frame: self.animation_frame,
             width,
@@ -4424,18 +4647,121 @@ impl App {
         true
     }
 
-    /// 会话选择器（/resume 无参）的按键处理：↑/↓/PgUp/PgDn 移动、数字直接跳选、
-    /// 回车载入选中项、Esc 取消。默认光标第 0 条（最近），故不做任何移动直接
-    /// 回车即载入上一次最新会话。选中/取消后回到普通模式，键盘还给对话。
+    /// 会话选择器（/resume 无参）的按键处理
+    ///
+    /// - ↑/↓/PgUp/PgDn 移动、数字直接跳选、回车载入、Esc 取消；
+    /// - **type-to-search**：可打印字符进查询串按标题/ID/模型过滤，Esc 先清查询；
+    /// - **Ctrl+R**：内联重命名选中会话（回车提交并落盘）；
+    /// - **Ctrl+D**：内联确认删除（y/回车确认，n/Esc 取消），删完留在选择器。
+    ///
+    /// 默认光标第 0 条（最近），故不做任何移动直接回车即载入上一次最新会话。
     fn handle_session_picker_key(
         &mut self,
         key: KeyEvent,
         tx: &mpsc::UnboundedSender<AppEvent>,
     ) -> bool {
-        let Some(picker) = self.session_picker.as_mut() else {
+        // 取出选择器再放回：处理过程中要调用 `self.push_notice` / 关闭模态，
+        // 持有 `self.session_picker.as_mut()` 会与它们冲突。
+        let Some(mut picker) = self.session_picker.take() else {
             return true;
         };
-        let n = picker.sessions.len();
+        // 仍在选择器内的分支统一 `self.session_picker = Some(picker)` 后返回。
+        macro_rules! keep {
+            () => {{
+                self.session_picker = Some(picker);
+                return true;
+            }};
+        }
+
+        // ── 内联输入态优先：重命名 / 删除确认 ──
+        if let Some(prompt) = picker.prompt.clone() {
+            match prompt {
+                SessionPickerPrompt::Rename(mut buffer) => match key.code {
+                    KeyCode::Enter => {
+                        let title = buffer.trim().to_string();
+                        let Some(meta) = picker.selected().cloned() else {
+                            picker.prompt = None;
+                            keep!();
+                        };
+                        if title.is_empty() {
+                            picker.prompt = None;
+                            self.push_notice("标题不能为空，已取消重命名。");
+                            keep!();
+                        }
+                        picker.prompt = None;
+                        picker.num = 0;
+                        if let Some(entry) = picker.sessions.iter_mut().find(|m| m.id == meta.id) {
+                            entry.title = Some(title.clone());
+                        }
+                        picker.rebuild_visible();
+                        // 当前会话改名：窗口标题同步
+                        if self.session_id.as_deref() == Some(meta.id.as_str()) {
+                            self.session_title = Some(title.clone());
+                            crate::terminal_title::sync_terminal_title(
+                                crate::terminal_title::CliSurface::Tui,
+                                self.session_title.as_deref(),
+                            );
+                        }
+                        let id = meta.id.clone();
+                        let tx = tx.clone();
+                        let title_for_save = title.clone();
+                        // 单测 / 无 runtime 场景没有主循环可推送，跳过后台落盘
+                        // （列表已就地更新；生产环境总有 tokio runtime）。
+                        if tokio::runtime::Handle::try_current().is_ok() {
+                            tokio::spawn(async move {
+                                let notice = match rename_session(&id, &title_for_save).await {
+                                    Ok(()) => format!("已重命名会话 {id} → 「{title_for_save}」。"),
+                                    Err(e) => format!("重命名失败：{e}"),
+                                };
+                                let _ = tx.send(AppEvent::CommandNotice(notice));
+                            });
+                        }
+                    }
+                    KeyCode::Esc => {
+                        picker.prompt = None;
+                        self.push_notice("已取消重命名。");
+                    }
+                    KeyCode::Backspace => {
+                        buffer.pop();
+                        picker.prompt = Some(SessionPickerPrompt::Rename(buffer));
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        buffer.push(c);
+                        picker.prompt = Some(SessionPickerPrompt::Rename(buffer));
+                    }
+                    _ => {}
+                },
+                SessionPickerPrompt::ConfirmDelete(id) => match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        picker.prompt = None;
+                        picker.remove_session(&id);
+                        let tx = tx.clone();
+                        let id_for_delete = id.clone();
+                        if tokio::runtime::Handle::try_current().is_ok() {
+                            tokio::spawn(async move {
+                                let notice = match delete_session(&id_for_delete).await {
+                                    Ok(()) => format!("已删除会话 {id_for_delete}。"),
+                                    Err(e) => format!("删除失败：{e}"),
+                                };
+                                let _ = tx.send(AppEvent::CommandNotice(notice));
+                            });
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        picker.prompt = None;
+                        self.push_notice("已取消删除。");
+                    }
+                    _ => {}
+                },
+            }
+            keep!();
+        }
+
+        let n = picker.visible.len();
         match key.code {
             KeyCode::Up => {
                 picker.num = 0;
@@ -4457,8 +4783,14 @@ impl App {
                 picker.num = 0;
                 picker.cursor = (picker.cursor + 5).min(n.saturating_sub(1));
             }
-            KeyCode::Char(c @ ('0'..='9')) => {
-                // 累积数字（1 起）即跳选；封顶防溢出，数字越界时不动光标
+            KeyCode::Char(c @ ('0'..='9'))
+                if picker.query.is_empty()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                // 无查询时数字才是跳选（有查询时数字是搜索词的一部分，
+                // 标题里带日期的会话也能被搜到）
                 let d = c as u8 - b'0';
                 picker.num = picker
                     .num
@@ -4470,7 +4802,13 @@ impl App {
                 }
             }
             KeyCode::Backspace => {
-                picker.num /= 10;
+                // 有查询串时退格查询（与 type-to-search 对称），否则退数字
+                if picker.query.pop().is_some() {
+                    picker.num = 0;
+                    picker.rebuild_visible();
+                } else {
+                    picker.num /= 10;
+                }
             }
             KeyCode::Enter => {
                 // 回车：优先用已输入的数字，否则用当前光标（默认第 0 = 最近）
@@ -4479,34 +4817,78 @@ impl App {
                 } else {
                     picker.cursor
                 };
-                let id = picker.sessions[idx].id.clone();
-                self.session_picker = None;
+                let Some(meta) = picker.visible.get(idx) else {
+                    keep!();
+                };
+                let id = meta.id.clone();
                 self.input_mode = InputMode::Normal;
                 commands::spawn_load_session_into(tx, id);
+                return true;
             }
             KeyCode::Esc => {
-                self.session_picker = None;
+                // 有查询串先清查询，再按一次才关闭（Pi 同款分层退出）
+                if !picker.query.is_empty() {
+                    picker.query.clear();
+                    picker.num = 0;
+                    picker.rebuild_visible();
+                    keep!();
+                }
                 self.input_mode = InputMode::Normal;
                 self.push_notice("已取消 /resume。");
+                return true;
+            }
+            // Ctrl+R：重命名选中会话（预填当前标题，便于小改）
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(meta) = picker.selected() {
+                    let seed = meta.title.clone().unwrap_or_default();
+                    picker.prompt = Some(SessionPickerPrompt::Rename(seed));
+                    picker.num = 0;
+                }
+            }
+            // Ctrl+D：删除选中会话（先内联确认，误删不可逆）
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(meta) = picker.selected() {
+                    let id = meta.id.clone();
+                    picker.prompt = Some(SessionPickerPrompt::ConfirmDelete(id));
+                    picker.num = 0;
+                }
             }
             // Ctrl+C 与 Esc 同义：取消选择器（否则模态会静默吞掉这个常用键）
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.session_picker = None;
                 self.input_mode = InputMode::Normal;
                 self.push_notice("已取消 /resume。");
+                return true;
+            }
+            // 其余可打印字符进查询串（type-to-search）
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.query.push(c);
+                picker.num = 0;
+                picker.rebuild_visible();
             }
             _ => {}
         }
-        true
+        keep!();
     }
 
     /// 模型选择器模态按键：↑↓ 移动 / PgUp·PgDn 翻页 / 数字累积跳选 /
     /// Enter 切换（数字优先，缺省光标位）/ Esc·q·Ctrl+C 取消。
+    ///
+    /// 直接输入即搜索（模型名/提供商的子序列匹配），Esc 先清查询再关闭。
     fn handle_model_picker_key(&mut self, key: KeyEvent) -> bool {
-        let Some(picker) = self.model_picker.as_mut() else {
+        let Some(mut picker) = self.model_picker.take() else {
             return true;
         };
-        let n = picker.models.len();
+        macro_rules! keep {
+            () => {{
+                self.model_picker = Some(picker);
+                return true;
+            }};
+        }
+        let n = picker.visible.len();
         match key.code {
             KeyCode::Up => {
                 picker.num = 0;
@@ -4534,8 +4916,13 @@ impl App {
                 picker.num = 0;
                 picker.cursor = n.saturating_sub(1);
             }
-            KeyCode::Char(c @ ('0'..='9')) => {
-                // 累积数字（1 起）即跳选；越界不动光标
+            KeyCode::Char(c @ ('0'..='9'))
+                if picker.query.is_empty()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                // 无查询时数字才是跳选（有查询时数字是搜索词的一部分）
                 let d = c as u8 - b'0';
                 picker.num = picker
                     .num
@@ -4547,36 +4934,262 @@ impl App {
                 }
             }
             KeyCode::Backspace => {
-                picker.num /= 10;
+                if picker.query.pop().is_some() {
+                    picker.num = 0;
+                    picker.rebuild_visible();
+                } else {
+                    picker.num /= 10;
+                }
             }
             KeyCode::Enter => {
-                // 回车：优先用已输入的数字，否则用当前光标
+                // 回车：优先用已输入的数字（仅无查询时），否则用当前光标
                 let idx = if picker.num >= 1 && (picker.num as usize) <= n {
-                    picker.num as usize - 1
+                    picker.visible.get(picker.num as usize - 1).copied()
                 } else {
-                    picker.cursor
+                    picker.selected_index()
+                };
+                let Some(idx) = idx else {
+                    keep!();
                 };
                 let model = picker.models[idx].clone();
                 let provider = picker.providers.get(idx).cloned().unwrap_or_default();
-                self.model_picker = None;
                 self.apply_picked_model(&provider, &model);
+                return true;
             }
             KeyCode::Esc => {
-                self.model_picker = None;
+                // 有查询先清查询，再按一次才关闭
+                if !picker.query.is_empty() {
+                    picker.query.clear();
+                    picker.num = 0;
+                    picker.rebuild_visible();
+                    keep!();
+                }
                 self.push_notice("已取消 /model。");
+                return true;
             }
-            // Ctrl+C 与 Esc 同义；q 取消（选择器不收字符输入，单键安全）
+            // Ctrl+C 与 Esc 同义
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.model_picker = None;
                 self.push_notice("已取消 /model。");
+                return true;
             }
-            KeyCode::Char('q') => {
-                self.model_picker = None;
-                self.push_notice("已取消 /model。");
+            // 其余可打印字符进查询串（搜索模型/提供商）
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.query.push(c);
+                picker.num = 0;
+                picker.rebuild_visible();
             }
             _ => {}
         }
+        keep!();
+    }
+
+    /// 打开 `Ctrl+R` 历史搜索浮层（编辑态）
+    fn open_history_search(&mut self) {
+        if self.history.is_empty() {
+            self.status_flash = Some("暂无输入历史".to_string());
+            return;
+        }
+        let matches = history_matches(&self.history, "");
+        self.history_search = Some(HistorySearch {
+            query: String::new(),
+            matches,
+            cursor: 0,
+            saved_input: self.input.clone(),
+            saved_cursor: self.cursor_position,
+        });
+    }
+
+    /// `Ctrl+R` 历史搜索浮层的按键处理
+    ///
+    /// - 可打印字符追加查询（实时过滤，最新优先）；Backspace 删查询字符；
+    /// - ↑↓ 切换命中，Enter 填入输入框并关闭，Esc/Ctrl+C 还原草稿并关闭；
+    /// - 再次 Ctrl+R 跳到更早一条命中。
+    fn handle_history_search_key(&mut self, key: KeyEvent) -> bool {
+        let Some(mut hs) = self.history_search.take() else {
+            return true;
+        };
+        macro_rules! keep {
+            () => {{
+                self.history_search = Some(hs);
+                return true;
+            }};
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.input = hs.saved_input;
+                self.cursor_position = hs.saved_cursor;
+                self.status_flash = Some("已取消历史搜索".to_string());
+                return true;
+            }
+            KeyCode::Char('c') | KeyCode::Char('g')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.input = hs.saved_input;
+                self.cursor_position = hs.saved_cursor;
+                self.status_flash = Some("已取消历史搜索".to_string());
+                return true;
+            }
+            KeyCode::Enter => {
+                if let Some(&idx) = hs.matches.get(hs.cursor) {
+                    let entry = self.history[idx].clone();
+                    self.record_undo();
+                    self.clear_input_selection();
+                    self.input = entry;
+                    self.cursor_position = self.input.len();
+                    self.history_index = None;
+                    self.history_draft.clear();
+                    self.status_flash = Some("已填入历史记录".to_string());
+                }
+                return true;
+            }
+            KeyCode::Up => {
+                hs.cursor = hs.cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if hs.cursor + 1 < hs.matches.len() {
+                    hs.cursor += 1;
+                }
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !hs.matches.is_empty() {
+                    hs.cursor = (hs.cursor + 1) % hs.matches.len();
+                }
+            }
+            KeyCode::Backspace => {
+                hs.query.pop();
+                hs.matches = history_matches(&self.history, &hs.query);
+                hs.cursor = 0;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                hs.query.push(c);
+                hs.matches = history_matches(&self.history, &hs.query);
+                hs.cursor = 0;
+            }
+            _ => {}
+        }
+        keep!();
+    }
+
+    /// 打开 `/fork`（无参）用户消息选择器：列出当前会话的用户消息
+    ///
+    /// 排除引擎注入消息（`[用户补充信息]` 包装）与本端通知，预览压成单行；
+    /// 无用户消息时直接提示，不开空选择器。
+    fn open_fork_picker(&mut self) {
+        let entries: Vec<(usize, String)> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.role == "user"
+                    && !sinocode_core::agent::is_agent_injected_user_message(m)
+                    && !is_local_display_message(m)
+            })
+            .map(|(i, m)| {
+                let text = m.content.as_text();
+                let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                (i, one_line)
+            })
+            .collect();
+        if entries.is_empty() {
+            self.push_notice("当前会话还没有用户消息，无可派生点。");
+            return;
+        }
+        let cursor = entries.len() - 1;
+        self.fork_picker = Some(ForkPicker { entries, cursor });
+        self.input_mode = InputMode::Normal;
+    }
+
+    /// `/fork` 用户消息选择器按键：↑↓/PgUp/PgDn 移动、数字跳选、Enter 派生、Esc 取消
+    fn handle_fork_picker_key(
+        &mut self,
+        key: KeyEvent,
+        tx: &mpsc::UnboundedSender<AppEvent>,
+    ) -> bool {
+        let Some(mut picker) = self.fork_picker.take() else {
+            return true;
+        };
+        let n = picker.entries.len();
+        match key.code {
+            KeyCode::Up => picker.cursor = picker.cursor.saturating_sub(1),
+            KeyCode::Down => {
+                if picker.cursor + 1 < n {
+                    picker.cursor += 1;
+                }
+            }
+            KeyCode::PageUp => {
+                picker.cursor = picker.cursor.saturating_sub(5).min(n.saturating_sub(1))
+            }
+            KeyCode::PageDown => picker.cursor = (picker.cursor + 5).min(n.saturating_sub(1)),
+            KeyCode::Home => picker.cursor = 0,
+            KeyCode::End => picker.cursor = n.saturating_sub(1),
+            KeyCode::Enter => {
+                let Some(&(msg_index, _)) = picker.entries.get(picker.cursor) else {
+                    return true;
+                };
+                // 「之前」派生：保留该用户消息之前的全部消息，并把该消息正文
+                // 填回输入框（Pi `/fork` position=before 的 selectedText 语义）。
+                let selected_text = self
+                    .messages
+                    .get(msg_index)
+                    .map(|m| m.content.as_text())
+                    .unwrap_or_default();
+                let prefix: Vec<ChatMessage> = self
+                    .messages
+                    .iter()
+                    .take(msg_index)
+                    .filter(|m| !is_local_display_message(m))
+                    .cloned()
+                    .collect();
+                self.input_mode = InputMode::Editing;
+                self.input = selected_text;
+                self.cursor_position = self.input.len();
+                self.history_index = None;
+                self.history_draft.clear();
+                commands::spawn_fork_at(&self.snapshot_for_fork(prefix), tx);
+                return true;
+            }
+            KeyCode::Esc => {
+                self.push_notice("已取消 /fork。");
+                return true;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.push_notice("已取消 /fork。");
+                return true;
+            }
+            KeyCode::Char(c @ ('1'..='9')) => {
+                let idx = c as usize - '1' as usize;
+                if idx < n {
+                    picker.cursor = idx;
+                }
+            }
+            _ => {}
+        }
+        self.fork_picker = Some(picker);
         true
+    }
+
+    /// `/fork` 派生所需的会话快照（消息前缀 + 标题/模型/压缩状态/父会话）
+    fn snapshot_for_fork(&self, messages: Vec<ChatMessage>) -> ForkSnapshot {
+        ForkSnapshot {
+            messages,
+            parent_session_id: self.session_id.clone(),
+            title: self
+                .session_title
+                .clone()
+                .or_else(|| commands::default_title(&self.messages))
+                .map(|t| format!("{t} (fork)")),
+            model: self.model_name.clone(),
+            project_root: self.executor.context().working_dir.clone(),
+            context_snapshot: self.context_snapshot.clone(),
+        }
     }
 
     fn handle_normal_mode(&mut self, key: KeyEvent, _tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
@@ -4650,6 +5263,8 @@ impl App {
             self.toggle_plan_mode();
         } else if self.keymap.is(&key, TuiAction::CyclePermission) {
             self.cycle_permission_mode();
+        } else if self.keymap.is(&key, TuiAction::ToggleThinking) {
+            self.toggle_thinking();
         } else if self.keymap.is(&key, TuiAction::ClearScreen) {
             self.clear_screen();
         } else if self.keymap.is(&key, TuiAction::ToggleDiffFull) {
@@ -4741,6 +5356,8 @@ impl App {
             self.toggle_plan_mode();
         } else if self.keymap.is(&key, TuiAction::CyclePermission) {
             self.cycle_permission_mode();
+        } else if self.keymap.is(&key, TuiAction::ToggleThinking) {
+            self.toggle_thinking();
         } else if self.keymap.is(&key, TuiAction::CyclePanel) {
             self.side_panel = match self.side_panel {
                 SidePanel::Token => SidePanel::Diff,
@@ -4751,6 +5368,12 @@ impl App {
         } else if self.keymap.is(&key, TuiAction::DeleteWord) {
             self.invalidate_completion();
             self.delete_word_backward();
+        } else if self.keymap.is(&key, TuiAction::DeleteWordForward) {
+            self.invalidate_completion();
+            self.delete_word_forward();
+        } else if self.keymap.is(&key, TuiAction::DeleteForward) {
+            self.invalidate_completion();
+            self.delete_char_forward();
         } else if self.keymap.is(&key, TuiAction::KillToEnd) {
             self.invalidate_completion();
             self.kill_to_end();
@@ -4760,6 +5383,12 @@ impl App {
         } else if self.keymap.is(&key, TuiAction::Yank) {
             self.invalidate_completion();
             self.yank();
+        } else if self.keymap.is(&key, TuiAction::YankPop) {
+            self.invalidate_completion();
+            self.yank_pop();
+        } else if self.keymap.is(&key, TuiAction::HistorySearch) {
+            self.invalidate_completion();
+            self.open_history_search();
         } else if self.keymap.is(&key, TuiAction::Undo) {
             self.invalidate_completion();
             self.undo_edit();
@@ -4921,6 +5550,46 @@ impl App {
         self.kill_ring.push(cut);
     }
 
+    /// Alt+D / Alt+Delete：删掉光标后一个词，剪下的内容进 kill ring
+    fn delete_word_forward(&mut self) {
+        self.clear_input_selection();
+        let from = self.cursor_position;
+        let to = tui_edit::snap_out_of_marker(
+            &self.input,
+            tui_edit::word_end(&self.input, self.cursor_position),
+        );
+        if from >= to {
+            return;
+        }
+        self.record_undo();
+        let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
+        self.kill_ring.push(cut);
+    }
+
+    /// Delete / Shift+Delete / Ctrl+D：删除光标后的一个字符（有选区时删选区）。
+    ///
+    /// 此前编辑态完全没有前向删除键：Delete 在多数终端会落到字符分支被吞掉，
+    /// 用户只能先把光标移到目标后面再 Backspace。
+    fn delete_char_forward(&mut self) {
+        if let Some(range) = self.take_input_selection() {
+            self.record_undo();
+            self.input.replace_range(range.clone(), "");
+            self.cursor_position = range.start;
+            return;
+        }
+        if self.cursor_position >= self.input.len() {
+            return;
+        }
+        self.record_undo();
+        let from = self.cursor_position;
+        if let Some((_, end)) = tui_edit::marker_starting_at(&self.input, from) {
+            self.input.drain(from..end);
+            return;
+        }
+        let to = tui_edit::step_right(&self.input, from);
+        self.input.drain(from..to);
+    }
+
     /// Ctrl+K：剪掉光标到行尾（多行输入下「行尾」= 本行 `\n` 之前；
     /// 光标恰在行尾时剪掉 `\n` 与下一行拼接——Emacs `kill-line` 语义，
     /// 连按两次清空当前行）
@@ -4970,7 +5639,44 @@ impl App {
             return;
         };
         self.record_undo();
+        let start = self.cursor_position;
         tui_edit::insert(&mut self.input, &mut self.cursor_position, &chunk);
+        self.last_yank = Some((start..self.cursor_position, 0));
+    }
+
+    /// Alt+Y：轮换粘贴更早的剪切片段（Emacs `yank-pop`）
+    ///
+    /// 只有紧接 Ctrl+Y 之后、且那次插入的文本仍原样在缓冲里时才替换——用户
+    /// 已经继续编辑过就当作普通按键，不误删无关文本。
+    fn yank_pop(&mut self) {
+        let Some((range, idx)) = self.last_yank.clone() else {
+            self.status_flash = Some("先 Ctrl+Y 粘贴，再用 Alt+Y 轮换".to_string());
+            return;
+        };
+        if range.end > self.input.len() || !self.input.is_char_boundary(range.start) {
+            self.last_yank = None;
+            return;
+        }
+        let current = self.kill_ring.get(idx).unwrap_or_default().to_string();
+        if self.input[range.clone()] != current {
+            self.last_yank = None;
+            self.status_flash = Some("已编辑过，Alt+Y 轮换不可用".to_string());
+            return;
+        }
+        let total = self.kill_ring.len();
+        if total <= 1 {
+            self.status_flash = Some("剪切环里没有更早的片段".to_string());
+            return;
+        }
+        let next = (idx + 1) % total;
+        let Some(replacement) = self.kill_ring.get(next).map(str::to_string) else {
+            return;
+        };
+        self.clear_input_selection();
+        self.record_undo();
+        self.input.replace_range(range.clone(), &replacement);
+        self.cursor_position = range.start + replacement.len();
+        self.last_yank = Some((range.start..self.cursor_position, next));
     }
 
     /// Ctrl+Z：撤销上一次改动输入文本的操作
@@ -5178,6 +5884,19 @@ impl App {
             "Diff 已切换为全量视图（再按一次回到截断）".to_string()
         } else {
             "Diff 已回到截断视图".to_string()
+        });
+    }
+
+    /// 显示/隐藏思考块（Ctrl+T）
+    ///
+    /// 只影响展示层：模型照常推理、思考内容仍随消息持久化（`reasoning_content`），
+    /// 只是对话流与实时区不再绘制它们，屏幕留给正文与工具卡片。
+    fn toggle_thinking(&mut self) {
+        self.hide_thinking = !self.hide_thinking;
+        self.status_flash = Some(if self.hide_thinking {
+            "已隐藏思考块（再按一次显示）".to_string()
+        } else {
+            "已显示思考块".to_string()
         });
     }
 
@@ -5852,11 +6571,7 @@ impl App {
                             .into_iter()
                             .flat_map(|g| g.sessions)
                             .collect();
-                    self.session_picker = Some(SessionPicker {
-                        sessions: ordered,
-                        cursor: 0,
-                        num: 0,
-                    });
+                    self.session_picker = Some(SessionPicker::new(ordered));
                 }
             }
             AppEvent::SessionTreeReady { sessions } => {
@@ -5868,6 +6583,13 @@ impl App {
                         self.session_id.clone(),
                     ));
                     self.input_mode = InputMode::Normal;
+                }
+            }
+            AppEvent::SessionTreeMessagesReady { index } => {
+                // 消息正文索引异步回填：只影响 type-to-search 的过滤结果，
+                // 树浏览器已打开时重建（光标按 id 保持），未打开则丢弃。
+                if let Some(tree) = self.session_tree.as_mut() {
+                    tree.set_message_index(index);
                 }
             }
             AppEvent::CompletionPoolReady { root, pool } => {
@@ -6435,6 +7157,32 @@ fn save_tui_history(entries: &[String]) {
     }
 }
 
+/// 重命名会话（会话选择器 Ctrl+R 用）：读盘 → 改标题 → 落盘。
+///
+/// 只改标题与 `updated_at`，消息与上下文快照原样保留；会话文件不存在时明确报错。
+async fn rename_session(id: &str, title: &str) -> Result<(), String> {
+    use sinocode_core::session_store::SessionStore;
+    let store = SessionStore::default_path().map_err(|e| format!("无法初始化会话存储：{e}"))?;
+    let mut data = store
+        .load_existing(id)
+        .await
+        .map_err(|e| format!("读取会话失败：{e}"))?
+        .ok_or_else(|| format!("会话 {id} 不存在"))?;
+    data.title = Some(title.to_string());
+    data.updated_at = chrono::Utc::now();
+    store
+        .save_data(&data)
+        .await
+        .map_err(|e| format!("保存失败：{e}"))
+}
+
+/// 删除会话（会话选择器 Ctrl+D 用）。调用前界面已做内联确认。
+async fn delete_session(id: &str) -> Result<(), String> {
+    use sinocode_core::session_store::SessionStore;
+    let store = SessionStore::default_path().map_err(|e| format!("无法初始化会话存储：{e}"))?;
+    store.delete(id).await.map_err(|e| format!("删除失败：{e}"))
+}
+
 /// 写历史到指定文件（失败静默：历史不是关键数据，不能因落盘失败打断输入）
 fn save_history_file(path: &std::path::Path, entries: &[String]) {
     if let Some(parent) = path.parent() {
@@ -6958,6 +7706,10 @@ pub async fn run_tui(
     // 权限设置互通：App 持有启动配置副本，`/permissions` 的修改经
     // `save_to_user_dir()` 落盘到 ~/.sinocode/config.toml，GUI 设置页读同一份
     app.config = config;
+    // 主题跟随配置 `[general].theme`（GUI 设置页同一份）：此前 TUI 只读
+    // 环境变量，用户在 GUI 里选的主题到终端不生效，`/theme` 切换也不落盘。
+    // 环境变量 SINOCODE_THEME 仍作为未配置时的兜底（见 Theme::from_config_and_env）。
+    app.theme = theme::Theme::from_config_and_env(Some(app.config.general.theme.as_str()));
     // 启动初值对齐：plan_mode 参数由 main 按 `--plan || config.agent.plan_mode`
     // 解析，可能与 app.config.agent.plan_mode 不同（例如仅 --plan 为真）。
     // 装配前统一到 app.plan_mode，保证首轮 B 与 C 同源。

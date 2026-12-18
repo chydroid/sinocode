@@ -25,6 +25,8 @@ pub(super) struct TreeRow {
     pub has_children: bool,
     /// 当前节点是否展开（只有 has_children 时有意义）
     pub expanded: bool,
+    /// 该行是否仅因「消息正文命中」而进入当前过滤结果（元数据未命中）
+    pub message_hit: bool,
 }
 
 /// 浏览器状态：all（未过滤全量）→ rows（当前可见扁平树）→ cursor
@@ -34,12 +36,17 @@ pub(super) struct SessionTreeBrowser {
     pub rows: Vec<TreeRow>,
     /// 当前光标（rows 下标）
     pub cursor: usize,
-    /// type-to-search 查询串（大小写不敏感，匹配 title/id/model）
+    /// type-to-search 查询串（大小写不敏感，匹配 title/id/model 与消息正文）
     pub query: String,
     /// 当前会话 id（画 ● 标记，展开其祖先链）
     pub current_id: Option<String>,
     /// 折叠的节点 id 集合；其余默认展开
     pub collapsed: HashSet<String>,
+    /// 消息正文索引：session id → 小写化拼接的正文（空 = 尚未加载）
+    ///
+    /// 由 `/tree` 打开后异步加载并回填（见 `AppEvent::SessionTreeMessagesReady`），
+    /// 缺省不阻塞树打开；未加载的会话仍可按元数据命中。
+    pub message_index: HashMap<String, String>,
 }
 
 impl SessionTreeBrowser {
@@ -52,6 +59,7 @@ impl SessionTreeBrowser {
             query: String::new(),
             current_id,
             collapsed: HashSet::new(),
+            message_index: HashMap::new(),
         };
         b.rebuild();
         // 光标默认落在当前会话所在行（若存在），否则第 0 行
@@ -73,10 +81,22 @@ impl SessionTreeBrowser {
         let visible: Vec<SessionMetadata> = self
             .all
             .iter()
-            .filter(|m| q.is_empty() || meta_matches(m, &q))
+            .filter(|m| {
+                q.is_empty()
+                    || meta_matches(m, &q)
+                    || message_text_matches(&self.message_index, &m.id, &q)
+            })
             .cloned()
             .collect();
         self.rows = flatten_tree(&visible, &self.collapsed, self.current_id.as_deref());
+        // 标注「仅消息正文命中」的行（元数据未命中、靠正文进来的），供渲染区分
+        if !q.is_empty() {
+            let index = &self.message_index;
+            for row in &mut self.rows {
+                row.message_hit =
+                    !meta_matches(&row.meta, &q) && message_text_matches(index, &row.meta.id, &q);
+            }
+        }
         // 光标保持：优先找回原 id，其次夹回可见范围
         if let Some(id) = selected_id {
             if let Some(idx) = self.rows.iter().position(|r| r.meta.id == id) {
@@ -87,6 +107,12 @@ impl SessionTreeBrowser {
         } else {
             self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         }
+    }
+
+    /// 注入消息正文索引并重建可见行（异步加载完成后调用）
+    pub fn set_message_index(&mut self, index: HashMap<String, String>) {
+        self.message_index = index;
+        self.rebuild();
     }
 
     /// 追加一个字符（type-to-search），重建并保持光标
@@ -141,6 +167,23 @@ pub(super) fn meta_matches(m: &SessionMetadata, query: &str) -> bool {
         .is_some_and(|t| t.to_lowercase().contains(&q_lower))
         || m.id.to_lowercase().contains(&q_lower)
         || m.model.to_lowercase().contains(&q_lower)
+}
+
+/// 消息正文命中：查询串按空白切成若干词，**全部**词都出现在该会话正文索引里
+/// （索引由后台任务预先小写化拼接；未加载的会话返回 false）
+pub(super) fn message_text_matches(
+    index: &HashMap<String, String>,
+    session_id: &str,
+    query: &str,
+) -> bool {
+    let Some(text) = index.get(session_id) else {
+        return false;
+    };
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    tokens.iter().all(|t| text.contains(&t.to_lowercase()))
 }
 
 /// 会话元数据 → 扁平化可见树行
@@ -215,6 +258,7 @@ fn walk(
         connector,
         has_children: !kids.is_empty(),
         expanded,
+        message_hit: false,
     });
     if !expanded {
         return;

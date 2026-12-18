@@ -2531,7 +2531,8 @@ fn unbound_ctrl_combos_do_not_leak_into_input() {
 
     // 不含 'g'：Ctrl+G 绑定 external_editor（keymap.rs 默认表），会真的启动
     // $VISUAL/$EDITOR（无 TTY 的 CI 上回退 vi 后永久等待输入），不是「未绑定」。
-    for ch in ['a', 'b', 'd', 'f', 'h', 'm', 'n', 'r', 't', 'v', 'x'] {
+    // 也不含 'd'（DeleteForward）与 't'（ToggleThinking）：它们已有绑定。
+    for ch in ['a', 'b', 'f', 'h', 'm', 'n', 'r', 'v', 'x'] {
         app.handle_editing_mode(ctrl(KeyCode::Char(ch)), &tx);
     }
     assert_eq!(app.input, "", "控制字符不该被当成可打印字符插入");
@@ -3703,11 +3704,11 @@ async fn tui_slash_commands_handled_locally_without_llm() {
         .as_text()
         .contains("消费账本"));
 
-    // 需要外部基础设施的命令：不再笼统「暂不支持」，而是给出精确 CLI 指引
-    assert!(app.handle_tui_slash("/import foo.jsonl", &tx));
-    let guidance = app.messages.last().unwrap().content.as_text().to_string();
-    assert!(guidance.contains("需要 CLI"), "实有: {guidance}");
-    assert!(guidance.contains("import"), "实有: {guidance}");
+    // /import 已由 TUI 本地接管（读 JSONL 落盘，不再只给 CLI 指引）；
+    // 无参时给用法提示，不触网也不碰会话目录。
+    assert!(app.handle_tui_slash("/import", &tx));
+    let usage = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(usage.contains("用法：/import"), "实有: {usage}");
 
     // 会话/检查点命令已本地接管（异步执行，不再落到「未知命令」）
     assert!(app.handle_tui_slash("/rewind list", &tx));
@@ -4214,6 +4215,31 @@ fn help_overview_covers_the_full_command_surface() {
     assert!(text.contains("会话与历史"), "应按分类分组: {text}");
     assert!(text.contains("模型与推理"), "应按分类分组: {text}");
     assert!(text.contains("需 CLI"), "应标注需要 CLI 的命令: {text}");
+}
+
+#[test]
+fn help_overview_includes_tui_usage_tips() {
+    // 用户要求：/help 除斜杠命令外，还要给出必要的使用技巧与说明。
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert!(app.handle_tui_slash("/help", &tx));
+    let text = app.messages.last().unwrap().content.as_text().to_string();
+
+    assert!(text.contains("使用技巧"), "应附使用技巧段: {text}");
+    assert!(
+        text.contains("以 /hotkeys 为准"),
+        "应提示键位以 /hotkeys 为准: {text}"
+    );
+    for tip in [
+        "输入框双模式",
+        "Ctrl+Enter",
+        "!!命令",
+        "Shift+Tab",
+        "keybindings.json",
+        "/reload",
+    ] {
+        assert!(text.contains(tip), "使用技巧缺少 {tip}: {text}");
+    }
 }
 
 #[test]
@@ -5694,21 +5720,19 @@ fn model_picker_opens_navigates_and_switches() {
     // 旧断言 `Arc::get_mut(...).unwrap()`（钉「provider 唯一持有」）不再成立，
     // 且其返回值本就未使用，删除即可；模型选择器逻辑与 provider 持有方式无关。
     // 直接构造选择器（provider 配置注入不便，交互逻辑与数据解耦）
-    app.model_picker = Some(super::ModelPicker {
-        models: vec![
+    app.model_picker = Some(super::ModelPicker::new(
+        vec![
             "glm-5.3".to_string(),
             "glm-5.3-flash".to_string(),
             "deepseek-v4".to_string(),
         ],
-        providers: vec![
+        vec![
             "zhipu".to_string(),
             "zhipu".to_string(),
             "deepseek".to_string(),
         ],
-        current: "zhipu/glm-5.3".to_string(),
-        cursor: 0,
-        num: 0,
-    });
+        "zhipu/glm-5.3".to_string(),
+    ));
     app.input_mode = InputMode::Editing;
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
 
@@ -5793,13 +5817,11 @@ impl ModelProvider for StaticModelsProvider {
 fn model_picker_esc_cancels_without_switching() {
     let mut app = test_app();
     app.model_name = "a".to_string();
-    app.model_picker = Some(super::ModelPicker {
-        models: vec!["a".to_string(), "b".to_string()],
-        providers: vec!["p".to_string(), "p".to_string()],
-        current: "p/a".to_string(),
-        cursor: 1,
-        num: 0,
-    });
+    app.model_picker = Some(super::ModelPicker::new(
+        vec!["a".to_string(), "b".to_string()],
+        vec!["p".to_string(), "p".to_string()],
+        "p/a".to_string(),
+    ));
     app.input_mode = InputMode::Editing;
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
 
@@ -5817,14 +5839,12 @@ fn model_picker_opens_from_cmd_model_and_falls_back_without_models() {
     assert!(app.model_picker.is_none(), "空清单不开选择器");
 
     // 打开路径的光标定位：当前模型在清单中的下标即初始光标
-    // （cmd_model 的 position 逻辑；provider 配置在测试里不可变，直接构造）
-    app.model_picker = Some(super::ModelPicker {
-        models: vec!["m-one".to_string(), "m-two".to_string()],
-        providers: vec!["p".to_string(), "p".to_string()],
-        current: "p/m-two".to_string(),
-        cursor: 1,
-        num: 0,
-    });
+    // （ModelPicker::new 的定位逻辑；provider 配置在测试里不可变，直接构造）
+    app.model_picker = Some(super::ModelPicker::new(
+        vec!["m-one".to_string(), "m-two".to_string()],
+        vec!["p".to_string(), "p".to_string()],
+        "p/m-two".to_string(),
+    ));
     assert_eq!(app.model_picker.as_ref().unwrap().cursor, 1);
     app.model_picker = None;
 }
@@ -5832,13 +5852,11 @@ fn model_picker_opens_from_cmd_model_and_falls_back_without_models() {
 #[test]
 fn model_picker_number_out_of_range_keeps_cursor() {
     let mut app = test_app();
-    app.model_picker = Some(super::ModelPicker {
-        models: vec!["a".to_string(), "b".to_string()],
-        providers: vec!["p".to_string(), "p".to_string()],
-        current: "p/a".to_string(),
-        cursor: 0,
-        num: 0,
-    });
+    app.model_picker = Some(super::ModelPicker::new(
+        vec!["a".to_string(), "b".to_string()],
+        vec!["p".to_string(), "p".to_string()],
+        "p/a".to_string(),
+    ));
     app.input_mode = InputMode::Editing;
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
 
@@ -5852,6 +5870,55 @@ fn model_picker_number_out_of_range_keeps_cursor() {
     app.handle_key_event(key(KeyCode::Backspace), &tx);
     app.handle_key_event(key(KeyCode::Char('2')), &tx);
     assert_eq!(app.model_picker.as_ref().unwrap().cursor, 1);
+}
+
+/// 模型选择器支持直接输入搜索（模型名/提供商子序列匹配），Esc 先清查询再关闭
+#[test]
+fn model_picker_type_to_search_filters_and_esc_clears_first() {
+    let mut app = test_app();
+    app.model_picker = Some(super::ModelPicker::new(
+        vec![
+            "deepseek-v4-pro".to_string(),
+            "glm-5.3".to_string(),
+            "claude-sonnet".to_string(),
+        ],
+        vec![
+            "deepseek".to_string(),
+            "zhipu".to_string(),
+            "anthropic".to_string(),
+        ],
+        "deepseek/deepseek-v4-pro".to_string(),
+    ));
+    app.input_mode = InputMode::Editing;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    for c in "glm".chars() {
+        app.handle_key_event(key(KeyCode::Char(c)), &tx);
+    }
+    {
+        let picker = app.model_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "glm");
+        assert_eq!(
+            picker.visible,
+            vec![1],
+            "应只剩 glm-5.3: {:?}",
+            picker.visible
+        );
+    }
+
+    // 有查询时数字属于搜索词，不触发跳选
+    app.handle_key_event(key(KeyCode::Char('5')), &tx);
+    assert_eq!(app.model_picker.as_ref().unwrap().query, "glm5");
+
+    // Esc 先清查询（选择器仍在）
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    let picker = app.model_picker.as_ref().expect("Esc 应先清查询");
+    assert!(picker.query.is_empty());
+    assert_eq!(picker.visible.len(), 3, "清查询后恢复全部模型");
+
+    // 再按一次关闭
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.model_picker.is_none());
 }
 
 /// 结论块渲染：方言与缺 `/` 的残缺变体也全部隐藏（实证 2026-11-07：
@@ -6520,6 +6587,467 @@ fn session_tree_captures_paste_and_blocks_mouse() {
         modifiers: crossterm::event::KeyModifiers::empty(),
     });
     assert_eq!(app.scroll_offset, before);
+}
+
+// =============================================================================
+// 会话选择器（/resume）搜索 / 重命名 / 删除（对标 Pi session-selector）
+// =============================================================================
+
+/// 会话选择器：type-to-search 过滤 + Esc 分层退出（先清查询再关闭）
+#[test]
+fn session_picker_type_to_search_filters_and_esc_clears_query_first() {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::SessionMetadata;
+    fn m(id: &str, title: &str, ts: i64) -> SessionMetadata {
+        let dt = chrono::Utc.timestamp_opt(ts, 0).unwrap();
+        SessionMetadata {
+            id: id.into(),
+            title: Some(title.into()),
+            created_at: dt,
+            updated_at: dt,
+            status: SessionStatus::Completed,
+            message_count: 2,
+            model: "gpt-x".into(),
+            parent_session_id: None,
+            project_root: None,
+        }
+    }
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::SessionPickerReady {
+        sessions: vec![m("s1", "alpha one", 30), m("s2", "beta two", 20)],
+    });
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert_eq!(app.session_picker.as_ref().unwrap().visible.len(), 2);
+
+    // 输入 beta → 只剩 1 条，光标落在唯一命中的那条
+    for c in "beta".chars() {
+        app.handle_key_event(key(KeyCode::Char(c)), &tx);
+    }
+    {
+        let picker = app.session_picker.as_ref().unwrap();
+        assert_eq!(picker.query, "beta");
+        assert_eq!(picker.visible.len(), 1);
+        assert_eq!(picker.visible[0].id, "s2");
+    }
+
+    // Esc 先清查询（选择器仍在），再按一次才关闭
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    let picker = app.session_picker.as_ref().expect("Esc 应先清查询而非关闭");
+    assert!(picker.query.is_empty());
+    assert_eq!(picker.visible.len(), 2, "清查询后恢复全部会话");
+
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.session_picker.is_none(), "第二次 Esc 关闭选择器");
+
+    // 退格与查询对称：先删查询，再删数字
+    app.handle_app_event(AppEvent::SessionPickerReady {
+        sessions: vec![m("s1", "alpha", 30)],
+    });
+    app.handle_key_event(key(KeyCode::Char('a')), &tx);
+    assert_eq!(app.session_picker.as_ref().unwrap().query, "a");
+    app.handle_key_event(key(KeyCode::Backspace), &tx);
+    assert!(app.session_picker.as_ref().unwrap().query.is_empty());
+}
+
+/// 会话选择器：Ctrl+R 内联重命名（提交后列表标题与当前会话标题同步）
+#[test]
+fn session_picker_ctrl_r_renames_selected_session() {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::SessionMetadata;
+    let dt = chrono::Utc.timestamp_opt(1, 0).unwrap();
+    let mut app = test_app();
+    app.session_id = Some("s1".to_string());
+    app.handle_app_event(AppEvent::SessionPickerReady {
+        sessions: vec![SessionMetadata {
+            id: "s1".into(),
+            title: Some("old".into()),
+            created_at: dt,
+            updated_at: dt,
+            status: SessionStatus::Completed,
+            message_count: 1,
+            model: "m".into(),
+            parent_session_id: None,
+            project_root: None,
+        }],
+    });
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.handle_key_event(ctrl(KeyCode::Char('r')), &tx);
+    let prompt = app.session_picker.as_ref().unwrap().prompt.clone();
+    assert!(
+        matches!(&prompt, Some(super::SessionPickerPrompt::Rename(buf)) if buf == "old"),
+        "Ctrl+R 应预填当前标题: {prompt:?}"
+    );
+
+    // 清空后重打「renamed」
+    for _ in 0.."old".len() {
+        app.handle_key_event(key(KeyCode::Backspace), &tx);
+    }
+    for c in "renamed".chars() {
+        app.handle_key_event(key(KeyCode::Char(c)), &tx);
+    }
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+
+    let picker = app.session_picker.as_ref().expect("重命名后选择器保持打开");
+    assert!(picker.prompt.is_none());
+    assert_eq!(picker.sessions[0].title.as_deref(), Some("renamed"));
+    assert_eq!(
+        app.session_title.as_deref(),
+        Some("renamed"),
+        "当前会话改名应同步窗口标题"
+    );
+}
+
+/// 会话选择器：Ctrl+D 需二次确认（n 取消不动、y 确认移除）
+#[test]
+fn session_picker_ctrl_d_requires_confirmation_before_delete() {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::SessionMetadata;
+    fn m(id: &str) -> SessionMetadata {
+        let dt = chrono::Utc.timestamp_opt(1, 0).unwrap();
+        SessionMetadata {
+            id: id.into(),
+            title: Some(id.into()),
+            created_at: dt,
+            updated_at: dt,
+            status: SessionStatus::Completed,
+            message_count: 1,
+            model: "m".into(),
+            parent_session_id: None,
+            project_root: None,
+        }
+    }
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::SessionPickerReady {
+        sessions: vec![m("s1"), m("s2")],
+    });
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // Ctrl+D 进入确认态：列表不变
+    app.handle_key_event(ctrl(KeyCode::Char('d')), &tx);
+    {
+        let picker = app.session_picker.as_ref().unwrap();
+        assert!(matches!(
+            picker.prompt,
+            Some(super::SessionPickerPrompt::ConfirmDelete(_))
+        ));
+        assert_eq!(picker.sessions.len(), 2);
+    }
+    // n 取消：仍两条
+    app.handle_key_event(key(KeyCode::Char('n')), &tx);
+    assert!(app.session_picker.as_ref().unwrap().prompt.is_none());
+    assert_eq!(app.session_picker.as_ref().unwrap().sessions.len(), 2);
+
+    // 再 Ctrl+D → y 确认：列表剩一条（删盘任务异步，不在单测断言）
+    app.handle_key_event(ctrl(KeyCode::Char('d')), &tx);
+    app.handle_key_event(key(KeyCode::Char('y')), &tx);
+    let picker = app.session_picker.as_ref().unwrap();
+    assert!(picker.prompt.is_none());
+    assert_eq!(picker.sessions.len(), 1);
+    assert_eq!(picker.visible.len(), 1);
+}
+
+/// HTML 导出：独立文档、正文转义、思考与工具调用折进 details
+#[test]
+fn session_store_export_html_escapes_and_folds_details() {
+    use sinocode_core::session::SessionConfig;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::{SessionData, SessionStore};
+    use sinocode_models::types::{ChatMessage, FunctionCall, ToolCall};
+
+    let now = chrono::Utc::now();
+    let mut assistant = ChatMessage::assistant("结果见 <script>alert(1)</script> & 换行\n第二行");
+    assistant.reasoning_content = Some("先想一下".to_string());
+    assistant.tool_calls = Some(vec![ToolCall {
+        id: "c1".into(),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: "read_file".into(),
+            arguments: "{\"path\":\"a.txt\"}".into(),
+        },
+    }]);
+    let data = SessionData {
+        id: "s1".into(),
+        title: Some("导出 <测试>".into()),
+        created_at: now,
+        updated_at: now,
+        status: SessionStatus::Completed,
+        config: SessionConfig::default(),
+        messages: vec![ChatMessage::user("你好"), assistant],
+        snapshots: Vec::new(),
+        snapshot_index: 0,
+        events: None,
+        parent_session_id: None,
+        agent_loop_state: None,
+        model: Some("fake-model".into()),
+        interrupt_reason: None,
+        context_snapshot: None,
+        iteration_count: 0,
+        tool_call_decisions: std::collections::HashMap::new(),
+        rewind_undo_snapshot: None,
+        task_events: Vec::new(),
+        entry_tree: None,
+        project_root: Some("/proj".into()),
+        message_feedback: Vec::new(),
+    };
+    let html = SessionStore::export_html(&data);
+    assert!(html.starts_with("<!DOCTYPE html>"), "应是完整 HTML 文档");
+    assert!(
+        html.contains("<title>导出 &lt;测试&gt;</title>"),
+        "标题应转义"
+    );
+    assert!(
+        !html.contains("<script>alert(1)</script>"),
+        "正文不得原样注入脚本标签"
+    );
+    assert!(html.contains("&lt;script&gt;"), "应转义为实体");
+    assert!(html.contains("&amp;"), "& 应转义");
+    assert!(html.contains("<details class=\"thinking\">"), "思考折叠");
+    assert!(
+        html.contains("<details class=\"tool-call\">"),
+        "工具调用折叠"
+    );
+    assert!(html.contains("read_file"), "工具名应出现");
+    assert!(html.contains("fake-model"), "模型元数据应出现");
+    assert!(html.contains("</html>"), "文档应闭合");
+}
+
+/// Ctrl+R 历史搜索：输入过滤、↑↓ 切换、Enter 填入、Esc 还原草稿
+#[test]
+fn ctrl_r_history_search_filters_and_fills_input() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.history = vec![
+        "cargo test --workspace".to_string(),
+        "cargo clippy".to_string(),
+        "git status".to_string(),
+    ];
+    set_input(&mut app, "草稿", 6);
+
+    app.handle_key_event(ctrl(KeyCode::Char('r')), &tx);
+    {
+        let hs = app.history_search.as_ref().expect("Ctrl+R 应打开历史搜索");
+        assert_eq!(hs.matches.len(), 3, "空查询命中全部历史");
+        assert_eq!(hs.cursor, 0, "默认选中最新一条");
+        assert_eq!(hs.saved_input, "草稿");
+    }
+
+    // 输入 cargo：只剩两条，最新优先
+    for c in "cargo".chars() {
+        app.handle_key_event(key(KeyCode::Char(c)), &tx);
+    }
+    {
+        let hs = app.history_search.as_ref().unwrap();
+        assert_eq!(hs.query, "cargo");
+        assert_eq!(hs.matches, vec![1, 0], "命中应最新在前: {:?}", hs.matches);
+    }
+
+    // ↑↓ 切换
+    app.handle_key_event(key(KeyCode::Down), &tx);
+    assert_eq!(app.history_search.as_ref().unwrap().cursor, 1);
+
+    // Enter 填入并关闭
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.history_search.is_none(), "Enter 后浮层关闭");
+    assert_eq!(app.input, "cargo test --workspace");
+    assert_eq!(app.cursor_position, app.input.len());
+
+    // Esc 取消：还原进入搜索前的草稿
+    set_input(&mut app, "另一个草稿", 12);
+    app.handle_key_event(ctrl(KeyCode::Char('r')), &tx);
+    app.handle_key_event(key(KeyCode::Char('x')), &tx);
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.history_search.is_none());
+    assert_eq!(app.input, "另一个草稿", "Esc 应还原草稿");
+}
+
+/// 历史搜索的纯函数：查询串为空时倒序返回全部，关键词大小写不敏感
+#[test]
+fn history_matches_are_newest_first_and_case_insensitive() {
+    let history = vec![
+        "Alpha".to_string(),
+        "beta".to_string(),
+        "ALPHA two".to_string(),
+    ];
+    assert_eq!(super::history_matches(&history, ""), vec![2, 1, 0]);
+    assert_eq!(super::history_matches(&history, "alpha"), vec![2, 0]);
+    assert!(super::history_matches(&history, "zzz").is_empty());
+}
+
+/// `/fork` 无参：列出用户消息（排除注入/本端通知），Enter 从该消息之前派生
+#[test]
+fn fork_picker_lists_user_messages_and_forks_before_selection() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.messages = vec![
+        ChatMessage::user("第一个问题"),
+        ChatMessage::assistant("第一个回答"),
+        ChatMessage::user("第二个问题"),
+        ChatMessage::assistant("第二个回答"),
+    ];
+    app.session_id = Some("parent-sess".to_string());
+    app.model_name = "m".to_string();
+
+    app.handle_tui_slash("/fork", &tx);
+    {
+        let picker = app.fork_picker.as_ref().expect("无参 /fork 应打开选择器");
+        assert_eq!(picker.entries.len(), 2, "只列用户消息");
+        assert_eq!(picker.cursor, 1, "默认选中最近一条用户消息");
+        assert!(picker.entries[0].1.contains("第一个问题"));
+    }
+
+    // 选第一条：从它之前派生 → 前缀为空，正文回填输入框
+    app.handle_key_event(key(KeyCode::Home), &tx);
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+    assert!(app.fork_picker.is_none(), "Enter 后选择器关闭");
+    assert_eq!(app.input, "第一个问题", "选中消息正文应回填输入框");
+    assert_eq!(app.input_mode, InputMode::Editing);
+
+    // Esc 取消不动输入
+    app.messages.push(ChatMessage::user("第三个问题"));
+    app.handle_tui_slash("/fork", &tx);
+    app.handle_key_event(key(KeyCode::Esc), &tx);
+    assert!(app.fork_picker.is_none());
+}
+
+/// `/fork` 在无用户消息时不打开空选择器
+#[test]
+fn fork_picker_refuses_when_no_user_messages() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.messages.clear();
+    app.handle_tui_slash("/fork", &tx);
+    assert!(app.fork_picker.is_none());
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(last.contains("无可派生点"), "应给出明确提示: {last}");
+}
+
+/// 会话树：消息正文索引注入后，正文命中的会话进入结果并标注
+#[test]
+fn session_tree_message_index_enables_body_search() {
+    use chrono::TimeZone;
+    use sinocode_core::session::SessionStatus;
+    use sinocode_core::session_store::SessionMetadata;
+    fn m(id: &str, title: &str) -> SessionMetadata {
+        let dt = chrono::Utc.timestamp_opt(1, 0).unwrap();
+        SessionMetadata {
+            id: id.into(),
+            title: Some(title.into()),
+            created_at: dt,
+            updated_at: dt,
+            status: SessionStatus::Completed,
+            message_count: 1,
+            model: "m".into(),
+            parent_session_id: None,
+            project_root: None,
+        }
+    }
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::SessionTreeReady {
+        sessions: vec![m("s1", "alpha"), m("s2", "beta")],
+    });
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // 元数据未命中时，正文索引未加载 → 查不到
+    app.handle_key_event(key(KeyCode::Char('z')), &tx);
+    assert_eq!(app.session_tree.as_ref().unwrap().rows.len(), 0);
+
+    // 注入正文索引：s2 的正文含 zebra
+    let mut index = std::collections::HashMap::new();
+    index.insert("s2".to_string(), "the zebra crossing plan".to_string());
+    app.handle_app_event(AppEvent::SessionTreeMessagesReady { index });
+    assert_eq!(
+        app.session_tree.as_ref().unwrap().rows.len(),
+        1,
+        "正文命中应进入过滤结果"
+    );
+    let row = &app.session_tree.as_ref().unwrap().rows[0];
+    assert_eq!(row.meta.id, "s2");
+    assert!(row.message_hit, "应标注为正文命中");
+}
+
+/// Ctrl+T 隐藏思考块：实时与历史思考都不再绘制，状态行保留
+#[test]
+fn toggle_thinking_hides_reasoning_rows_but_keeps_status() {
+    let mut app = test_app();
+    app.is_generating = true;
+    app.current_thinking = "先读文件再改".to_string();
+    app.animation_frame = 0;
+
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let text_of = |rows: &[super::rows::CachedRow]| -> String {
+        rows.iter()
+            .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    app.handle_key_event(ctrl(KeyCode::Char('t')), &tx);
+    assert!(app.hide_thinking, "Ctrl+T 应切到隐藏态");
+    let hidden = text_of(&super::chat_doc::build_live_tail(&app, 80));
+    assert!(
+        !hidden.contains("先读文件再改"),
+        "隐藏态不该绘制思考正文: {hidden}"
+    );
+    assert!(hidden.contains("思考中"), "状态行仍报告在干什么: {hidden}");
+
+    app.handle_key_event(ctrl(KeyCode::Char('t')), &tx);
+    assert!(!app.hide_thinking, "再按一次恢复显示");
+    let shown = text_of(&super::chat_doc::build_live_tail(&app, 80));
+    assert!(shown.contains("先读文件再改"), "显示态应画回思考: {shown}");
+}
+
+/// 编辑态前向删除：Delete 删光标后一个字符，Alt+D 删后一个词
+#[test]
+fn delete_forward_and_delete_word_forward_edit_input() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "hello world", 5);
+
+    app.handle_key_event(key(KeyCode::Delete), &tx);
+    assert_eq!(app.input, "helloworld", "Delete 应删掉光标后的空格");
+    assert_eq!(app.cursor_position, 5);
+
+    // Alt+D：删掉光标后一个词
+    app.handle_key_event(
+        crossterm::event::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert_eq!(app.input, "hello", "Alt+D 应删掉后一个词: {}", app.input);
+    assert_eq!(app.cursor_position, 5);
+
+    // 撤销可回退
+    app.handle_key_event(ctrl(KeyCode::Char('z')), &tx);
+    assert_eq!(app.input, "helloworld");
+}
+
+/// Alt+Y 轮换粘贴：先 Ctrl+Y 贴最近一条，再 Alt+Y 换成更早一条
+#[test]
+fn alt_y_yank_pop_cycles_kill_ring() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // 造两条剪切片段：先剪 "aaa" 再剪 "bbb"（最近一条是 bbb）
+    set_input(&mut app, "aaa", 3);
+    app.handle_key_event(ctrl(KeyCode::Char('u')), &tx);
+    assert_eq!(app.input, "");
+    set_input(&mut app, "bbb", 3);
+    app.handle_key_event(ctrl(KeyCode::Char('u')), &tx);
+    assert_eq!(app.input, "");
+
+    app.handle_key_event(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "bbb", "Ctrl+Y 贴最近一条");
+    app.handle_key_event(
+        crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert_eq!(app.input, "aaa", "Alt+Y 轮换到更早一条");
+    app.handle_key_event(
+        crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert_eq!(app.input, "bbb", "再轮换回到最近一条（循环）");
 }
 
 // =============================================================================

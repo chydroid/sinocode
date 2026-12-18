@@ -35,8 +35,11 @@ impl KillRing {
         self.entries.front().map(String::as_str)
     }
 
-    /// 仅测试用：断言剪切环封顶行为
-    #[cfg(test)]
+    /// 按环内下标取片段（`0` = 最近一条；Alt+Y 轮换粘贴用）
+    pub(crate) fn get(&self, idx: usize) -> Option<&str> {
+        self.entries.get(idx).map(String::as_str)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

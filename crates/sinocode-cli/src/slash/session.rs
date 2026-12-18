@@ -195,10 +195,10 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
     }
 }
 
-/// 导出当前会话为 Markdown 或 JSON
+/// 导出当前会话为 Markdown、JSON 或 HTML
 pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
-    // 支持 /export --json [file] 和 /export [file]（默认 Markdown）
-    let (use_json, filename) = if let Some(rest) = args.strip_prefix("--json") {
+    // 支持 /export [--json|--html] [file]（默认 Markdown）
+    let (format, filename) = if let Some(rest) = args.strip_prefix("--json") {
         let rest = rest.trim();
         let fname = if rest.is_empty() {
             format!(
@@ -208,7 +208,18 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         } else {
             rest.to_string()
         };
-        (true, fname)
+        ("json", fname)
+    } else if let Some(rest) = args.strip_prefix("--html") {
+        let rest = rest.trim();
+        let fname = if rest.is_empty() {
+            format!(
+                "sinocode_session_{}.html",
+                chrono::Utc::now().format("%Y%m%d_%H%M%S")
+            )
+        } else {
+            rest.to_string()
+        };
+        ("html", fname)
     } else {
         let fname = if args.is_empty() {
             format!(
@@ -218,7 +229,7 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         } else {
             args.to_string()
         };
-        (false, fname)
+        ("md", fname)
     };
 
     // 构造 SessionData 以复用 SessionStore 的导出方法
@@ -269,19 +280,27 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         message_feedback: Vec::new(),
     };
 
-    if use_json {
-        match SessionStore::export_json(&data) {
+    match format {
+        "json" => match SessionStore::export_json(&data) {
             Ok(json) => match std::fs::write(&filename, &json) {
                 Ok(_) => println!("[完成] 已导出 JSON 到 {}", filename),
                 Err(e) => println!("[错误] 写入文件失败: {}", e),
             },
             Err(e) => println!("[错误] JSON 导出失败: {}", e),
+        },
+        "html" => {
+            let html = SessionStore::export_html(&data);
+            match std::fs::write(&filename, &html) {
+                Ok(_) => println!("[完成] 已导出 HTML 到 {}", filename),
+                Err(e) => println!("[错误] 导出失败: {}", e),
+            }
         }
-    } else {
-        let md = SessionStore::export_markdown(&data);
-        match std::fs::write(&filename, &md) {
-            Ok(_) => println!("[完成] 已导出 Markdown 到 {}", filename),
-            Err(e) => println!("[错误] 导出失败: {}", e),
+        _ => {
+            let md = SessionStore::export_markdown(&data);
+            match std::fs::write(&filename, &md) {
+                Ok(_) => println!("[完成] 已导出 Markdown 到 {}", filename),
+                Err(e) => println!("[错误] 导出失败: {}", e),
+            }
         }
     }
 }

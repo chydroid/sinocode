@@ -2136,6 +2136,120 @@ impl SessionStore {
         md
     }
 
+    /// 导出会话为独立 HTML 文档（内嵌 CSS，可直接用浏览器打开）
+    ///
+    /// 对标 Pi `core/export-html` 的基本形态：标题 + 元数据 + 按角色着色的消息流；
+    /// 正文经 HTML 转义并保留换行（`white-space: pre-wrap`），思考内容与工具调用
+    /// 折进 `<details>`。不引用任何外部字体/脚本/样式。
+    pub fn export_html(data: &SessionData) -> String {
+        fn esc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    '\'' => out.push_str("&#39;"),
+                    _ => out.push(ch),
+                }
+            }
+            out
+        }
+        let title = data.title.as_deref().unwrap_or("未命名会话");
+        let title_esc = esc(title);
+        let mut s = String::new();
+        s.push_str("<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n");
+        s.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+        s.push_str(&format!("<title>{title_esc}</title>\n"));
+        s.push_str(
+            "<style>\
+:root{color-scheme:dark light}\
+body{margin:0;background:#0f1115;color:#e6e6e6;font:15px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans SC',sans-serif}\
+main.session{max-width:900px;margin:0 auto;padding:32px 20px 64px}\
+h1{font-size:22px;margin:0 0 12px}\
+dl.meta{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0 0 28px;color:#9aa4b2;font-size:13px}\
+dl.meta dt{color:#7c8796}\
+dl.meta dd{margin:0}\
+article.msg{border:1px solid #262b36;border-radius:10px;padding:12px 16px;margin:0 0 14px;background:#141821}\
+article.msg.user{border-color:#1f3b5c;background:#101a26}\
+article.msg.assistant{border-color:#243a2e;background:#111a15}\
+article.msg.tool{border-color:#3a3420;background:#1a1710}\
+article.msg.system{border-color:#333;background:#161616}\
+header.role{font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;margin-bottom:6px;color:#8fb3ff}\
+article.user header.role{color:#7cc4ff}\
+article.assistant header.role{color:#9ee6b8}\
+article.tool header.role{color:#e6cf8a}\
+.content{white-space:pre-wrap;word-break:break-word}\
+details{margin:8px 0 0;border-top:1px dashed #2c3342;padding-top:6px}\
+details summary{cursor:pointer;color:#9aa4b2;font-size:13px}\
+details pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c8d2e0}\
+@media (prefers-color-scheme:light){body{background:#fafbfc;color:#1f2328}article.msg{background:#fff;border-color:#d8dee4}article.msg.user{background:#f2f8ff;border-color:#c5ddf5}article.msg.assistant{background:#f4fbf6;border-color:#c4e3cf}article.msg.tool{background:#fffaf0;border-color:#eadcb8}article.msg.system{background:#f6f6f6}dl.meta{color:#57606a}details pre{color:#24292f}}\
+</style>\n</head>\n<body>\n<main class=\"session\">\n",
+        );
+        s.push_str(&format!("<h1>{title_esc}</h1>\n<dl class=\"meta\">\n"));
+        s.push_str(&format!(
+            "<dt>创建时间</dt><dd>{}</dd>\n",
+            data.created_at.format("%Y-%m-%d %H:%M:%S UTC")
+        ));
+        s.push_str(&format!(
+            "<dt>更新时间</dt><dd>{}</dd>\n",
+            data.updated_at.format("%Y-%m-%d %H:%M:%S UTC")
+        ));
+        s.push_str(&format!("<dt>状态</dt><dd>{:?}</dd>\n", data.status));
+        s.push_str(&format!(
+            "<dt>消息数</dt><dd>{}</dd>\n",
+            data.messages.len()
+        ));
+        if let Some(model) = data.model.as_deref().filter(|m| !m.is_empty()) {
+            s.push_str(&format!("<dt>模型</dt><dd>{}</dd>\n", esc(model)));
+        }
+        if let Some(root) = data.project_root.as_deref().filter(|p| !p.is_empty()) {
+            s.push_str(&format!("<dt>项目</dt><dd>{}</dd>\n", esc(root)));
+        }
+        s.push_str("</dl>\n");
+
+        for msg in &data.messages {
+            let (cls, label) = match msg.role.as_str() {
+                "system" => ("system", "System"),
+                "user" => ("user", "User"),
+                "assistant" => ("assistant", "Assistant"),
+                "tool" => ("tool", "Tool"),
+                other => ("other", other),
+            };
+            s.push_str(&format!(
+                "<article class=\"msg {cls}\">\n<header class=\"role\">{}</header>\n",
+                esc(label)
+            ));
+            if let Some(reasoning) = msg
+                .reasoning_content
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+            {
+                s.push_str(&format!(
+                    "<details class=\"thinking\"><summary>🧠 思考</summary><pre>{}</pre></details>\n",
+                    esc(reasoning)
+                ));
+            }
+            let content = msg.content.as_text();
+            if !content.is_empty() {
+                s.push_str(&format!("<div class=\"content\">{}</div>\n", esc(&content)));
+            }
+            if let Some(tool_calls) = &msg.tool_calls {
+                for tc in tool_calls {
+                    s.push_str(&format!(
+                        "<details class=\"tool-call\"><summary>调用工具 <code>{}</code></summary><pre>{}</pre></details>\n",
+                        esc(&tc.function.name),
+                        esc(&tc.function.arguments)
+                    ));
+                }
+            }
+            s.push_str("</article>\n");
+        }
+        s.push_str("</main>\n</body>\n</html>\n");
+        s
+    }
+
     /// 导出会话为 JSON
     ///
     /// 将会话数据序列化为格式化的 JSON 字符串。

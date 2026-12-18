@@ -1236,7 +1236,7 @@ fn status_bar_keeps_brand_when_width_allows() {
 
 #[test]
 fn status_bar_drops_decor_before_context_on_medium_width() {
-    // 100 列（常见终端）：项目/分支是提问上下文，必须还在；让位的是版本号
+    // 100 列（常见终端）：项目是提问上下文，必须还在；让位的是版本号
     // 与两个切换键提示（都能在 /hotkeys 查到）。
     let mut a = app();
     a.project_dir = std::path::PathBuf::from("/work/demo-proj");
@@ -1256,9 +1256,10 @@ fn status_bar_drops_decor_before_context_on_medium_width() {
         bar_spaces.contains("RECOMMENDED Shift+Tab切换"),
         "权限永不让位: {bar_spaces}"
     );
+    // 键位表入口已移到输入框占位提示，不再占状态栏。
     assert!(
-        bar_spaces.contains("/hotkeys 键位"),
-        "键位表入口应保住: {bar_spaces}"
+        !bar_spaces.contains("/hotkeys"),
+        "键位入口不该再出现在状态栏: {bar_spaces}"
     );
 }
 
@@ -1294,7 +1295,10 @@ fn status_cell_is_rightmost_and_survives_narrow_width() {
     a.status = AppStatus::Idle;
     let wide = status_bar_drawn(&a, 160);
     assert!(wide.ends_with("就绪"), "状态段应在最右侧: {wide}");
-    assert!(wide.contains("键位就绪"), "键位入口应在状态段左侧: {wide}");
+    assert!(
+        !wide.contains("/hotkeys"),
+        "键位入口已移入输入框，不再在状态栏: {wide}"
+    );
 
     // 用户要求「就续（就绪）移动最右侧」：窄屏也不能把状态段挤掉。
     let narrow = status_bar_drawn(&a, 40);
@@ -1307,26 +1311,26 @@ fn status_cell_is_rightmost_and_survives_narrow_width() {
     );
 }
 
-/// 用户要求（2026-12-01）：新版本安装提醒的显示优先级高于品牌显示与
-/// `/hotkeys 键位` 入口。这里用真实渲染缓冲锁住丢弃顺序：100 列先丢品牌、
-/// 44 列再丢键位入口，而安装提醒始终保留到状态段之前。
+/// 用户要求（2026-12-01）：新版本安装提醒的显示优先级高于品牌显示。
+/// 这里用真实渲染缓冲锁住丢弃顺序：100 列先丢品牌，安装提醒始终保留到状态段之前。
+/// 键位表入口已移入输入框占位提示，不在状态栏参与丢弃。
 #[test]
-fn status_bar_update_notice_outranks_brand_and_key_hints() {
+fn status_bar_update_notice_outranks_brand() {
     let mut a = app();
     a.update_notice = Some("9.9.9".to_string());
 
-    // 100 列：品牌（优先级 6）先让位，安装提醒与键位入口都保留。
-    let medium = status_bar_drawn(&a, 100);
+    // 80 列：品牌（优先级 6）先让位，安装提醒保留。
+    let medium = status_bar_drawn(&a, 80);
     assert!(medium.contains("新版本"), "安装提醒应保留: {medium}");
     assert!(!medium.contains("SinoCode"), "品牌应最先让位: {medium}");
     assert!(medium.ends_with("就绪"), "状态段最右且不让位: {medium}");
 
-    // 44 列：品牌已丢，键位入口（13）也必须排在提醒（14）之后让位。
+    // 44 列：品牌已丢，安装提醒仍保留到状态段之前。
     let narrow = status_bar_drawn(&a, 44);
     assert!(narrow.contains("新版本"), "窄屏仍须保留安装提醒: {narrow}");
     assert!(
         !narrow.contains("/hotkeys"),
-        "键位入口应排在安装提醒之后让位: {narrow}"
+        "键位入口不该再出现在状态栏: {narrow}"
     );
     assert!(narrow.ends_with("就绪"), "状态段仍最右: {narrow}");
 
@@ -1340,22 +1344,25 @@ fn status_bar_update_notice_outranks_brand_and_key_hints() {
     );
     assert!(
         !installed.contains("/hotkeys"),
-        "已装提醒下键位入口先让位: {installed}"
+        "已装提醒下键位入口也不在状态栏: {installed}"
     );
 }
 
 #[test]
 fn status_bar_right_segment_is_flush_right() {
-    // 右段（键位提示）贴最右缘：合并前底栏就是这个口径（更新提示固定在右端）。
+    // 右段（更新提醒 + 状态段）贴最右缘：合并前底栏就是这个口径（更新提示固定在右端）。
     let a = app();
     let width: u16 = 160;
     let bar = status_bar_drawn(&a, width);
-    // 状态段（就绪）已按用户要求移到最右侧；键位入口紧邻其左。
+    // 状态段（就绪）已按用户要求移到最右侧；键位入口已移入输入框，不再在状态段左侧。
     assert!(
         bar.ends_with("就绪"),
         "状态段应贴右缘、不被 padding 截断: {bar}"
     );
-    assert!(bar.contains("键位就绪"), "键位入口应紧邻状态段左侧: {bar}");
+    assert!(
+        !bar.contains("/hotkeys"),
+        "键位入口不该再出现在状态栏: {bar}"
+    );
     // 左段与右段之间必须留有填充空白（不是所有内容挤在一起）
     let raw = {
         use super::component::Component;
@@ -1418,33 +1425,23 @@ fn status_bar_uses_muted_dark_gray() {
         "分隔符应为 DarkGray: {row}"
     );
 
-    // 右段的键位提示同样只能是 DarkGray，不许出现抢视线的亮色。
-    let hint_col = cols
-        .iter()
-        .position(|c| c == "/")
-        .expect("状态栏应含 /hotkeys 键位提示") as u16;
-    // 状态段（就绪）有自己的语义色，按用户要求固定在最右侧；这里只校验
-    // 它左边的键位提示仍是 DarkGray。
-    // 状态段有语义色（非 DarkGray），以它作为右段的分界：左边的键位提示必须是 DarkGray。
-    let status_col = (hint_col..width)
-        .find(|&x| buf[(x, 0)].fg != Color::DarkGray)
-        .expect("状态栏应含带语义色的状态段");
-    let hint_cells: Vec<_> = (hint_col..status_col)
+    // 状态段（就绪）有自己的语义色，按用户要求固定在最右侧。
+    // 其余可操作提示（模式切换键 / 权限切换键的内嵌 hint）仍必须是 DarkGray。
+    let hint_cells: Vec<_> = (0..width)
         .map(|x| buf[(x, 0)].clone())
-        .filter(|c| c.symbol() != " ")
+        .filter(|c| c.symbol() == "切" || c.symbol() == "换")
         .collect();
-    assert!(
-        !hint_cells.is_empty(),
-        "状态栏应含 /hotkeys 键位提示: {row}"
-    );
+    assert!(hint_cells.len() >= 4, "状态栏应含两组「切换」hint: {row}");
     assert!(
         hint_cells.iter().all(|c| c.fg == Color::DarkGray),
-        "键位提示应全部为 DarkGray，实际: {:?}",
+        "切换键 hint 应全部为 DarkGray，实际: {:?}",
         hint_cells
             .iter()
             .map(|c| (c.symbol().to_string(), c.fg))
             .collect::<Vec<_>>()
     );
+    // 键位入口已移入输入框，状态栏不再画 /hotkeys 提示。
+    assert!(!row.contains("/hotkeys"), "状态栏不该含 /hotkeys: {row}");
 }
 
 #[test]
@@ -2002,7 +1999,8 @@ fn squeeze_width_spaces(row: &str) -> String {
 
 // ═══ 状态栏联动（§9.17 边界①收口：条上写的必须就是按了生效的）═══
 // 状态栏由顶栏与底栏合并而来：左段运行态（品牌/模型/模式/状态/权限），
-// 右段可操作提示（切换键 + /hotkeys 入口），分支与项目为可丢次要段。
+// 右段更新提醒 + 最右状态段；分支与项目为可丢次要段。
+// 键位表入口（/hotkeys 键位）已移入输入框占位提示，不再占状态栏。
 // 聚焦卡片态是临时模态，整行让位并仍按生效键位表重排。
 
 #[test]
@@ -2023,8 +2021,8 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
         "权限值与切换提示应内嵌在左段: {bar_spaces}"
     );
     assert!(
-        squeezed(&bar_spaces).contains("/hotkeys键位"),
-        "键位入口应在最右: {bar_spaces}"
+        !squeezed(&bar_spaces).contains("/hotkeys"),
+        "键位入口已移入输入框，不该在状态栏: {bar_spaces}"
     );
     // 权限值只写一遍：合并前顶栏报模式、底栏报权限，各自独立；合并后同一行，
     // 不许出现两次「权限:」
@@ -2034,7 +2032,7 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
         "{bar_spaces}"
     );
 
-    // 编辑态同一条：键位串不再上下各写一遍（权限值与键位提示都在同一行）
+    // 编辑态同一条：权限值与切换键提示都在同一行，键位入口不在状态栏。
     a.input_mode = InputMode::Editing;
     let editing_spaces = status_bar_drawn_with_spaces(&a, 160);
     assert!(
@@ -2042,7 +2040,7 @@ fn status_bar_text_merges_title_and_shortcut_rows() {
         "{editing_spaces}"
     );
     assert!(
-        squeezed(&editing_spaces).contains("/hotkeys键位"),
+        !squeezed(&editing_spaces).contains("/hotkeys"),
         "{editing_spaces}"
     );
     assert!(
@@ -2161,8 +2159,8 @@ fn status_bar_omits_cycle_key_removed_by_conflict() {
         "{bar_spaces}"
     );
     assert!(
-        squeezed(&bar_spaces).contains("/hotkeys键位"),
-        "{bar_spaces}"
+        !squeezed(&bar_spaces).contains("/hotkeys"),
+        "键位入口已移入输入框，不该在状态栏: {bar_spaces}"
     );
 }
 
@@ -2228,7 +2226,8 @@ fn input_box_drops_duplicated_key_hint_wall() {
         assert!(!all.contains(gone), "不该再常驻提示 {gone}: {lines:?}");
     }
     // 底栏仍报权限模式（80 列下 hint 段 "Shift+Tab切换" 被 strip 是正确降级，
-    // 主值 RECOMMENDED 必须保留）；宽屏 160 列下完整显示包括 /hotkeys 入口。
+    // 主值 RECOMMENDED 必须保留）；宽屏 160 列下完整显示包括输入框占位符里的
+    // `/hotkeys 键位` 入口（状态栏不再显示它）。
     assert!(
         all.contains("RECOMMENDED"),
         "80 列权限主值必须保留: {lines:?}"
@@ -2248,13 +2247,27 @@ fn input_box_drops_duplicated_key_hint_wall() {
 
 #[test]
 fn input_placeholder_shows_only_when_empty_and_editing() {
-    const PLACEHOLDER: &str = "输入消息，/help查看命令";
+    const PLACEHOLDER: &str = "输入消息，/help看帮助/hotkeys键位";
     let mut a = app();
     a.input_mode = InputMode::Editing;
     let (lines, _) = render(&mut a, 60, 20);
+    let placeholder_line = lines
+        .iter()
+        .find(|l| squeezed(l).contains(PLACEHOLDER))
+        .unwrap_or_else(|| panic!("空输入应显示框内 placeholder: {lines:?}"));
+    // 用户要求：键位入口跟在「/help 看帮助」之后，中间空一格。
     assert!(
-        lines.iter().any(|l| squeezed(l).contains(PLACEHOLDER)),
-        "空输入应显示框内 placeholder: {lines:?}"
+        squeeze_width_spaces(placeholder_line).contains("/help 看帮助 /hotkeys 键位"),
+        "placeholder 里 /hotkeys 键位 应跟在 /help 看帮助 后空一格: {placeholder_line:?}"
+    );
+    // 状态栏不再出现 /hotkeys 入口（只剩输入框占位提示这一处）。
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| squeezed(l).contains("/hotkeys"))
+            .count(),
+        1,
+        "全屏只在输入框占位提示里出现一次 /hotkeys: {lines:?}"
     );
 
     a.input = "hi".to_string();
@@ -2978,13 +2991,11 @@ fn no_completion_menu_when_session_absent() {
 #[test]
 fn model_picker_renders_numbered_list_with_current_marker() {
     let mut app = app();
-    app.model_picker = Some(ModelPicker {
-        models: vec!["m-a".to_string(), "m-b".to_string(), "m-c".to_string()],
-        providers: vec!["p1".to_string(), "p1".to_string(), "p2".to_string()],
-        current: "p1/m-b".to_string(),
-        cursor: 1,
-        num: 0,
-    });
+    app.model_picker = Some(ModelPicker::new(
+        vec!["m-a".to_string(), "m-b".to_string(), "m-c".to_string()],
+        vec!["p1".to_string(), "p1".to_string(), "p2".to_string()],
+        "p1/m-b".to_string(),
+    ));
     let (lines, _) = render(&mut app, 80, 24);
     let joined = lines.join("\n");
     assert!(joined.contains("1. m-a"), "编号列表应渲染: {joined}");
@@ -2996,6 +3007,7 @@ fn model_picker_renders_numbered_list_with_current_marker() {
     // 标题含 CJK 宽字符（buffer 有填充空格），用 squeezed 断言
     let all = squeezed(&lines.join(""));
     assert!(all.contains("Enter切换"), "底部应提示操作方式: {all}");
+    assert!(all.contains("输入搜索"), "应提示可直接输入搜索: {all}");
 }
 
 /// 搜索 overlay 浮动条：常驻 i/N 计数 + 查询词，不挡住背景高亮行

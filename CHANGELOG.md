@@ -1,3 +1,113 @@
+## [Unreleased] — TUI 对标 Pi 第二轮：Ctrl+R 历史搜索、HTML 导出、会话树正文索引、fork-at-message
+
+### P1/P2 补齐（承接上一轮 8 项）
+
+**背景**：用户要求继续完成 `docs/tui-pi-gap-analysis.md` 里登记的 P1/P2 项。本轮把
+三项 P1 全部落地，P2 中可自动化的一项（会话树正文索引）一并完成；真机投递矩阵
+与富内容渲染维持原登记（前者需物理终端，后者已定案不做）。
+
+**改动**：
+
+- **`Ctrl+R` 历史搜索**（`tui/keymap.rs`、`tui.rs`、`tui/render.rs`）：新增
+  `TuiAction::HistorySearch` 与 `HistorySearch` 浮层。输入实时过滤输入历史（最新
+  优先，大小写不敏感），↑↓ 切换、Enter 填入输入框（可撤销）、Esc/Ctrl+C/Ctrl+G
+  还原进入搜索前的草稿；纯函数 `history_matches` 单独可测。
+- **`/export` 支持 HTML**（`sinocode-core/src/session_store/mod.rs`）：新增
+  `SessionStore::export_html`——独立 HTML 文档、内嵌 CSS（深/浅色自适应）、正文
+  HTML 转义、思考与工具调用折进 `<details>`。TUI `/export x.html`、REPL
+  `/export --html`、CLI `session export <id> html` 三入口共用。
+- **会话树消息正文索引**（`tui/session_tree.rs`、`tui/commands.rs`、`tui.rs`）：
+  `/tree` 打开后先出树（不阻塞），再后台按最近 100 个会话建「会话 id → 小写正文」
+  索引并经 `AppEvent::SessionTreeMessagesReady` 回填；type-to-search 同时命中
+  标题/ID/模型与消息正文，正文命中行标注「· 正文命中」。多词查询要求全部命中。
+- **fork-at-message**（`tui.rs`、`tui/commands.rs`、`tui/render.rs`）：`/fork` 无参
+  改为打开用户消息选择器（排除注入与本端通知），↑↓/数字/Home/End 选择、Enter
+  从该消息**之前**派生新会话并把该消息正文回填输入框；`/fork <标题>` 保留整段
+  派生语义。两条路径共用 `spawn_fork_at(&ForkSnapshot)`，不再各写一份落盘逻辑。
+- 命令目录与 `/help <命令>` 同步：`/fork` 描述改为「无参从选中消息之前分叉」，
+  `/export` 用法补 `.html`，`/help fork` 按 TUI 真实行为重写。
+
+**验证**：`cargo test -p sinocode-cli --bin sinocode` 772 passed / 1 ignored；
+`cargo clippy -p sinocode-cli --all-targets -- -D warnings` 与
+`cargo clippy -p sinocode-core --all-targets -- -D warnings` 通过；
+`cargo fmt --all -- --check` 通过；`cargo test -p sinocode-core --lib` 2801 passed；
+`cargo test -p sinocode-gui --lib` 176 passed；`gui && npm run typecheck` 通过；
+`pwsh ./scripts/check-wiring.ps1` 197 条契约 0 失败、零引用模块 28/28；
+`cargo metadata --locked` 与 `check-docs.ps1` 通过。
+
+## [Unreleased] — TUI 对标 Pi 补齐：选择器搜索/重命名/删除、思考块开关、前向删除、/import、主题持久化
+
+### 对照 Pi `packages/tui` 与 `modes/interactive` 复查后的功能补齐
+
+**背景**：按用户要求对照 Pi 的 TUI 完整功能逐项复查本项目 TUI，只补「日常高频且真实缺失」的能力，不做已登记为「刻意不做」的富内容项（LaTeX / 终端图片 / Mermaid / 完整主题 schema）。完整对比矩阵见 `docs/tui-pi-gap-analysis.md`。
+
+**改动**（`crates/sinocode-cli`）：
+
+- **会话选择器（`/resume`）**：新增 type-to-search（按标题/ID/模型过滤，标题显示命中计数）、`Ctrl+R` 内联重命名（回车落盘；当前会话同步窗口标题）、`Ctrl+D` 内联确认删除（y/回车确认、n/Esc 取消，删完留在选择器）；`Esc` 改为分层退出（先清查询，再按一次关闭）。`SessionPicker` 增加 `visible`/`query`/`prompt` 字段与 `rebuild_visible`/`remove_session`，渲染层按过滤结果重排并显示查询态。
+- **模型选择器（`/model`）**：同样支持直接输入搜索（模型名/提供商的子序列匹配，与补全同口径），标题显示 `搜索「x」n/m`；`Esc` 分层退出。`ModelPicker` 改为 `ModelPicker::new(...)` 构造，`visible: Vec<usize>` 承载过滤后的下标。
+- **思考块开关 `Ctrl+T`**：新增 `TuiAction::ToggleThinking`（两模式通用）与 `App::hide_thinking`；开启后对话流与实时区不再绘制思考正文，但保留「思考中」状态行。`hide_thinking` 进 `ChatCacheKey`/`LiveHistoryKey`，切换即重建行。
+- **编辑按键补齐**：新增 `Delete` 前向删字符（含 `Shift+Delete`、编辑态 `Ctrl+D`）、`Alt+D`/`Alt+Delete` 前向删词、`Alt+Y` 轮换粘贴（Emacs yank-pop，仅在紧接 Ctrl+Y 且插入文本未被编辑时生效）。`KillRing` 增加按下标取片段。
+- **`/import <文件.jsonl>`**：TUI 内直接读 JSONL（`SessionStore::import_jsonl`，兼容 Pi v1–v3）并落盘，相对路径按项目根解析；目录里从 `Guidance` 改为 `Local`，`/help import` 按 TUI 真实行为重写。
+- **主题持久化与配置联动**：`/theme` 切换后写 `config.toml` 的 `[general].theme`（`handle_config` 新增 `general.theme|theme` 键，只接受 dark/light）；TUI 启动与 `/reload`/`reload_config` 按配置选主题（`Theme::from_config_and_env`），环境变量 `SINOCODE_THEME` 仅作未配置时兜底。
+- **`/reload` 收口**：此前只重载键位，现在同时重载配置（权限模式/模型/主题/Shell/媒体槽位），与 REPL/GUI 口径一致。
+- `/help` 使用技巧段同步补充 Delete/Alt+D/Alt+Y、Ctrl+T 与会话选择器快捷键。
+
+**验证**：`cargo test -p sinocode-cli --bin sinocode` 766 passed / 1 ignored；`cargo clippy -p sinocode-cli --all-targets -- -D warnings` 通过；`cargo fmt --all -- --check` 通过；`cargo test -p sinocode-core --lib` 2801 passed；`cargo test -p sinocode-gui --lib` 174 passed；`cd gui && npm run typecheck` 通过；`pwsh ./scripts/check-wiring.ps1` 196 条契约 0 失败、零引用模块 28/28；`cargo metadata --locked` 与 `check-docs.ps1` 通过。
+
+## [Unreleased] — TUI 状态栏键位入口移入输入框 + `/help` 补充使用技巧
+
+### 状态栏不再常驻 `/hotkeys 键位`；输入框占位提示与 `/help` 总览同步调整
+
+**背景**：用户要求 TUI 底栏（最下一行）不再显示 `/hotkeys 键位`，改为显示在输入框的占位提示里、跟在 `/help` 后空一格；同时把 `/help 查看命令` 文案改为 `/help 看帮助`，并让 `/help` 总览除斜杠命令外附带必要的使用技巧与说明。
+
+**改动**：
+- `crates/sinocode-cli/src/tui/render.rs`：删除状态栏右段的 `key_hint_segs`（`/hotkeys 键位` 格），右段只剩更新提醒与最右状态段 `status_cell`；状态栏宽度丢弃策略不再涉及键位入口。
+- 输入框占位符改为 `输入消息，/help 看帮助 /hotkeys 键位`（键位入口紧跟 `/help 看帮助` 后空一格）；欢迎页 splash 引导行同步改为「输入消息开始，或 /help 看帮助」。
+- `crates/sinocode-cli/src/tui/commands.rs`：`help_text()` 在命令目录之后追加「使用技巧（默认键位，改键后以 /hotkeys 为准）」——输入框双模式/Esc/q、Tab 补全、Shift+Tab 权限循环与 Ctrl+P Plan 切换、生成中排队与 Ctrl+Enter 插话、换行/撤销、`!`/`!!` 本机命令、Ctrl+G 外部编辑器与粘贴、选区复制、历史与 `/find`、自定义 `keybindings.json` 与 `/reload`。
+- `crates/sinocode-cli/src/tui/render_tests.rs`、`tui/tests.rs`：更新状态栏相关断言（不再含 `/hotkeys`），新增占位符精确间距断言与 `/help` 使用技巧断言。
+
+**验证**：`cargo test -p sinocode-cli --bin sinocode` 758 passed / 1 ignored；`cargo clippy -p sinocode-cli --all-targets -- -D warnings` 通过；`cargo fmt --all -- --check` 通过；`pwsh ./scripts/check-wiring.ps1` 接线契约 196 条 0 失败、零引用模块 28/28 基线。
+
+### 修复：多窗口「工作根目录漂移」——`send_message` 装配段读了跨进程共享的 `project_root`
+
+**现象（2026-12-18 实测）**：窗口 A 打开 `D:\cq\LFM2[20250822]` 后不关窗口；从桌面图标
+启动第二个 SinoCode 实例（第二实例），打开 `D:\cq\NewMir`；切回 A 后发现 A 的工作根
+（文件树 / 执行器根）变成了 NewMir。
+
+**根因**：`gui/src-tauri/src/commands/chat.rs::send_message_impl` 每轮装配都从
+`state.config.general.project_root` 取工作根，并把它回写进 `state.project_root`。
+该字段是**跨进程共享**的持久化值：B 打开项目会把它写盘，A 的 `ConfigWatcher` 随即把
+新值灌进 `state.config`；A 下一次发消息就把执行器工作目录、agent 项目根连同
+`state.project_root` 一起换成 B 的项目（写一次即永久漂移——此后
+`get_project_root` / `visible_project_root` 都认它）。v1.0.571 的多窗口串根修复只改了
+`get_config` / `visible_project_root` 的展示口径，装配段漏改，故「修过又复发」。
+`commands/util.rs::get_project_root` 在占位根（`""` / `.` / `./`）时也回退该共享字段，
+属同一类泄漏（无项目窗口会被指到别的窗口的项目上）。
+
+**修复**：
+- `state.rs` 新增 `window_working_root()`：工作根的唯一派生口径（占位值压成 `.`，
+  **绝不**回退 `config.general.project_root`）。
+- `chat.rs` 装配段改用本窗口 `state.project_root` 经该函数派生；删除装配期对
+  `state.project_root` 的回写（本窗口的根只由 `set_config("project_root")` 写入）。
+- `commands/util.rs::get_project_root` 去掉 `config.general.project_root` 回退，
+  与派生口径同源。
+
+**TUI/REPL 核查结论**：同一类问题不存在。CLI 的根来自 `--project` /
+`SINOCODE_PROJECT_ROOT` / cwd（`main.rs::resolve_project_dir`，单测
+`resolve_project_dir_*` 守住「不读 config」）；TUI/REPL 的 `project_dir` 只在
+`/resume` 时按**该会话自己的** `root_path` 切换（`tui.rs::switch_project_root`，
+带「工作目录已切换到 …」提示），不读跨进程共享字段。
+
+**验证**：`cargo check -p sinocode-gui --lib` 通过；`cargo test -p sinocode-gui --lib`
+176 passed（含新增 2 条回归：`state::tests::window_working_root_never_reads_shared_config`、
+`commands::chat::project_root_drift_tests::send_message_impl_derives_working_root_from_window_state`）；
+`cargo clippy -p sinocode-gui --lib -- -D warnings -A clippy::useless_format` 零告警
+（GUI crate 不在 CI clippy 范围；HEAD 另有 1 条既存 `lib.rs:1095 useless_format`，非本次改动）；
+`pwsh ./scripts/check-wiring.ps1` 接线契约 197 条 0 失败、零引用模块 28/28 基线。
+顺带修掉 `gui/src-tauri/examples/e2e_test.rs` 漏填 1.0.666 新增的 `ToolContext.lsp`
+（HEAD 上 `cargo check --workspace --all-targets` 会因 example 编译失败，与本 bug 无关）。
+
+
 ## [1.0.666] — 2026-12-17
 
 ### 新功能：Agent Harness 对标 16 项改进计划全部落地（第 1–4 批）+ 大图自动降采样补齐

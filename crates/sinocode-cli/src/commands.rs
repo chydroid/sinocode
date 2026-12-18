@@ -422,8 +422,14 @@ pub(crate) fn handle_config(action: Option<ConfigAction>, quiet: bool) -> anyhow
                         anyhow::anyhow!("collapse_completed_process 必须是 true 或 false")
                     })?;
                 }
-                "general.theme" => {
-                    config.general.theme = value.clone();
+                "general.theme" | "theme" => {
+                    // 只接受 dark / light：写进未知值会让 TUI 与 GUI 都静默回落，
+                    // 用户以为切换成功却看不到变化。
+                    let v = value.trim().to_ascii_lowercase();
+                    if v != "dark" && v != "light" {
+                        anyhow::bail!("theme 只能是 dark 或 light");
+                    }
+                    config.general.theme = v;
                 }
                 "general.language" => {
                     config.general.language = value.clone();
@@ -1409,8 +1415,11 @@ pub(crate) async fn handle_session(action: SessionAction) -> anyhow::Result<()> 
                             Ok(json) => println!("{}", json),
                             Err(e) => println!("[错误] 导出失败: {}", e),
                         },
+                        "html" | "htm" => {
+                            println!("{}", SessionStore::export_html(&data));
+                        }
                         other => println!(
-                            "[错误] 未知导出格式: {}（支持 json / markdown / jsonl）",
+                            "[错误] 未知导出格式: {}（支持 json / markdown / jsonl / html）",
                             other
                         ),
                     },

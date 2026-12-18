@@ -151,11 +151,25 @@ impl Theme {
     }
 
     /// 按环境变量选主题（`SINOCODE_THEME=light` 显式浅色；其余深色）
-    pub fn from_env() -> Self {
-        match std::env::var("SINOCODE_THEME") {
-            Ok(v) if v.eq_ignore_ascii_case("light") => Self::light(),
+    ///
+    /// 优先读配置 `[general].theme`（GUI 设置页与 CLI 同一份 config.toml），
+    /// 环境变量只在未设置配置时兜底——此前 TUI 完全不读配置，`/theme` 切换
+    /// 也不落盘，重启即回默认，与 GUI 的主题选择互不相认。
+    pub fn from_config_and_env(config_theme: Option<&str>) -> Self {
+        let value = config_theme
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("SINOCODE_THEME").ok());
+        match value {
+            Some(v) if v.eq_ignore_ascii_case("light") => Self::light(),
             _ => Self::dark(),
         }
+    }
+
+    /// 按环境变量选主题（`SINOCODE_THEME=light` 显式浅色；其余深色）
+    pub fn from_env() -> Self {
+        Self::from_config_and_env(None)
     }
 }
 
@@ -222,6 +236,24 @@ mod tests {
         assert_ne!(Theme::dark().muted, Theme::light().muted);
         // 深色主题不得自铺背景（继续跟随终端配色）
         assert_eq!(Theme::dark().bg, None);
+    }
+
+    /// 主题来源优先级：配置 `[general].theme` > 环境变量 > 深色默认。
+    /// 此前 TUI 只读环境变量，GUI 里选的主题到终端不生效。
+    #[test]
+    fn theme_prefers_config_over_env() {
+        // 配置优先：即使环境变量是 light，配置 dark 就用 dark
+        assert_eq!(
+            Theme::from_config_and_env(Some("dark")),
+            Theme::dark(),
+            "配置 dark 应压过环境变量"
+        );
+        assert_eq!(Theme::from_config_and_env(Some("light")), Theme::light());
+        // 大小写与空白宽容
+        assert_eq!(Theme::from_config_and_env(Some(" LIGHT ")), Theme::light());
+        // 空配置回退环境变量 / 默认深色
+        assert_eq!(Theme::from_config_and_env(Some("")), Theme::dark());
+        assert_eq!(Theme::from_config_and_env(None), Theme::dark());
     }
 
     #[test]

@@ -146,9 +146,19 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         render_model_picker(f, f.area(), app);
     }
 
+    // /fork（无参）用户消息选择器：同款居中模态
+    if app.fork_picker.is_some() {
+        render_fork_picker(f, f.area(), app);
+    }
+
     // 搜索 overlay（/find 无参）：最上层的紧凑浮动条，贴在对话区底部
     if app.search_overlay.is_some() {
         render_search_overlay(f, f.area(), app);
+    }
+
+    // Ctrl+R 历史搜索：同款紧凑浮动条（编辑态内联）
+    if app.history_search.is_some() {
+        render_history_search(f, f.area(), app);
     }
 
     // 全屏会话树浏览器（/tree）：覆盖整个 frame
@@ -217,7 +227,9 @@ impl ChatView {
         let covered = app.completion.is_some()
             || app.session_picker.is_some()
             || app.model_picker.is_some()
+            || app.fork_picker.is_some()
             || app.search_overlay.is_some()
+            || app.history_search.is_some()
             || app.session_tree.is_some()
             || app.task_overlay.is_some();
         if covered {
@@ -465,9 +477,9 @@ fn status_bar_optional(app: &App) -> Vec<BarCell> {
 /// 2026-11-17：打开期间自动装好（staging 完成）优先显示「已装·重启可应用」
 /// （绿色）；仅「可用」提示（自动安装失败的回退态）保持旧样（青色）。
 ///
-/// 2026-12-01：用户要求新版本安装提醒的显示优先级高于品牌、`/hotkeys 键位`
-/// 入口，因此固定优先级为 14（见 `render_status_bar`）：窄屏先丢键位入口与
-/// 品牌，最后才丢这条提醒；只有最右侧状态段（99）比它更高。
+/// 2026-12-01：用户要求新版本安装提醒的显示优先级高于品牌，因此固定
+/// 优先级为 14（见 `render_status_bar`）：窄屏先丢品牌，最后才丢这条提醒；
+/// 只有最右侧状态段（99）比它更高。（键位入口已移入输入框占位提示，不再参与。）
 fn status_bar_notice(app: &App) -> Option<(String, Color)> {
     if let Some(v) = app.update_installed.clone() {
         Some((format!("✓ v{v} 已装 · 重启可应用 "), Color::Green))
@@ -478,15 +490,16 @@ fn status_bar_notice(app: &App) -> Option<(String, Color)> {
     }
 }
 
-/// 渲染状态栏（屏幕最后一行：运行态 + 权限 + 项目 + 键位提示 + 最右侧状态段）
+/// 渲染状态栏（屏幕最后一行：运行态 + 权限 + 项目 + 更新提醒 + 最右侧状态段）
 ///
 /// 合并前的两条固定信息条：顶栏（品牌/模型/模式/状态/项目/分支）占第一行，
-/// 底栏（权限模式/切换键/键位表入口）占最后一行。两条都在报「现在是什么状态」，
+/// 底栏（权限模式/切换键）占最后一行。两条都在报「现在是什么状态」，
 /// 分居屏幕两端让用户来回扫两眼，窄屏还白吃一行对话区。现在合成一条状态栏，
-/// 一次看完：左段运行态、中段项目、右段可操作的键位提示，最右侧是状态段。
+/// 一次看完：左段运行态、中段项目、右段更新提醒，最右侧是状态段。
+/// 键位表入口（`/hotkeys 键位`）已移入输入框占位提示，不再占底栏。
 ///
 /// 宽度不足时按 [`BarCell::priority`] 从低到高逐格丢弃（版本 → 品牌 → 项目 →
-/// 权限 → 键位提示），状态段优先级最高、最后才让位；不折行——状态栏是固定
+/// 权限 → 更新提醒），状态段优先级最高、最后才让位；不折行——状态栏是固定
 /// 高度的信息条，折行会把输入框顶出屏幕。
 fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     let faint = Style::default().fg(Color::DarkGray);
@@ -514,7 +527,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    // 状态栏是固定信息条，只做展示：次要字段（版本/权限/项目/分支/键位）统一用
+    // 状态栏是固定信息条，只做展示：次要字段（版本/权限/项目）统一用
     // DarkGray，比正文的 Gray/White 暗一档，不会抢对话区视线。此前先 DIM（部分
     // 终端渲得发虚）再改 Gray（用户反馈「太白、太凸现」），最终落到 DarkGray——
     // 既是项目里通行的次要色，也在浅色主题映射到 LIGHT_MUTED。
@@ -524,13 +537,10 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     let mut left: Vec<BarCell> = status_bar_cells(app);
     left.extend(status_bar_optional(app));
 
-    // 右段：键位表入口优先级 13（高于权限 12）；新版本安装提醒优先级 14
-    // （用户要求高于品牌 6 与键位入口 13，窄屏时最后才让位给状态段）。
+    // 右段：新版本安装提醒优先级 14（高于品牌 6，窄屏时最后才让位给状态段）；
+    // 键位表入口（`/hotkeys 键位`）已移到输入框占位提示，不再在这里占格。
     // 状态段固定在**最右端**且优先级 99：等待审批时这是最该被看见的信息。
-    let mut hints: Vec<BarCell> = key_hint_segs(app)
-        .into_iter()
-        .map(|s| BarCell::new(s, faint, 13))
-        .collect();
+    let mut hints: Vec<BarCell> = Vec::new();
     if let Some((text, color)) = status_bar_notice(app) {
         hints.push(BarCell::new(text, Style::default().fg(color), 14));
     }
@@ -889,7 +899,7 @@ fn render_welcome_splash(f: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(app.theme.muted),
     ));
     let hint = Line::from(Span::styled(
-        "输入消息开始，或 /help 查看命令",
+        "输入消息开始，或 /help 看帮助",
         Style::default().fg(app.theme.muted),
     ));
 
@@ -1255,7 +1265,10 @@ fn approval_keys_lines(pending: &PendingApproval, inner_width: usize) -> Vec<Lin
 const INPUT_MAX_HEIGHT: u16 = 8;
 
 /// 编辑态空输入时的框内占位提示（有内容即消失）
-const INPUT_PLACEHOLDER: &str = "输入消息，/help 查看命令";
+///
+/// 键位表入口（`/hotkeys 键位`）跟在 `/help 看帮助` 之后、空一格，
+/// 不再占用状态栏最右段。
+const INPUT_PLACEHOLDER: &str = "输入消息，/help 看帮助 /hotkeys 键位";
 
 /// 输入内容的逻辑行（按 `\n` 切分；空输入是一行空串）
 ///
@@ -1619,10 +1632,10 @@ fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
 }
 
 // ═══ 快捷键提示条（§9.17 边界①收口：条上写的必须就是按了生效的）═══
-// 普通/编辑态只报「权限模式 + 切换键 + 键位表入口」——完整键位表在
-// `/hotkeys`（与 CLI `sinocode hotkeys` 同源），不再在输入框上下各写一遍
-// 造成 Enter/Esc 重复提示。聚焦卡片态是临时模态，键位别处看不到，整条保留：
-// 默认键位下逐字节等于历史硬编码，涉及动作被重绑/摘键时才按生效表重排。
+// 普通/编辑态只报「权限模式 + 切换键」——完整键位表在 `/hotkeys`
+// （与 CLI `sinocode hotkeys` 同源，入口在输入框占位提示里），不再在输入框
+// 上下各写一遍造成 Enter/Esc 重复提示。聚焦卡片态是临时模态，键位别处看不到，
+// 整条保留：默认键位下逐字节等于历史硬编码，涉及动作被重绑/摘键时才按生效表重排。
 
 const BAR_FOCUSED_DEFAULT: &str =
     " ❯卡片  Enter/Space:展开/收起  o/O:切卡片  Esc:取消聚焦  ↑↓:滚动";
@@ -1648,6 +1661,7 @@ fn display_label(b: &keymap::KeyBinding) -> String {
         keymap::BindingCode::BackTab => "Shift+Tab".to_string(),
         keymap::BindingCode::Space => "Space".to_string(),
         keymap::BindingCode::Backspace => "Backspace".to_string(),
+        keymap::BindingCode::Delete => "Delete".to_string(),
     };
     let mut s = String::new();
     if b.ctrl {
@@ -1771,14 +1785,6 @@ pub(super) fn focused_bar_text(app: &App) -> String {
     format!(" {}", segs.join("  "))
 }
 
-/// 状态栏右段的键位表入口。它紧邻最右侧状态段左侧，优先级高于权限与项目，
-/// 但低于状态段（等待审批时状态必须可见）。
-///
-/// `Ctrl+P切换` 与权限切换键都已内嵌进左段对应格，这里不再重复。
-fn key_hint_segs(_app: &App) -> Vec<String> {
-    vec!["/hotkeys 键位".to_string()]
-}
-
 /// 渲染 `/resume`（无参）会话选择器——居中模态覆盖层（Claude 同款）。
 ///
 /// 列出历史会话，光标行加底色高亮；↑/↓/数字/回车/Esc 的键位判定都在 `App`
@@ -1788,17 +1794,15 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
     let Some(picker) = &app.session_picker else {
         return;
     };
-    let sessions = &picker.sessions;
+    let sessions = &picker.visible;
     let cursor = picker.cursor;
     let total = sessions.len();
-    if total == 0 {
-        return;
-    }
+    let all_total = picker.sessions.len();
 
     // 可见行数 = 全屏高度去掉：边框 2 + 标题 1 + 底部提示 1；至少给 1 行，
     // 否则超小终端（高度 ≤5）下 scroll_top 的 `max_rows - 1` 会下溢 panic。
     let max_rows = area.height.saturating_sub(5).max(1);
-    let rows = total.min(max_rows as usize) as u16;
+    let rows = total.min(max_rows as usize).max(1) as u16;
     let box_w = area.width.saturating_sub(4).min(90);
     let box_h = rows + 4;
     let x = area.x + (area.width.saturating_sub(box_w)) / 2;
@@ -1813,7 +1817,13 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let mut lines: Vec<Line> = Vec::with_capacity(total);
-    // 会话序号与 tui.rs 重排后的 `picker.sessions` 扁平顺序一致：folder 行只做
+    if total == 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  没有匹配「{}」的会话", picker.query),
+            Style::default().fg(app.theme.muted),
+        )));
+    }
+    // 会话序号与 tui.rs 重排后的 `picker.visible` 扁平顺序一致：folder 行只做
     // 视觉分组，不参与光标/编号计数，否则跨项目时高亮会落到错误会话上。
     let mut session_idx = 0usize;
     for group in sinocode_core::session_store::group_sessions_by_project(sessions).iter() {
@@ -1856,12 +1866,32 @@ fn render_session_picker(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let hint = Line::from(Span::styled(
-        " ↑↓/PgUp/PgDn:移动 · 数字:跳选 · 回车:载入 · Esc:取消 ",
-        Style::default().fg(Color::DarkGray),
-    ));
+    // 内联输入态：重命名 / 删除确认整行接管底部提示（含输入缓冲/目标 ID）
+    let hint = match &picker.prompt {
+        Some(SessionPickerPrompt::Rename(buffer)) => Line::from(Span::styled(
+            format!(" 重命名：{buffer}▏  回车:提交 · Esc:取消 "),
+            Style::default().fg(Color::Cyan),
+        )),
+        Some(SessionPickerPrompt::ConfirmDelete(id)) => Line::from(Span::styled(
+            format!(" 删除会话 {id}？  y/回车:确认 · n/Esc:取消 "),
+            Style::default().fg(Color::Red),
+        )),
+        None => Line::from(Span::styled(
+            " ↑↓:移动 · 输入:搜索 · Ctrl+R:重命名 · Ctrl+D:删除 · 回车:载入 · Esc:返回 ",
+            Style::default().fg(Color::DarkGray),
+        )),
+    };
+    // 标题带查询串与命中计数：过滤后能看到「还有几条被过滤掉」
+    let title_text = if picker.query.is_empty() {
+        format!(" 恢复会话（{all_total} 个）")
+    } else {
+        format!(
+            " 恢复会话 · 搜索「{}」{}/{} ",
+            picker.query, total, all_total
+        )
+    };
     let top = Line::from(Span::styled(
-        format!(" 恢复会话（{total} 个）"),
+        title_text,
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
@@ -2327,14 +2357,15 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let models = &picker.models;
-    let total = models.len();
-    if total == 0 {
+    let total = picker.visible.len();
+    let all_total = models.len();
+    if all_total == 0 {
         return;
     }
 
     // 盒高 = 可见行数 + 标题 1 + 提示 1 + 边框 2；至多 16 行候选
     let max_rows = area.height.saturating_sub(6).clamp(1, 16) as usize;
-    let rows = total.min(max_rows) as u16;
+    let rows = total.min(max_rows).max(1) as u16;
     let box_w = area.width.saturating_sub(4).clamp(24, 72);
     let box_h = rows + 4;
     let x = area.x + (area.width.saturating_sub(box_w)) / 2;
@@ -2350,14 +2381,17 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
     };
 
     let mut lines: Vec<Line> = Vec::with_capacity(total.saturating_sub(scroll_top));
-    for (i, model) in models.iter().enumerate().skip(scroll_top) {
+    if total == 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  没有匹配「{}」的模型", picker.query),
+            Style::default().fg(app.theme.muted),
+        )));
+    }
+    for (pos, &i) in picker.visible.iter().enumerate().skip(scroll_top) {
+        let model = &models[i];
         let provider = picker.providers.get(i).map(String::as_str).unwrap_or("");
         // 当前模型按规范化限定名比对：同名模型分属不同提供商时只标实际选中的那条
-        let qualified = if provider.is_empty() || model.starts_with(&format!("{provider}/")) {
-            model.clone()
-        } else {
-            format!("{provider}/{model}")
-        };
+        let qualified = qualified_name(provider, model);
         let marker = if qualified == picker.current {
             " ✔"
         } else {
@@ -2368,8 +2402,8 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
         } else {
             format!("  · {provider}")
         };
-        let num_label = format!("{:>3}. ", i + 1);
-        let selected = i == cursor;
+        let num_label = format!("{:>3}. ", pos + 1);
+        let selected = pos == cursor;
         let style = if selected {
             Style::default()
                 .fg(Color::Black)
@@ -2384,14 +2418,84 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
         )));
     }
 
+    let title = if picker.query.is_empty() {
+        format!(" 选择模型（{all_total} 个 · ↑↓/数字，输入搜索，Enter 切换，Esc 取消） ")
+    } else {
+        format!(
+            " 选择模型 · 搜索「{}」{}/{}（↑↓，Enter 切换，Esc 清搜索） ",
+            picker.query, total, all_total
+        )
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" 选择模型（↑↓/数字，Enter 切换，Esc 取消） ")
+        .title(title)
         .style(Style::default().fg(app.theme.border));
     let inner = block.inner(picker_box);
     f.render_widget(Clear, picker_box);
     f.render_widget(block, picker_box);
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// `/fork`（无参）用户消息选择器
+///
+/// 居中模态：每条用户消息一行（序号 + 单行预览），选中行反色；回车从该消息
+/// **之前**派生新会话并把正文填回输入框。列表超长时按光标滚动。
+fn render_fork_picker(f: &mut Frame, area: Rect, app: &App) {
+    let Some(picker) = &app.fork_picker else {
+        return;
+    };
+    let total = picker.entries.len();
+    if total == 0 {
+        return;
+    }
+    let max_rows = area.height.saturating_sub(5).clamp(1, 14) as usize;
+    let rows = total.min(max_rows) as u16;
+    let box_w = area.width.saturating_sub(4).min(96);
+    let box_h = rows + 4;
+    let x = area.x + (area.width.saturating_sub(box_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(box_h)) / 2;
+    let picker_box = Rect::new(x, y, box_w, box_h);
+
+    let cursor = picker.cursor;
+    let scroll_top = if cursor >= max_rows {
+        cursor + 1 - max_rows
+    } else {
+        0
+    };
+    let inner_w = box_w.saturating_sub(4) as usize;
+    let mut lines: Vec<Line> = Vec::with_capacity(rows as usize);
+    for (pos, (_, text)) in picker.entries.iter().enumerate().skip(scroll_top) {
+        let selected = pos == cursor;
+        let marker = if selected { "▸ " } else { "  " };
+        let idx = format!("{:>3}. ", pos + 1);
+        let budget = inner_w.saturating_sub(idx.len() + 2).max(8);
+        let preview = clip_display_width(text, budget as u16);
+        let style = if selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{idx}{preview}"),
+            style,
+        )));
+    }
+
+    let block = Block::bordered()
+        .title(format!(" 从哪条消息之前派生（{total} 条） "))
+        .title_bottom(Line::from(Span::styled(
+            " ↑↓ 选择 · Enter 派生并回填该消息 · Esc 取消 ",
+            Style::default().fg(Color::DarkGray),
+        )))
+        .border_style(Style::default().fg(app.theme.border))
+        .style(Style::default().bg(Color::Reset));
+    let inner = block.inner(picker_box);
+    f.render_widget(Clear, picker_box);
+    f.render_widget(block, picker_box);
+    f.render_widget(Paragraph::new(lines).scroll((scroll_top as u16, 0)), inner);
 }
 
 /// 任务清单只读弹窗（`/tasks`、`/todolist`）
@@ -2583,6 +2687,97 @@ fn render_search_overlay(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(line), inner);
 }
 
+/// `Ctrl+R` 历史搜索浮层（编辑态内联）
+///
+/// 顶部一行查询串 + 计数，下面最多 5 条命中（最新在前）选中高亮；
+/// 贴在对话区底部、输入框上方，先 `Clear` 再画避免透出。
+fn render_history_search(f: &mut Frame, area: Rect, app: &App) {
+    let Some(hs) = app.history_search.as_ref() else {
+        return;
+    };
+    if area.height < 8 || area.width < 24 {
+        return;
+    }
+    let bar_w = area.width.min(76);
+    const MAX_ROWS: usize = 5;
+    let visible = hs.matches.len().clamp(1, MAX_ROWS);
+    let box_h = (visible + 3) as u16; // 边框2 + 查询1 + 命中行
+    let x = area.x + (area.width.saturating_sub(bar_w)) / 2;
+    let y = area.y + area.height.saturating_sub(box_h + 2);
+    let box_area = Rect::new(x, y, bar_w, box_h);
+
+    let n = hs.matches.len();
+    let counter = if n == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", hs.cursor + 1, n)
+    };
+    let inner_w = bar_w.saturating_sub(2) as usize;
+    let query_budget = inner_w.saturating_sub(12).max(4);
+    let q = clip_display_width(&hs.query, query_budget as u16);
+    let mut lines: Vec<Line> = Vec::with_capacity(visible + 1);
+    lines.push(Line::from(vec![
+        Span::styled(" › ", Style::default().fg(Color::Cyan)),
+        Span::styled(q, Style::default().fg(Color::White)),
+        Span::styled("▌", Style::default().fg(Color::Yellow)),
+        Span::raw(" "),
+        Span::styled(
+            counter,
+            Style::default()
+                .fg(if n == 0 { Color::Red } else { Color::Yellow })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    if n == 0 {
+        lines.push(Line::from(Span::styled(
+            "   无匹配历史（退格修改查询 · Esc 取消）",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        // 窗口围绕选中项：尽量把选中行留在中间，至少露出 max 条
+        let start = hs
+            .cursor
+            .saturating_sub(MAX_ROWS.saturating_sub(1) / 2)
+            .min(n.saturating_sub(visible));
+        for (pos, &idx) in hs.matches.iter().enumerate().skip(start).take(visible) {
+            let entry = &app.history[idx];
+            let one_line = entry.replace('\n', " ⏎ ");
+            let selected = pos == hs.cursor;
+            let marker = if selected { " ▸ " } else { "   " };
+            let budget = inner_w.saturating_sub(4).max(8);
+            let text = clip_display_width(&one_line, budget as u16);
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            lines.push(Line::from(Span::styled(format!("{marker}{text}"), style)));
+        }
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::from(Span::styled(
+            " 历史搜索 ",
+            Style::default()
+                .fg(app.theme.text)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " ↑↓ 选择 · Enter 填入 · Esc 取消 ",
+            Style::default().fg(Color::DarkGray),
+        )))
+        .style(Style::default().fg(app.theme.border));
+    let inner = block.inner(box_area);
+    f.render_widget(Clear, box_area);
+    f.render_widget(block, box_area);
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 /// 全屏会话树浏览器（`/tree`，对标 Pi `tree-selector.ts`）
 ///
 /// 布局：顶部一行「搜索: {query} (N 个会话)」+ 树形列表 + 底部键位提示。
@@ -2657,9 +2852,14 @@ fn render_session_tree(f: &mut Frame, area: Rect, app: &App) {
         let id_short: String = row.meta.id.chars().take(8).collect();
         let title = row.meta.title.as_deref().unwrap_or("(无标题)");
         let count = format!("[{} 条]", row.meta.message_count);
+        let hit = if row.message_hit {
+            " · 正文命中"
+        } else {
+            ""
+        };
         let text = format!(
-            "{}{}{}{}{} {} {}",
-            marker, indent, row.connector, expand, id_short, count, title
+            "{}{}{}{}{} {} {}{}",
+            marker, indent, row.connector, expand, id_short, count, title, hit
         );
         let text = clip_display_width(&text, list.width);
         let style = if selected {

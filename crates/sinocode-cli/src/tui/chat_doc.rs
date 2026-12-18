@@ -297,19 +297,23 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     // 恰恰是「用户干等」的场景，把 spinner 只挂在 thinking 块内会漏掉它。
     if app.is_generating || !app.current_thinking.is_empty() {
         lines.push(live_status_row(app));
-        for line in
-            textutil::strip_internal_scheduling(&textutil::strip_ansi(&app.current_thinking))
-                .lines()
-        {
-            if line.trim().is_empty() {
-                continue;
+        // Ctrl+T 隐藏思考块：状态行保留（它报告「在干什么」），只收起正文，
+        // 屏幕留给输出与工具卡片。思考仍随消息持久化，重新显示即回来。
+        if !app.hide_thinking {
+            for line in
+                textutil::strip_internal_scheduling(&textutil::strip_ansi(&app.current_thinking))
+                    .lines()
+            {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                // 思考内容单行截断到 ~600 字符，防止超长思考占据整屏
+                let trimmed: String = line.chars().take(600).collect();
+                lines.push(CachedRow::styled(
+                    Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+                    trimmed,
+                ));
             }
-            // 思考内容单行截断到 ~600 字符，防止超长思考占据整屏
-            let trimmed: String = line.chars().take(600).collect();
-            lines.push(CachedRow::styled(
-                Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-                trimmed,
-            ));
         }
     }
 
@@ -618,8 +622,11 @@ fn push_message_rows(
         "assistant" => {
             // 思考内容先于正文：流式阶段结束后 `current_thinking` 会清空，
             // 历史里的 reasoning_content 是它唯一的留存形态。
-            if let Some(reasoning) = msg.reasoning_content.as_deref() {
-                push_reasoning_rows(lines, reasoning, &t);
+            // Ctrl+T 隐藏思考块时整段收起（正文与工具卡片不受影响）。
+            if !app.hide_thinking {
+                if let Some(reasoning) = msg.reasoning_content.as_deref() {
+                    push_reasoning_rows(lines, reasoning, &t);
+                }
             }
             // 简单 Markdown 渲染：代码块高亮 + 管道表格
             push_markdown_lines(lines, &msg.content.as_text_cow(), &t, width);

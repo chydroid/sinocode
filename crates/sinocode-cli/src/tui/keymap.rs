@@ -45,6 +45,8 @@ pub(crate) enum TuiAction {
     TogglePlan,
     /// 循环切换权限模式（strict → recommended → relaxed → full）
     CyclePermission,
+    /// 显示/隐藏思考块（Ctrl+T，两模式通用）
+    ToggleThinking,
     ClearScreen,
     // ── Normal ──
     /// 切换 Diff 面板「全量/截断」视图（长 diff 被折叠时看全部）
@@ -79,9 +81,17 @@ pub(crate) enum TuiAction {
     WordLeft,
     WordRight,
     DeleteWord,
+    /// 删除光标后一个词（Alt+D / Alt+Delete）
+    DeleteWordForward,
+    /// 删除光标后一个字符（Delete / Shift+Delete / 编辑态 Ctrl+D）
+    DeleteForward,
     KillToEnd,
     KillToStart,
     Yank,
+    /// 轮换粘贴更早的剪切内容（Alt+Y，Emacs yank-pop）
+    YankPop,
+    /// 反向搜索输入历史（Ctrl+R）：内联浮层，Enter 填入输入框
+    HistorySearch,
     Undo,
     ExternalEditor,
 }
@@ -107,6 +117,7 @@ impl TuiAction {
             CyclePanel => "cycle_panel",
             TogglePlan => "toggle_plan",
             CyclePermission => "cycle_permission",
+            ToggleThinking => "toggle_thinking",
             ClearScreen => "clear_screen",
             Quit => "quit",
             EnterEdit => "enter_edit",
@@ -124,9 +135,13 @@ impl TuiAction {
             WordLeft => "word_left",
             WordRight => "word_right",
             DeleteWord => "delete_word",
+            DeleteWordForward => "delete_word_forward",
+            DeleteForward => "delete_forward",
             KillToEnd => "kill_to_end",
             KillToStart => "kill_to_start",
             Yank => "yank",
+            YankPop => "yank_pop",
+            HistorySearch => "history_search",
             Undo => "undo",
             ExternalEditor => "external_editor",
         }
@@ -138,8 +153,8 @@ impl TuiAction {
         use TuiAction::*;
         match self {
             // Ctrl+Home / Ctrl+End 在普通态与编辑态都要能回到对话首尾
-            PageUp | PageDown | CyclePanel | TogglePlan | CyclePermission | ClearScreen
-            | ScrollToTop | ScrollToBottom => ModeSet::Both,
+            PageUp | PageDown | CyclePanel | TogglePlan | CyclePermission | ToggleThinking
+            | ClearScreen | ScrollToTop | ScrollToBottom => ModeSet::Both,
             // ↑↓ 在编辑态归移行（`MoveLineUp/Down`），滚动只属于普通态；
             // 移行到首/末行时的滚动回退是那两个动作自身的行为，不是
             // `scroll_up` 的绑定，故不把 ↑↓ 记在两模式共有上。
@@ -147,8 +162,9 @@ impl TuiAction {
             | SearchNext | SearchPrev | Quit | EnterEdit | FocusNextCard | FocusPrevCard
             | ToggleCardExpand | ToggleDiffFull => ModeSet::Normal,
             Send | Interject | InsertNewline | LineStart | LineEnd | MoveLineUp | MoveLineDown
-            | QuitEditing | WordLeft | WordRight | DeleteWord | KillToEnd | KillToStart | Yank
-            | Undo | ExternalEditor => ModeSet::Editing,
+            | QuitEditing | WordLeft | WordRight | DeleteWord | DeleteWordForward
+            | DeleteForward | KillToEnd | KillToStart | Yank | YankPop | HistorySearch | Undo
+            | ExternalEditor => ModeSet::Editing,
         }
     }
 
@@ -161,6 +177,7 @@ impl TuiAction {
             CyclePanel,
             TogglePlan,
             CyclePermission,
+            ToggleThinking,
             ClearScreen,
             ToggleDiffFull,
             ScrollUp,
@@ -189,9 +206,13 @@ impl TuiAction {
             WordLeft,
             WordRight,
             DeleteWord,
+            DeleteWordForward,
+            DeleteForward,
             KillToEnd,
             KillToStart,
             Yank,
+            YankPop,
+            HistorySearch,
             Undo,
             ExternalEditor,
         ]
@@ -216,6 +237,7 @@ impl TuiAction {
             CyclePanel => "切换右侧面板",
             TogglePlan => "切换 Plan 模式",
             CyclePermission => "循环切换权限模式（本会话生效，落盘用 /permissions mode）",
+            ToggleThinking => "显示/隐藏思考块",
             ClearScreen => "清屏",
             Quit => "退出",
             EnterEdit => "进入编辑模式",
@@ -235,9 +257,13 @@ impl TuiAction {
             WordLeft => "光标左移一个词",
             WordRight => "光标右移一个词",
             DeleteWord => "删除一个词",
+            DeleteWordForward => "删除光标后一个词",
+            DeleteForward => "删除光标后一个字符",
             KillToEnd => "剪切至行尾",
             KillToStart => "剪切至行首",
             Yank => "粘贴最近剪切",
+            YankPop => "轮换粘贴更早的剪切内容",
+            HistorySearch => "反向搜索输入历史（Ctrl+R）",
             Undo => "撤销",
             ExternalEditor => "用外部编辑器编辑输入",
             ToggleDiffFull => "切换 Diff 面板全量/截断视图",
@@ -310,6 +336,7 @@ pub(crate) enum BindingCode {
     BackTab,
     Space,
     Backspace,
+    Delete,
 }
 
 impl BindingCode {
@@ -330,6 +357,7 @@ impl BindingCode {
             BindingCode::BackTab => "shift+tab".into(),
             BindingCode::Space => "space".into(),
             BindingCode::Backspace => "backspace".into(),
+            BindingCode::Delete => "delete".into(),
         }
     }
 }
@@ -379,6 +407,7 @@ impl KeyBinding {
             (BindingCode::BackTab, KeyCode::BackTab) => true,
             (BindingCode::Space, KeyCode::Char(' ')) => true,
             (BindingCode::Backspace, KeyCode::Backspace) => true,
+            (BindingCode::Delete, KeyCode::Delete) => true,
             _ => false,
         };
         // 字符键：SHIFT 是大小写的物理副产品，不参与匹配；非字符键：精确匹配
@@ -425,6 +454,7 @@ impl KeyBinding {
             "home" => BindingCode::Home,
             "end" => BindingCode::End,
             "backspace" => BindingCode::Backspace,
+            "delete" => BindingCode::Delete,
             "enter" => BindingCode::Enter,
             "tab" if shift => BindingCode::BackTab,
             "tab" => BindingCode::Tab,
@@ -534,6 +564,7 @@ impl Keymap {
         set(TuiAction::CyclePanel, vec![solo(Tab)]);
         set(TuiAction::TogglePlan, vec![ctrl('p')]);
         set(TuiAction::CyclePermission, vec![solo(BindingCode::BackTab)]);
+        set(TuiAction::ToggleThinking, vec![ctrl('t')]);
         set(TuiAction::ClearScreen, vec![ctrl('l')]);
         set(TuiAction::FocusNextCard, vec![plain('o')]);
         set(TuiAction::FocusPrevCard, vec![plain('O')]);
@@ -593,10 +624,58 @@ impl Keymap {
                 word(BindingCode::Right, false),
             ],
         );
-        set(TuiAction::DeleteWord, vec![ctrl('w')]);
+        set(
+            TuiAction::DeleteWord,
+            vec![
+                ctrl('w'),
+                KeyBinding {
+                    code: BindingCode::Backspace,
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                },
+            ],
+        );
+        set(
+            TuiAction::DeleteWordForward,
+            vec![
+                KeyBinding {
+                    code: C('d'),
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                },
+                KeyBinding {
+                    code: BindingCode::Delete,
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                },
+            ],
+        );
+        // 编辑态 Delete 前向删除：Pi 绑定 delete / shift+delete / ctrl+d。
+        // 普通态 ctrl+d 是 HalfPageDown，两者分属不同 ConflictGroup，不冲突。
+        set(
+            TuiAction::DeleteForward,
+            vec![
+                solo(BindingCode::Delete),
+                shift_code(BindingCode::Delete),
+                ctrl('d'),
+            ],
+        );
         set(TuiAction::KillToEnd, vec![ctrl('k')]);
         set(TuiAction::KillToStart, vec![ctrl('u')]);
         set(TuiAction::Yank, vec![ctrl('y')]);
+        set(
+            TuiAction::YankPop,
+            vec![KeyBinding {
+                code: C('y'),
+                ctrl: false,
+                alt: true,
+                shift: false,
+            }],
+        );
+        set(TuiAction::HistorySearch, vec![ctrl('r')]);
         set(TuiAction::Undo, vec![ctrl('z')]);
 
         // 平台别名：只补充等效键，不替换默认键
