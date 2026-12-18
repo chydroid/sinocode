@@ -986,6 +986,10 @@ $contracts = @(
     @{
         id = 'lsp-config-wiring-host'; needle = 'lsp: config.lsp.clone()'; minFiles = 2
         note = 'server 与 GUI state 都须注入 [lsp]，否则对应入口 lsp 工具永远 LSP_UNAVAILABLE'
+    },
+    @{
+        id = 'gui-window-working-root'; needle = 'window_working_root('; minFiles = 2
+        note = 'GUI 工作根必须由本窗口 state.project_root 派生（state.rs 定义 + send_message / get_project_root 调用）；退回 config.general.project_root 会让另一个窗口打开项目时本窗口根漂移（2026-12-18 事故）'
     }
 )
 

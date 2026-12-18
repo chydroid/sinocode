@@ -11,8 +11,10 @@ use crate::events::{agent_stream_event_json, spawn_lifecycle_hook};
 use crate::persistence::clean_chat_messages;
 use crate::AppState;
 use sinocode_core::agent::AgentStreamEvent;
-// v1.0.520+：项目根解析统一走 get_project_root（占位值 "."/ "./" 时回退
-// config.general.project_root），与工具/executor 的权威根保持一致。
+// v1.0.520+：项目根解析统一走 get_project_root（占位值 "." / "./" 映射为 "."，
+// 见 state::window_working_root），与工具/executor 的权威根保持一致。它**不再**
+// 回退 config.general.project_root——那是跨进程共享的持久化字段（2026-12-18
+// 跨窗口串根事故）。
 use crate::commands::util::get_project_root;
 
 /// 从会话元数据中提取项目文件夹名（`e:/develop/novel_reader` → `novel_reader`）

@@ -589,11 +589,16 @@ async fn send_message_impl(
             // 会把合法的长任务提前砍掉（2026-12-17）。给 1 小时余量即可。
             .min(agent_timeout_secs.saturating_add(60 * 60))
     };
-    let project_root_str = config
-        .general
-        .project_root
-        .clone()
-        .unwrap_or_else(|| ".".to_string());
+    // 本窗口的工作根：唯一来源是 `state.project_root`（派生口径见
+    // `crate::state::window_working_root`）。**绝不能**读
+    // `config.general.project_root`：那是跨进程共享的持久化字段，另一个窗口打开
+    // 项目会把它写盘，本窗口的 ConfigWatcher 随即把新值灌进 `state.config`；
+    // 照它装配会把本轮执行器工作目录、agent 项目根一起换成**别的窗口的项目**
+    // （2026-12-18 跨窗口串根事故：A 窗口的根漂移成 B 窗口刚打开的项目）。
+    let project_root_str = {
+        let root = state.project_root.read().await;
+        crate::state::window_working_root(&root)
+    };
     drop(config);
 
     // 创建 AgentLoop
@@ -819,12 +824,9 @@ async fn send_message_impl(
     // 使用项目根目录创建 CheckpointManager，检查点持久化到磁盘
     // 共享 Arc<CheckpointCallbackWrapper> 到 AppState，使 GUI 能访问检查点列表和 diff
     {
-        // 更新 AppState 中的项目根目录
-        {
-            let mut root = state.project_root.write().await;
-            *root = project_root_str.clone();
-        }
-
+        // 注意：这里**不**回写 `state.project_root`。本窗口的根只由
+        // `set_config("project_root")` 写入；装配期再写一次曾是跨窗口串根的
+        // 放大器——把 config 里的共享值烙进本窗口状态，一次即永久漂移。
         let project_root = std::path::PathBuf::from(&project_root_str);
         match CheckpointManager::default_path(project_root) {
             Ok(cp_manager) => {
@@ -3248,6 +3250,49 @@ mod dsh_command_tests {
         assert!(
             between.contains("return Ok(slash_handled(&session_id))"),
             "dsh 命中后必须 return slash_handled，绝不落到模型推理"
+        );
+    }
+}
+
+#[cfg(test)]
+mod project_root_drift_tests {
+    /// 跨窗口串根回归（2026-12-18 实测）：`send_message` 的装配段必须用本窗口根
+    /// （`state.project_root` → `state::window_working_root`），绝不能读
+    /// `config.general.project_root`。后者是跨进程共享的持久化字段：另一个窗口
+    /// 打开项目会把它写盘，本窗口 ConfigWatcher 热重载后下一轮就会把执行器工作
+    /// 目录、agent 项目根连同 `state.project_root` 一起换成别人的项目。
+    #[test]
+    fn send_message_impl_derives_working_root_from_window_state() {
+        let src = include_str!("chat.rs");
+        let body = src
+            .split("async fn send_message_impl")
+            .nth(1)
+            .expect("send_message_impl 不见了")
+            // 只取函数体：测试模块里的断言文本会自指本检查
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+        // 注释里本来就要点名共享字段（解释为什么不能用），先剔除整行注释
+        let code = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 空白归一：rustfmt 会把字段访问链折行，逐行匹配会静默失效
+        let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !flat.contains(".general .project_root"),
+            "send_message 装配段不得读 config.general.project_root：它是跨进程共享值，\
+             会把本窗口工作根换成别的窗口的项目（2026-12-18 串根事故）"
+        );
+        assert!(
+            flat.contains("window_working_root(")
+                && flat.contains("state.project_root.read().await"),
+            "工作根必须由本窗口 state.project_root 经 state::window_working_root 派生"
+        );
+        assert!(
+            !flat.contains("state.project_root.write()"),
+            "装配期不得回写 state.project_root：本窗口的根只由 set_config 写入"
         );
     }
 }

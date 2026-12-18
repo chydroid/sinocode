@@ -279,6 +279,28 @@ pub(crate) fn resolve_working_dir(
         .unwrap_or_else(|| ".".to_string())
 }
 
+/// 本窗口工作根的**唯一派生口径**：`AppState::project_root` → executor 工作目录、
+/// agent 项目根、工具相对路径解析基准。
+///
+/// 空串 / `.` / `./` 表示「本窗口还没有项目」，映射为 `.`（沿用历史兜底）。
+///
+/// # 绝不能用 `config.general.project_root` 兜底（2026-12-18 事故根因）
+///
+/// 该字段是**跨进程共享**的持久化值：窗口 B 打开项目会把它写盘，窗口 A 的
+/// `ConfigWatcher` 随即把新值灌进 `state.config`。任何「按 config 现读」的路径
+/// 都会在下一轮装配时把 A 的工作根换成 B 的项目。实测事故：窗口 A 打开
+/// `D:\cq\LFM2[20250822]`，从桌面图标启动的第二个实例打开 `D:\cq\NewMir`，
+/// 切回 A 后 A 的文件树 / 执行器根都变成了 NewMir —— 根因是 `send_message`
+/// 装配段读了这个共享字段，并把它回写进 `state.project_root`（写一次即永久
+/// 漂移：此后 `get_project_root` / `visible_project_root` 都认它）。
+pub(crate) fn window_working_root(project_root: &str) -> String {
+    if project_root.is_empty() || project_root == "." || project_root == "./" {
+        ".".to_string()
+    } else {
+        project_root.to_string()
+    }
+}
+
 /// 本窗口项目根对前端暴露的口径（`get_config.project_root` 的唯一来源）。
 ///
 /// # 为什么不能直接返回 `config.general.project_root`
@@ -1359,7 +1381,8 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{
-        expose_project_root, resolve_working_dir, second_instance_placeholder_dir, SinoCodeConfig,
+        expose_project_root, resolve_working_dir, second_instance_placeholder_dir,
+        window_working_root, SinoCodeConfig,
     };
 
     /// 回归护栏（v1.0.571）：第二实例不得改动持久化项目根。
@@ -1389,10 +1412,36 @@ mod tests {
         );
     }
 
-    /// 从未打开过项目时保持既有占位语义（"."），供 get_project_root 回退。
+    /// 从未打开过项目时保持既有占位语义（"."），供 `window_working_root` 压成占位根。
     #[test]
     fn first_instance_falls_back_to_placeholder() {
         assert_eq!(resolve_working_dir(false, None), ".");
+    }
+
+    /// 回归护栏（2026-12-18 跨窗口串根）：工作根只由本窗口状态派生。
+    ///
+    /// 事故：窗口 A 打开 `D:\cq\LFM2[20250822]`，从桌面图标起的第二个实例打开
+    /// `D:\cq\NewMir`（写盘 `project_root`）；A 的 ConfigWatcher 把共享值灌进
+    /// `state.config`，`send_message` 装配段照它取根并回写 `state.project_root`，
+    /// A 的根从此永久是 NewMir。派生口径必须把「没打开项目」压成 "."，绝不出现
+    /// 「去问 config 要根」的分支。
+    #[test]
+    fn window_working_root_never_reads_shared_config() {
+        // 没打开项目的三种占位写法统一压成 "."（而不是磁盘上的项目根）
+        for placeholder in ["", ".", "./"] {
+            assert_eq!(
+                window_working_root(placeholder),
+                ".",
+                "占位值 {placeholder:?} 必须映射为占位根，不能回退共享 config"
+            );
+        }
+        // 真实根原样透传（不二次 canonicalize：set_config 已规范化）
+        assert_eq!(
+            window_working_root(r"D:\cq\LFM2[20250822]"),
+            r"D:\cq\LFM2[20250822]"
+        );
+        // 另一个窗口的项目根与本函数无关：入参是本窗口的 state.project_root
+        assert_ne!(window_working_root("."), r"D:\cq\NewMir");
     }
 
     /// 回归护栏：「从历史项目中打开」的新窗口必须能显示项目文件树。

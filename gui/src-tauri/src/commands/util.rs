@@ -26,20 +26,15 @@ use crate::AppState;
 /// 因为它压根不是权限判定，而是「用错了根目录」的安全校验。
 ///
 /// 现在统一以 `state.project_root` 为准：它才是工具真正能访问的根。
+///
+/// 占位值（空串 / `.` / `./`，即本窗口还没打开项目）映射为 `.`，**不再**回退
+/// `config.general.project_root`：那是跨进程共享的持久化字段，另一个窗口打开项目
+/// 会把它写盘、本窗口热重载又会把新值灌进 `state.config`，回退等于把「没打开项目
+/// 的窗口」悄悄指到别人的项目上（2026-12-18 跨窗口串根事故，口径见
+/// [`crate::state::window_working_root`]）。
 pub(crate) async fn get_project_root(state: &AppState) -> String {
     let root = state.project_root.read().await.clone();
-    // 空/占位值（未打开项目）时退回 config，最后兜底 "." 保持既有语义
-    if !root.is_empty() && root != "." && root != "./" {
-        return root;
-    }
-    state
-        .config
-        .read()
-        .await
-        .general
-        .project_root
-        .clone()
-        .unwrap_or_else(|| ".".to_string())
+    crate::state::window_working_root(&root)
 }
 
 /// 将前端传入的文件路径规范化为相对 project_root 的正斜杠路径，

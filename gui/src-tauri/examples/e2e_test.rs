@@ -363,6 +363,9 @@ async fn main() {
         // 用 Default::default() 而非逐字段赋值 —— 结构体再加字段时此处不再编译失败。
         path_allowlist: Default::default(),
         auto_approve_low_risk: Default::default(),
+        // 1.0.666 引入的 `[lsp]` 配置（缺失会让 examples 目标编译失败，
+        // 而 `cargo check --workspace --all-targets` 会连 example 一起检查）
+        lsp: Default::default(),
     };
     let executor = Arc::new(ToolExecutor::new(registry, tool_context));
 
