@@ -1968,13 +1968,21 @@ async fn send_message_impl(
                             leftover.len()
                         );
                         let mut queue = pending_messages_clone.lock().await;
-                        for i in leftover {
+                        for i in &leftover {
                             queue.push_back(QueuedMessage {
-                                message: i.content,
+                                message: i.content.clone(),
                                 images: None,
                                 model: None,
                             });
                         }
+                        drop(queue);
+                        // 已转交 E4 队列重发：从 in-flight 结算掉，避免重启恢复后
+                        // 同一条插话再次被注入（内容已交由前端重新发送）。
+                        sinocode_core::soft_interrupt::settle_taken(
+                            &session_id_clone,
+                            &leftover,
+                            &[],
+                        );
                     }
                 }
 
@@ -2489,6 +2497,11 @@ async fn preserve_unconsumed_steers(
             created_at: Some(chrono::Utc::now()),
         });
     }
+    drop(events);
+    drop(msgs);
+    // 已写入消息/事件快照（随后由调用方保存会话）：从 in-flight 结算掉，
+    // 否则重启恢复时会把同一条插话再注入一次。
+    sinocode_core::soft_interrupt::settle_taken(session_id, &pending, &[]);
     pending.len()
 }
 

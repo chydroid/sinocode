@@ -850,6 +850,9 @@ pub(super) const IGNORED_DIR_NAMES: &[&str] = &[
     ".pytest_cache",
     ".terraform",
     "coverage",
+    // SinoCode 自身产物目录（tool-results / cmd-output / background / search-output）：
+    // `--hidden` 枚举文件名时不应把落盘日志当用户文件列出。
+    ".sinocode",
 ];
 
 /// 由 [IGNORED_DIR_NAMES] 生成的 rg brace glob（进程内缓存）。

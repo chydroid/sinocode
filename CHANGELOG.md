@@ -1,3 +1,36 @@
+## [1.0.668] — 2026-12-18
+
+### 复核 DSH 借鉴代码后修复 3 项真实缺陷
+
+**1｜软中断接管后未结算 in-flight（TUI 2 处 + GUI 2 处）**
+
+- 证据：`crates/sinocode-cli/src/tui.rs::stop_generation/finalize_interjections`、
+  `gui/src-tauri/src/commands/chat.rs`（残留 steers 转交 E4 队列、`preserve_unconsumed_steers`）
+  调用 `take_source_soft_interrupt` 后未调用 `settle_taken`。
+- 影响：`take` 会把条目移入 in-flight 并写入持久化快照（`soft_interrupt.rs::persist_soft_interrupts`），
+  不结算则重启 `restore_persisted_soft_interrupts` 会把同一条已落历史的插话再注入一次。
+- 修复：四处接管点完成后调用 `soft_interrupt::settle_taken(&sid, &leftover, &[])`。
+
+**2｜MCP 资源工具在全局 clients 锁内做网络 await**
+
+- 证据：`crates/sinocode-tools/src/executor/impl_mcp_undo.rs`
+  `execute_list_mcp_resources` / `execute_list_mcp_resource_templates` / `execute_read_mcp_resource`
+  持有 `clients.lock().await`（`Arc<tokio::sync::Mutex<Vec<SharedMcpClient>>>`）期间 await
+  `list_resources_page` / `list_resource_templates_page` / `read_resource`。
+- 修复：先克隆客户端列表（Arc 浅拷贝）释放全局锁，再逐服务器请求。
+
+**3｜文件名枚举忽略名单缺 `.sinocode`**
+
+- 证据：`crates/sinocode-tools/src/executor/args_truncate.rs::IGNORED_DIR_NAMES` 未含工具自身产物目录，
+  `rg --files --hidden` 在无 `.gitignore` 条目时会列出 `tool-results/`、`cmd-output/`、`background/` 等落盘文件。
+- 修复：名单追加 `.sinocode`。
+
+**验证**：`cargo check -p sinocode-tools -p sinocode-cli --all-targets`、
+`cargo check -p sinocode-gui --all-targets` 通过；靶向测试
+`tui::tests::stop_generation*`（2）/ `tui::tests::finalize_interjections_appends_only_unconsumed_ones`（1）/
+GUI `stop_preserves_unconsumed_user_steers_only`（1）/ tools `test_list_mcp_resources_no_clients`、
+`test_mcp_resource_tools_reach_clients_path` 通过；`pwsh ./scripts/preflight.ps1` 全绿；发布 v1.0.668。
+
 ## [1.0.667] — 2026-12-18
 
 ### 修复：持久化格式指纹门禁实红——`session_data` 样本过期 + TUI 收尾修正

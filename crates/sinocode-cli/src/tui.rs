@@ -2800,10 +2800,15 @@ impl App {
                 &sid,
                 sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
             );
-            for it in leftover {
+            for it in &leftover {
                 if !self.interjections.contains(&it.content) {
-                    self.interjections.push(it.content);
+                    self.interjections.push(it.content.clone());
                 }
+            }
+            // 已接管为插话缓冲（随后随 MessagesSynced 落进历史），必须从 in-flight
+            // 结算掉：否则持久化快照长期保留它，重启恢复会再次注入同一条插话。
+            if !leftover.is_empty() {
+                sinocode_core::soft_interrupt::settle_taken(&sid, &leftover, &[]);
             }
         }
         self.messages
@@ -2831,10 +2836,14 @@ impl App {
                 &sid,
                 sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
             );
-            for it in leftover {
+            for it in &leftover {
                 if !self.interjections.contains(&it.content) {
-                    self.interjections.push(it.content);
+                    self.interjections.push(it.content.clone());
                 }
+            }
+            // 同上：内容已由本端接管并写入历史，in-flight 不结算会在重启后重复注入。
+            if !leftover.is_empty() {
+                sinocode_core::soft_interrupt::settle_taken(&sid, &leftover, &[]);
             }
         }
         if self.interjections.is_empty() {

@@ -996,11 +996,13 @@ impl ToolExecutor {
             .with_structured_content(serde_json::json!({ "resources": [] })));
         };
 
-        let clients_guard = clients.lock().await;
+        // 先快照客户端列表再释放全局锁：下面逐服务器是网络往返，
+        // 持锁等待会让其它 MCP 工具（含服务器增删）排队等同一把锁。
+        let client_list: Vec<_> = clients.lock().await.clone();
         let mut entries: Vec<serde_json::Value> = Vec::new();
         let mut text = String::new();
         let mut next_cursors = serde_json::Map::new();
-        for client_arc in clients_guard.iter() {
+        for client_arc in client_list.iter() {
             let server_name = match client_arc.try_lock() {
                 Ok(guard) => guard.server_name().to_string(),
                 Err(_) => continue,
@@ -1080,11 +1082,12 @@ impl ToolExecutor {
             .with_structured_content(serde_json::json!({ "resourceTemplates": [] })));
         };
 
-        let clients_guard = clients.lock().await;
+        // 先快照客户端列表再释放全局锁（同 list_mcp_resources）。
+        let client_list: Vec<_> = clients.lock().await.clone();
         let mut entries: Vec<serde_json::Value> = Vec::new();
         let mut text = String::new();
         let mut next_cursors = serde_json::Map::new();
-        for client_arc in clients_guard.iter() {
+        for client_arc in client_list.iter() {
             let server_name = match client_arc.try_lock() {
                 Ok(guard) => guard.server_name().to_string(),
                 Err(_) => continue,
@@ -1161,11 +1164,12 @@ impl ToolExecutor {
             ));
         };
 
-        let clients_guard = clients.lock().await;
+        // 先快照客户端列表再释放全局锁（同 list_mcp_resources）。
+        let client_list: Vec<_> = clients.lock().await.clone();
         let mut contents: Vec<serde_json::Value> = Vec::new();
         let mut text = String::new();
         let mut matched_server = String::new();
-        for client_arc in clients_guard.iter() {
+        for client_arc in client_list.iter() {
             let server_name = match client_arc.try_lock() {
                 Ok(guard) => guard.server_name().to_string(),
                 Err(_) => continue,
