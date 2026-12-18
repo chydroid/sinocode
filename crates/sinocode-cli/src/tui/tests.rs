@@ -4675,6 +4675,30 @@ fn shift_tab_cycles_permission_mode_in_both_modes() {
     assert_eq!(app.config.agent.permission_mode, "full", "普通态循环");
 }
 
+/// 新安装默认档位：缺 `permission_mode` 时 TUI 必须停在「推荐」
+#[test]
+fn fresh_tui_defaults_to_recommended_permission_mode() {
+    let mut app = test_app();
+    // 启动配置即 `SinoCodeConfig::default()`（run_tui 再用加载后的配置覆盖）
+    assert_eq!(app.config.agent.permission_mode, "recommended");
+
+    // 空串（旧会话快照/内存直构）Shift+Tab 也先落到推荐，不跳到 strict
+    app.config.agent.permission_mode = String::new();
+    app.cycle_permission_mode();
+    assert_eq!(app.config.agent.permission_mode, "recommended");
+    assert_eq!(
+        app.executor
+            .permission_mode_handle()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+        "recommended",
+        "executor 句柄与 config 副本必须同步"
+    );
+    app.cycle_permission_mode();
+    assert_eq!(app.config.agent.permission_mode, "relaxed");
+}
+
 #[test]
 fn shift_tab_is_not_plain_tab() {
     let mut app = test_app();

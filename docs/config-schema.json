@@ -235,7 +235,7 @@
           "description": "输出风格"
         },
         "permission_mode": {
-          "default": "",
+          "default": "recommended",
           "description": "权限模式：strict(严格) / recommended(推荐) / relaxed(宽松) / full(全权)\n\n- strict: 大多数操作需要授权（High 及以上风险均需审批）\n- recommended: 敏感操作需要授权（Dangerous 需审批，等同 auto_approve_low_risk=true）\n- relaxed: 只有危险操作才需要授权（仅 Dangerous 需审批）\n- full: 除删除项目目录和修改沙箱外文件，其它均无须授权",
           "type": "string"
         },

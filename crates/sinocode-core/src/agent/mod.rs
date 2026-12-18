@@ -1770,7 +1770,7 @@ pub struct AgentLoopConfig {
     /// - recommended: 敏感操作需要授权（Dangerous 需审批，等同 auto_approve_low_risk=true）
     /// - relaxed: 只有危险操作才需要授权（仅 Dangerous 需审批）
     /// - full: 除删除项目目录和修改沙箱外文件，其它均无须授权
-    #[serde(default)]
+    #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
 
     /// 是否显示国际模型提供商（默认隐藏，国内无法直接访问）

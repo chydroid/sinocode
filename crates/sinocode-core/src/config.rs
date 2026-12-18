@@ -1368,6 +1368,15 @@ impl SinoCodeConfig {
     /// v1.0.602 的默认值，若继续按显式值生效，会让 v1.0.603 起的低产出硬停
     /// 重新退化成「永不触发」（2026-12-05 21:26 会话 40 分钟零写操作实证）。
     fn apply_legacy_agent_migrations(config: &mut SinoCodeConfig) {
+        // 新装/旧配置缺 permission_mode 时，早期 serde 默认曾落成空串（`String::default()`），
+        // 空串既过不了 validate() 也会让 GUI 设置页四个模式全不选中。统一迁回「推荐」。
+        if config.agent.permission_mode.is_empty() {
+            config.agent.permission_mode = "recommended".to_string();
+            warn!(
+                "检测到空 permission_mode，已按默认推荐模式 recommended 生效（仅本次运行内存迁移，未改写配置文件）"
+            );
+        }
+
         if config.agent.migrate_legacy_low_output_threshold() {
             warn!(
                 "检测到历史默认 max_low_output_iterations=64，已按当前默认 {} 生效\
@@ -2202,6 +2211,8 @@ agent_timeout_secs = 172800
 compaction_threshold = 100000
 # 计划模式（true: 先规划再执行，false: 直接执行）
 plan_mode = false
+# 权限模式：strict(严格) / recommended(推荐) / relaxed(宽松) / full(全权)
+permission_mode = "recommended"
 # 自动审批低风险工具
 auto_approve_low_risk = true
 # 流式推理 idle 超时（秒，两个 chunk 之间最大间隔，0=禁用）
@@ -3106,6 +3117,8 @@ mod tests {
         assert!(config.agent.auto_approve_low_risk);
         assert!(!config.agent.plan_mode);
         assert_eq!(config.agent.default_shell, "git_bash");
+        // 新安装默认权限模式必须是「推荐」
+        assert_eq!(config.agent.permission_mode, "recommended");
         // 卡死黑洞墙钟默认 600s（10 分钟），低于总超时 172800s 且 0/上限校验合法
         assert_eq!(config.agent.no_content_wall_clock_timeout_secs, 600);
         assert!(config.agent.validate().is_ok());
@@ -3747,7 +3760,20 @@ default_provider = "deepseek"
         assert_eq!(config.general.context_window, 200_000);
         assert!(config.api_keys.is_empty());
         assert_eq!(config.agent.max_iterations, 200);
+        // 新安装（配置文件缺 permission_mode）必须落回「推荐」，而不是空串
+        assert_eq!(config.agent.permission_mode, "recommended");
+        assert!(config.agent.validate().is_ok());
         assert!(config.sandbox.network_enabled);
+    }
+
+    /// 历史空串 permission_mode 迁移为推荐（新装/旧配置兼容）
+    #[test]
+    fn test_empty_permission_mode_migrates_to_recommended() {
+        let mut config = SinoCodeConfig::default();
+        config.agent.permission_mode = String::new();
+        SinoCodeConfig::apply_legacy_agent_migrations(&mut config);
+        assert_eq!(config.agent.permission_mode, "recommended");
+        assert!(config.agent.validate().is_ok());
     }
 
     /// 测试空 TOML 配置（全部使用默认值）

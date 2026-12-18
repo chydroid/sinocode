@@ -81,7 +81,7 @@ Agent Loop 配置
 | `no_content_wall_clock_timeout_secs` | 整数 | 否 | `600` |  | 跨迭代"有效产出"墙钟超时（秒）：自上次「产出正文」或「工具确实成功推进」 |
 | `no_mutation_stall_secs` | 整数 | 否 | `600` |  | 「首次写操作」停滞墙钟（秒）：用户目标明确要求落盘（修改/实现/修复等） |
 | `output_style` | [OutputStyle](#outputstyle) | 否 | `"default"` |  | 输出风格 |
-| `permission_mode` | 字符串 | 否 | `""` |  | 权限模式：strict(严格) / recommended(推荐) / relaxed(宽松) / full(全权) |
+| `permission_mode` | 字符串 | 否 | `"recommended"` |  | 权限模式：strict(严格) / recommended(推荐) / relaxed(宽松) / full(全权) |
 | `plan_mode` | 布尔 | 是 |  |  | 是否启用 Plan Mode（只读探索，不修改文件） |
 | `reasoning_effort_override` | [ReasoningEffort](#reasoningeffort) 或 空 | 否 |  |  | 推理强度显式覆盖（`reasoning_effort`） |
 | `show_international_models` | 布尔 | 否 | `false` |  | 是否显示国际模型提供商（默认隐藏，国内无法直接访问） |

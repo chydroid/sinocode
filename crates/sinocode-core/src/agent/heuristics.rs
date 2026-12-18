@@ -681,6 +681,14 @@ pub(super) fn default_agent_timeout_secs() -> u64 {
     172_800
 }
 
+/// `permission_mode` 的默认值函数（供 serde 属性使用）
+///
+/// 新安装/旧配置缺该键时必须落回「推荐」而不是空串：空串过不了
+/// `AgentLoopConfig::validate()`，GUI 设置页也会四种模式全不选中。
+pub(super) fn default_permission_mode() -> String {
+    "recommended".to_string()
+}
+
 /// `goal_judge_before_stop` 的默认值函数（供 serde 属性使用）
 pub(super) fn default_goal_judge_before_stop() -> bool {
     true

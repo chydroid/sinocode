@@ -1,3 +1,24 @@
+## [Unreleased] — 新安装/缺键配置的权限模式默认落为「推荐」
+
+**问题**：`AgentLoopConfig.permission_mode` 用的是 `#[serde(default)]`，对 `String` 即空串 `""`。
+`sinocode config init` 生成的模板此前不含 `permission_mode`，旧版本写出的 `config.toml` 缺该键亦然，
+于是新安装读到空串：`AgentLoopConfig::validate()` 直接报错（空串不在 strict/recommended/relaxed/full 枚举内），
+GUI「安全与沙箱」四个单选项也因 `"" ?? "recommended"` 不触发而全部不选中。
+
+**修复**：
+- `crates/sinocode-core/src/agent/heuristics.rs` 新增 `default_permission_mode()` 返回 `"recommended"`；
+  `crates/sinocode-core/src/agent/mod.rs` 将字段改为 `#[serde(default = "default_permission_mode")]`。
+- `crates/sinocode-core/src/config.rs` 的 `config init` 模板显式写入 `permission_mode = "recommended"`；
+  `apply_legacy_agent_migrations` 把磁盘上已落成空串的值内存迁移为 `recommended` 并 warn。
+- 同步刷新 `docs/config-schema.json` / `docs/config-catalog.md` 的字段默认值（由快照测试生成）。
+- TUI/REPL 没有独立设置项，权限模式与 GUI 共用同一份 `agent.permission_mode`
+  （TUI `/permissions mode` + Shift+Tab、REPL `/permissions mode`，落盘同一 `~/.sinocode/config.toml`），
+  因此默认同样落在「推荐」。`runtime::create_executor` 对内存直构的空串再兜一层回退，
+  TUI Shift+Tab 遇空档位先回「推荐」而不是跳到 strict。
+
+**验证**：`cargo test -p sinocode-core --lib config::tests` 94 passed（新增缺键默认与空串迁移回归）；
+`cargo clippy -p sinocode-core --lib -- -D warnings` 通过；`check-wiring.ps1` 197 契约 0 失败。
+
 ## [Unreleased] — TUI 启动耗时 0.65s → 0.034s：权限硬化在 Windows 是纯空转
 
 ### 按 Y 确认信任后进入 TUI 慢：92% 耗时花在「不做任何事」的权限探测上

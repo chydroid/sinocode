@@ -90,13 +90,23 @@ pub(crate) fn create_executor(
         SessionStore::new(fallback_dir)
     }));
 
+    // 空串一律落回「推荐」：TUI/REPL 与 GUI 共用 `agent.permission_mode`，
+    // serde 缺键时已由 core 的默认值兜底，但内存直构（含旧会话快照）仍可能
+    // 带空串——交给审批门就成了非法模式，四档里一个都不选中。
+    let permission_mode = if agent_cfg.permission_mode.trim().is_empty() {
+        tracing::warn!("permission_mode 为空，已按默认推荐模式 recommended 生效");
+        "recommended".to_string()
+    } else {
+        agent_cfg.permission_mode.clone()
+    };
+
     let context = ToolContext {
         working_dir: project_dir.to_string(),
         plan_mode: Arc::new(StdRwLock::new(plan_mode)),
         skip_approval: false,
         // R-FIX-2026-10-12（CLI 补齐）：与 GUI 对齐，读 config.agent.permission_mode
         // （此前硬编码 "recommended"，/permissions mode 运行时可经句柄热切换）
-        permission_mode: Arc::new(StdRwLock::new(agent_cfg.permission_mode.clone())),
+        permission_mode: Arc::new(StdRwLock::new(permission_mode)),
         // 与 permission_mode 同源：脚本内嵌套调用按宿主同一阈值判定审批（S1）
         auto_approve_low_risk: Arc::new(StdRwLock::new(agent_cfg.auto_approve_low_risk)),
         timeout_ms: 30_000,
@@ -331,7 +341,9 @@ pub(crate) async fn apply_sandbox_settings_in_place(
 
 #[cfg(test)]
 mod tests {
-    use super::{add_persistent_allow_rule, build_sandbox_guard, save_permission_rules_to};
+    use super::{
+        add_persistent_allow_rule, build_sandbox_guard, create_executor, save_permission_rules_to,
+    };
     use sinocode_core::SinoCodeConfig;
     use sinocode_tools::types::PermissionRules;
     use std::sync::{Arc, RwLock};
@@ -421,5 +433,56 @@ mod tests {
             guard.config().approval_policy,
             sinocode_sandbox::ApprovalPolicy::Never
         );
+    }
+
+    /// TUI/REPL 共用装配口：审批门读到的权限模式必须来自 `config.agent.permission_mode`
+    ///
+    /// 三个断言分别对应：新安装默认「推荐」、显式档位原样透传、
+    /// 内存直构的空串（旧会话快照等）落回「推荐」而不是非法值。
+    #[test]
+    fn executor_permission_mode_comes_from_agent_config() {
+        use sinocode_core::AgentLoopConfig;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let project_dir = dir.path().to_string_lossy().to_string();
+        let build = |agent_cfg: &AgentLoopConfig| {
+            create_executor(
+                false,
+                &project_dir,
+                &[],
+                Arc::new(tokio::sync::RwLock::new(
+                    sinocode_plugins::runtime::PluginRuntime::empty(dir.path().to_path_buf()),
+                )),
+                Vec::new(),
+                agent_cfg,
+                Vec::new(),
+                None,
+                &sinocode_tools::lsp::LspConfig::default(),
+            )
+        };
+        let mode_of = |executor: &sinocode_tools::executor::ToolExecutor| {
+            executor
+                .context()
+                .permission_mode
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+
+        let default_cfg = AgentLoopConfig::default();
+        assert_eq!(default_cfg.permission_mode, "recommended", "新安装默认推荐");
+        assert_eq!(mode_of(&build(&default_cfg)), "recommended");
+
+        let relaxed_cfg = AgentLoopConfig {
+            permission_mode: "relaxed".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(mode_of(&build(&relaxed_cfg)), "relaxed", "显式档位透传");
+
+        let empty_cfg = AgentLoopConfig {
+            permission_mode: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(mode_of(&build(&empty_cfg)), "recommended", "空串落回推荐");
     }
 }

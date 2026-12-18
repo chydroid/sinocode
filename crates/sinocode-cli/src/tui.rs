@@ -5907,7 +5907,9 @@ impl App {
             "strict" => "recommended",
             "recommended" => "relaxed",
             "relaxed" => "full",
-            _ => "strict",
+            "full" => "strict",
+            // 空串/未知值（旧配置或内存直构）先落回默认「推荐」，不跳到最严档
+            _ => "recommended",
         };
         self.set_permission_mode(next);
     }
