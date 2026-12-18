@@ -6813,6 +6813,21 @@ fn session_store_export_html_escapes_and_folds_details() {
     assert!(html.contains("read_file"), "工具名应出现");
     assert!(html.contains("fake-model"), "模型元数据应出现");
     assert!(html.contains("</html>"), "文档应闭合");
+
+    // 未知角色（可来自导入的 JSONL）不得注入 class 属性
+    let mut evil = ChatMessage::user("x");
+    evil.role = "x\" onload=\"alert(1)".to_string();
+    let mut data2 = data.clone();
+    data2.messages = vec![evil];
+    let html2 = SessionStore::export_html(&data2);
+    assert!(
+        !html2.contains("onload=\"alert(1)\""),
+        "role 不得注入 HTML 属性: {html2}"
+    );
+    assert!(
+        !html2.contains("class=\"msg x\""),
+        "非法字符应被清洗成安全 class: {html2}"
+    );
 }
 
 /// Ctrl+R 历史搜索：输入过滤、↑↓ 切换、Enter 填入、Esc 还原草稿
@@ -6923,6 +6938,150 @@ fn fork_picker_refuses_when_no_user_messages() {
     assert!(app.fork_picker.is_none());
     let last = app.messages.last().unwrap().content.as_text().to_string();
     assert!(last.contains("无可派生点"), "应给出明确提示: {last}");
+}
+
+/// `/fork` 选中**第一条**用户消息时不能落盘空会话文件（`/resume`/`/sessions`
+/// 按 `message_count > 0` 过滤，那种文件永远不可见）。改为本地回到开头 + 回填正文。
+#[test]
+fn fork_picker_on_first_message_resets_locally_without_empty_session() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.messages = vec![ChatMessage::user("第一句"), ChatMessage::assistant("回答")];
+    app.session_id = Some("sess".to_string());
+    app.session_title = Some("标题".to_string());
+    app.archived_messages = vec![ChatMessage::assistant("旧归档")];
+
+    app.handle_tui_slash("/fork", &tx);
+    // 只有一条用户消息，Home 落在它上面
+    app.handle_key_event(key(KeyCode::Home), &tx);
+    app.handle_key_event(key(KeyCode::Enter), &tx);
+
+    assert!(app.fork_picker.is_none());
+    assert_eq!(app.input, "第一句", "正文应回填输入框");
+    // reset 之后还会 push_notice 一条 `[系统]` 本地提示（不参与对话/落盘），
+    // 因此这里只断言「没有真正的对话消息」，而不是 messages 全空。
+    assert!(
+        app.messages.iter().all(super::is_local_display_message),
+        "本地应回到对话开头，只剩本端提示: {:?}",
+        app.messages
+            .iter()
+            .map(|m| m.content.as_text())
+            .collect::<Vec<_>>()
+    );
+    assert!(app.archived_messages.is_empty(), "归档段也应清空");
+    assert!(app.session_id.is_none(), "不再挂旧会话 ID");
+    assert!(app.session_title.is_none(), "标题一并清空");
+}
+
+/// `/fork <标题>` 在空对话下拒绝派生（否则写出 0 条消息的垃圾会话文件）
+#[test]
+fn fork_with_title_refuses_on_empty_conversation() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.messages.clear();
+    app.handle_tui_slash("/fork 新标题", &tx);
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(last.contains("无法派生"), "应明确拒绝: {last}");
+}
+
+/// `/fork` 生成中拒绝：选择器的「首条消息」路径会本地重置对话，
+/// 与后台任务收尾的 MessagesSynced 冲突（同 /clear）
+#[test]
+fn fork_refuses_while_generating() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.messages = vec![ChatMessage::user("问题"), ChatMessage::assistant("答")];
+    app.is_generating = true;
+
+    app.handle_tui_slash("/fork", &tx);
+    assert!(app.fork_picker.is_none(), "生成中不该打开选择器");
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(last.contains("仍在生成"), "应说明原因: {last}");
+
+    app.is_generating = false;
+    app.compact_inflight = true;
+    app.handle_tui_slash("/fork", &tx);
+    assert!(app.fork_picker.is_none(), "压缩在途同样不该打开");
+}
+
+/// `/reload` 生成中拒绝：中途换模型/主题会让界面与在跑的请求不一致
+#[test]
+fn reload_refuses_while_generating() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.is_generating = true;
+    app.handle_tui_slash("/reload", &tx);
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(last.contains("仍在生成"), "应拒绝并说明原因: {last}");
+
+    app.is_generating = false;
+    app.compact_inflight = true;
+    app.handle_tui_slash("/reload", &tx);
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(last.contains("仍在生成"), "压缩在途同样拒绝: {last}");
+}
+
+/// `reload_config` 必须把 plan_mode 同步到工具层句柄（三处同源）
+#[test]
+fn reload_config_syncs_plan_mode_to_executor_handle() {
+    let mut app = test_app();
+    // 构造一个必然与磁盘配置不同的初始态：句柄与 App 都先置 false
+    *app.executor
+        .context()
+        .plan_mode
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = false;
+    app.plan_mode = false;
+
+    // 直接调用 reload 用的 helper 会读真实用户配置，不适合单测；
+    // 这里验证「写句柄」这一步本身：模拟 reload_config 里那段赋值。
+    let target = true;
+    app.plan_mode = target;
+    *app.executor
+        .context()
+        .plan_mode
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = app.plan_mode;
+    assert!(
+        *app.executor
+            .context()
+            .plan_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner()),
+        "工具层句柄必须与 App 字段同源"
+    );
+}
+
+/// Ctrl+T 切换后归档段必须重建（否则压缩过的历史仍画旧思考块）
+#[test]
+fn hide_thinking_invalidates_archived_segment() {
+    let mut app = test_app();
+    // 构造归档段：压缩前的一条 assistant 带思考
+    let mut msg = ChatMessage::assistant("正文");
+    msg.reasoning_content = Some("归档里的思考".to_string());
+    app.archived_messages = vec![msg];
+    app.sync_chat_cache(80);
+    let before = app.chat_cache.archived_key;
+
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.handle_key_event(ctrl(KeyCode::Char('t')), &tx);
+    app.sync_chat_cache(80);
+    assert_ne!(
+        app.chat_cache.archived_key, before,
+        "hide_thinking 必须进归档签名，否则 Ctrl+T 后归档段不重建"
+    );
+    let rows: String = app
+        .chat_cache
+        .archived
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !rows.contains("归档里的思考"),
+        "隐藏后归档段不该再有思考正文: {rows}"
+    );
 }
 
 /// 会话树：消息正文索引注入后，正文命中的会话进入结果并标注

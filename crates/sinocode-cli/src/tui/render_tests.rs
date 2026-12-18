@@ -3010,6 +3010,43 @@ fn model_picker_renders_numbered_list_with_current_marker() {
     assert!(all.contains("输入搜索"), "应提示可直接输入搜索: {all}");
 }
 
+/// `/fork` 选择器：长列表滚动时视口必须**从 scroll_top 开始**且只画 max_rows 行
+///
+/// 行已在渲染层按 `scroll_top` 手工跳过，若再给 `Paragraph` 加 `scroll`，
+/// 内容会整体再上移 scroll_top 行——首行错位、末行被推出。这里锁住首行。
+#[test]
+fn fork_picker_scrolls_from_scroll_top_without_double_offset() {
+    let mut app = app();
+    app.messages = (0..20)
+        .map(|i| ChatMessage::user(format!("第 {i} 条问题")))
+        .collect();
+    app.open_fork_picker();
+    // 默认光标在最后一条（19）；移到 11，使 max_rows=9 时 scroll_top=3
+    for _ in 0..8 {
+        app.fork_picker.as_mut().unwrap().cursor -= 1;
+    }
+    assert_eq!(app.fork_picker.as_ref().unwrap().cursor, 11);
+
+    // 高 14 → max_rows=9；scroll_top = 11+1-9 = 3
+    let (lines, _) = render(&mut app, 80, 14);
+    let joined = squeezed(&lines.join("\n"));
+    // scroll_top 那条（第 3 条，0 基）必须是列表首行：若多加了 Paragraph::scroll，
+    // 首行会变成第 6 条，第 3 条被推出视口。
+    assert!(
+        joined.contains("第3条问题"),
+        "scroll_top 行（第 3 条）必须在视口内: {joined}"
+    );
+    assert!(
+        !joined.contains("第0条问题"),
+        "第 0 条已被滚出视口: {joined}"
+    );
+    let cursor = app.fork_picker.as_ref().unwrap().cursor;
+    assert!(
+        joined.contains(&squeezed(&format!("第{cursor}条问题"))),
+        "光标行 {cursor} 必须可见: {joined}"
+    );
+}
+
 /// 搜索 overlay 浮动条：常驻 i/N 计数 + 查询词，不挡住背景高亮行
 /// `/tasks` 只读弹窗：已完成项画绿勾且正文压暗，未完成项画灰圈且正文保持
 /// 高对比——两类在真实渲染缓冲里必须可区分（不是只改了状态字段）。

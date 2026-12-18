@@ -2217,8 +2217,20 @@ details pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:13px/
                 "tool" => ("tool", "Tool"),
                 other => ("other", other),
             };
+            // `cls` 会进 class 属性：未知角色（可来自导入的 JSONL）若原样拼接，
+            // 一个形如 `x" onload="...` 的 role 就能注入属性/脚本。只保留安全字符。
+            let cls_safe: String = cls
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
             s.push_str(&format!(
-                "<article class=\"msg {cls}\">\n<header class=\"role\">{}</header>\n",
+                "<article class=\"msg {cls_safe}\">\n<header class=\"role\">{}</header>\n",
                 esc(label)
             ));
             if let Some(reasoning) = msg

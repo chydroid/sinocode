@@ -2387,7 +2387,13 @@ fn render_model_picker(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(app.theme.muted),
         )));
     }
-    for (pos, &i) in picker.visible.iter().enumerate().skip(scroll_top) {
+    for (pos, &i) in picker
+        .visible
+        .iter()
+        .enumerate()
+        .skip(scroll_top)
+        .take(max_rows)
+    {
         let model = &models[i];
         let provider = picker.providers.get(i).map(String::as_str).unwrap_or("");
         // 当前模型按规范化限定名比对：同名模型分属不同提供商时只标实际选中的那条
@@ -2464,7 +2470,13 @@ fn render_fork_picker(f: &mut Frame, area: Rect, app: &App) {
     };
     let inner_w = box_w.saturating_sub(4) as usize;
     let mut lines: Vec<Line> = Vec::with_capacity(rows as usize);
-    for (pos, (_, text)) in picker.entries.iter().enumerate().skip(scroll_top) {
+    for (pos, (_, text)) in picker
+        .entries
+        .iter()
+        .enumerate()
+        .skip(scroll_top)
+        .take(max_rows)
+    {
         let selected = pos == cursor;
         let marker = if selected { "▸ " } else { "  " };
         let idx = format!("{:>3}. ", pos + 1);
@@ -2495,7 +2507,9 @@ fn render_fork_picker(f: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(picker_box);
     f.render_widget(Clear, picker_box);
     f.render_widget(block, picker_box);
-    f.render_widget(Paragraph::new(lines).scroll((scroll_top as u16, 0)), inner);
+    // 行已在上面按 `scroll_top` 跳过，这里不能再给 Paragraph 加 scroll，
+    // 否则会双重滚动、把光标行顶出视口（与 render_model_picker 同口径）。
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// 任务清单只读弹窗（`/tasks`、`/todolist`）

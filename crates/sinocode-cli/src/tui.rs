@@ -494,10 +494,12 @@ struct ChatCache {
     doc: chat_doc::ChatDocument,
     /// 归档段的构建缓存（压缩/换宽度才重建；流式 token 不重扫归档消息）
     archived: chat_doc::ChatDocument,
-    /// 归档段签名：(条数, 末条文本长度, 宽度)
+    /// 归档段签名：(条数, 末条文本长度, 压缩提示条数, 隐藏思考, 主题明暗, 宽度)
     ///
-    /// 归档只增不改，条数 + 末条长度足以检测追加；宽度变化要重折行。
-    archived_key: (usize, usize, usize, u16),
+    /// 归档只增不改，条数 + 末条长度足以检测追加；宽度变化要重折行；
+    /// `hide_thinking` 与主题明暗决定归档段里思考块的可见性与着色，必须入键，
+    /// 否则 Ctrl+T / `/theme` 之后归档前缀仍是旧外观。
+    archived_key: (usize, usize, usize, bool, bool, u16),
     /// 归档段展示消息条数（只数 user/assistant；实时段卡片下标基准）
     archived_count: usize,
     /// 实时段历史部分的构建缓存（新消息 / 卡片更新 / 换宽度才重建）
@@ -1695,7 +1697,7 @@ impl App {
                     card_rows: Vec::new(),
                     prompt_rows: Vec::new(),
                 },
-                archived_key: (0, 0, 0, 0),
+                archived_key: (0, 0, 0, false, false, 0),
                 archived_count: 0,
                 live_history: chat_doc::ChatDocument {
                     rows: Vec::new(),
@@ -4074,6 +4076,11 @@ impl App {
             // 压缩提示条数入键：即使归档前缀为空（首轮即压缩），新增提示也要
             // 让归档段重建，否则那一行永远不出现（用户报告的「压缩无记录」）。
             self.compaction_notices.len(),
+            // 归档段同样渲染思考块（`push_message_rows` 读 `hide_thinking`）与
+            // 主题着色：漏进签名会让 Ctrl+T / `/theme` 之后归档段仍画旧样式，
+            // 只有实时段跟着变——同一屏两种外观。
+            self.hide_thinking,
+            self.theme == theme::Theme::light(),
             width,
         );
         let archived_changed = self.chat_cache.archived_key != archived_key;
@@ -5083,6 +5090,12 @@ impl App {
     /// 排除引擎注入消息（`[用户补充信息]` 包装）与本端通知，预览压成单行；
     /// 无用户消息时直接提示，不开空选择器。
     fn open_fork_picker(&mut self) {
+        // 生成/压缩在途时不打开：选择器的「首条消息」路径会本地重置对话，
+        // 那会在后台任务收尾时把旧历史整体灌回来（与 /clear 同一冲突）。
+        if self.is_generating || self.compact_inflight {
+            self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /fork。");
+            return;
+        }
         let entries: Vec<(usize, String)> = self
             .messages
             .iter()
@@ -5153,6 +5166,23 @@ impl App {
                 self.cursor_position = self.input.len();
                 self.history_index = None;
                 self.history_draft.clear();
+                if prefix.is_empty() {
+                    // 选的是**第一条**用户消息：之前没有任何内容可保留。
+                    // 此时不落盘（0 条消息的会话文件会被 /resume 与 /sessions
+                    // 的 `message_count > 0` 过滤掉，成为不可见的垃圾文件），
+                    // 改为「本地清空 + 回填正文」，等价于从头开始重问这一句。
+                    self.reset_conversation_state();
+                    self.session_id = None;
+                    self.session_title = None;
+                    crate::terminal_title::sync_terminal_title(
+                        crate::terminal_title::CliSurface::Tui,
+                        None,
+                    );
+                    self.push_notice(
+                        "已回到对话开头（未创建空会话文件）：正文已填入输入框，可直接修改后重发。",
+                    );
+                    return true;
+                }
                 commands::spawn_fork_at(&self.snapshot_for_fork(prefix), tx);
                 return true;
             }

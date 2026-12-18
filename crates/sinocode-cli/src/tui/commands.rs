@@ -323,12 +323,20 @@ impl App {
         self.push_notice("已开始新会话：下次 /save 会生成新的会话 ID。");
     }
 
-    fn reset_conversation_state(&mut self) {
+    pub(super) fn reset_conversation_state(&mut self) {
         self.messages.clear();
         self.archived_messages.clear();
         self.tool_calls.clear();
         self.diff_content.clear();
         self.stream_tool_preview.clear();
+        // 卡片状态跟着卡片一起清：`expanded_cards`/`focused_card` 存的是 call_id，
+        // 留着会让下一轮 `o`/`O` 聚焦到已不存在的卡片、或展开集合无限累积。
+        self.expanded_cards.clear();
+        self.focused_card = None;
+        // 本端展示记录（`!`/`!!` 执行记录、插话回显）属于被清掉的会话，
+        // 跨会话残留会让新会话里看到自己没执行过的命令/没说过的话。
+        self.local_commands.clear();
+        self.interjections.clear();
         // /clear 与 /new 重置会话：上一份任务清单快照不再属于当前上下文
         self.task_steps.clear();
         self.task_current = 0;
@@ -523,10 +531,18 @@ impl App {
                 Ok(store) => store,
                 Err(e) => return format!("无法初始化会话存储：{e}"),
             };
-            // 与 CLI `session import` 同语义：保留原 ID 与工作目录；同 ID 已存在
-            // 时按覆盖写入（save_data 本身幂等），不另生成新会话。
+            // 与 CLI `session import` 同语义：保留原 ID 与工作目录；**同 ID 已存在
+            // 时拒绝**，不静默覆盖——导入的文件可能恰好与被导入会话同 ID（从本机
+            // 导出再导回），覆盖会销毁本机那份的后续内容。要覆盖请先删再导。
             let id = data.id.clone();
             let count = data.messages.len();
+            if store.load_existing(&id).await.ok().flatten().is_some() {
+                return format!(
+                    "会话 {id} 已存在，未覆盖。如需替换，先 `sinocode session delete {id}` 再导入，\
+                     或改用 CLI `sinocode session import {} --id <新会话ID>`。",
+                    path.display()
+                );
+            }
             match store.save_data(&data).await {
                 Ok(()) => format!("已导入会话 {id}（{count} 条消息）。用 /resume 打开。"),
                 Err(e) => format!("导入后保存失败：{e}"),
@@ -768,6 +784,19 @@ impl App {
             self.open_fork_picker();
             return;
         }
+        // 空对话派生会写出 0 条消息的会话文件，而 /resume 与 /sessions 都按
+        // `message_count > 0` 过滤——那文件永远不会出现在任何列表里，只是
+        // 磁盘垃圾。先拒掉，别让用户以为派生成功了。
+        if self.messages.is_empty() {
+            self.push_notice("当前会话还没有消息，无法派生。");
+            return;
+        }
+        // 生成中派生会拿到一份「半轮」的消息前缀（assistant 已开始但工具结果
+        // 还没回填），落盘的分支会缺 tool 配对。等本轮收口再派生。
+        if self.is_generating || self.compact_inflight {
+            self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /fork。");
+            return;
+        }
         let snapshot = ForkSnapshot {
             messages: self.messages.clone(),
             parent_session_id: self.session_id.clone(),
@@ -812,22 +841,41 @@ impl App {
 
             // 消息正文索引：按最近更新取前 N 个会话，拼小写正文供 type-to-search。
             // 上限沿用跨会话检索的预热门槛（100），避免一次性读上千份会话卡住后台。
+            //
+            // 内存约束（索引常驻到 `/tree` 关闭）：每个会话只保留前
+            // `INDEX_PER_SESSION_CAP` 字节正文，且消息条数超过 `INDEX_MSG_CAP`
+            // 的会话整份跳过——单个巨型会话不该把整棵树的索引撑到几十 MB。
             const INDEX_LIMIT: usize = 100;
+            const INDEX_PER_SESSION_CAP: usize = 64 * 1024;
+            const INDEX_MSG_CAP: usize = 400;
             let mut metas = sessions;
             metas.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
             let mut index: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             for meta in metas.into_iter().take(INDEX_LIMIT) {
                 if let Ok(data) = store.load(&meta.id).await {
-                    let joined: String = data
-                        .messages
-                        .iter()
-                        .map(|m| m.content.as_text())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        .to_lowercase();
+                    if data.messages.len() > INDEX_MSG_CAP {
+                        continue;
+                    }
+                    let mut joined = String::new();
+                    for m in &data.messages {
+                        if joined.len() >= INDEX_PER_SESSION_CAP {
+                            break;
+                        }
+                        joined.push_str(&m.content.as_text());
+                        joined.push('\n');
+                    }
+                    // 按字节上限截断，但必须落在字符边界（CJK 占 3 字节，
+                    // 直接 truncate 会 panic）。
+                    if joined.len() > INDEX_PER_SESSION_CAP {
+                        let cut = (0..=INDEX_PER_SESSION_CAP)
+                            .rev()
+                            .find(|&i| joined.is_char_boundary(i))
+                            .unwrap_or(0);
+                        joined.truncate(cut);
+                    }
                     if !joined.is_empty() {
-                        index.insert(meta.id.clone(), joined);
+                        index.insert(meta.id.clone(), joined.to_lowercase());
                     }
                 }
                 // 每读几份就让出一次，避免长任务独占 runtime 线程
@@ -2676,6 +2724,16 @@ impl App {
         self.sync_router_model_override();
         self.context_window = cfg.general.context_window;
         self.plan_mode = cfg.agent.plan_mode;
+        // plan_mode 有三处派生（见 `toggle_plan_mode`）：App 字段、工具层
+        // `executor.context().plan_mode` 句柄、config 副本。`/config set
+        // agent.plan_mode` 或 `/reload` 只改前两者会让界面显示 Plan 而工具层
+        // 仍按旧值放行写操作——这里把句柄一并写回，保持三处同源。
+        *self
+            .executor
+            .context()
+            .plan_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.plan_mode;
         // 主题跟随配置：`/config set general.theme light` 后立即生效，不再等重启。
         self.theme = theme::Theme::from_config_and_env(Some(cfg.general.theme.as_str()));
         self.config = cfg.clone();
@@ -2820,6 +2878,13 @@ impl App {
     }
 
     fn cmd_reload(&mut self) {
+        // 生成/压缩在途时重载配置会中途换模型、换主题、换 Shell——本轮请求
+        // 已经带着旧参数发出去了，中途改会让「界面显示 A、实际在跑 B」。
+        // 与 /clear /new /compact 同口径：等本轮收口再重载。
+        if self.is_generating || self.compact_inflight {
+            self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /reload。");
+            return;
+        }
         let root = self.executor.context().working_dir.clone();
         let keymap = keymap::Keymap::load(dirs::home_dir().as_deref(), Path::new(&root));
         let diagnostics = keymap.diagnostics.len();
@@ -2845,6 +2910,9 @@ impl App {
         };
         // 落盘到 config.toml 的 `[general].theme`（与 GUI 设置页同一份），
         // 否则重启后主题回到默认，用户的切换等于白做。
+        // 固定写**用户级**：主题是个人偏好，写进项目级 config.toml 会随仓库
+        // 提交、影响同项目的其他人和 CI。项目级若显式设了 theme，重启后仍按
+        // 项目级生效——这是配置优先级本身，不是本命令的职责。
         let value = if self.theme == theme::Theme::light() {
             "light"
         } else {
@@ -2865,7 +2933,20 @@ impl App {
             }
         };
         if persisted {
-            self.push_notice(&format!("主题已切换为{name}并写入配置（重启后保持）。"));
+            // 项目级覆盖时明确说清，避免用户下次启动发现「主题又变回去了」。
+            // 写入后再读一次合并视图：若生效值与刚写的相同，说明没有项目级覆盖。
+            let effective_matches = sinocode_core::config::SinoCodeConfig::load()
+                .general
+                .theme
+                .eq_ignore_ascii_case(value);
+            if effective_matches {
+                self.push_notice(&format!("主题已切换为{name}并写入用户配置（重启后保持）。"));
+            } else {
+                self.push_notice(&format!(
+                    "主题已切换为{name}并写入用户配置。注意：项目级 .sinocode/config.toml 的 \
+                     general.theme 优先级更高，重启后可能仍按项目级生效。"
+                ));
+            }
         }
     }
 
