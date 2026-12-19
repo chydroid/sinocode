@@ -7154,6 +7154,136 @@ async fn test_goal_gate_allows_stop_while_blocking_batch_in_flight() {
     assert_eq!(agent.state.goal_gate_react_count, 0, "不应增加续写反应计数");
 }
 
+/// 纯函数回归：待办「被总结点名」的三种口径（编号 / 分段 / 元条目）。
+#[test]
+fn test_summary_accounts_for_unfinished_todos_naming_rules() {
+    let unfinished = vec![
+        "Gitee/GitHub 双源回读 + 最终总结".to_string(),
+        "#11 消息级反馈：未实施——需新增 trajectory 事件".to_string(),
+    ];
+    let summary = "## 结论\nGitee 与 GitHub 两个来源都已回读核验通过。\n#11 消息级反馈本轮未实施。";
+    assert!(
+        AgentLoop::summary_accounts_for_unfinished_todos(summary, &unfinished),
+        "编号 + 分段 + 元条目（最终总结）都应算已点名"
+    );
+
+    let vague = "## 结论\n所有工作都已完成。";
+    assert!(
+        !AgentLoop::summary_accounts_for_unfinished_todos(vague, &unfinished),
+        "只泛泛说『都完成了』不得豁免"
+    );
+}
+
+/// 2026-12-19 回归：`run_turn`（REPL/TUI 共用入口）同样不应重复总结。
+///
+/// GUI 走 `AgentLoop::run`（见 `gui/src-tauri/src/commands/chat.rs`），REPL/TUI 走
+/// `run_turn`（`repl/run.rs`、`tui/engine_adapter.rs`）；两条入口最终都进
+/// `run_inner` 的同一套 Goal Gate。本用例钉住 REPL/TUI 入口的豁免路径：
+/// 只消费两条预置响应，若 gate 再注入续写就会因响应队列耗尽而失败。
+#[tokio::test]
+async fn test_run_turn_gate_exempts_summary_naming_unfinished_todos() {
+    let responses = vec![
+        MockQueueProvider::tool_call_response(
+            "todo_write",
+            r##"{"todos":[{"content":"#1 已完成项","status":"completed"},{"content":"#2 收尾项","status":"pending"}],"merge":false}"##,
+        ),
+        MockQueueProvider::text_response(
+            "<summary-start>\n## 任务完成\n- #1 已完成项：已完成。\n- #2 收尾项：本轮未实施，原因是需要独立批次验证。\n</summary-end>",
+        ),
+    ];
+    let (mut agent, _provider) = agent_with_queue_provider(responses);
+    let (output, messages) = agent
+        .run_turn("只做一项，另一项本轮不做".into())
+        .await
+        .expect("run_turn 应正常收尾（gate 不应再消耗一条模型响应）");
+    assert!(matches!(output, AgentOutput::Text(_)));
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.content.as_text().contains("【Goal Gate】")),
+        "总结已逐项点名未完成项，run_turn 不应再注入 Goal Gate 续写"
+    );
+}
+
+/// 2026-12-19 回归：强总结已逐项点名未完成项时，Goal Gate 不应再拦截。
+///
+/// 门控提示一直写着「某项确定无需/无法完成的，请在最终总结中说明原因」，
+/// 但旧实现从不读取这句话：总结里已写明「#11 未实施——原因…」仍被判
+/// 「todo 未清零」，模型只能再跑一轮 `todo_write` + 重发总结
+/// （2026-12-16 20:24 会话：16 项中 10 项完成、6 项在总结第三节逐项说明，
+/// 仍被拦截并重复总结）。
+#[tokio::test]
+async fn test_goal_gate_allows_summary_that_names_unfinished_todos() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 5;
+    agent.state.task_steps = vec![
+        "#10 已完成项".to_string(),
+        "#11 消息级反馈".to_string(),
+        "#12 配置 JSON Schema 导出".to_string(),
+    ];
+    agent.state.task_step_statuses = vec![
+        "completed".to_string(),
+        "pending".to_string(),
+        "pending".to_string(),
+    ];
+
+    let summary = "<summary-start>\n## 任务完成情况\n\
+                   - #10 已完成项：已落地并验证。\n\
+                   - #11 消息级反馈：本轮未实施，原因是需要独立批次验证。\n\
+                   - #12 配置 JSON Schema 导出：本轮未实施，原因是需要先定 schema 落点。\n\
+                   </summary-end>";
+    let verdict = agent.goal_gate_check(summary).await;
+    assert_eq!(
+        verdict,
+        GoalGateVerdict::Completed,
+        "总结已逐项点名未完成项，应按门控提示的口径放行"
+    );
+    assert_eq!(
+        agent.state.goal_gate_react_count, 0,
+        "豁免路径不应消耗续写反应次数"
+    );
+}
+
+/// 2026-12-19 回归：总结没有点名未完成项时仍按原口径拦截（保护不能放松）。
+#[tokio::test]
+async fn test_goal_gate_blocks_summary_that_ignores_unfinished_todos() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 3;
+    agent.state.tool_call_count = 5;
+    agent.state.task_steps = vec![
+        "#10 已完成项".to_string(),
+        "#11 消息级反馈".to_string(),
+        "#12 配置 JSON Schema 导出".to_string(),
+    ];
+    agent.state.task_step_statuses = vec![
+        "completed".to_string(),
+        "pending".to_string(),
+        "pending".to_string(),
+    ];
+
+    let summary = "<summary-start>\n## 任务完成情况\n\
+                   - 已完成大部分工作，剩余部分后续再处理。\n\
+                   </summary-end>";
+    match agent.goal_gate_check(summary).await {
+        GoalGateVerdict::NeedsMoreWork(hint) => {
+            assert!(
+                hint.contains("todo 清单显示仍有 2 项待完成"),
+                "拦截原因应保留 todo 未清零: {hint}"
+            );
+            assert!(
+                hint.contains("逐项点名"),
+                "续写提示应告诉模型如何解除拦截: {hint}"
+            );
+        }
+        other => panic!("未点名未完成项的总结仍应拦截，实际 {:?}", other),
+    }
+}
+
 /// 测试 Task Gate 批次豁免：后台阻塞任务在飞时不注入 nudge（与 Goal Gate 同口径）。
 #[tokio::test]
 async fn test_task_gate_allows_stop_while_blocking_batch_in_flight() {

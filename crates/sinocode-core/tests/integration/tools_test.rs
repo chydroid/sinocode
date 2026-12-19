@@ -431,9 +431,18 @@ fn test_tools_by_category() {
     let sys_tools = registry.by_category(&ToolCategory::System);
     assert!(!sys_tools.is_empty(), "应有系统工具");
 
-    // Git / 代码分析分类在工具收敛后应为空
+    // Git 分类在工具收敛后应为空；CodeAnalysis 仅含 LSP 代码导航工具（默认注册）
     assert!(registry.by_category(&ToolCategory::Git).is_empty());
-    assert!(registry.by_category(&ToolCategory::CodeAnalysis).is_empty());
+    let analysis_tools = registry.by_category(&ToolCategory::CodeAnalysis);
+    assert!(!analysis_tools.is_empty(), "CodeAnalysis 应有 lsp 工具");
+    assert!(
+        analysis_tools.iter().any(|t| t.name == "lsp"),
+        "CodeAnalysis 应含 lsp，实际: {:?}",
+        analysis_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+    );
 }
 
 /// 测试工具按风险等级筛选

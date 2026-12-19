@@ -945,6 +945,13 @@ $contracts = @(
         note = '宿主 API（construct.rs）与离线评估 runner 必须都能注入验收判据；少一处则对应入口的验收静默失效'
     },
     @{
+        # 2026-12-19：强总结门控与规则 7.8 必须共用「总结已逐项点名未完成项」豁免。
+        # 定义在 task_completion.rs，调用在 goal_gate.rs 两处；漏接任一处 = 对应收尾
+        # 路径继续把已说明的未完成项当「todo 未清零」，模型被迫再跑一轮重写清单 + 重发总结。
+        id = 'goal-gate-named-todos-exemption'; needle = 'summary_accounts_for_unfinished_todos'; minHits = 3
+        note = 'Goal Gate 强总结检查与规则 7.8 必须共用同一豁免判定（定义 + 两处调用）；漏一处会重复总结'
+    },
+    @{
         # 多生态技能在线安装（2026-12-11）：聊天 /plugin install 与设置页市场安装
         # 必须共用同一落盘 + 热加载 impl；删掉 slash.rs 调用点 = 聊天安装退回「只开面板」
         id = 'chat-plugin-install-marketplace'; needle = 'install_skill_from_marketplace_impl('; minFiles = 2

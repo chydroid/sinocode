@@ -748,7 +748,14 @@ impl AppState {
                 // 1. 更新 config
                 {
                     let mut cfg = app_state.config.write().await;
-                    *cfg = new_config.clone();
+                    // 热重载读回的配置已被落盘前剥成空串（config_store.rs 的
+                    // strip_secrets_in_value），直接整体替换会把内存里的密钥抹掉：
+                    // 设置页密钥框变空、渠道桥拿到空 secret 判定「凭证未变」不重启，
+                    // 桥永久断到重启 App。与启动恢复（migrate_legacy_and_hydrate）
+                    // 同口径：先回填再替换。
+                    let mut reload_cfg = new_config.clone();
+                    crate::secret_store::hydrate_secrets(&mut reload_cfg);
+                    *cfg = reload_cfg;
                 }
 
                 // 2. 重建 router（rebuild_router 内部会重建 SubagentManager）

@@ -381,6 +381,60 @@ impl AgentLoop {
         }
     }
 
+    /// 仍未完成（pending/in_progress）的待办描述，供 Goal Gate 判断
+    /// 「总结是否已逐项交代」使用。
+    ///
+    /// 与 [`Self::extract_todo_write_status`] 同源（`task_steps` +
+    /// `task_step_statuses`），两数组正常等长；旧会话可能缺状态数组，此时
+    /// 只返回能对上的条目，调用方会再用数量核对一次，避免漏项被误当已交代。
+    pub(super) fn unfinished_todo_items(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (idx, status) in self.state.task_step_statuses.iter().enumerate() {
+            if status == "completed" {
+                continue;
+            }
+            if let Some(step) = self.state.task_steps.get(idx) {
+                if !step.trim().is_empty() {
+                    out.push(step.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// 收尾正文是否已逐项交代未完成待办（Goal Gate 的豁免口径）。
+    ///
+    /// 【为什么需要】强总结门控的提示一直写着「某项确定无需/无法完成的，请在
+    /// 最终总结中说明原因」，但旧实现从不读取这句话：总结里已经写明
+    /// 「#11 未实施——原因…」仍会被判「todo 未清零」拦下，模型只能再跑一轮
+    /// `todo_write` + 重发总结（2026-12-16 20:24 会话实证：16 项中 10 项完成、
+    /// 6 项在总结第三节逐项说明，仍被拦截并重复总结）。
+    ///
+    /// 判定是确定性的，不引入 LLM 调用：
+    /// 1. 标题（第一个 `：`/`:`/`（`/`(`/`—` 之前）整段出现在总结里；
+    /// 2. 标题里的编号（`#11` / `P1-1` / `BUG-17` / `F1`）出现在总结里；
+    /// 3. 标题按 `/`、`+`、`、` 分段后每段都被覆盖（整段出现或分词覆盖 ≥50%）；
+    /// 4. 单段标题的分词覆盖率 ≥60%。
+    ///
+    /// 只认「点名」，不认「泛泛说都完成了」——没有点名仍按原口径拦截。
+    pub(super) fn summary_accounts_for_unfinished_todos(
+        content: &str,
+        unfinished: &[String],
+    ) -> bool {
+        if unfinished.is_empty() {
+            return true;
+        }
+        let summary = normalize_todo_text(content);
+        if summary.is_empty() {
+            return false;
+        }
+        // 分词用原文：`summary` 已去掉空白，英文单词会被粘成一个 token。
+        let tokens = significant_tokens(content);
+        unfinished
+            .iter()
+            .all(|item| todo_item_accounted_for(item, &summary, &tokens))
+    }
+
     /// 从用户原始消息中提取编号任务清单（如 P1-1, Q3-2, BUG-17, #42）
     ///
     /// 返回 (all_ids, count)
@@ -2022,4 +2076,217 @@ impl AgentLoop {
         self.messages.push(ChatMessage::user_injected(&prompt));
         Ok(true)
     }
+}
+
+// =============================================================================
+// Goal Gate 待办交代判定（纯函数，便于确定性单测）
+// =============================================================================
+
+/// 待办匹配用的归一化：去空白、ASCII 小写、全角冒号转半角、去尾部标点。
+///
+/// 去空白是刻意的：模型常把同一条目写成「步骤一：读取配置」与
+/// 「步骤一: 读取配置」，空白/大小写/冒号差异不应被当成两个条目。
+pub(super) fn normalize_todo_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| match c {
+            '：' => ':'.to_lowercase(),
+            other => other.to_lowercase(),
+        })
+        .collect::<String>()
+        .trim_end_matches(['。', '.', '；', ';', '，', ','])
+        .to_string()
+}
+
+/// 两个归一化文本的公共前缀字符数。
+pub(super) fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+/// 待办标题：第一个 `：`/`:`/`（`/`(`/`—` 之前的部分。
+///
+/// 模型常在标题后追加「——未实施，原因…」之类的说明；判断是否被总结点名
+/// 只需标题，说明文字本身不必逐字出现在总结里。
+fn todo_title(item: &str) -> &str {
+    let end = item
+        .char_indices()
+        .find(|(_, c)| matches!(c, '：' | ':' | '（' | '(' | '—'))
+        .map(|(i, _)| i)
+        .unwrap_or(item.len());
+    item[..end].trim()
+}
+
+/// 提取标题里的编号（`#11` / `P1-1` / `BUG-17` / `F1` / `MCP-1`）。
+fn extract_todo_ids(title: &str) -> Vec<String> {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)#\d+|[a-z]{1,6}-?\d+(?:-\d+)?").expect("待办编号正则非法")
+    });
+    re.find_iter(title)
+        .map(|m| m.as_str().to_lowercase())
+        .collect()
+}
+
+/// 虚词字符：只由虚词组成的 CJK bigram 没有区分度，不计入覆盖。
+fn is_function_char(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了'
+            | '和'
+            | '与'
+            | '及'
+            | '并'
+            | '再'
+            | '在'
+            | '是'
+            | '为'
+            | '要'
+            | '请'
+            | '已'
+            | '未'
+            | '不'
+            | '无'
+            | '需'
+            | '可'
+            | '把'
+            | '将'
+            | '被'
+            | '从'
+            | '对'
+            | '到'
+            | '这'
+            | '那'
+            | '其'
+            | '之'
+            | '而'
+            | '或'
+            | '也'
+            | '都'
+            | '就'
+            | '又'
+            | '很'
+            | '更'
+            | '最'
+            | '个'
+            | '项'
+    )
+}
+
+fn is_function_bigram(bigram: &str) -> bool {
+    let mut chars = bigram.chars();
+    let a = chars.next().unwrap_or(' ');
+    let b = chars.next().unwrap_or(' ');
+    is_function_char(a) && is_function_char(b)
+}
+
+/// 轻量分词：ASCII 词（含 `#11`、`1.0.657` 这类编号/版本）与 CJK 2-gram。
+fn significant_tokens(value: &str) -> std::collections::HashSet<String> {
+    fn flush_ascii(buf: &mut String, out: &mut std::collections::HashSet<String>) {
+        let token = buf
+            .trim_matches(|c: char| matches!(c, '.' | '-' | '_' | '/' | '#'))
+            .to_lowercase();
+        if token.chars().count() >= 2 {
+            out.insert(token);
+        }
+        buf.clear();
+    }
+    fn flush_cjk(buf: &mut Vec<char>, out: &mut std::collections::HashSet<String>) {
+        if buf.len() >= 2 {
+            for window in buf.windows(2) {
+                let bigram: String = window.iter().collect();
+                if !is_function_bigram(&bigram) {
+                    out.insert(bigram);
+                }
+            }
+        } else if let Some(ch) = buf.first() {
+            out.insert(ch.to_string());
+        }
+        buf.clear();
+    }
+    fn is_cjk(c: char) -> bool {
+        matches!(c, '\u{3400}'..='\u{9fff}')
+    }
+
+    let mut out = std::collections::HashSet::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '#' | '.' | '-' | '_' | '/') {
+            flush_cjk(&mut cjk, &mut out);
+            ascii.push(ch);
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii, &mut out);
+            cjk.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut out);
+            flush_cjk(&mut cjk, &mut out);
+        }
+    }
+    flush_ascii(&mut ascii, &mut out);
+    flush_cjk(&mut cjk, &mut out);
+    out
+}
+
+/// 标题分词被总结覆盖的比例。
+fn todo_token_coverage(
+    value: &str,
+    summary_norm: &str,
+    summary_tokens: &std::collections::HashSet<String>,
+) -> f64 {
+    let tokens = significant_tokens(value);
+    if tokens.is_empty() {
+        return 1.0;
+    }
+    let matched = tokens
+        .iter()
+        .filter(|token| summary_tokens.contains(*token) || summary_norm.contains(token.as_str()))
+        .count();
+    matched as f64 / tokens.len() as f64
+}
+
+/// 「总结 / 收尾 / 最终答复」这类元条目由总结本身满足，不必在正文里再点名。
+fn is_meta_todo_segment(segment: &str) -> bool {
+    let chars = segment.chars().count();
+    segment == "收尾"
+        || segment == "总结"
+        || segment == "最终答复"
+        || (chars <= 6 && segment.ends_with("总结"))
+}
+
+fn todo_item_accounted_for(
+    item: &str,
+    summary_norm: &str,
+    summary_tokens: &std::collections::HashSet<String>,
+) -> bool {
+    let title = todo_title(item);
+    let title_norm = normalize_todo_text(title);
+    if title_norm.is_empty() {
+        return true;
+    }
+    if summary_norm.contains(title_norm.as_str()) {
+        return true;
+    }
+    // 编号是唯一引用：总结用编号说明「未实施/已跳过」同样算点名。
+    let ids = extract_todo_ids(&title_norm);
+    if !ids.is_empty() && ids.iter().any(|id| summary_norm.contains(id.as_str())) {
+        return true;
+    }
+    // 标题按 `/`、`+`、`、` 分段（如「Gitee/GitHub 双源回读 + 最终总结」）：
+    // 每段都要被覆盖，避免只提了其中一段就算交代。
+    let segments: Vec<&str> = title_norm
+        .split(['/', '+', '、'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() > 1 {
+        return segments.iter().all(|segment| {
+            is_meta_todo_segment(segment)
+                || summary_norm.contains(*segment)
+                || todo_token_coverage(segment, summary_norm, summary_tokens) >= 0.5
+        });
+    }
+    is_meta_todo_segment(&title_norm)
+        || todo_token_coverage(&title_norm, summary_norm, summary_tokens) >= 0.6
 }

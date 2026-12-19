@@ -650,10 +650,14 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                     }
                     "export" => {
                         println!("📖 /export - 导出当前会话");
-                        println!("  用法: /export [--json] [file]");
+                        println!("  用法: /export [--json|--jsonl|--html] [file]");
                         println!("  示例: /export");
-                        println!("         /export --json session.json");
-                        println!("  说明: 导出当前会话为 Markdown 或 JSON 格式。");
+                        println!("         /export --jsonl backup.jsonl");
+                        println!("         /export --html page.html");
+                        println!("  说明: 导出当前会话为 Markdown、JSON、JSONL 或 HTML 格式；");
+                        println!(
+                            "        未给旗标时按文件名扩展名推断格式（md/json/jsonl/html）。"
+                        );
                     }
                     "runbook" => {
                         println!("📖 /runbook - 生成系统变更 runbook");

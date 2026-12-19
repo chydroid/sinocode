@@ -1542,7 +1542,7 @@ impl ToolRegistry {
             // 保留 canonical 形态示例：实测模型易把字段写到最外层致 `todos is required` 失败。
             .with_usage_guidelines([
                 "必须写成 {\"todos\": [{\"content\": \"描述\", \"status\": \"pending\", \"priority\": \"high\"}]}：字段在数组【元素】内",
-                "常见错误：content/status 写在最外层；整批替换 merge:false，追加/改单项 merge:true",
+                "常见错误：content/status 写在最外层；整批替换 merge:false，追加/改单项 merge:true（content 与已有条目一致，改写请用 merge:false 提交完整清单）",
             ]),
         )?;
 

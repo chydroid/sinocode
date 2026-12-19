@@ -993,6 +993,11 @@ fn looks_like_tool_unavailable(output: &str) -> bool {
     output.contains("不是内部或外部命令")
         || output.contains("is not recognized as an internal or external command")
         || output.contains("npx canceled due to missing packages")
+        || output.contains("npm error 400")
+        || output.contains("npm error network")
+        || output.contains("ENOTFOUND")
+        || output.contains("ECONNREFUSED")
+        || output.contains("Proxy connect error")
 }
 
 /// 构造命令。
@@ -1349,6 +1354,15 @@ mod tests {
         assert!(looks_like_tool_unavailable(
             "npm error npx canceled due to missing packages and no YES option: [\"eslint@10.13.0\"]"
         ));
+        // npx 在无本地包时仍会访问 registry；代理/网络不可达时 npm 以非零退出，
+        // 这是「工具拿不到」而非「代码有错」，必须中性跳过（2026-12-19 发布门实测）。
+        assert!(looks_like_tool_unavailable(
+            "npm error code E400\nnpm error 400 Proxy connect error: connect ENOBUFS 111.7.90.54:443 - GET https://registry.npmmirror.com/prettier"
+        ));
+        assert!(looks_like_tool_unavailable(
+            "npm error network request to https://registry.npmjs.org/prettier failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org"
+        ));
+        assert!(looks_like_tool_unavailable("npm error code ECONNREFUSED"));
         assert!(!looks_like_tool_unavailable(
             "error[E0308]: mismatched types"
         ));

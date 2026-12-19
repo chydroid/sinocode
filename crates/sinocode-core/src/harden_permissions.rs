@@ -216,8 +216,23 @@ pub fn harden_sinocode_home() -> HardenResult {
             sinocode_dir.join("auth.json"),
             // #13：独立凭证文件（`[keys]` 段）
             sinocode_dir.join("credentials.toml"),
-            sinocode_dir.join(".env"),
         ];
+        // `.env` 是模块文档化的用户可编辑分层来源（不进 secrets 列表）：
+        // harden_secret_file 会把 POSIX 文件锁成 400（r--------），用户此后
+        // 无法直接编辑自己的密钥文件；600（rw-------）保持可编辑。
+        let user_dotenv = sinocode_dir.join(".env");
+        if user_dotenv.exists() {
+            match harden_file_owner_only(&user_dotenv) {
+                HardenResult::Hardened => debug!("已收紧用户 .env 权限: {:?}", user_dotenv),
+                HardenResult::AlreadySecure => {
+                    debug!("用户 .env 权限已安全: {:?}", user_dotenv)
+                }
+                HardenResult::Failed(e) => {
+                    warn!("收紧用户 .env 权限失败 {:?}: {}", user_dotenv, e)
+                }
+                _ => {}
+            }
+        }
         for secret in &secrets {
             if secret.exists() {
                 match harden_secret_file(secret) {

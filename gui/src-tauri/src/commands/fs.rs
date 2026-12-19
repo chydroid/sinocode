@@ -303,6 +303,10 @@ pub(crate) async fn write_file_content(
             .await
             .map_err(|e| format!("创建目录失败: {}", e))?;
     }
+    // 覆盖同名已有文件是 write_file 的合法语义（Editor 保存既有文件、
+    // IPC 直写都走这里）：「新建不覆盖」的守卫只在调用方语义是「新建」时
+    // 由前端 FileTree 的 list_files 查重实现，不能在后端一刀切，否则保存
+    // 已存在的文件会被误拒。
     tokio::fs::write(&validated, &content)
         .await
         .map_err(|e| format!("写入文件失败: {}", e))

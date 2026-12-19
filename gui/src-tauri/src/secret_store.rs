@@ -120,6 +120,7 @@ fn get_field(cfg: &SinoCodeConfig, field: &str) -> String {
         "dingtalk_client_secret" => g.dingtalk_client_secret.clone(),
         "wecom_bot_secret" => g.wecom_bot_secret.clone(),
         "clawbot_credentials" => g.clawbot_credentials.clone(),
+        "qq_app_secret" => g.qq_app_secret.clone(),
         _ => String::new(),
     }
 }
@@ -131,6 +132,7 @@ fn set_field(cfg: &mut SinoCodeConfig, field: &str, value: String) {
         "dingtalk_client_secret" => g.dingtalk_client_secret = value,
         "wecom_bot_secret" => g.wecom_bot_secret = value,
         "clawbot_credentials" => g.clawbot_credentials = value,
+        "qq_app_secret" => g.qq_app_secret = value,
         _ => {}
     }
 }
@@ -225,12 +227,14 @@ mod tests {
         let mut source = SinoCodeConfig::default();
         source.general.feishu_app_secret = "fs-secret".to_string();
         source.general.dingtalk_client_secret = "dd-secret".to_string();
+        source.general.qq_app_secret = "qq-secret".to_string();
         capture_into(&source, &backend);
 
         let mut loaded = SinoCodeConfig::default();
         hydrate_from(&mut loaded, &backend);
         assert_eq!(loaded.general.feishu_app_secret, "fs-secret");
         assert_eq!(loaded.general.dingtalk_client_secret, "dd-secret");
+        assert_eq!(loaded.general.qq_app_secret, "qq-secret");
     }
 
     #[test]

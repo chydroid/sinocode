@@ -62,10 +62,17 @@ struct CredentialsFile {
 
 /// 文件指纹：mtime 精度在部分文件系统上只有 1 秒，必须同时比长度，
 /// 否则「同秒内改写成长度相同的 key」会漏掉热重载。
+///
+/// `mode`（POSIX 权限位）必须入指纹：`load_keys` 是否拒载取决于权限
+/// （`insecure_permissions`），而不只是 mtime/len——`chmod 600` 只改 ctime
+/// 不改 mtime，漏掉它会让「按告警收紧权限后同进程仍拒载」的错误结果
+/// 被缓存。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     mtime: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    mode: u32,
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -73,6 +80,11 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some(FileStamp {
         mtime: meta.modified().ok(),
         len: meta.len(),
+        #[cfg(unix)]
+        mode: {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode()
+        },
     })
 }
 
@@ -151,7 +163,7 @@ fn load_keys(path: &Path, stamp: Option<&FileStamp>) -> BTreeMap<String, ApiKeyV
         warn!(
             "凭证文件 {} 权限过宽（{:o}），已拒载；请执行 chmod 600 后重试",
             path.display(),
-            mode.parse::<u32>().unwrap_or(0)
+            u32::from_str_radix(&mode, 8).unwrap_or(0)
         );
         return BTreeMap::new();
     }
@@ -296,7 +308,22 @@ fn write_credentials_file(path: &Path, file: &CredentialsFile) -> io::Result<()>
     }
     let body = toml::to_string_pretty(file)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    let tmp = path.with_extension("toml.tmp");
+    // 固定临时名在多进程并发保存时会共享同一路径，截断与写入交错，
+    // 混合内容可能被 rename 成正式文件（同 `config.rs` 的并发修复口径）。
+    let unique = format!(
+        "{}.toml.tmp-{}-{}",
+        path.file_stem()
+            .map(std::path::Path::new)
+            .and_then(std::path::Path::file_name)
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "credentials".to_string()),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp = path.with_file_name(unique);
 
     #[cfg(unix)]
     {
@@ -641,6 +668,13 @@ INVALID-LINE
         invalidate_cache();
         assert!(keys_for("acme").is_empty());
         assert_eq!(config.get_api_keys("acme"), vec!["sk-from-legacy-config"]);
+
+        // 收紧回 600 后必须立即恢复加载：拒载与否取决于权限，而 chmod 只改
+        // ctime —— 文件指纹必须含 mode，否则这条 chmod 修复等于没修（同进程
+        // 仍按旧指纹拒载）。
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        invalidate_cache();
+        assert_eq!(keys_for("acme"), vec!["sk-from-credentials"]);
     }
 
     #[test]

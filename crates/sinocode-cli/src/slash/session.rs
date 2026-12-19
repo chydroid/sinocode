@@ -195,41 +195,64 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
     }
 }
 
-/// 导出当前会话为 Markdown、JSON 或 HTML
-pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
-    // 支持 /export [--json|--html] [file]（默认 Markdown）
-    let (format, filename) = if let Some(rest) = args.strip_prefix("--json") {
-        let rest = rest.trim();
-        let fname = if rest.is_empty() {
-            format!(
-                "sinocode_session_{}.json",
-                chrono::Utc::now().format("%Y%m%d_%H%M%S")
-            )
-        } else {
-            rest.to_string()
-        };
-        ("json", fname)
-    } else if let Some(rest) = args.strip_prefix("--html") {
-        let rest = rest.trim();
-        let fname = if rest.is_empty() {
-            format!(
-                "sinocode_session_{}.html",
-                chrono::Utc::now().format("%Y%m%d_%H%M%S")
-            )
-        } else {
-            rest.to_string()
-        };
-        ("html", fname)
+/// 解析 `/export` 的旗标与文件名（纯函数便于回归测试）。
+///
+/// 旗标（`--json` / `--jsonl` / `--html` / `--htm`，大小写不敏感）优先；
+/// 无旗标时按文件名扩展名推断；两者都无 → Markdown。与 TUI 的
+/// `parse_export_args` / `infer_export_format` 同口径。
+pub(crate) fn parse_export_args(args: &str) -> (Option<&'static str>, String) {
+    let mut flag: Option<&'static str> = None;
+    let mut target_word: Option<&str> = None;
+    for w in args.split_whitespace() {
+        if w.starts_with("--") {
+            let lowered = w.to_ascii_lowercase();
+            if lowered == "--json" {
+                flag = Some("json");
+            } else if lowered == "--jsonl" {
+                flag = Some("jsonl");
+            } else if lowered == "--html" || lowered == "--htm" {
+                flag = Some("html");
+            }
+            continue;
+        }
+        if target_word.is_none() {
+            target_word = Some(w);
+        }
+    }
+    let target = target_word.unwrap_or("").to_string();
+    let lowered_target = target.to_ascii_lowercase();
+    let format: Option<&'static str> = if let Some(f) = flag {
+        Some(f)
+    } else if lowered_target.ends_with(".jsonl") {
+        Some("jsonl")
+    } else if lowered_target.ends_with(".json") {
+        Some("json")
+    } else if lowered_target.ends_with(".html") || lowered_target.ends_with(".htm") {
+        Some("html")
     } else {
-        let fname = if args.is_empty() {
-            format!(
-                "sinocode_session_{}.md",
-                chrono::Utc::now().format("%Y%m%d_%H%M%S")
-            )
-        } else {
-            args.to_string()
-        };
-        ("md", fname)
+        None
+    };
+    (format, target)
+}
+
+/// 导出当前会话为 Markdown、JSON、JSONL 或 HTML
+///
+/// 格式解析与 TUI `/export` 同口径（旗标优先、扩展名推断兜底）：裸写
+/// `report.json` / `backup.jsonl` / `page.html` 必须按扩展名导出，否则
+/// 会被当成文档名写出 Markdown；`--jsonl` 也必须被识别而不是切成 `--json`
+/// 后把 `l` 当文档名。
+pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
+    // 支持 /export [--json|--jsonl|--html] [file]（默认 Markdown）
+    let (flag, target) = parse_export_args(args);
+    let format = flag;
+    let filename = if target.is_empty() {
+        format!(
+            "sinocode_session_{}.{}",
+            chrono::Utc::now().format("%Y%m%d_%H%M%S"),
+            format.unwrap_or("md")
+        )
+    } else {
+        target
     };
 
     // 构造 SessionData 以复用 SessionStore 的导出方法
@@ -280,24 +303,37 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         message_feedback: Vec::new(),
     };
 
+    let write_export = |content: &str| -> std::io::Result<()> {
+        if let Some(parent) = std::path::Path::new(&filename).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&filename, content)
+    };
     match format {
-        "json" => match SessionStore::export_json(&data) {
-            Ok(json) => match std::fs::write(&filename, &json) {
+        Some("json") => match SessionStore::export_json(&data) {
+            Ok(json) => match write_export(&json) {
                 Ok(_) => println!("[完成] 已导出 JSON 到 {}", filename),
                 Err(e) => println!("[错误] 写入文件失败: {}", e),
             },
             Err(e) => println!("[错误] JSON 导出失败: {}", e),
         },
-        "html" => {
+        Some("jsonl") => match SessionStore::export_jsonl(&data) {
+            Ok(jsonl) => match write_export(&jsonl) {
+                Ok(_) => println!("[完成] 已导出 JSONL 到 {}", filename),
+                Err(e) => println!("[错误] 写入文件失败: {}", e),
+            },
+            Err(e) => println!("[错误] JSONL 导出失败: {}", e),
+        },
+        Some("html") => {
             let html = SessionStore::export_html(&data);
-            match std::fs::write(&filename, &html) {
+            match write_export(&html) {
                 Ok(_) => println!("[完成] 已导出 HTML 到 {}", filename),
                 Err(e) => println!("[错误] 导出失败: {}", e),
             }
         }
         _ => {
             let md = SessionStore::export_markdown(&data);
-            match std::fs::write(&filename, &md) {
+            match write_export(&md) {
                 Ok(_) => println!("[完成] 已导出 Markdown 到 {}", filename),
                 Err(e) => println!("[错误] 导出失败: {}", e),
             }
@@ -644,6 +680,52 @@ mod tests {
         assert!(
             resolve_feedback_message_id(&mut messages, "s_feedback", "no-such-id").is_none(),
             "未知 id 不能静默落到别的消息"
+        );
+    }
+
+    /// 旗标优先：`--jsonl` 不能被切成 `--json` + 文档名 `l`
+    #[test]
+    fn parse_export_args_flag_wins_and_jsonl_is_distinct() {
+        let (format, target) = parse_export_args("--jsonl backup.jsonl");
+        assert_eq!(format, Some("jsonl"));
+        assert_eq!(target, "backup.jsonl");
+
+        assert_eq!(
+            parse_export_args("--json session.json"),
+            (Some("json"), "session.json".to_string())
+        );
+        assert_eq!(
+            parse_export_args("--html page.html"),
+            (Some("html"), "page.html".to_string())
+        );
+        assert_eq!(parse_export_args("--HTML"), (Some("html"), String::new()));
+    }
+
+    /// 无旗标时按扩展名推断：裸写 `.json` / `.jsonl` / `.html` 必须按格式导出，
+    /// 不能当文档名写出 Markdown
+    #[test]
+    fn parse_export_args_infers_format_from_extension() {
+        assert_eq!(
+            parse_export_args("report.json"),
+            (Some("json"), "report.json".to_string())
+        );
+        assert_eq!(
+            parse_export_args("backup.JSONL"),
+            (Some("jsonl"), "backup.JSONL".to_string())
+        );
+        assert_eq!(
+            parse_export_args("page.HTML"),
+            (Some("html"), "page.HTML".to_string())
+        );
+        assert_eq!(
+            parse_export_args("notes.md"),
+            (None, "notes.md".to_string())
+        );
+        assert_eq!(parse_export_args(""), (None, String::new()));
+        // 未知旗标被忽略，文档名仍按扩展名推断
+        assert_eq!(
+            parse_export_args("--bogus report.json"),
+            (Some("json"), "report.json".to_string())
         );
     }
 }

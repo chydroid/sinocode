@@ -4,6 +4,21 @@
 
 use super::*;
 
+/// `merge:true` 改写匹配的最小公共前缀（归一化后的字符数）。
+///
+/// 取 8 是为了避开「步骤 A / 步骤 B」这类短计划：正常条目改写（补版本号、
+/// 改措辞）公共前缀都远超 8；短前缀不猜，宁可追加也不并错。
+const MERGE_MATCH_MIN_PREFIX: usize = 8;
+
+/// 待办状态优先级：completed > in_progress > pending（去重时取最先进者）。
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "completed" => 2,
+        "in_progress" => 1,
+        _ => 0,
+    }
+}
+
 impl AgentLoop {
     // =========================================================================
     // Review / Simplify 命令
@@ -808,13 +823,94 @@ impl AgentLoop {
                 statuses.push("pending".to_string());
             }
             for entry in entries {
-                if let Some(idx) = steps.iter().position(|s| s == &entry.desc) {
-                    statuses[idx] = entry.status;
-                } else {
-                    steps.push(entry.desc);
-                    statuses.push(entry.status);
+                let new_norm = super::task_completion::normalize_todo_text(&entry.desc);
+                // 1) 归一化精确匹配：空白/大小写/全半角冒号差异不算两个条目。
+                let exact = steps
+                    .iter()
+                    .position(|s| super::task_completion::normalize_todo_text(s) == new_norm);
+                // 2) 保守的改写匹配：模型常把同一条目改写后以 merge 提交。
+                //    旧实现只认逐字相同 → 追加新条目，旧条目永远停在
+                //    pending/in_progress，Goal Gate 因而把已完成的收尾判成
+                //    「todo 未清零」，逼模型再跑一轮同步 + 重发总结
+                //    （2026-12-14 14:28 会话：merge 改写把 13 项膨胀到 17 项，
+                //    其中 3 pending + 2 in_progress 全是旧措辞的幽灵副本）。
+                //    只在未完成条目里找，且要求足够长的公共前缀；有多个同样
+                //    接近的候选时不猜（宁可追加也不并错）。
+                let rephrased = exact.or_else(|| {
+                    let mut best: Option<(usize, usize)> = None; // (idx, 前缀长度)
+                    let mut second = 0usize;
+                    for (idx, step) in steps.iter().enumerate() {
+                        if statuses[idx] == "completed" {
+                            continue;
+                        }
+                        let old_norm = super::task_completion::normalize_todo_text(step);
+                        let prefix =
+                            super::task_completion::common_prefix_chars(&old_norm, &new_norm);
+                        if prefix < MERGE_MATCH_MIN_PREFIX {
+                            continue;
+                        }
+                        // pending 条目还要求前缀覆盖较短文本的一半以上，
+                        // 避免把「步骤 A」「步骤 B」这类短计划并掉；
+                        // in_progress 条目本身就在收尾，长前缀即视为同一条目。
+                        if statuses[idx] == "pending"
+                            && prefix * 2 < old_norm.chars().count().min(new_norm.chars().count())
+                        {
+                            continue;
+                        }
+                        match best {
+                            Some((_, best_prefix)) if prefix > best_prefix => {
+                                second = second.max(best_prefix);
+                                best = Some((idx, prefix));
+                            }
+                            Some(_) => second = second.max(prefix),
+                            None => best = Some((idx, prefix)),
+                        }
+                    }
+                    match best {
+                        // 唯一最佳，或明显优于次佳，才认定是同一条目。
+                        Some((idx, prefix)) if second == 0 || prefix >= second + 4 => Some(idx),
+                        _ => None,
+                    }
+                });
+                match rephrased {
+                    Some(idx) => {
+                        // completed 不因改写降级为 pending/in_progress：模型
+                        // 若确实要重开，应在下一次全量提交里显式表达。
+                        if !(statuses[idx] == "completed" && entry.status != "completed") {
+                            statuses[idx] = entry.status;
+                        }
+                        // 同步为最新措辞，后续 merge 才能继续按原文命中。
+                        if steps[idx] != entry.desc {
+                            steps[idx] = entry.desc;
+                        }
+                    }
+                    None => {
+                        steps.push(entry.desc);
+                        statuses.push(entry.status);
+                    }
                 }
             }
+            // 3) 去重：历史遗留的重复条目（旧版 merge 逐字匹配的产物）在
+            //    下一次 merge 时合并，状态取最先进者，避免 gate 永远读到
+            //    一条 pending 的“幽灵”副本。
+            let mut seen: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut dedup_steps: Vec<String> = Vec::with_capacity(steps.len());
+            let mut dedup_statuses: Vec<String> = Vec::with_capacity(statuses.len());
+            for (step, status) in steps.into_iter().zip(statuses) {
+                let key = super::task_completion::normalize_todo_text(&step);
+                if let Some(&idx) = seen.get(&key) {
+                    if status_rank(&status) > status_rank(&dedup_statuses[idx]) {
+                        dedup_statuses[idx] = status;
+                    }
+                } else {
+                    seen.insert(key, dedup_steps.len());
+                    dedup_steps.push(step);
+                    dedup_statuses.push(status);
+                }
+            }
+            steps = dedup_steps;
+            statuses = dedup_statuses;
         } else {
             steps = entries.iter().map(|e| e.desc.clone()).collect();
             statuses = entries.iter().map(|e| e.status.clone()).collect();

@@ -891,11 +891,23 @@ export default function FileTree() {
       toast("error", "文件名不能包含以下字符: \\ / : * ? \" < > |");
       return;
     }
+    const parentPath = newItemDialog.parentPath
+      ? newItemDialog.parentPath.replace(/[/\\]+$/, "")
+      : "";
+    const fullPath = parentPath ? `${parentPath}/${trimmedName}` : trimmedName;
     try {
-      const fullPath = newItemDialog.parentPath
-        ? `${newItemDialog.parentPath.replace(/[/\\]+$/, "")}/${newItemName.trim()}`
-        : newItemName.trim();
       if (newItemDialog.type === "file") {
+        // 新建文件绝不能截断同名已有文件：write_file 后端是裸写覆盖，先在
+        // 父目录清单里查重（拿不到清单就放行，交由后端权限校验兜底）。
+        try {
+          const entries = await invoke<FileEntry[]>("list_files", { path: parentPath });
+          if (entries.some(e => e.name === trimmedName && !e.is_dir)) {
+            toast("error", `文件「${trimmedName}」已存在，不能覆盖`);
+            return;
+          }
+        } catch {
+          /* 清单读取失败不阻断创建，与既有行为一致 */
+        }
         // v1.0.662 修复：edit_file 命令后端从未注册，invoke 必失败。
         await invoke("write_file", { path: fullPath, content: "" });
       } else {
@@ -908,11 +920,13 @@ export default function FileTree() {
         next.delete(newItemDialog.parentPath);
         return next;
       });
+      setNewItemDialog(null);
+      setNewItemName("");
     } catch (e) {
-      console.error("创建失败:", e);
+      // 失败必须可见：对话框保持打开且给出原因，不能只写 console
+      //（用户会看到「点了没反应」）。
+      toast("error", `创建失败: ${e}`);
     }
-    setNewItemDialog(null);
-    setNewItemName("");
   };
 
   // 删除文件/文件夹（显示确认对话框）

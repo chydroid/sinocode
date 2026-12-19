@@ -1,8 +1,104 @@
+## [1.0.670] — 2026-12-19
+
+全面 bug 审计（5 个并行子代理广扫 + 主会话逐条复核，`docs/bug-audit-2026-12-19.md`
+为完整记录）。口径「确定是 bug 才修」：以下 8 项全部确证并修复、逐项配回归测试；
+另有 5 项存疑/设计取舍（含 `/fork` 选择器退出态核实后判定非 bug、write_file 后端
+一刀切防护因误伤 Editor 保存已撤销）只记录不改。
+
+### 修复项
+
+- **A（凭据热重载失效）**：`crates/sinocode-core/src/credentials.rs` ① 文件指纹只含
+  mtime+len，而 `load_keys` 拒载与否取决于 POSIX 权限位：`chmod 600` 只改 ctime
+  不改 mtime/len，「按告警收紧权限后同进程仍拒载」。② 告警把八进制 mode 串当十进制
+  重格式化，文案错。③ 原子写临时名固定 `credentials.toml.tmp`，多进程并发保存共享
+  路径，截断与写入交错后 rename 成正式文件。指纹入 `#[cfg(unix)] mode`、告警改
+  `from_str_radix(mode, 8)`、临时名改 `<stem>.toml.tmp-<pid>-<nanos>`（同
+  `config.rs`/`session_store`/`jsonl_mirror` 并发修复口径）。
+  回归：`insecure_permissions_are_refused` 补「收紧回 600 后立即恢复加载」。
+- **B（QQ 凭据不生效）**：`gui/src-tauri/src/secret_store.rs` `SECRET_FIELDS` 已含
+  `qq_app_secret`，但 `get_field`/`set_field` 两 match 漏该分支 → QQ 凭据保存丢弃、
+  启动回填拿不到。补两臂；回归 `capture_then_hydrate_round_trips` 加断言。
+- **C（GUI 热重载抹密钥）**：`gui/src-tauri/src/state.rs` 配置热重载读回的配置已被
+  落盘前剥成空串（`strip_secrets_in_value`），直接整体替换内存配置会把密钥抹掉：
+  设置页密钥框变空、渠道桥拿空 secret 判定「凭证未变」不重启，桥永久断。写回前先
+  `hydrate_secrets`（与启动恢复 `migrate_legacy_and_hydrate` 同口径）。
+- **D（图片下发 400）**：`crates/sinocode-tools/src/executor/read_file.rs` 降采样触发
+  条件仅 `meta.len() > 3MB`：纯色 12000×12000 PNG 压缩后仅几百 KB，原样下发绕过
+  `IMAGE_MAX_DIMENSION(2048)` / `IMAGE_MAX_PIXELS(4M)` 契约，provider 单图边长上限
+  直接 400 整轮。触发条件改「体积超限 **或** 解码后超尺寸/像素契约」。
+  回归：`read_file_downsamples_small_but_oversized_dimension_image`（4000×3000
+  <3MB 夹具仍触发降采样）。
+- **E（资源管理器误覆盖）**：`gui/src/components/FileTree.tsx` 新建文件走裸
+  `write_file` 后端覆盖语义：同名已有文件被静默截断；invoke 失败只写 console，
+  用户看到「点了没反应」。新建前 `list_files` 查重拒绝同名；失败 toast 且对话框
+  保持打开；成功后才关闭。
+- **F（REPL 导出口径分叉）**：`crates/sinocode-cli/src/slash/session.rs`（REPL
+  `/export`）TUI 侧已修旗标识别与扩展名推断，REPL 侧仍是旧 strip_prefix 链：裸写
+  `report.json` / `.jsonl` 必写出 Markdown；`--jsonl` 被切成 `--json` + 文档名 `l`。
+  重写为纯函数 `parse_export_args`（旗标优先 + 扩展名推断，同 TUI 口径）+ `--jsonl`
+  分支 + 写盘前补建父目录；`/help` 文案同步。回归两条新测试。
+- **G（UNC 路径畸形）**：`gui/src-tauri/src/commands/config.rs`（`launch_new_window`）
+  verbatim 前缀统一剥 `\\?\`：canonicalize 对 UNC 路径返回 `\\?\UNC\server\share`，
+  剥完得畸形的 `\UNC\server\share`，落盘/传参/跨窗口查找全错。抽纯函数
+  `strip_verbatim_prefix`：`\\?\UNC\…` → `\\…`；回归 `strip_verbatim_prefix_restores_unc`。
+- **H（测试陈旧，HEAD 既存）**：`crates/sinocode-core/tests/integration/tools_test.rs:436`
+  `lsp` 工具注册进 `ToolCategory::CodeAnalysis`（`registry/mod.rs:2088`，`default()`
+  链注册）后该测试仍断言该分类为空，全量测试在此红。断言改为「CodeAnalysis 非空
+  且含 lsp」，由本轮全量回归暴露并复跑确认。
+- **I（网络失败误报代码错误）**：`crates/sinocode-core/src/post_edit.rs`
+  `looks_like_tool_unavailable` 只认 3 种「工具缺失」形态，`npx --no-install prettier`
+  在无本地包时仍会访问 registry；代理/网络不可达（实测 `npm error 400 Proxy connect
+  error ... ENOBUFS`）时 npx 非零退出且输出不含既有形态 → 被误分类为 `lint_failed`，
+  违反模块 R2.3c 契约（「未安装时只应中性跳过，不能误报代码错误」），发布质量门
+  实测触发。增补 npm 网络失败形态：`npm error 400` / `npm error network` /
+  `ENOTFOUND` / `ECONNREFUSED` / `Proxy connect error`；回归补 3 条断言并全量转绿。
+
+### 权限口径
+
+`crates/sinocode-core/src/harden_permissions.rs`：`.env` 是模块文档化的用户可编辑
+分层来源，从 secrets 列表（`harden_secret_file`，POSIX 锁 400 只读）移出，改用
+`harden_file_owner_only`（600 可编辑）——旧行为让用户此后无法编辑自己的密钥文件。
+
 ## [Unreleased] — 2026-12-19
 
 权限与沙箱口径对齐 DSH（`D:\develop\sinocode-ref\deepseek-harness` 的
 `dsh-fs-sandbox` / `dsh-tool-fs` / `dsh-sandbox-policy`）：文件沙箱只约束**写入类
 mutation**，读取不受项目根围栏；审批只作用于 mutation 与显式扩权。
+
+### 修复：Goal Gate 误判 todo 未完成导致重复总结（2026-12-19）
+
+- **根因 1（todo 清单被 merge 改写撑出幽灵副本）**：`todo_write` 的 `merge:true`
+  只按逐字相等匹配条目。模型收尾时把「publish.ps1 -WhatIf 核对后发布 1.0.657」
+  改写成「publish.ps1 发布 1.0.657（已提交 …）」再 merge，新条目被追加、旧条目
+  永远停在 `in_progress`，Goal Gate 因而把已写完的总结判成「todo 未清零」，模型
+  只能再跑一轮重写清单 + 重发总结（2026-12-14 14:28 会话：13 项膨胀到 17 项，
+  gate 报 12/17）。`review.rs` 的 merge 改为：归一化精确匹配 → 未完成条目按足够
+  长的公共前缀保守改写匹配（多候选不猜）→ 下次 merge 顺带去重（状态取最先进者），
+  并把条目文字同步为最新措辞。
+- **根因 2（门控提示承诺的豁免从未实现）**：强总结门控一直写着「某项确定无需/
+  无法完成的，请在最终总结中说明原因」，但代码只数 pending/in_progress 数量，
+  从不读取总结。2026-12-16 20:24 会话中 16 项完成 10 项、其余 6 项已在总结第三节
+  逐项说明「未实施——原因」，仍被拦截并重复总结。新增确定性判定
+  `summary_accounts_for_unfinished_todos`（标题整段 / 编号 `#11`·`P1-1` / 分段
+  覆盖 / 分词覆盖），**逐项点名才豁免**；未点名仍按原口径拦截（既有重放夹具
+  `todo_incomplete_blocks_summary` 继续覆盖该负向路径）。
+- **续写提示加固**：拦截提示明确「只调一次 `todo_write`（建议 `merge:false` 提交
+  完整清单）」「未完成项在总结里逐项点名即可」「不要重做已完成的工作、不要重跑
+  已通过的验证」，避免拦截后长时间重做与重复验证。
+- **回归**：`test_todo_write_merge_rephrased_{in_progress,pending}_updates_in_place`、
+  `test_todo_write_merge_does_not_merge_distinct_short_items`、
+  `test_todo_write_merge_dedupes_normalized_duplicates`、
+  `test_goal_gate_{allows_summary_that_names,blocks_summary_that_ignores}_unfinished_todos`、
+  `test_summary_accounts_for_unfinished_todos_naming_rules`，
+  以及新重放夹具 `todo_deferred_explained_summary`（2 次请求、无 gate 注入）。
+- **入口覆盖（GUI / REPL / TUI）**：GUI 走 `AgentLoop::run`
+  （`gui/src-tauri/src/commands/chat.rs`），REPL/TUI 走 `run_turn`
+  （`crates/sinocode-cli/src/repl/run.rs`、`tui/engine_adapter.rs`），两条入口最终都进
+  `run_inner` 的同一套 Goal Gate 与同一份 todo 同步（`record_tool_outcome` →
+  `sync_task_steps_from_todo_write`），前端没有第二套 gate。新增
+  `test_run_turn_gate_exempts_summary_naming_unfinished_todos` 钉住 REPL/TUI 入口；
+  `cargo check -p sinocode-cli -p sinocode-gui` 通过。GUI 展示层的
+  `isTerminalCompletionContent` 只影响「任务完成」卡片显示，不参与是否重跑的判定。
 
 ### 权限口径（参考 DSH `dsh-fs-sandbox` / `dsh-tool-fs`）
 

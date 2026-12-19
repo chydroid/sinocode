@@ -1,0 +1,63 @@
+{
+  "name": "todo_deferred_explained_summary",
+  "prompt": "只做一项，另一项本轮不做",
+  "responses": [
+    {
+      "kind": "tool_call",
+      "call_id": "call_todo_defer",
+      "name": "todo_write",
+      "arguments": {
+        "todos": [
+          {
+            "content": "#1 已完成项",
+            "status": "completed",
+            "priority": "high"
+          },
+          {
+            "content": "#2 收尾项",
+            "status": "pending",
+            "priority": "high"
+          }
+        ],
+        "merge": false
+      }
+    },
+    {
+      "kind": "text",
+      "text": "<summary-start>\n## 任务完成\n- #1 已完成项：已完成。\n- #2 收尾项：本轮未实施，原因是需要独立批次验证，已保留为待办。\n</summary-end>"
+    }
+  ],
+  "expect": {
+    "request_count": 2,
+    "messages": [
+      {
+        "role": "user",
+        "contains": "只做一项"
+      },
+      {
+        "role": "assistant",
+        "contains": ""
+      },
+      {
+        "role": "tool",
+        "contains": "#2 收尾项"
+      },
+      {
+        "role": "assistant",
+        "contains": "#2 收尾项：本轮未实施"
+      }
+    ],
+    "tool_results": [
+      {
+        "tool_call_id": "call_todo_defer",
+        "contains": "#2 收尾项"
+      }
+    ],
+    "system_prompt_contains": [
+      "SinoCode"
+    ],
+    "tool_names_contains": [
+      "todo_write"
+    ]
+  }
+}

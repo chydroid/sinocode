@@ -3058,6 +3058,175 @@ async fn test_todo_write_merge_single_status_update_is_persisted() {
     assert_eq!(agent.extract_todo_write_status(), (0, 0, 2, 2));
 }
 
+/// 2026-12-19 回归：merge:true 时模型**改写**条目措辞（不是逐字复用）。
+///
+/// 【事故链】旧实现只按逐字相等匹配。模型收尾时把「publish.ps1 -WhatIf 核对后
+/// 发布 1.0.657」改写成「publish.ps1 发布 1.0.657（已提交 …）」再 merge：
+/// 新条目被追加，旧条目永远停在 in_progress → Goal Gate 报「todo 未清零」
+/// 拦下已经写完的总结，模型只能再跑一轮重写清单 + 重发总结
+/// （2026-12-14 14:28 会话：13 项膨胀到 17 项，gate 报 12/17）。
+#[tokio::test]
+async fn test_todo_write_merge_rephrased_in_progress_updates_in_place() {
+    let provider = MockProvider::new_with_text_response("任务完成");
+    let mut agent = create_test_agent(provider);
+    let mut event_rx = agent.subscribe().unwrap();
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [
+                {"description": "publish.ps1 -WhatIf 核对后发布 1.0.657", "status": "in_progress"},
+                {"description": "Gitee/GitHub 双源回读 + 最终总结", "status": "pending"}
+            ],
+            "merge": false
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [
+                {"content": "publish.ps1 发布 1.0.657（已提交 6f801e00，Gitee 5 附件）", "status": "completed"}
+            ],
+            "merge": true
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    assert_eq!(
+        agent.state.task_steps.len(),
+        2,
+        "改写措辞的 merge 不得追加重复条目: {:?}",
+        agent.state.task_steps
+    );
+    assert_eq!(
+        agent.state.task_step_statuses[0], "completed",
+        "同一项应原位更新为 completed: {:?}",
+        agent.state.task_step_statuses
+    );
+    assert!(
+        agent.state.task_steps[0].contains("已提交 6f801e00"),
+        "条目文字应同步为最新措辞: {:?}",
+        agent.state.task_steps[0]
+    );
+    assert_eq!(agent.extract_todo_write_status(), (1, 0, 1, 2));
+}
+
+/// 2026-12-19 回归：pending 条目被改写后 merge，同样应原位更新。
+///
+/// 会话实证：模型把「定性并记录存疑项（provider#2/#3/#4…）」改写为
+/// 「定性并记录存疑项（见审计文档第二节）」并标 completed；旧实现追加新条目，
+/// 旧 pending 项成了永远清不掉的幽灵，gate 反复拦截。
+#[tokio::test]
+async fn test_todo_write_merge_rephrased_pending_updates_in_place() {
+    let provider = MockProvider::new_with_text_response("任务完成");
+    let mut agent = create_test_agent(provider);
+    let mut event_rx = agent.subscribe().unwrap();
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [
+                {"description": "定性并记录存疑项（provider#2/#3/#4、router、MCP#4~#6）", "status": "pending"}
+            ],
+            "merge": false
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [
+                {"content": "定性并记录存疑项（见审计文档第二节）", "status": "completed"}
+            ],
+            "merge": true
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    assert_eq!(
+        agent.state.task_steps.len(),
+        1,
+        "pending 条目的改写 merge 应原位更新: {:?}",
+        agent.state.task_steps
+    );
+    assert_eq!(agent.state.task_step_statuses, vec!["completed"]);
+    assert!(
+        agent.state.task_steps[0].contains("见审计文档第二节"),
+        "条目文字应同步为最新措辞: {:?}",
+        agent.state.task_steps[0]
+    );
+    assert_eq!(agent.extract_todo_write_status(), (0, 0, 1, 1));
+}
+
+/// 2026-12-19 回归：改写匹配必须保守——短计划「步骤一」「步骤二」不能被并成一条。
+#[tokio::test]
+async fn test_todo_write_merge_does_not_merge_distinct_short_items() {
+    let provider = MockProvider::new_with_text_response("任务完成");
+    let mut agent = create_test_agent(provider);
+    let mut event_rx = agent.subscribe().unwrap();
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [{"description": "步骤一", "status": "pending"}],
+            "merge": false
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [{"description": "步骤二", "status": "completed"}],
+            "merge": true
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    assert_eq!(
+        agent.state.task_steps,
+        vec!["步骤一", "步骤二"],
+        "公共前缀不足的短条目不得合并"
+    );
+    assert_eq!(agent.state.task_step_statuses, vec!["pending", "completed"]);
+}
+
+/// 2026-12-19 回归：历史遗留的重复条目在下一次 merge 时去重，状态取最先进者。
+#[tokio::test]
+async fn test_todo_write_merge_dedupes_normalized_duplicates() {
+    let provider = MockProvider::new_with_text_response("任务完成");
+    let mut agent = create_test_agent(provider);
+    let mut event_rx = agent.subscribe().unwrap();
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [
+                {"description": "步骤一", "status": "pending"},
+                {"description": "步骤一 ", "status": "completed"}
+            ],
+            "merge": false
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    agent
+        .sync_task_steps_from_todo_write(&serde_json::json!({
+            "todos": [{"description": "步骤二", "status": "pending"}],
+            "merge": true
+        }))
+        .await;
+    let _ = event_rx.recv().await;
+
+    assert_eq!(
+        agent.state.task_steps,
+        vec!["步骤一", "步骤二"],
+        "归一化后相同的条目应合并: {:?}",
+        agent.state.task_steps
+    );
+    assert_eq!(
+        agent.state.task_step_statuses,
+        vec!["completed", "pending"],
+        "去重时保留最先进状态"
+    );
+}
+
 /// v1.0.442：`merge:false` + 空数组 = 显式清空任务列表（解除 Goal Gate 拦截的合法手段）。
 #[tokio::test]
 async fn test_todo_write_empty_list_with_merge_false_clears_state() {

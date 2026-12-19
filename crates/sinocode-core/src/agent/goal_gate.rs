@@ -949,13 +949,33 @@ impl AgentLoop {
                 let mut block_reason = String::new();
 
                 // 检查 1: todo_write 状态
+                //
+                // 2026-12-19：先看总结是否已**逐项点名**未完成项。门控提示一直
+                // 承诺「某项确定无需/无法完成的，请在最终总结中说明原因」，但旧
+                // 实现从不读取这句话——总结已写明「#11 未实施——原因…」仍被拦，
+                // 模型只能再跑一轮同步清单 + 重发总结（2026-12-16 20:24 会话：
+                // 16 项中 10 项完成、6 项在总结第三节逐项说明，仍被重复总结）。
+                // 逐项点名才豁免；泛泛说「都完成了」仍按原口径拦截。
                 let (pending, in_progress, completed, total) = self.extract_todo_write_status();
                 if total > 0 && (pending > 0 || in_progress > 0) {
-                    should_block = true;
-                    block_reason.push_str(&format!(
-                        "todo 清单显示仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）。",
-                        pending, in_progress, completed, total
-                    ));
+                    let unfinished = self.unfinished_todo_items();
+                    let all_named = unfinished.len() == pending + in_progress
+                        && Self::summary_accounts_for_unfinished_todos(
+                            content_trimmed,
+                            &unfinished,
+                        );
+                    if all_named {
+                        warn!(
+                            "Goal Gate：todo 未清零（{} 项），但总结已逐项点名未完成项，按提示口径放行",
+                            unfinished.len()
+                        );
+                    } else {
+                        should_block = true;
+                        block_reason.push_str(&format!(
+                            "todo 清单显示仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）。",
+                            pending, in_progress, completed, total
+                        ));
+                    }
                 }
 
                 // 检查 2: 用户原始编号覆盖率（P1-1, Q3-2, BUG-17 等）
@@ -1034,13 +1054,15 @@ impl AgentLoop {
                     // 拦截 → 同一份总结输出 2~3 遍。提示里明确要求**先用 todo_write
                     // 把清单同步成真实状态**，再输出总结，使下一轮检查能通过。
                     let hint = format!(
-                        "【Goal Gate v1.0.316 检查】你的总结被拦截，原因：\n{}\n\n\
+                        "【Goal Gate 检查】你的总结被拦截，原因：\n{}\n\n\
                          请按以下顺序处理：\n\
                          1. todo 清单与实际进度不符时（已完成项仍标记 pending/in_progress），\
-                         先调用 todo_write 逐项同步成真实状态；\n\
-                         2. 回到用户原始任务清单，完成所有未完成项；\n\
-                         3. 确有部分项目无法或无需完成的，请**明确列出并说明原因**；\n\
-                         4. 完成后**只输出一次** `<summary-start>` 总结，不要重复输出多份。",
+                         先调用**一次** `todo_write`（建议 `merge:false` 提交完整清单）\
+                         把已完成项同步成 completed；\n\
+                         2. 确有部分项目无法或无需完成的，**在最终总结里逐项点名并说明原因**\
+                         （点名编号或标题即可，不必重做）；\n\
+                         3. 不要重做已完成的工作、不要重新跑已通过的验证；\n\
+                         4. 处理完后**只输出一次** `<summary-start>` 总结，不要重复输出多份。",
                         block_reason
                     );
                     return GoalGateVerdict::NeedsMoreWork(hint);
@@ -1290,28 +1312,40 @@ impl AgentLoop {
         if worked_in_session {
             let (pending, in_progress, completed, total) = self.extract_todo_write_status();
             if total > 0 && (pending > 0 || in_progress > 0) {
-                let reason = format!(
-                    "todo 清单仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）",
-                    pending, in_progress, completed, total
-                );
-                if self.gate_block_repeat_without_progress() {
-                    warn!(
-                        "Goal Gate：todo 未清零（{}）拦截后无新工具工作，强制放行",
-                        reason
+                // 与强总结门控同一豁免口径：总结已逐项点名未完成项 → 视为已交代。
+                let unfinished = self.unfinished_todo_items();
+                let all_named = unfinished.len() == pending + in_progress
+                    && Self::summary_accounts_for_unfinished_todos(content_trimmed, &unfinished);
+                if all_named {
+                    info!(
+                        "Goal Gate[7.8]：todo 未清零（{} 项），但总结已逐项点名未完成项，放行",
+                        unfinished.len()
                     );
-                    return GoalGateVerdict::Completed;
+                } else {
+                    let reason = format!(
+                        "todo 清单仍有 {} 项待完成 + {} 项进行中（共完成 {}/{}）",
+                        pending, in_progress, completed, total
+                    );
+                    if self.gate_block_repeat_without_progress() {
+                        warn!(
+                            "Goal Gate：todo 未清零（{}）拦截后无新工具工作，强制放行",
+                            reason
+                        );
+                        return GoalGateVerdict::Completed;
+                    }
+                    self.record_summary_gate_block();
+                    warn!(
+                        "Goal Gate：todo 未清零（{}，第 {}/{} 次反应），注入续写提示",
+                        reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
+                    );
+                    return GoalGateVerdict::NeedsMoreWork(format!(
+                        "回复不是最终总结：{reason}。\
+                         请先调用**一次** todo_write（建议 merge:false 提交完整清单）\
+                         把已完成项同步成 completed；某项确定无需/无法完成的，\
+                         **在最终总结里逐项点名并说明原因**（不必重做已完成的工作），\
+                         最后只输出一份总结。"
+                    ));
                 }
-                self.record_summary_gate_block();
-                warn!(
-                    "Goal Gate：todo 未清零（{}，第 {}/{} 次反应），注入续写提示",
-                    reason, self.state.goal_gate_react_count, MAX_GOAL_REACT
-                );
-                return GoalGateVerdict::NeedsMoreWork(format!(
-                    "回复不是最终总结：{reason}。\
-                     请先调用 todo_write 把已完成项同步成 completed，\
-                     再继续执行剩余待办；某项确定无需/无法完成的，\
-                     请在最终总结中说明原因，最后只输出一份总结。"
-                ));
             }
         }
 

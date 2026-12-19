@@ -1933,6 +1933,17 @@ pub(crate) async fn set_auto_select_models(
 /// 1) 本窗口已打开 → 返回 SAME_PROCESS，前端 toast "本项目已经在当前窗口打开"
 /// 2) 其他窗口已打开 → SetForegroundWindow 拉到前台，返回 FOCUSED
 /// 3) 没任何窗口打开 → spawn 新进程 --project-root PATH
+/// Windows verbatim 前缀剥离：`\\?\C:\…` → `C:\…`；UNC 形式 `\\?\UNC\…`
+/// 必须还原成 `\\…`，直接剥 `\\?\` 会得到畸形的 `\UNC\…`（落盘/传参会失败）。
+/// 纯函数便于回归测试（非 Windows 路径原样透传）。
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn launch_new_window(
     _state: tauri::State<'_, Arc<AppState>>,
@@ -1944,11 +1955,7 @@ pub(crate) async fn launch_new_window(
     if !canonical.is_dir() {
         return Err(format!("路径不是目录: {}", canonical.display()));
     }
-    let canonical_str = canonical.to_string_lossy().to_string();
-    let canonical_str = canonical_str
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&canonical_str)
-        .to_string();
+    let canonical_str = strip_verbatim_prefix(&canonical.to_string_lossy());
 
     // 跨进程查找：是否已有窗口打开该项目
     match crate::window_registry::find_window_with_project(&canonical_str) {
@@ -2065,5 +2072,25 @@ mod channel_config_tests {
         assert!(validate_webhook_url("http://127.0.0.1:/hook").is_err());
         assert!(validate_webhook_url("http://example.com/hook").is_err());
         assert!(validate_webhook_url("ftp://api.example.com").is_err());
+    }
+
+    /// 回归：`\\?\UNC\…` verbatim 路径必须还原成 `\\…`，不能剥成畸形的 `\UNC\…`。
+    ///
+    /// 旧实现统一剥 `\\?\` 前缀：canonicalize 对 UNC 路径返回 `\\?\UNC\server\share`，
+    /// 剥完变成 `\UNC\server\share` —— 落盘/传参/跨窗口查找全错。
+    #[test]
+    fn strip_verbatim_prefix_restores_unc() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\proj"), r"C:\proj");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share"),
+            r"\\server\share"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\sub"),
+            r"\\server\share\sub"
+        );
+        // 非 verbatim 路径原样透传（含 Linux 路径）
+        assert_eq!(strip_verbatim_prefix(r"D:\plain"), r"D:\plain");
+        assert_eq!(strip_verbatim_prefix("/home/user/proj"), "/home/user/proj");
     }
 }
