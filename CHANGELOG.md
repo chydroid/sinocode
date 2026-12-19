@@ -1,3 +1,137 @@
+## [1.0.671] — 2026-12-19
+
+第二轮全面 bug 审计（4 个并行只读子代理广扫 + 主会话逐条按 `文件:行号` 复核，
+`docs/bug-audit-2026-12-19-r2.md`）。口径「确定是 bug 才修」：确认并修复 4 项、逐项配
+回归测试；6 项存疑/设计取舍只记录不改。当日「Unreleased」段（粘贴修复、Goal Gate 误判、DSH 权限口径——已随 1.0.670 二进制发布但漏进该版发布说明）并入本段，随 1.0.671 发布。
+
+### 修复项
+
+- **A（推荐模式受保护文件读绕过）**：`crates/sinocode-tools/src/executor/impl_core.rs`
+  `is_protected_file_hit` 此前只比对 `relative_to_root` 全串/前缀；根外绝对路径回落为
+  完整绝对路径后 `.env` / `.ssh/` 永不命中，推荐模式可无审批读取根外受保护文件。
+  现归一为 `/` 并拆组件：全串/前缀匹配之外，含 `/` 的受保护项按 `ends_with("/{protected}")`、
+  单组件项按组件相等命中（口径同 sandbox `path_matches_protected`）；full 模式仍放行。
+  回归：`protected_file_hit_matches_absolute_and_nested_paths`、
+  `outside_root_absolute_env_read_still_blocked`（真实 `check_permission` 预检）。
+- **B（set_config UNC 路径畸形）**：`gui/src-tauri/src/commands/config.rs` 的
+  `project_root` 分支裸剥 `\\?\`，UNC canonicalize 的 `\\?\UNC\server\share` 被剥成
+  畸形 `\UNC\server\share`；改调同文件 `strip_verbatim_prefix`（`launch_new_window` 已用）。
+  回归：`set_config_project_root_uses_strip_verbatim_prefix` 源码契约。
+- **C（定时 dsh 任务回执失真）**：`crates/sinocode-cli/src/slash/dsh.rs`
+  `handle_dsh_command` 返回 `()`，`pump.rs` 不检查结果无条件记 `Delivered`，安装失败
+  也报「已投递」。现返回 `Result<(), String>`，pump 按 `Ok → Delivered` / `Err → Failed`
+  记回执（detail `dsh 命令失败: {e}`），`interactive.rs` select 分支同步改
+  `_ = &mut dsh_fut`。回归：`due_dsh_payload_failure_recorded_as_failed_receipt`。
+- **D（/compact 待处理时绿色提示缺失）**：`gui/src/components/ChatPanel.tsx` 的
+  `hadQueued` 把 `compact-` 状态项当成已有排队指令，压缩挂起期间首条真实排队消息不弹
+  绿色提示。现排除 `compact-` 前缀项。回归：`ChatPanel.steer.test.tsx` 新增用例。
+
+### 新增：模型连接测试失败标记与提供商对话框模型管理
+
+- `gui/src/components/ModelTestFailureBadge.tsx` + `gui/src/utils/modelTestStatus.ts`：
+  提供商编辑页「测试连接」判定模型不可用后，模型列表该模型名旁显示灰色 X，悬停 200ms
+  弹出最近一次测试失败信息与时间（受控 tooltip，portal 挂 body，不被列表 `overflow-y-auto`
+  裁剪）；记录存 localStorage（键 `提供商::模型`），直到该模型再次测试成功或从模型列表
+  移除时清除。回归：`ModelTestFailureBadge.test.tsx`、`modelTestStatus.test.ts`。
+- 连接测试预算 `PROBE_BUDGET_SECS` 60s→30s（`gui/src-tauri/src/commands/config.rs`）：
+  流式探测首块即判成功（慢思考不再是失败条件），30s 内无流式响应判不可用（需求口径）。
+- 提供商对话框模型列表新增「设为默认」与「移除该模型」按钮（`gui/src/components/Settings.tsx`）。
+- TUI 深色主题：思考内容/代码注释色 DarkGray→`MID_GRAY`（#999，`tui/theme.rs`，
+  用户反馈偏暗看不清），`tui/selection.rs` 选区前景对比说明同步。
+
+### 修复：粘贴内容中的换行被当成发送（TUI/REPL/GUI，2026-12-19）
+
+- **TUI / WezTerm 贴不进来（错误 1418）**：`tui.rs::read_clipboard` 直接调
+  `formats::Unicode.read_clipboard`，它只做 `GetClipboardData`、不先
+  `OpenClipboard`，必然返回 1418「线程没有打开的剪贴板」。WezTerm 把 Ctrl+V
+  原样送给应用（pwsh/Windows Terminal 由终端自己处理），旧实现因此只报错。
+  改走 `clipboard_win::get_clipboard_string()`（内部 OpenClipboard + 10 次重试）。
+- **TUI / Windows 终端粘贴**：crossterm 的 Windows 输入走 Win32 控制台 API，
+  没有 ANSI 输入解析器，`Event::Paste` 在 Windows 上永远不会出现；WezTerm 等
+  终端按 bracketed paste 包裹后整段粘贴会丢失。Windows 不再开启 bracketed
+  paste，改由 `PasteBurst` 识别粘贴突发（按键间隔 ≤30ms 的裸 Enter = 粘贴换行），
+  粘贴换行走 `handle_pasted_newline` 插入 `\n`，不再逐行发送；Unix 仍走
+  `Event::Paste`。
+- **REPL / Windows**：rustyline 的 Windows 后端同样没有 bracketed paste。用
+  共享的 `PASTE_BURST_WINDOW`（30ms）在 `PasteAwareEnter` 里判断：紧跟渲染刷新
+  的 Enter 插换行，人工 Enter 回落默认提交；返回行时剥一个尾换行（与 TUI 同口径）。
+- **GUI**：主输入框是 `<textarea>`，粘贴换行由浏览器原生插入、不会触发
+  keydown；补回归测试钉住「textarea + 粘贴不发送 + Shift+Enter 不发送」。
+- **测试口径**：`unbound_ctrl_combos_do_not_leak_into_input` 排除 Ctrl+V——
+  它本来就是粘贴绑定，旧测试因剪贴板读取失败（1418）把它误判成「未绑定」。
+- **回归**：`paste_burst_enter_only_converts_fast_bare_enter`、
+  `pasted_newline_inserts_line_break_instead_of_sending`、
+  `paste_aware_enter_uses_shared_burst_window`、
+  `ChatPanel.paste.test.tsx`。
+
+### 修复：Goal Gate 误判 todo 未完成导致重复总结（2026-12-19）
+
+- **根因 1（todo 清单被 merge 改写撑出幽灵副本）**：`todo_write` 的 `merge:true`
+  只按逐字相等匹配条目。模型收尾时把「publish.ps1 -WhatIf 核对后发布 1.0.657」
+  改写成「publish.ps1 发布 1.0.657（已提交 …）」再 merge，新条目被追加、旧条目
+  永远停在 `in_progress`，Goal Gate 因而把已写完的总结判成「todo 未清零」，模型
+  只能再跑一轮重写清单 + 重发总结（2026-12-14 14:28 会话：13 项膨胀到 17 项，
+  gate 报 12/17）。`review.rs` 的 merge 改为：归一化精确匹配 → 未完成条目按足够
+  长的公共前缀保守改写匹配（多候选不猜）→ 下次 merge 顺带去重（状态取最先进者），
+  并把条目文字同步为最新措辞。
+- **根因 2（门控提示承诺的豁免从未实现）**：强总结门控一直写着「某项确定无需/
+  无法完成的，请在最终总结中说明原因」，但代码只数 pending/in_progress 数量，
+  从不读取总结。2026-12-16 20:24 会话中 16 项完成 10 项、其余 6 项已在总结第三节
+  逐项说明「未实施——原因」，仍被拦截并重复总结。新增确定性判定
+  `summary_accounts_for_unfinished_todos`（标题整段 / 编号 `#11`·`P1-1` / 分段
+  覆盖 / 分词覆盖），**逐项点名才豁免**；未点名仍按原口径拦截（既有重放夹具
+  `todo_incomplete_blocks_summary` 继续覆盖该负向路径）。
+- **续写提示加固**：拦截提示明确「只调一次 `todo_write`（建议 `merge:false` 提交
+  完整清单）」「未完成项在总结里逐项点名即可」「不要重做已完成的工作、不要重跑
+  已通过的验证」，避免拦截后长时间重做与重复验证。
+- **回归**：`test_todo_write_merge_rephrased_{in_progress,pending}_updates_in_place`、
+  `test_todo_write_merge_does_not_merge_distinct_short_items`、
+  `test_todo_write_merge_dedupes_normalized_duplicates`、
+  `test_goal_gate_{allows_summary_that_names,blocks_summary_that_ignores}_unfinished_todos`、
+  `test_summary_accounts_for_unfinished_todos_naming_rules`，
+  以及新重放夹具 `todo_deferred_explained_summary`（2 次请求、无 gate 注入）。
+- **入口覆盖（GUI / REPL / TUI）**：GUI 走 `AgentLoop::run`
+  （`gui/src-tauri/src/commands/chat.rs`），REPL/TUI 走 `run_turn`
+  （`crates/sinocode-cli/src/repl/run.rs`、`tui/engine_adapter.rs`），两条入口最终都进
+  `run_inner` 的同一套 Goal Gate 与同一份 todo 同步（`record_tool_outcome` →
+  `sync_task_steps_from_todo_write`），前端没有第二套 gate。新增
+  `test_run_turn_gate_exempts_summary_naming_unfinished_todos` 钉住 REPL/TUI 入口；
+  `cargo check -p sinocode-cli -p sinocode-gui` 通过。GUI 展示层的
+  `isTerminalCompletionContent` 只影响「任务完成」卡片显示，不参与是否重跑的判定。
+
+权限与沙箱口径对齐 DSH（`D:\develop\sinocode-ref\deepseek-harness` 的
+`dsh-fs-sandbox` / `dsh-tool-fs` / `dsh-sandbox-policy`）：文件沙箱只约束**写入类
+mutation**，读取不受项目根围栏；审批只作用于 mutation 与显式扩权。
+
+### 权限口径（参考 DSH `dsh-fs-sandbox` / `dsh-tool-fs`）
+
+- **推荐模式 `read_file` 误弹审批**：文件沙箱只约束写入类 mutation，只读工具
+  （`read_file` / `list_directory` / `search_files`）读取不围项目根。旧实现读工具复用写侧
+  `resolve_path`，读取项目根外路径返回 `PermissionDenied` → AgentLoop 转审批条
+  （2026-12-19 13:15 会话实证：推荐模式 `read_file "/tmp/ws_test.log"` 弹审批）。
+  新增 `resolve_read_path`（读取不围栏，保留 NUL/受保护文件底线；写侧仍走 `resolve_path`
+  围栏 + 审批），`permission_rejection` 对只读工具跳过沙箱外/遍历审批检查。
+- **Windows + Git Bash `/tmp` 跨工具路径不一致**：`run_command` 把 `/tmp/x` 写到
+  `%TEMP%\x`，Rust 读路径却解析成当前盘根 `D:\tmp\x`（读不到且触发审批）。`read_file`
+  读取时按 Git Bash 语义把 `/tmp/...` 映射到 `%TEMP%`；非工作区缺失路径不再做整盘
+  相似文件深搜（避免 20s 超时）。
+- **子代理并发与失败反馈**：GUI 不再手抄 Fast1/Normal3/High|Ultra4 并发表（与 core 的
+  Normal4/High8/Ultra12 脱节且每轮覆盖共享槽位，造成「回执 4 个、子代理视图只有 3 个」）；
+  超槽位时分批回执明示当前并发/等待数；子代理失败原因统一加 `[限流]/[超时]/[鉴权]/[参数]/[取消]`
+  分类与下一步建议。
+- **工具失败修复**：Windows Git Bash 下 cmd 原生程序 + POSIX 管道混合命令不再误改道
+  cmd.exe（`tasklist | grep ...` 报 `'grep' 不是内部或外部命令`）；`format` 字面词
+  （echo 文案里的 `format`）不再误判为格式化磁盘硬拒；`run_command` 混合管道与子代理并发
+  回归测试已补。
+
+### 验证
+
+- 目标测试：`sinocode-tools` 890 条通过（含受保护文件回归）；`sinocode-cli`
+  `repl::pump` 14 + `tui::tests` 248 + `completer` 17 条通过；`sinocode-gui`
+  `set_config_project_root_uses_strip_verbatim_prefix`、`strip_verbatim_prefix_restores_unc`
+  通过；GUI `npm run typecheck` 通过、`npm run test` 93 文件 / 899 用例通过（另 1
+  文件 / 1 用例 skip）；`check-wiring.ps1` 200 条契约 0 失败。
+
 ## [1.0.670] — 2026-12-19
 
 全面 bug 审计（5 个并行子代理广扫 + 主会话逐条复核，`docs/bug-audit-2026-12-19.md`
@@ -58,68 +192,6 @@
 `crates/sinocode-core/src/harden_permissions.rs`：`.env` 是模块文档化的用户可编辑
 分层来源，从 secrets 列表（`harden_secret_file`，POSIX 锁 400 只读）移出，改用
 `harden_file_owner_only`（600 可编辑）——旧行为让用户此后无法编辑自己的密钥文件。
-
-## [Unreleased] — 2026-12-19
-
-权限与沙箱口径对齐 DSH（`D:\develop\sinocode-ref\deepseek-harness` 的
-`dsh-fs-sandbox` / `dsh-tool-fs` / `dsh-sandbox-policy`）：文件沙箱只约束**写入类
-mutation**，读取不受项目根围栏；审批只作用于 mutation 与显式扩权。
-
-### 修复：Goal Gate 误判 todo 未完成导致重复总结（2026-12-19）
-
-- **根因 1（todo 清单被 merge 改写撑出幽灵副本）**：`todo_write` 的 `merge:true`
-  只按逐字相等匹配条目。模型收尾时把「publish.ps1 -WhatIf 核对后发布 1.0.657」
-  改写成「publish.ps1 发布 1.0.657（已提交 …）」再 merge，新条目被追加、旧条目
-  永远停在 `in_progress`，Goal Gate 因而把已写完的总结判成「todo 未清零」，模型
-  只能再跑一轮重写清单 + 重发总结（2026-12-14 14:28 会话：13 项膨胀到 17 项，
-  gate 报 12/17）。`review.rs` 的 merge 改为：归一化精确匹配 → 未完成条目按足够
-  长的公共前缀保守改写匹配（多候选不猜）→ 下次 merge 顺带去重（状态取最先进者），
-  并把条目文字同步为最新措辞。
-- **根因 2（门控提示承诺的豁免从未实现）**：强总结门控一直写着「某项确定无需/
-  无法完成的，请在最终总结中说明原因」，但代码只数 pending/in_progress 数量，
-  从不读取总结。2026-12-16 20:24 会话中 16 项完成 10 项、其余 6 项已在总结第三节
-  逐项说明「未实施——原因」，仍被拦截并重复总结。新增确定性判定
-  `summary_accounts_for_unfinished_todos`（标题整段 / 编号 `#11`·`P1-1` / 分段
-  覆盖 / 分词覆盖），**逐项点名才豁免**；未点名仍按原口径拦截（既有重放夹具
-  `todo_incomplete_blocks_summary` 继续覆盖该负向路径）。
-- **续写提示加固**：拦截提示明确「只调一次 `todo_write`（建议 `merge:false` 提交
-  完整清单）」「未完成项在总结里逐项点名即可」「不要重做已完成的工作、不要重跑
-  已通过的验证」，避免拦截后长时间重做与重复验证。
-- **回归**：`test_todo_write_merge_rephrased_{in_progress,pending}_updates_in_place`、
-  `test_todo_write_merge_does_not_merge_distinct_short_items`、
-  `test_todo_write_merge_dedupes_normalized_duplicates`、
-  `test_goal_gate_{allows_summary_that_names,blocks_summary_that_ignores}_unfinished_todos`、
-  `test_summary_accounts_for_unfinished_todos_naming_rules`，
-  以及新重放夹具 `todo_deferred_explained_summary`（2 次请求、无 gate 注入）。
-- **入口覆盖（GUI / REPL / TUI）**：GUI 走 `AgentLoop::run`
-  （`gui/src-tauri/src/commands/chat.rs`），REPL/TUI 走 `run_turn`
-  （`crates/sinocode-cli/src/repl/run.rs`、`tui/engine_adapter.rs`），两条入口最终都进
-  `run_inner` 的同一套 Goal Gate 与同一份 todo 同步（`record_tool_outcome` →
-  `sync_task_steps_from_todo_write`），前端没有第二套 gate。新增
-  `test_run_turn_gate_exempts_summary_naming_unfinished_todos` 钉住 REPL/TUI 入口；
-  `cargo check -p sinocode-cli -p sinocode-gui` 通过。GUI 展示层的
-  `isTerminalCompletionContent` 只影响「任务完成」卡片显示，不参与是否重跑的判定。
-
-### 权限口径（参考 DSH `dsh-fs-sandbox` / `dsh-tool-fs`）
-
-- **推荐模式 `read_file` 误弹审批**：文件沙箱只约束写入类 mutation，只读工具
-  （`read_file` / `list_directory` / `search_files`）读取不围项目根。旧实现读工具复用写侧
-  `resolve_path`，读取项目根外路径返回 `PermissionDenied` → AgentLoop 转审批条
-  （2026-12-19 13:15 会话实证：推荐模式 `read_file "/tmp/ws_test.log"` 弹审批）。
-  新增 `resolve_read_path`（读取不围栏，保留 NUL/受保护文件底线；写侧仍走 `resolve_path`
-  围栏 + 审批），`permission_rejection` 对只读工具跳过沙箱外/遍历审批检查。
-- **Windows + Git Bash `/tmp` 跨工具路径不一致**：`run_command` 把 `/tmp/x` 写到
-  `%TEMP%\x`，Rust 读路径却解析成当前盘根 `D:\tmp\x`（读不到且触发审批）。`read_file`
-  读取时按 Git Bash 语义把 `/tmp/...` 映射到 `%TEMP%`；非工作区缺失路径不再做整盘
-  相似文件深搜（避免 20s 超时）。
-- **子代理并发与失败反馈**：GUI 不再手抄 Fast1/Normal3/High|Ultra4 并发表（与 core 的
-  Normal4/High8/Ultra12 脱节且每轮覆盖共享槽位，造成「回执 4 个、子代理视图只有 3 个」）；
-  超槽位时分批回执明示当前并发/等待数；子代理失败原因统一加 `[限流]/[超时]/[鉴权]/[参数]/[取消]`
-  分类与下一步建议。
-- **工具失败修复**：Windows Git Bash 下 cmd 原生程序 + POSIX 管道混合命令不再误改道
-  cmd.exe（`tasklist | grep ...` 报 `'grep' 不是内部或外部命令`）；`format` 字面词
-  （echo 文案里的 `format`）不再误判为格式化磁盘硬拒；`run_command` 混合管道与子代理并发
-  回归测试已补。
 
 ## [1.0.669] — 2026-12-18
 

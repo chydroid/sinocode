@@ -19,6 +19,10 @@ use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::Helper;
 use std::borrow::Cow;
 use std::cell::RefCell;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::time::Instant;
 
 /// 多行输入块的开标记（首行独占一行）
 fn is_multiline_open(line: &str) -> bool {
@@ -118,6 +122,14 @@ pub struct SlashCommandCompleter {
     builtin: Vec<String>,
     /// 自定义命令名（不含 / 前缀）
     custom_commands: RefCell<Vec<String>>,
+    /// 最近一次渲染刷新时间：供 [`PasteAwareEnter`] 区分粘贴突发与人工 Enter。
+    ///
+    /// rustyline 的 Windows 输入走 Win32 控制台 API，没有 bracketed paste：
+    /// 粘贴文本里的换行会作为 Enter 提交。粘贴的按键间隔 <5ms、人工按键
+    /// ≥30ms，因此用「上一次 hint 刷新」的时间做判定。Unix 上 bracketed
+    /// paste 正常工作，该时钟不参与判定。
+    #[cfg(windows)]
+    paste_clock: Option<Arc<Mutex<Instant>>>,
 }
 
 impl SlashCommandCompleter {
@@ -138,7 +150,19 @@ impl SlashCommandCompleter {
         Self {
             builtin,
             custom_commands: RefCell::new(Vec::new()),
+            #[cfg(windows)]
+            paste_clock: None,
         }
+    }
+
+    /// 接入粘贴突发时钟（REPL 输入线程创建编辑器时调用）。
+    ///
+    /// 时钟在每次 [`Hinter::hint`] 刷新时更新；Enter 的
+    /// [`PasteAwareEnter`] 处理函数读取它判断「这次 Enter 是否紧跟前一个按键」。
+    #[cfg(windows)]
+    pub fn with_paste_clock(mut self, clock: Arc<Mutex<Instant>>) -> Self {
+        self.paste_clock = Some(clock);
+        self
     }
 
     /// 更新自定义命令列表
@@ -235,6 +259,12 @@ impl Hinter for SlashCommandCompleter {
     /// 「边输入边提示」）：输入 `/` 或命令前缀时，把首个匹配命令的剩余部分
     /// 以暗色跟在光标后；Tab 仍可展开完整候选列表。
     fn hint(&self, line: &str, pos: usize, _ctx: &rustyline::Context<'_>) -> Option<Self::Hint> {
+        // 每次刷新都记一次时间：粘贴的字符会逐个触发刷新，间隔在微秒级；
+        // 人工按键之后到 Enter 的反应时间远大于突发窗口。
+        #[cfg(windows)]
+        if let Some(clock) = &self.paste_clock {
+            *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
         // 只在光标位于行尾时提示，避免在行中编辑时显示误导性的后缀
         if pos != line.len() {
             return None;
@@ -293,6 +323,54 @@ impl Validator for SlashCommandCompleter {
 }
 
 impl Helper for SlashCommandCompleter {}
+
+/// Windows REPL：把「粘贴突发里的 Enter」改成插入换行。
+///
+/// rustyline 的 Windows 后端没有 bracketed paste，终端粘贴文本里的每个换行
+/// 都会走默认 Enter 绑定（`AcceptOrInsertLine`）逐行提交。这里在默认绑定之前
+/// 拦截：若 Enter 距上一次渲染刷新 ≤ [`crate::terminal::PASTE_BURST_WINDOW`]，
+/// 说明它紧跟在一串粘贴字符之后，插入换行；否则返回 `None` 回落默认提交。
+///
+/// 只在 Windows 绑定（Unix 的 bracketed paste 会直接把整段文本交给编辑器）。
+#[cfg(windows)]
+pub(crate) struct PasteAwareEnter {
+    clock: Arc<Mutex<Instant>>,
+}
+
+#[cfg(windows)]
+impl PasteAwareEnter {
+    pub(crate) fn new(clock: Arc<Mutex<Instant>>) -> Self {
+        Self { clock }
+    }
+}
+
+/// 距上一次刷新不超过突发窗口 → 这次 Enter 属于粘贴（纯函数，便于单测）。
+#[cfg(windows)]
+fn enter_is_paste_burst(elapsed: std::time::Duration) -> bool {
+    elapsed <= crate::terminal::PASTE_BURST_WINDOW
+}
+
+#[cfg(windows)]
+impl rustyline::ConditionalEventHandler for PasteAwareEnter {
+    fn handle(
+        &self,
+        _ev: &rustyline::Event,
+        _n: rustyline::RepeatCount,
+        _positive: bool,
+        _ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        let elapsed = self
+            .clock
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(std::time::Duration::MAX);
+        if enter_is_paste_burst(elapsed) {
+            Some(rustyline::Cmd::Insert(1, "\n".to_string()))
+        } else {
+            None // 回落默认 AcceptOrInsertLine
+        }
+    }
+}
 
 // =============================================================================
 // 单元测试
@@ -570,5 +648,19 @@ mod tests {
         );
         // 其它字符串即使 default=true 也不上色（只认 REPL 提示符前缀）
         assert_eq!(completer.highlight_prompt("? ", true), "? ");
+    }
+
+    /// Windows REPL 粘贴突发：紧跟刷新的 Enter 插换行，人工 Enter 回落默认提交。
+    #[cfg(windows)]
+    #[test]
+    fn paste_aware_enter_uses_shared_burst_window() {
+        assert!(enter_is_paste_burst(std::time::Duration::from_millis(1)));
+        assert!(enter_is_paste_burst(std::time::Duration::from_millis(20)));
+        assert!(!enter_is_paste_burst(std::time::Duration::from_millis(120)));
+        assert_eq!(
+            crate::terminal::PASTE_BURST_WINDOW,
+            std::time::Duration::from_millis(30),
+            "TUI/REPL 必须共用同一突发窗口"
+        );
     }
 }

@@ -2616,7 +2616,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       const sentAt = agent.events.length;
       // 首条入队才弹绿色提示：队列里已有 pending 时用户已知道排队机制，
       // 第二条起不再重复提示（排队面板本身只显示消息行，不再带说明表头）。
-      const hadQueued = steerItemsRef.current.some((s) => s.status === "pending");
+      const hadQueued = steerItemsRef.current.some(
+        (s) => s.status === "pending" && !s.id.startsWith("compact-")
+      );
       updateSteerItems([
         ...steerItemsRef.current,
         {
@@ -3113,6 +3115,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // enter 模式：Enter 发送、Shift+Enter 换行；ctrl_enter 模式：Ctrl/Cmd+Enter 发送、Enter 换行。
     // 若 @ 引用 / 斜杠补全弹窗打开，Enter 已在上面分支用于选中补全并 return，
     // 落到这里说明不在补全导航态，可安全发送。
+    //
+    // 粘贴产生的换行不会触发 keydown（textarea 原生插入文本），因此这里只处理
+    // 真实按键；不要拦截 paste 的换行，否则多行粘贴会被误发送。
     if (sendEnterMode === "enter") {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();

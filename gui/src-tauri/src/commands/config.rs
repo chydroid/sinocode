@@ -818,7 +818,9 @@ pub(crate) async fn test_connection(
     // 会先生成大量思考 token，叠加国内网关冷启动与 TLS 握手重试，整轮常超 15s，
     // 于是出现「该模型实际可用、连接测试却报超时」的误判。流式下首块一到即判成功，
     // 慢思考不再是失败条件；端点真死时仍在预算内快速报错。
-    const PROBE_BUDGET_SECS: u64 = 60;
+    // 30 秒内没有收到任何流式响应即判定该模型不可用（需求口径）。
+    // 首块到达即判成功，慢思考模型不再受此预算影响。
+    const PROBE_BUDGET_SECS: u64 = 30;
     const PROBE_DRAIN_SECS: u64 = 10;
     const PROBE_EXCERPT_CHARS: usize = 80;
 
@@ -1244,13 +1246,10 @@ pub(crate) async fn set_config_impl(
                 if !canonical.is_dir() {
                     return Err("project_root 必须是目录".to_string());
                 }
-                // 去除 Windows canonicalize 产生的 \\?\ 前缀，避免路径比较时与
+                // 去除 Windows canonicalize 产生的 \\?\ 前缀（UNC 路径还原为 \\server\share，
+                // 不能只剥掉 \\?\ 得到畸形的 \UNC\...），避免路径比较时与
                 // 模型提供的普通绝对路径不匹配，导致所有文件操作都返回 PermissionDenied
-                let canonical_str = canonical.to_string_lossy().to_string();
-                let canonical_str = canonical_str
-                    .strip_prefix(r"\\?\")
-                    .unwrap_or(&canonical_str)
-                    .to_string();
+                let canonical_str = strip_verbatim_prefix(&canonical.to_string_lossy());
                 config.general.project_root = Some(canonical_str.clone());
                 // 记录到最近打开项目列表（用于「从历史项目中打开」下拉菜单）
                 {
@@ -2092,5 +2091,25 @@ mod channel_config_tests {
         // 非 verbatim 路径原样透传（含 Linux 路径）
         assert_eq!(strip_verbatim_prefix(r"D:\plain"), r"D:\plain");
         assert_eq!(strip_verbatim_prefix("/home/user/proj"), "/home/user/proj");
+    }
+
+    /// 回归（2026-12-19-r2）：set_config 的 project_root 分支必须走
+    /// `strip_verbatim_prefix`，不能裸剥 `\\?\`——UNC canonicalize 返回
+    /// `\\?\UNC\server\share`，裸剥会得到畸形的 `\UNC\server\share`。
+    #[test]
+    fn set_config_project_root_uses_strip_verbatim_prefix() {
+        let src = include_str!("config.rs");
+        let start = src
+            .find("\"project_root\" =>")
+            .expect("set_config 必须处理 project_root");
+        let branch = &src[start..start + 1200];
+        assert!(
+            branch.contains("strip_verbatim_prefix"),
+            "project_root 分支必须走 strip_verbatim_prefix"
+        );
+        assert!(
+            !branch.contains(r#"strip_prefix(r"\\?\")"#),
+            "project_root 分支不得裸剥 \\\\?\\ 前缀"
+        );
     }
 }

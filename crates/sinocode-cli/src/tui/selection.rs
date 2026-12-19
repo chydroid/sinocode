@@ -240,10 +240,11 @@ fn highlight_row(row: &CachedRow, cols: Option<(usize, usize)>) -> Line<'static>
 
 /// 收尾一段：选中段加背景 + **覆盖前景**
 ///
-/// 只换背景不够：`muted` / `thinking` / `code_comment` / `code_border` 等正文色
-/// 本身就是 `SELECTION_BG`（DarkGray），沿用原文前景就是「银灰底 + 银灰字」，
-/// 选中的部分字会看不见。选中段统一改成 [`SELECTION_FG`]，保证任何原文颜色下
-/// 都能读清；`fg(...)` 只改前景，bold/italic 等 modifier 原样保留。
+/// 只换背景不够：`muted` / `code_border` 等正文色本身是 `SELECTION_BG`
+/// （DarkGray），`thinking` / `code_comment` 则是近色的 MID_GRAY（#999），
+/// 沿用原文前景就是「银灰底 + 灰字」，选中的部分字会看不清。选中段统一改成
+/// [`SELECTION_FG`]，保证任何原文颜色下都能读清；`fg(...)` 只改前景，bold/italic
+/// 等 modifier 原样保留。
 fn finish_span(style: Style, text: String, selected: bool) -> Span<'static> {
     let style = if selected {
         style.fg(SELECTION_FG).bg(SELECTION_BG)
@@ -377,8 +378,9 @@ mod tests {
         assert!(lines[0].spans[0].style.bg.is_none(), "未选段无背景");
     }
 
-    /// 回归：原文前景恰好等于选区背景（muted/thinking/注释等都是 DarkGray）
-    /// 时，选中后必须换成高对比前景，否则那几个字在选区里直接消失。
+    /// 回归：原文前景与选区背景同为灰系（muted/边框是 DarkGray，
+    /// thinking/注释是近色 MID_GRAY）时，选中后必须换成高对比前景，
+    /// 否则那几个字在选区里直接消失。
     #[test]
     fn selected_text_overrides_foreground_that_matches_selection_bg() {
         use ratatui::style::Modifier;

@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// 粘贴突发窗口：一次粘贴的按键间隔通常 <5ms；人打字 ≥60ms、按键重复 ≥32ms。
+///
+/// Windows 的 crossterm/rustyline 输入都走 Win32 控制台 API，没有 bracketed
+/// paste 的 ANSI 输入解析；粘贴文本里的换行会作为 Enter 逐行提交。TUI 与 REPL
+/// 共用这个窗口，把「紧跟在按键之后的 Enter」识别为粘贴换行。
+pub(crate) const PASTE_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(30);
+
 /// 退出前暂停等待用户按键，防止双击 exe 时控制台窗口闪退
 pub(crate) fn pause_before_exit(msg: &str) {
     use std::io::{stdin, IsTerminal, Read};

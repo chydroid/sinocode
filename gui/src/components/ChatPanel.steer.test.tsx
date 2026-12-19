@@ -359,4 +359,29 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
     });
     expect(queueToasts()).toHaveLength(1);
   });
+
+  it("有 compact 项排队时，首条用户消息入队仍弹绿色提示", async () => {
+    const idleAgent = makeAgent();
+    const { container, rerender } = await renderPanel(idleAgent);
+    const runningAgent = await startRunningTask(container, idleAgent, rerender);
+    // /compact 挂起：compact- 项停在 pending，模拟压缩进行中用户又发了消息
+    runningAgent.compressContext = vi.fn(() => new Promise<string>(() => {}));
+    clearToastHistory();
+
+    await sendOrQueue(container, "/compact");
+    await waitFor(() => {
+      expect(screen.getByText("正在压缩上下文...")).toBeTruthy();
+    });
+
+    // compact- 项不是用户排队指令，不得吞掉首条真实指令的绿色提示
+    await sendOrQueue(container, "第一条真实排队指令");
+    await waitFor(() => {
+      expect(screen.getByTitle("插话：立即发送给正在执行的任务")).toBeTruthy();
+    });
+    const queueToasts = getToastHistory().filter((t) =>
+      t.message.includes("指令排队")
+    );
+    expect(queueToasts).toHaveLength(1);
+    expect(queueToasts[0].type).toBe("success");
+  });
 });

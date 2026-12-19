@@ -705,11 +705,29 @@ impl ToolExecutor {
         if permission_mode_full {
             return false;
         }
+        let rel = relative_to_root
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        let components: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
         protected_files.iter().any(|protected| {
             let protected_normalized = protected.replace('\\', "/");
             let protected_trimmed = protected_normalized.trim_end_matches('/');
-            relative_to_root == protected_trimmed
-                || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
+            if protected_trimmed.is_empty() {
+                return false;
+            }
+            if rel == protected_trimmed || rel.starts_with(&format!("{}/", protected_trimmed)) {
+                return true;
+            }
+            // 根外读取时 relative_to_root 会回落为完整绝对路径（strip_prefix_compat 失败）。
+            // 仍需命中受保护文件底线：按路径组件/后缀匹配，口径同
+            // sinocode-sandbox 的 `path_matches_protected`（文件名/组件精确或后缀）。
+            if protected_trimmed.contains('/') {
+                rel.ends_with(&format!("/{}", protected_trimmed))
+            } else {
+                components.contains(&protected_trimmed)
+            }
         })
     }
 

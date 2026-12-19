@@ -253,13 +253,20 @@ pub(crate) async fn fire_due_tasks(session: &mut ReplSession, idle_wake: bool) -
                 println!("\n⏰ 定时任务 {task_id} 触发：{cmd}");
                 // plan_payload 已判定为 dsh 命令，parse 必然命中
                 if let Some(dsh_cmd) = sinocode_plugins::parse_dsh_command(cmd) {
-                    handle_dsh_command(dsh_cmd, session).await;
-                    record_delivery_receipt(
-                        &session.scheduler,
-                        &task_id,
-                        DeliveryOutcome::Delivered,
-                        Some("dsh 命令".to_string()),
-                    );
+                    match handle_dsh_command(dsh_cmd, session).await {
+                        Ok(()) => record_delivery_receipt(
+                            &session.scheduler,
+                            &task_id,
+                            DeliveryOutcome::Delivered,
+                            Some("dsh 命令".to_string()),
+                        ),
+                        Err(e) => record_delivery_receipt(
+                            &session.scheduler,
+                            &task_id,
+                            DeliveryOutcome::Failed,
+                            Some(format!("dsh 命令失败: {e}")),
+                        ),
+                    }
                 } else {
                     record_delivery_receipt(
                         &session.scheduler,
@@ -653,6 +660,58 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(task.run_count, 1, "dsh 载荷按命令执行并记账");
+    }
+
+    /// 回归（2026-12-19-r2）：dsh 命令安装失败必须记 Failed 回执。
+    /// 旧实现不检查 handle_dsh_command 结果，无条件记 Delivered。
+    #[tokio::test]
+    async fn due_dsh_payload_failure_recorded_as_failed_receipt() {
+        let mut session = offline_session("sched-dsh-fail").await;
+        session.scheduler = Arc::new(std::sync::Mutex::new(
+            sinocode_core::scheduler::TaskScheduler::new(),
+        ));
+        // 本地不存在的路径：install_from_path 立即失败，不触网。
+        let payload = "dsh plugin add file:/sinocode-no-such-plugin-path";
+        let id = session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_interval_task("dsh 安装失败".to_string(), "5s", payload.to_string(), None)
+            .unwrap();
+        session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks_mut()
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .next_run = Some((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339());
+
+        assert_eq!(fire_due_tasks(&mut session, false).await, 1);
+        let task = session
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tasks()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .unwrap();
+        let last = task
+            .delivery_history
+            .last()
+            .expect("成功触发后必须写入投递回执");
+        assert_eq!(
+            last.outcome,
+            DeliveryOutcome::Failed,
+            "dsh 安装失败必须记 Failed，实际回执: {last:?}"
+        );
+        let detail = last.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("dsh 命令失败"),
+            "失败回执应附带失败原因，实际: {detail}"
+        );
     }
 
     /// `new_session = true` 的任务：到点必须先清空当前会话，再执行载荷。

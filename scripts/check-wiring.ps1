@@ -997,6 +997,14 @@ $contracts = @(
     @{
         id = 'gui-window-working-root'; needle = 'window_working_root('; minFiles = 2
         note = 'GUI 工作根必须由本窗口 state.project_root 派生（state.rs 定义 + send_message / get_project_root 调用）；退回 config.general.project_root 会让另一个窗口打开项目时本窗口根漂移（2026-12-18 事故）'
+    },
+    @{
+        id = 'tui-clipboard-open'; needle = 'get_clipboard_string()'; minHits = 1
+        note = 'TUI Ctrl+V 必须用会先 OpenClipboard 的 get_clipboard_string；直接 formats::Unicode.read_clipboard 只 GetClipboardData，必然 1418「线程没有打开的剪贴板」'
+    },
+    @{
+        id = 'repl-paste-aware-enter'; needle = 'PasteAwareEnter::new'; minHits = 1
+        note = 'Windows REPL 必须把 Enter 绑到 PasteAwareEnter；删掉绑定 = 粘贴文本里的换行逐行提交'
     }
 )
 

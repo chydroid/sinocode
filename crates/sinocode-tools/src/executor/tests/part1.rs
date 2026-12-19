@@ -83,6 +83,56 @@ fn recommended_mode_still_protects_env() {
     );
 }
 
+/// 回归（2026-12-19-r2）：读侧放开围栏后仍保留受保护文件底线，但旧实现只在
+/// relative_to_root 精确/前缀匹配时生效；根外绝对路径回落为完整路径时
+/// `.env`/`.ssh/` 永远命中不了。必须按路径组件/后缀命中（同 sandbox 口径）。
+#[test]
+fn protected_file_hit_matches_absolute_and_nested_paths() {
+    let files = vec![
+        ".env".to_string(),
+        ".git/config".to_string(),
+        ".ssh/".to_string(),
+    ];
+    assert!(
+        ToolExecutor::is_protected_file_hit(false, &files, "C:/Users/x/.env"),
+        "根外绝对路径 .env 必须命中受保护文件底线"
+    );
+    assert!(
+        ToolExecutor::is_protected_file_hit(false, &files, "C:/Users/x/proj/.git/config"),
+        "根外绝对路径 .git/config 必须命中"
+    );
+    assert!(
+        ToolExecutor::is_protected_file_hit(false, &files, "C:/Users/x/.ssh/id_rsa"),
+        "根外绝对路径 .ssh/ 下文件必须命中"
+    );
+    assert!(
+        ToolExecutor::is_protected_file_hit(false, &files, "src/.env"),
+        "嵌套路径 .env 也必须命中"
+    );
+    assert!(
+        !ToolExecutor::is_protected_file_hit(false, &files, "C:/Users/x/env.txt"),
+        "非受保护文件名不得误伤"
+    );
+    assert!(
+        !ToolExecutor::is_protected_file_hit(true, &files, "C:/Users/x/.env"),
+        "full 模式照旧放行受保护文件"
+    );
+}
+
+/// 回归（2026-12-19-r2）：推荐模式下根外绝对路径 .env 的 read_file 预检必须
+/// 仍返回受保护文件拒绝（此前回落绝对路径后不命中，会放行读取）。
+#[test]
+fn outside_root_absolute_env_read_still_blocked() {
+    let (ctx, _) = outside_sandbox_ctx("recommended");
+    let ex = ToolExecutor::new(std::sync::Arc::new(ToolRegistry::default()), ctx);
+    let outside_env = std::env::temp_dir().join(".env");
+    let args = serde_json::json!({"file_path": outside_env.to_string_lossy()});
+    let reason = ex
+        .check_permission("read_file", &args)
+        .expect("根外绝对路径 .env 仍应被受保护文件底线拦截");
+    assert!(reason.contains(".env"), "实际: {reason}");
+}
+
 #[test]
 fn full_mode_still_protects_other_protected_entries() {
     // 关键边界：full 放行的判据是「**是否命中** protected_files」，

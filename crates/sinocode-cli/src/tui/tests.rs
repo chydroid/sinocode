@@ -1255,6 +1255,53 @@ fn paste_is_swallowed_while_awaiting_approval_or_not_editing() {
     assert_eq!(app.input, "", "普通模式下粘贴不进入输入框");
 }
 
+// ── 粘贴突发（Windows 无 Event::Paste，靠按键间隔识别换行）──
+
+#[test]
+fn paste_burst_enter_only_converts_fast_bare_enter() {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        enter_is_paste_burst(Some(std::time::Duration::from_millis(1)), &enter),
+        "紧跟前序按键的 Enter 应视为粘贴换行"
+    );
+    assert!(
+        !enter_is_paste_burst(Some(std::time::Duration::from_millis(120)), &enter),
+        "人工 Enter 与上一个按键有正常间隔，必须发送"
+    );
+    assert!(
+        !enter_is_paste_burst(None, &enter),
+        "没有前序按键的 Enter 是人工按键"
+    );
+    let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+    assert!(
+        !enter_is_paste_burst(Some(std::time::Duration::from_millis(1)), &shift_enter),
+        "带修饰键的 Enter 不参与粘贴判定"
+    );
+}
+
+#[test]
+fn pasted_newline_inserts_line_break_instead_of_sending() {
+    let mut app = test_app();
+    set_input(&mut app, "ab", 2);
+    app.handle_pasted_newline();
+    assert_eq!(app.input, "ab\n");
+    assert_eq!(app.cursor_position, 3);
+
+    // 与 handle_paste 一致的门控：审批挂起时不改输入框
+    app.pending_approval = Some(PendingApproval {
+        tool: "read_file".to_string(),
+        args: "{}".to_string(),
+        reason: "测试".to_string(),
+        path_target: None,
+        can_persist_allow: false,
+        can_grant: false,
+        command_target: None,
+        respond: None,
+    });
+    app.handle_pasted_newline();
+    assert_eq!(app.input, "ab\n", "审批挂起时粘贴换行必须被吞掉");
+}
+
 // ── 粘贴折叠（§9.23）──
 
 fn many_lines(n: usize) -> String {
@@ -2531,8 +2578,10 @@ fn unbound_ctrl_combos_do_not_leak_into_input() {
 
     // 不含 'g'：Ctrl+G 绑定 external_editor（keymap.rs 默认表），会真的启动
     // $VISUAL/$EDITOR（无 TTY 的 CI 上回退 vi 后永久等待输入），不是「未绑定」。
-    // 也不含 'd'（DeleteForward）与 't'（ToggleThinking）：它们已有绑定。
-    for ch in ['a', 'b', 'f', 'h', 'm', 'n', 'r', 'v', 'x'] {
+    // 也不含 'd'（DeleteForward）、't'（ToggleThinking）与 'v'（粘贴系统剪贴板）：
+    // 它们已有绑定。Ctrl+V 此前因剪贴板读取失败（1418）被误当成「未绑定」，
+    // 修复读取后会把本机剪贴板内容贴进输入框——测试必须排除它。
+    for ch in ['a', 'b', 'f', 'h', 'm', 'n', 'r', 'x'] {
         app.handle_editing_mode(ctrl(KeyCode::Char(ch)), &tx);
     }
     assert_eq!(app.input, "", "控制字符不该被当成可打印字符插入");

@@ -457,7 +457,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                             _ = tokio::signal::ctrl_c() => {
                                 println!("\n[中断] dsh 命令不可取消，等待其自然结束...");
                             }
-                            () = &mut dsh_fut => break,
+                            _ = &mut dsh_fut => break,
                         }
                     }
                     continue;

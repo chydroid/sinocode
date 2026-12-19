@@ -77,6 +77,14 @@ import MediaModelSettings from "./MediaModelSettings";
 import ToolBrowserTab from "./ToolBrowserTab";
 import { applyAccentColor, DEFAULT_ACCENT, normalizeAccent } from "../services/accentColor";
 import { ProviderKeyPool, AddKeyButton, keyPoolOf, withFirstKey } from "./ProviderKeyPool";
+import { ModelTestFailureBadge } from "./ModelTestFailureBadge";
+import {
+  clearModelTestFailure,
+  loadModelTestFailures,
+  modelTestKey,
+  recordModelTestFailure,
+  type ModelTestFailureMap,
+} from "../utils/modelTestStatus";
 import { HotkeysPanel } from "./HotkeysPanel";
 import { EditorThemePreview } from "./EditorThemePreview";
 import type { HotkeyBindings } from "../utils/hotkeys";
@@ -611,6 +619,11 @@ export default function Settings({ onClose }: SettingsProps) {
   const [providerDialogEnvCheckedName, setProviderDialogEnvCheckedName] = useState<string>("");
   // 对话框中手动添加模型名的输入框
   const [newDialogModel, setNewDialogModel] = useState("");
+  // 模型连接测试失败记录（持久有效；该模型再次测试成功或从列表移除时清除）。
+  // 键为 `提供商::模型`，存 localStorage，见 utils/modelTestStatus.ts。
+  const [modelTestFailures, setModelTestFailures] = useState<ModelTestFailureMap>(() =>
+    loadModelTestFailures(),
+  );
 
   // MCP server management state
   const [mcpServers, setMcpServers] = useState<McpServerInfo[]>([]);
@@ -1693,8 +1706,10 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   const testProviderDialogConnection = useCallback(async () => {
     setProviderDialogTesting(true);
     setProviderDialogTestResult(null);
+    const { provider_type, name, api_key, base_url, model, use_env, api_key_env } = providerDialogForm;
+    // 失败记录按「提供商名（未填则用类型）+ 模型」归档；catch 块也要用，故放在 try 外
+    const providerKey = name.trim() || provider_type;
     try {
-      const { provider_type, api_key, base_url, model, use_env, api_key_env } = providerDialogForm;
       const result = await invoke<string>("test_connection", {
         providerType: provider_type,
         apiKey: use_env ? "" : api_key,
@@ -1708,8 +1723,13 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
         ...dialogCredentialPool(),
       });
       setProviderDialogTestResult({ type: "success", message: result });
+      // 测试成功：清掉该模型此前的失败标记（灰色 X 随之消失）
+      setModelTestFailures(clearModelTestFailure(providerKey, model));
     } catch (err) {
-      setProviderDialogTestResult({ type: "error", message: String(err) });
+      const message = String(err);
+      setProviderDialogTestResult({ type: "error", message });
+      // 判定不可用：模型列表里该模型名前打灰色 X，悬停显示本次结果
+      setModelTestFailures(recordModelTestFailure(providerKey, model, message));
     } finally {
       setProviderDialogTesting(false);
     }
@@ -1760,9 +1780,12 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           ...dialogCredentialPool(),
         });
         setProviderDialogTestResult({ type: "success", message: testResult });
+        setModelTestFailures(clearModelTestFailure(name.trim(), testModel));
       } catch (err) {
-        setProviderDialogTestResult({ type: "error", message: String(err) });
-        toast("error", `连接测试失败：${String(err)}（保存已取消）`, 4000);
+        const message = String(err);
+        setProviderDialogTestResult({ type: "error", message });
+        setModelTestFailures(recordModelTestFailure(name.trim(), testModel, message));
+        toast("error", `连接测试失败：${message}（保存已取消）`, 4000);
         setProviderDialogTesting(false);
         return;
       } finally {
@@ -4965,41 +4988,53 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                 </p>
                 {providerDialogForm.available_models.length > 0 ? (
                   <div className="space-y-1 max-h-44 overflow-y-auto border border-border rounded p-1.5">
-                    {providerDialogForm.available_models.map(m => (
-                      <div
-                        key={m}
-                        className="flex items-center justify-between gap-2 py-0.5 px-1.5 rounded hover:bg-surface-hover transition-colors"
-                      >
-                        <span className={`text-xs truncate flex-1 ${providerDialogForm.model === m ? "text-accent font-medium" : "text-text"}`}>
-                          {m}
-                          {providerDialogForm.model === m && (
-                            <span className="ml-1 text-2xs bg-accent/20 text-accent px-1 py-0.5 rounded">默认</span>
-                          )}
-                        </span>
-                        <div className="flex items-center gap-1 flex-shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setProviderDialogForm(prev => ({ ...prev, model: m }))}
-                            disabled={providerDialogForm.model === m}
-                            className={`px-1.5 py-0.5 text-2xs rounded transition-colors disabled:opacity-40 ${
-                              providerDialogForm.model === m
-                                ? "bg-accent/20 text-accent"
-                                : "bg-surface-hover text-text-secondary hover:bg-surface-active"
-                            }`}
-                          >
-                            设为默认
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeDialogModel(m)}
-                            className="p-1 rounded text-text-tertiary hover:text-error transition-colors"
-                            title="移除该模型"
-                          >
-                            <FiX className="w-3 h-3" />
-                          </button>
+                    {providerDialogForm.available_models.map(m => {
+                      const failure =
+                        modelTestFailures[
+                          modelTestKey(
+                            providerDialogForm.name.trim() || providerDialogForm.provider_type,
+                            m,
+                          )
+                        ];
+                      return (
+                        <div
+                          key={m}
+                          className="flex items-center justify-between gap-2 py-0.5 px-1.5 rounded hover:bg-surface-hover transition-colors"
+                        >
+                          <span className={`text-xs truncate flex-1 ${providerDialogForm.model === m ? "text-accent font-medium" : "text-text"}`}>
+                            {failure && (
+                              <ModelTestFailureBadge message={failure.message} at={failure.at} />
+                            )}
+                            {m}
+                            {providerDialogForm.model === m && (
+                              <span className="ml-1 text-2xs bg-accent/20 text-accent px-1 py-0.5 rounded">默认</span>
+                            )}
+                          </span>
+                          <div className="flex items-center gap-1 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setProviderDialogForm(prev => ({ ...prev, model: m }))}
+                              disabled={providerDialogForm.model === m}
+                              className={`px-1.5 py-0.5 text-2xs rounded transition-colors disabled:opacity-40 ${
+                                providerDialogForm.model === m
+                                  ? "bg-accent/20 text-accent"
+                                  : "bg-surface-hover text-text-secondary hover:bg-surface-active"
+                              }`}
+                            >
+                              设为默认
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeDialogModel(m)}
+                              className="p-1 rounded text-text-tertiary hover:text-error transition-colors"
+                              title="移除该模型"
+                            >
+                              <FiX className="w-3 h-3" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="text-xs text-text-tertiary border border-dashed border-border rounded p-2">

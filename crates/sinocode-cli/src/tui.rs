@@ -15,13 +15,16 @@
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+// Windows 不开启 bracketed paste（见 `enter_tui_screen`），这两个命令只在
+// 其它平台使用。
+#[cfg(not(windows))]
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use futures::StreamExt;
 use ratatui::{
     backend::CrosstermBackend,
@@ -5856,6 +5859,27 @@ impl App {
         }
     }
 
+    /// 粘贴突发里的 Enter：插入换行，而不是提交消息。
+    ///
+    /// Windows 的 crossterm 没有 `Event::Paste`（Win32 控制台输入没有 ANSI
+    /// 解析器），终端粘贴的每个换行都会作为 Enter 到达；[`PasteBurst`] 用
+    /// 按键间隔识别出这类 Enter 后走这里。与 [`Self::handle_paste`] 的门控
+    /// 一致：审批挂起 / 非编辑态一律吞掉。
+    fn handle_pasted_newline(&mut self) {
+        // 与 handle_paste 一致：粘贴也算用户输入，重置「3 分钟无输入」基准。
+        self.splash.note_input(std::time::Instant::now());
+        if self.pending_approval.is_some() || self.input_mode != InputMode::Editing {
+            return;
+        }
+        self.invalidate_completion();
+        self.record_undo();
+        if let Some(range) = self.take_input_selection() {
+            self.input.replace_range(range.clone(), "");
+            self.cursor_position = range.start;
+        }
+        tui_edit::insert(&mut self.input, &mut self.cursor_position, "\n");
+    }
+
     /// 删除光标前一个字符（有选区先删选区；占位符按整段删除）
     fn delete_char(&mut self) {
         if let Some(range) = self.take_input_selection() {
@@ -7342,12 +7366,7 @@ fn suspend_terminal() -> anyhow::Result<()> {
     pop_keyboard_enhancement();
     // 外部编辑器接管终端：把光标形状还给用户默认值，避免编辑器里也出现细竖线
     pop_thin_cursor();
-    execute!(
-        io::stdout(),
-        LeaveAlternateScreen,
-        DisableBracketedPaste,
-        DisableMouseCapture
-    )?;
+    leave_tui_screen()?;
     disable_raw_mode()?;
     Ok(())
 }
@@ -7355,12 +7374,7 @@ fn suspend_terminal() -> anyhow::Result<()> {
 /// 恢复 TUI：重进备用屏 + raw 模式 + 鼠标捕获（外部编辑器退出后调用）
 fn resume_terminal() -> anyhow::Result<()> {
     enable_raw_mode()?;
-    execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture,
-    )?;
+    enter_tui_screen()?;
     push_keyboard_enhancement();
     // 编辑器可能改过光标形状；回到 TUI 重新设成细竖线
     push_thin_cursor();
@@ -7441,12 +7455,12 @@ fn clear_program_status() {
 /// 这是终端协议的限制，不在此处兜底。
 #[cfg(windows)]
 fn read_clipboard() -> anyhow::Result<String> {
-    use clipboard_win::{formats, Getter};
-    let mut text = String::new();
-    formats::Unicode
-        .read_clipboard(&mut text)
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    Ok(text)
+    // 必须走 `get_clipboard_string`：它先 `OpenClipboard`（带重试）再读。
+    // 直接调 `formats::Unicode.read_clipboard` 只做 `GetClipboardData`，
+    // 不先打开剪贴板 → 必然返回 1418「线程没有打开的剪贴板」。
+    // 会话实证：WezTerm 把 Ctrl+V 原样送给应用（pwsh 由终端自己处理），
+    // 旧实现因此只报错、贴不进来。
+    clipboard_win::get_clipboard_string().map_err(|e| anyhow::anyhow!("{e:?}"))
 }
 
 #[cfg(not(windows))]
@@ -7508,6 +7522,84 @@ fn detect_git_branch(dir: &std::path::Path) -> Option<String> {
     }
 }
 
+/// 粘贴突发检测：区分「终端粘贴产生的 Enter」与「键盘直接按的 Enter」。
+///
+/// crossterm 的 Windows 输入走 Win32 控制台 API，没有 ANSI 输入解析器：
+/// `Event::Paste` 在 Windows 上永远不会出现，终端（Windows Terminal / WezTerm /
+/// mintty）粘贴的文本会作为一连串按键到达，其中每个换行都是 Enter——若直接交给
+/// [`App::handle_key_event`]，多行粘贴会逐行发送。
+///
+/// 一次粘贴的按键间隔通常 <5ms，人打字 ≥60ms、按键重复 ≥32ms；因此把「紧跟在
+/// 按键之后的裸 Enter」识别为粘贴换行。只在按键之间计时，不延迟普通输入；唯一
+/// 的代价是极端情况下人手在 30ms 内连按字符+Enter 会被当成换行（实际不可达）。
+#[derive(Default)]
+struct PasteBurst {
+    last_press: Option<std::time::Instant>,
+}
+
+impl PasteBurst {
+    fn last_press_elapsed(&self) -> Option<std::time::Duration> {
+        self.last_press.map(|t| t.elapsed())
+    }
+
+    fn note(&mut self, key: &KeyEvent) {
+        if key.kind == KeyEventKind::Press {
+            self.last_press = Some(std::time::Instant::now());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_press = None;
+    }
+}
+
+/// 判断一个 Enter 是否属于粘贴突发（纯函数，便于跨平台单测）。
+fn enter_is_paste_burst(last_press_elapsed: Option<std::time::Duration>, key: &KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && key.kind == KeyEventKind::Press
+        && key.modifiers == KeyModifiers::NONE
+        && last_press_elapsed.is_some_and(|d| d <= crate::terminal::PASTE_BURST_WINDOW)
+}
+
+/// 进入 / 恢复 TUI 屏幕。
+///
+/// Windows 不开启 bracketed paste：crossterm 的 `EnableBracketedPaste` 在
+/// Windows 上只有 ANSI 写序列、没有输入解析（Win32 控制台输入路径不产生
+/// `Event::Paste`）；WezTerm 等终端按 bracketed paste 包裹后整段粘贴会丢失。
+/// Windows 改由 [`PasteBurst`] 识别粘贴突发。
+fn enter_tui_screen() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)
+    }
+    #[cfg(not(windows))]
+    {
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )
+    }
+}
+
+/// 退出 / 挂起 TUI 屏幕（与 [`enter_tui_screen`] 对称）。
+fn leave_tui_screen() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture)
+    }
+    #[cfg(not(windows))]
+    {
+        execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            DisableMouseCapture
+        )
+    }
+}
+
 /// 终端状态恢复守卫
 ///
 /// 使用 RAII 模式确保终端状态在退出时恢复。
@@ -7527,12 +7619,7 @@ impl TerminalGuard {
         // `execute!` 失败时 `Self` 尚未构造、`Drop` 不会执行：必须在此主动
         // 回滚 raw mode。否则 CLI 带着错误退出后终端留在 raw mode（无回显、
         // 无行缓冲），用户只能手敲 `reset` 恢复（v1.0.567 类启动崩溃的同类问题）。
-        if let Err(e) = execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture,
-        ) {
+        if let Err(e) = enter_tui_screen() {
             let _ = disable_raw_mode();
             return Err(e.into());
         }
@@ -7551,13 +7638,7 @@ impl Drop for TerminalGuard {
         pop_keyboard_enhancement();
         pop_thin_cursor();
         // 恢复终端状态（顺序与 init 相反，鼠标捕获最后关闭）
-        execute!(
-            io::stdout(),
-            LeaveAlternateScreen,
-            DisableBracketedPaste,
-            DisableMouseCapture
-        )
-        .unwrap_or_else(|e| {
+        leave_tui_screen().unwrap_or_else(|e| {
             eprintln!("恢复终端失败: {}", e);
         });
         disable_raw_mode().unwrap_or_else(|e| {
@@ -7935,6 +8016,8 @@ pub async fn run_tui(
     // 应用事件（流式/工具/审批）、任务图推送、排队消息被提交。
     let mut dirty = true; // 首帧必画
     let mut first_frame_drawn = false;
+    // Windows 终端粘贴的换行会作为 Enter 到达；见 `PasteBurst`。
+    let mut paste_burst = PasteBurst::default();
     loop {
         if dirty {
             // 终端程序状态：只在状态映射变化时写 OSC（draw 之外，避免与
@@ -7973,8 +8056,25 @@ pub async fn run_tui(
             dirty = true;
             match event::read()? {
                 Event::Key(key) => {
+                    // 紧跟按键的裸 Enter = 终端粘贴的换行，插入换行而不是发送。
+                    if enter_is_paste_burst(paste_burst.last_press_elapsed(), &key) {
+                        app.handle_pasted_newline();
+                        paste_burst.note(&key);
+                        continue;
+                    }
+                    // Ctrl+V / Shift+Insert 是「读剪贴板粘贴」的按键：粘贴完成
+                    // 后的 Enter 是用户发送，不能因为紧跟按键就被当成粘贴换行。
+                    let clipboard_paste = key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+                        || key.modifiers.contains(KeyModifiers::SHIFT)
+                            && key.code == KeyCode::Insert;
                     if !app.handle_key_event(key, &tx) {
                         break; // 退出
+                    }
+                    if clipboard_paste {
+                        paste_burst.reset();
+                    } else {
+                        paste_burst.note(&key);
                     }
                 }
                 Event::Paste(text) => app.handle_paste(text),

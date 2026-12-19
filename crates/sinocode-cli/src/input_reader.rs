@@ -23,6 +23,10 @@ use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// 交给输入线程执行的指令
@@ -88,11 +92,25 @@ impl InputReader {
                 if !crate::terminal::cli_colors_enabled() {
                     rl.set_color_mode(rustyline::ColorMode::Disabled);
                 }
+                // Windows rustyline 没有 bracketed paste：用「上一次刷新时间」
+                // 识别粘贴突发，把粘贴文本里的 Enter 改成插入换行（见
+                // `PasteAwareEnter`）。时钟与补全器共享。
+                #[cfg(windows)]
+                let paste_clock = Arc::new(Mutex::new(Instant::now()));
                 let completer = SlashCommandCompleter::new();
+                #[cfg(windows)]
+                let completer = completer.with_paste_clock(paste_clock.clone());
                 if !custom_commands.is_empty() {
                     completer.set_custom_commands(custom_commands);
                 }
                 rl.set_helper(Some(completer));
+                #[cfg(windows)]
+                rl.bind_sequence(
+                    rustyline::KeyEvent(rustyline::KeyCode::Enter, rustyline::Modifiers::NONE),
+                    rustyline::EventHandler::Conditional(Box::new(
+                        crate::completer::PasteAwareEnter::new(paste_clock),
+                    )),
+                );
                 if let Some(parent) = history_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -106,6 +124,11 @@ impl InputReader {
                         ReadCmd::Readline(prompt) => {
                             let ev = match rl.readline(&prompt) {
                                 Ok(mut line) => {
+                                    // 粘贴突发的最后一个换行：吞掉，避免每次粘贴都在
+                                    // 末尾多一个空行（与 TUI handle_paste 同口径）。
+                                    if line.ends_with('\n') {
+                                        line.pop();
+                                    }
                                     // 与 TUI 下拉对齐：用户只输入了命令前缀（`/`、`/h`）
                                     // 就回车时，直接执行第一项匹配命令；精确命令、带参数
                                     // 的行（`/model gpt`）和普通输入原样提交。

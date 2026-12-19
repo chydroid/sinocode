@@ -62,10 +62,13 @@ pub(crate) fn dsh_install_reply(
 ///
 /// 与 [`handle_plugin_slash`] 的 install 分支同形状：安装 → 热加载 → 打印。
 /// 非 dsh 输入根本不会进入这里（调用方先经 `parse_dsh_command` 判定）。
-pub(crate) async fn handle_dsh_command(cmd: DshCommand, session: &mut ReplSession) {
+pub(crate) async fn handle_dsh_command(
+    cmd: DshCommand,
+    session: &mut ReplSession,
+) -> Result<(), String> {
     if let Some(reply) = dsh_non_install_reply(&cmd) {
         println!("{reply}");
-        return;
+        return Ok(());
     }
     let DshCommand::Add { profile, source } = cmd else {
         unreachable!("非 Add 分支已在 dsh_non_install_reply 覆盖");
@@ -77,8 +80,12 @@ pub(crate) async fn handle_dsh_command(cmd: DshCommand, session: &mut ReplSessio
             // 技能/扩展工具/hooks 立即生效（不能只落盘）。
             let reload = reload_plugin_runtime(session).await;
             println!("{}", dsh_install_reply(&entry, profile.as_deref(), &reload));
+            Ok(())
         }
-        Err(e) => println!("[错误] 安装失败: {e}"),
+        Err(e) => {
+            println!("[错误] 安装失败: {e}");
+            Err(e.to_string())
+        }
     }
 }
 

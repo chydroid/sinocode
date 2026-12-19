@@ -26,6 +26,10 @@ pub(super) const LIGHT_AMBER: Color = Color::Rgb(140, 100, 0);
 pub(super) const LIGHT_MAGENTA: Color = Color::Rgb(150, 40, 140);
 pub(super) const LIGHT_BORDER: Color = Color::Rgb(170, 170, 170);
 
+/// 深色主题的思考内容 / 代码注释色：#999（用户反馈 DarkGray 偏暗看不清，
+/// 2026-12-19 提亮；终端 256 色下 Indexed(244) 等价，这里直接用 Rgb 保持精确）
+pub(super) const MID_GRAY: Color = Color::Rgb(153, 153, 153);
+
 /// TUI 语义配色表
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Theme {
@@ -85,13 +89,13 @@ impl Theme {
             muted: Color::DarkGray,
             user: Color::Green,
             assistant: Color::White,
-            thinking: Color::DarkGray,
+            thinking: MID_GRAY,
             code: Color::Yellow,
             code_border: Color::DarkGray,
             code_plain: Color::White,
             code_keyword: Color::LightMagenta,
             code_string: Color::Green,
-            code_comment: Color::DarkGray,
+            code_comment: MID_GRAY,
             code_number: Color::Cyan,
             code_fn: Color::LightBlue,
             code_type: Color::Yellow,
