@@ -2614,6 +2614,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     if (agent.isRunning) {
       const steerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const sentAt = agent.events.length;
+      // 首条入队才弹绿色提示：队列里已有 pending 时用户已知道排队机制，
+      // 第二条起不再重复提示（排队面板本身只显示消息行，不再带说明表头）。
+      const hadQueued = steerItemsRef.current.some((s) => s.status === "pending");
       updateSteerItems([
         ...steerItemsRef.current,
         {
@@ -2624,6 +2627,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           status: "pending",
         },
       ]);
+      if (!hadQueued) {
+        toast("success", "已加入指令排队，任务结束后将按序自动发送");
+      }
       setInput("");
       setPastedImages([]);
       if (textareaRef.current) textareaRef.current.style.height = "auto";
@@ -4784,13 +4790,6 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         <SubagentActivityBar />
         {steerItems.length > 0 && (
           <div className="mb-2 max-h-40 overflow-auto rounded border border-border/60 bg-surface/40">
-            <div className="flex items-center gap-2 px-3 py-1.5 text-2xs text-text-secondary border-b border-border/40">
-              <FiZap className="w-3 h-3 text-accent" />
-              <span>指令排队（任务执行中发送，将按序自动发送；可拖拽排序、插话或撤回）</span>
-              <span className="ml-auto text-text-tertiary">
-                {steerItems.filter((s) => s.status === "pending").length} 排队中
-              </span>
-            </div>
             <ul className="divide-y divide-border/40">
               {steerItems.map((s, idx) => {
                 const isCompact = s.id.startsWith("compact-");

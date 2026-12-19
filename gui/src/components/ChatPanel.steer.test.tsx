@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import ChatPanel from "./ChatPanel";
+import { getToastHistory, clearToastHistory } from "./Toast";
 import { I18nProvider } from "../i18n";
 import { mockInvoke } from "../test/setup";
 import type { AgentApi } from "../hooks/useAgent";
@@ -323,5 +324,39 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
     expect(steerCalls()[0][1]).toMatchObject({
       content: "请帮我运行 dsh plugin add x",
     });
+  });
+
+  it("首条指令入队弹绿色提示，第二条起不再提示；排队面板不再渲染说明表头", async () => {
+    const idleAgent = makeAgent();
+    const { container, rerender } = await renderPanel(idleAgent);
+    await startRunningTask(container, idleAgent, rerender);
+
+    const queueToasts = () =>
+      getToastHistory().filter((t) => t.message.includes("指令排队"));
+
+    // 首条进入排队：弹一条绿色（success）提示，内容为原表头信息的精简版
+    clearToastHistory();
+    await sendOrQueue(container, "第二条指令");
+    await waitFor(() => {
+      expect(screen.getByTitle("插话：立即发送给正在执行的任务")).toBeTruthy();
+    });
+    expect(queueToasts()).toHaveLength(1);
+    expect(queueToasts()[0].type).toBe("success");
+    expect(queueToasts()[0].message).toBe(
+      "已加入指令排队，任务结束后将按序自动发送"
+    );
+    // 表头说明行已移除，只保留消息行
+    expect(
+      screen.queryByText(
+        "指令排队（任务执行中发送，将按序自动发送；可拖拽排序、插话或撤回）"
+      )
+    ).toBeNull();
+
+    // 第二条进入排队（前面已有排队消息）：不再重复弹提示
+    await sendOrQueue(container, "第三条指令");
+    await waitFor(() => {
+      expect(screen.getAllByTitle("插话：立即发送给正在执行的任务")).toHaveLength(2);
+    });
+    expect(queueToasts()).toHaveLength(1);
   });
 });
