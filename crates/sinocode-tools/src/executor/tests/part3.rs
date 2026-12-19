@@ -3249,9 +3249,12 @@ fn path_grant_target_stays_silent_when_a_path_cannot_unlock_it() {
     let temp = TempDir::new().unwrap();
     let ex = protected_ex(&temp);
 
-    // 遍历：check_permission 会拒，但白名单帮不上忙
+    // 遍历（写侧）：check_permission 会拒，但白名单帮不上忙
     assert!(ex
-        .check_permission("read_file", &serde_json::json!({"path": "../x.txt"}))
+        .check_permission(
+            "edit_file",
+            &serde_json::json!({"path": "../x.txt", "content": "x"})
+        )
         .is_some());
     assert!(
         ex.path_grant_target(&serde_json::json!({"path": "../x.txt"}))
@@ -3259,19 +3262,28 @@ fn path_grant_target_stays_silent_when_a_path_cannot_unlock_it() {
         "路径遍历不是白名单能解开的拒绝"
     );
 
-    // 沙箱外的绝对路径：同样拒，但白名单不参战
+    // 沙箱外的绝对路径（写侧）：同样拒，但白名单不参战；
+    // 读侧按 DSH fs-sandbox 语义不受项目根围栏（读不弹审批）
     let outside = TempDir::new().unwrap();
     let far = outside.path().join("data.txt");
     assert!(ex
         .check_permission(
-            "read_file",
-            &serde_json::json!({"path": far.to_string_lossy()})
+            "edit_file",
+            &serde_json::json!({"path": far.to_string_lossy(), "content": "x"})
         )
         .is_some());
     assert!(
         ex.path_grant_target(&serde_json::json!({"path": far.to_string_lossy()}))
             .is_none(),
         "沙箱越界不是白名单能解开的拒绝"
+    );
+    assert!(
+        ex.check_permission(
+            "read_file",
+            &serde_json::json!({"path": far.to_string_lossy()})
+        )
+        .is_none(),
+        "只读工具不围项目根，不应弹审批/给出路径授权"
     );
 
     // 普通文件与没有路径参数的调用：无路径可授权
@@ -3345,11 +3357,12 @@ fn array_form_path_is_not_exempt_from_traversal_or_sandbox_check() {
     let temp = TempDir::new().unwrap();
     let ex = protected_ex(&temp);
 
-    // 危险路径排在数组第二位也要被拦：只查首个元素等于没查
+    // v1.0.670（DSH fs-sandbox：沙箱只约束 mutation）：遍历/沙箱外检查针对写侧
+    // 工具；只读工具读取不围栏。数组第二位同样不能豁免。
     let reason = ex
         .check_permission(
-            "read_file",
-            &serde_json::json!({"path": ["src/main.rs", "../secret"]}),
+            "edit_file",
+            &serde_json::json!({"path": ["src/main.rs", "../secret"], "content": "x"}),
         )
         .expect("数组里的路径遍历同样必须被拒");
     assert!(reason.contains("路径遍历"), "实际: {}", reason);
@@ -3358,8 +3371,8 @@ fn array_form_path_is_not_exempt_from_traversal_or_sandbox_check() {
     let far = outside.path().join("data.txt");
     let reason = ex
         .check_permission(
-            "read_file",
-            &serde_json::json!({"file_path": ["src/main.rs", far.to_string_lossy()]}),
+            "edit_file",
+            &serde_json::json!({"file_path": ["src/main.rs", far.to_string_lossy()], "content": "x"}),
         )
         .expect("数组里的沙箱外绝对路径同样必须被拒");
     assert!(reason.contains("沙箱外"), "实际: {}", reason);
@@ -3369,6 +3382,13 @@ fn array_form_path_is_not_exempt_from_traversal_or_sandbox_check() {
         .check_permission(
             "read_file",
             &serde_json::json!({"path": ["src/a.rs", "src/b.rs"]})
+        )
+        .is_none());
+    // 只读工具读项目外也不弹审批（DSH：read 不围栏）
+    assert!(ex
+        .check_permission(
+            "read_file",
+            &serde_json::json!({"file_path": far.to_string_lossy()})
         )
         .is_none());
 }

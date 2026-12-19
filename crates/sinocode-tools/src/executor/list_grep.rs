@@ -21,7 +21,8 @@ pub(super) async fn execute_list_directory(
         _ => context.working_dir.clone(),
     };
 
-    let full_path = resolve_path(&dir_path, context)?;
+    // 读取不受项目根围栏（DSH fs-sandbox：沙箱只约束写入；2026-12-19）
+    let full_path = resolve_read_path(&dir_path, context)?;
 
     let recursive = args
         .get("recursive")

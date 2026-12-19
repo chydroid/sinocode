@@ -1,3 +1,30 @@
+## [Unreleased] — 2026-12-19
+
+权限与沙箱口径对齐 DSH（`D:\develop\sinocode-ref\deepseek-harness` 的
+`dsh-fs-sandbox` / `dsh-tool-fs` / `dsh-sandbox-policy`）：文件沙箱只约束**写入类
+mutation**，读取不受项目根围栏；审批只作用于 mutation 与显式扩权。
+
+### 权限口径（参考 DSH `dsh-fs-sandbox` / `dsh-tool-fs`）
+
+- **推荐模式 `read_file` 误弹审批**：文件沙箱只约束写入类 mutation，只读工具
+  （`read_file` / `list_directory` / `search_files`）读取不围项目根。旧实现读工具复用写侧
+  `resolve_path`，读取项目根外路径返回 `PermissionDenied` → AgentLoop 转审批条
+  （2026-12-19 13:15 会话实证：推荐模式 `read_file "/tmp/ws_test.log"` 弹审批）。
+  新增 `resolve_read_path`（读取不围栏，保留 NUL/受保护文件底线；写侧仍走 `resolve_path`
+  围栏 + 审批），`permission_rejection` 对只读工具跳过沙箱外/遍历审批检查。
+- **Windows + Git Bash `/tmp` 跨工具路径不一致**：`run_command` 把 `/tmp/x` 写到
+  `%TEMP%\x`，Rust 读路径却解析成当前盘根 `D:\tmp\x`（读不到且触发审批）。`read_file`
+  读取时按 Git Bash 语义把 `/tmp/...` 映射到 `%TEMP%`；非工作区缺失路径不再做整盘
+  相似文件深搜（避免 20s 超时）。
+- **子代理并发与失败反馈**：GUI 不再手抄 Fast1/Normal3/High|Ultra4 并发表（与 core 的
+  Normal4/High8/Ultra12 脱节且每轮覆盖共享槽位，造成「回执 4 个、子代理视图只有 3 个」）；
+  超槽位时分批回执明示当前并发/等待数；子代理失败原因统一加 `[限流]/[超时]/[鉴权]/[参数]/[取消]`
+  分类与下一步建议。
+- **工具失败修复**：Windows Git Bash 下 cmd 原生程序 + POSIX 管道混合命令不再误改道
+  cmd.exe（`tasklist | grep ...` 报 `'grep' 不是内部或外部命令`）；`format` 字面词
+  （echo 文案里的 `format`）不再误判为格式化磁盘硬拒；`run_command` 混合管道与子代理并发
+  回归测试已补。
+
 ## [1.0.669] — 2026-12-18
 
 全面 bug 审计（4 个并行子代理广扫 + 主会话逐条复核，`docs/bug-audit-2026-12-18.md`
@@ -284,7 +311,6 @@ GUI `stop_preserves_unconsumed_user_steers_only`（1）/ tools `test_list_mcp_re
 顺带修掉 `gui/src-tauri/examples/e2e_test.rs` 漏填 1.0.666 新增的 `ToolContext.lsp`
 （HEAD 上 `cargo check --workspace --all-targets` 会因 example 编译失败，与本 bug 无关）。
 
-
 ## [1.0.666] — 2026-12-17
 
 ### 新功能：Agent Harness 对标 16 项改进计划全部落地（第 1–4 批）+ 大图自动降采样补齐
@@ -319,8 +345,6 @@ GUI `stop_preserves_unconsumed_user_steers_only`（1）/ tools `test_list_mcp_re
 - 输入框高度自动感知（>4 行展开、≤4 行及发送后自动收起）；压缩进度提示每 2 秒金色光线扫字动效。
 
 **验证**：各批按 SINOCODE.md 分层验证；收尾 `pwsh ./scripts/preflight.ps1` 12 项全绿，`check-wiring.ps1` 196 条接线契约 0 失败、零引用模块 28/28 基线；`cargo clippy -p sinocode-tools --all-targets -- -D warnings` 通过。
-
-
 
 ### 修复：文件树刷新误报「路径 X 逃逸了项目根目录（安全限制）」反复弹红色提示
 
@@ -688,8 +712,6 @@ mid-stream 重试的每次尝试都被 API 真实计费，旧实现只保留最�
 `usage`，重试轮用量全部漏记（少计费）。改为跨尝试累加 `prompt_tokens` /
 `completion_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens`，
 `last_inference_usage` 仍只留最后一次供锚点用。
-
-
 
 ### 第三轮审计：9 项确认缺陷落地（详见 docs/bug-audit-2026-12-14-r3.md）
 
@@ -3727,7 +3749,6 @@ P1.4 的 stable-id 修复此前只在 `precompact_for_model_switch` 调用点单
 
 验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p sinocode-core --lib`（2593 passed）、`cargo test -p sinocode-tools --lib`（790 passed / 1 ignored）、`mcp_conformance`、`check-wiring.ps1`（139/139）、`cargo metadata --locked`、GUI `npm run typecheck` / `npm run test`（621 passed）/ `npm run test:e2e`（7 passed）均通过。
 
-
 ### 复核 21 点后会话：修复批次参数哨兵、路径别名 schema 与目标状态恢复
 
 发布前再次复核 `session_202611292108397500000` 的修复后确认三处残余风险：
@@ -3765,7 +3786,6 @@ P1.4 的 stable-id 修复此前只在 `precompact_for_model_switch` 调用点单
 
 15:50 会话实证：历史配置 `max_low_output_iterations=64` 时，首轮收敛提示要等硬停阈值的一半（32 轮）才出现，前 10 轮对不存在词的重复搜索完全没干预。`low_output_nudge_checkpoint` 的 stage-0 改为 `min(max/2, 16)`：默认 `max=16` 仍是第 8 轮，历史 `max=64` 提前到第 16 轮；stage-1 与硬停阈值不变。新增断言覆盖 `max=64 → 16`、`max=32 → 16`。
 
-
 ### 复核 15:50 会话：TUI 底部栏与 Ctrl+P 修复
 
 逐条复核 `session_202611291518474370000`（15:50–16:10）后发现问题清单：
@@ -3781,7 +3801,6 @@ P1.4 的 stable-id 修复此前只在 `precompact_for_model_switch` 调用点单
 过程问题（非代码缺陷）：反复搜字面量「就续」7 次无果（应先用 UI 文案「就绪」推断）、多次声明「立即修改」却继续读文件（两次触发 Goal Gate 收尾仲裁）、两次对 bin-only crate 用 `--lib` 跑测试、凭猜测拼不存在的路径、分多次修编辑引入的类型/clippy 错误、16:05 处出现自相矛盾的按键解码推理却仍坚持错误修复方案。
 
 验证：`cargo fmt --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test -p sinocode-core --lib`（2587 通过）、`cargo test -p sinocode-cli --bin sinocode`（615 通过 / 1 忽略）、`mcp_conformance`、`check-wiring.ps1`（139 契约 0 失败）、`cargo metadata --locked` 全通过；新增/更新的状态段、键盘协议门控、压缩摘要剥离记忆注入块测试均通过。注：`cargo test --workspace --lib --bins` 在本机遇到系统页面文件不足（`os error 1455`），分 crate 跑全绿，非代码回归。
-
 
 ### 修复：未发送的输入在重启/更新后消失（GUI + TUI）
 
@@ -8091,8 +8110,6 @@ tool_result）与 `.json` 事件交叉核对，避免把事件展示层的截断
 
 ## [1.0.547] — 2026-11-04
 
-
-
 发布 1.0.546 后的根因修复：流式工具参数被截断后，不再被「补全」成合法却缺参的残缺对象，改为整批失败化并给模型精确回执，打断无限重试死循环。对标 Pi `parseToolCallArguments`（`packages/ai/src/utils/json-parse.ts:106`）与 `agent-loop.ts` 对 `stopReason=length` 的整批处理。
 
 ### 背景（会话实证 `session_202611042048359350000`）
@@ -8273,8 +8290,6 @@ tool_result）与 `.json` 事件交叉核对，避免把事件展示层的截断
 - **选定模型触达：显式前缀优先路由**（`crates/sinocode-models/src/router.rs::find_provider_for_model`）：设置页/顺序链保存带前缀口径（`AGNES/agnes-3.0-flash` = AGNES 提供商的 agnes-3.0-flash），但路由候选匹配只按整串认领——整串被其他提供商认领（或认领失败进冷却）时，请求带着前缀整串发给 API 或静默落到默认提供商的兜底模型，选定的模型从未真正触达。现在路由增加**第零轮：显式前缀优先**——前缀是已注册提供商且它认领裸名时，剥掉归属提供商前缀直发该提供商（用户显式意图高于污染式整串认领）。**边界（用户 11-02 追加要求）**：人工添加的模型名本身带提供商样式前缀（如 0.5折模型 下的 `magpie/dots3/dots3-note-prev`）是模型身份的一部分——第零轮剥掉的只是归属提供商自己的前缀，其余部分完整保留并原样送达该提供商，绝不因前缀同名被劫持到其他提供商（`chat_with_model` 保持整串认领、不做前缀解释，名称原样发 API）；目录本身带斜杠的模型（`magpie/*`、`OpenRouter/...`）不受影响。
 - **内置 ripgrep 解析修复**（`crates/sinocode-tools/src/executor/args_truncate.rs`）：`.cargo/config.toml` 锁定 GNU 目标后测试/开发二进制多出一层三元组目录（`deps→debug→x86_64-pc-windows-gnu→target→仓库根` = 4 层父跳），向上查找 `resources/bin` 的旧边界 `0..4` 恰好够不到仓库根，内置 rg 解析失败（tools 测试 `bundled_ripgrep_resolves_in_repo_tree` 实测红）。边界放宽到 6 层，平铺与三元组两种布局都覆盖。
 - 附带说明：该会话中兜底模型返回的空正文（`"
-
-
 
 "`）未构成死循环（回合最终成功产出），空响应的失败分类属后续改进项，不在本批。
 
@@ -9131,8 +9146,6 @@ TUI 审批提示修复与 GUI / CLI / TUI 三端权限·沙箱设置互通，均
 - GUI：`npm test`（vitest）370 passed / 1 skipped，`npx tsc --noEmit` 与 `npm run build` 通过；新增 `ProviderKeyPool.test.tsx` 覆盖编号、单行编辑隔离、删行保序、掩码切换、env 未设置告警，以及对话框凭据池的三态语义（env 名池始终下发含空数组，明文池空时传 null 不动已有 key）。
 - `scripts/check-file-sizes.ps1`：448 个文件通过（8 个预警均低于 6000 行上限，Settings.tsx 5256 行）。
 - 未能做：浏览器级 UI 实测。`gui/e2e/smoke.spec.ts`（Playwright）在本机四个用例全部挂在既有的 mock-tauri 缺陷上（页面快照为「应用发生错误」/ `Cannot read properties of undefined (reading 'currentWindow')`），与本功能无关，但意味着界面上只做到了类型检查与单测。
-
-
 
 ## [1.0.497] — 2026-10-22
 
@@ -10675,7 +10688,6 @@ Final → Done。任务带着一个**从未执行的命令**「假完成」（�
 
 测试：cncoder-cli 55 全过、cncoder-tools 560 全过（含 permission_mode 新句柄）、
 cargo check 零错误；clippy 无新增告警。
-
 
 ### 修复：市场安装插件「成功却不可见」双根因
 
@@ -12608,8 +12620,6 @@ provider，网关排队/限流 → 每次推理死等满 240s 才判死，3~4 �
 
 ## [1.0.430] — 稳定性期三项检查：缓存修复、工具可靠性、19 条新测试
 
-
-
 ### Summary of changes
 
 功能进入稳定期，本轮不再加功能，而是**回头检查**。三项检查各找出真实缺陷，
@@ -14075,7 +14085,6 @@ error[E0107]: struct takes 3 generic arguments but 2 were supplied
   - 启动/安装/启用时做一次性 schema 预热（拉起→list_tools→写缓存→立即停止），保证首轮对话就能看到工具；停用、卸载、reload、配置增删均与按需中枢全量同步。设置面板 MCP 行新增「按需·空闲 / 按需·运行中 / 已停用」徽标与蓝色空闲状态点，`get_mcp_server_status` 合并实时连接与空闲条目（工具数取磁盘缓存）。
   - 顺带修复 MCP 分发按 `server_name` 精确匹配的历史缺陷：客户端保存原始名（如 "Tavily Search"）而 mcp\__ 前缀里是规范化名（`Tavily_Search`），含空格/特殊字符的服务器此前实时分发永远命中不了；快/慢两条匹配路径统一改为规范化后比较。
 
-
 - **搜索主用内置 ripgrep 15.2.0 并升级 `--json` 结构化输出**（对齐 Claude Code/Codex 内置 rg 的确定性检索路线）。
   - 安装包随附官方 15.2.0 `rg.exe`：Tauri NSIS 打入 `resources/bin/`，CLI zip 在 `cncoder.exe` 同级 `bin/` 布局；解析优先级 `CNCODER_RG_PATH` 环境变量 → exe 同级 `bin/rg` → 向上 4 级祖先 `resources/bin/rg`（同时覆盖安装态与开发态仓库根）→ PATH 系统 rg 兜底。
   - search_files 改用 `rg --json` 流解析（path/line_number/lines.text 与 error 消息），输出仍归一为 `相对路径:行号:内容`，规避路径含冒号、二进制文件等文本模式歧义；既有 `--max-count=50`、10M 文件大小、忽略 glob、非法正则自动降级字面量、100 行/50000 字符截断全部保留。
@@ -14134,7 +14143,6 @@ error[E0107]: struct takes 3 generic arguments but 2 were supplied
   - **验证**：workspace `cargo check` 零警告；全量测试绿（cncoder-core 2021 / cncoder-tools 316 含 3 项新增 / gui 28 / cli 46 / server 31 等，共 13000+ 断言 0 失败）。
 
 ## [CLI/GUI 1.0.405] - 2026-09-29
-
 
 ### Summary of changes
 

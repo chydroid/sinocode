@@ -560,8 +560,20 @@ impl ToolExecutor {
 
         // 路径安全检查（对带路径参数的文件操作工具）——即使用户已授权也必须通过
         // 覆盖所有常见路径参数名：file_path/path/file、source/destination（move_file 等）
+        //
+        // v1.0.670（参考 DSH dsh-fs-sandbox / dsh-tool-fs）：文件沙箱只约束写入，
+        // 只读工具（read_file / list_directory / search_files）读取不受项目根围栏，
+        // 也不因 `..` 触发审批；仅保留受保护文件（.env 等）底线。2026-12-19 13:15
+        // 会话实证：推荐模式下 read_file `/tmp/ws_test.log` 被「路径超出项目范围」拦下
+        // 并弹审批条（用户被迫点始终允许），根因就是读工具误用写入路径门。
+        let read_only_path_tool = Self::is_read_only_path_tool(tool_name);
         for file_path in Self::path_arg_values(args) {
-            if let Some(reason) = self.check_path_permission(file_path) {
+            let reason = if read_only_path_tool {
+                self.check_read_path_permission(file_path)
+            } else {
+                self.check_path_permission(file_path)
+            };
+            if let Some(reason) = reason {
                 return Some(reason);
             }
         }
@@ -584,12 +596,13 @@ impl ToolExecutor {
         }
 
         // 4.5 沙箱外绝对路径检查（v1.0.536 自 check_path_permission 迁入，
-        // 移到授权短路**之后**）：非全权模式下绝对路径必须在项目根内，但用户
-        // 显式批准可以触达——「本次允许/本会话允许」把工具名写进
-        // `runtime_overrides` 后再走本函数时已被上面的短路放行（`resolve_path`
-        // 的已授权分支同样允许根外文件，两处语义对齐）。此前该检查排在短路
-        // 之前，`grant_can_unblock` 永远为 false，各端审批界面亮不出拒绝文案
-        // 承诺的「本次允许」，仓库外绝对路径读取无条件失败（TUI 实测）。
+        // 移到授权短路**之后**）：非全权模式下**写类**工具（edit_file 等）的
+        // 绝对路径必须在项目根内，但用户显式批准可以触达——「本次允许/本会话允许」
+        // 把工具名写进 `runtime_overrides` 后再走本函数时已被上面的短路放行
+        // （`resolve_path` 的已授权分支同样允许根外文件，两处语义对齐）。
+        // v1.0.670（参考 DSH dsh-fs-sandbox / dsh-tool-fs）：文件沙箱只约束
+        // mutation，只读工具（read_file / list_directory / search_files）读取
+        // 不围项目根，因此这里跳过它们（`resolve_read_path` 执行期也不再因根外拒绝）。
         // 路径遍历与受保护文件两道底线不受影响（仍在短路之前的
         // `check_path_permission` 里）；allow 规则（[s] 始终允许）也解不开
         // 本项——持久规则不应在用户看不见的时候静默打开沙箱边界。
@@ -600,7 +613,7 @@ impl ToolExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .as_str()
             == "full";
-        if !is_full_permission_mode {
+        if !is_full_permission_mode && !read_only_path_tool {
             let working_dir = PathBuf::from(&self.context.working_dir);
             let normalized_working = strip_verbatim_prefix(&normalize_path(&working_dir));
             for file_path in Self::path_arg_values(args) {
@@ -698,6 +711,26 @@ impl ToolExecutor {
             relative_to_root == protected_trimmed
                 || relative_to_root.starts_with(&format!("{}/", protected_trimmed))
         })
+    }
+
+    /// 该工具是否属于「只读路径工具」：读取不受项目根围栏（DSH fs-sandbox 语义，
+    /// 沙箱只约束 mutation）。写入/编辑（edit_file / delete_file / move_file 等）不在内。
+    pub(super) fn is_read_only_path_tool(tool_name: &str) -> bool {
+        matches!(
+            crate::types::resolve_tool_name(tool_name),
+            "read_file" | "list_directory" | "search_files"
+        )
+    }
+
+    /// 只读路径工具的准入检查：只保留受保护文件底线（.env / .ssh 等）。
+    ///
+    /// 读取类工具不再因绝对路径在项目根外或 `..` 弹审批（DSH 无读围栏）；
+    /// 与 `resolve_read_path` 执行期检查同一口径，避免预检弹窗而执行放行/反之。
+    pub(super) fn check_read_path_permission(&self, file_path: &str) -> Option<String> {
+        if self.protected_path_hit(file_path).is_some() {
+            return Some(format!("访问受保护文件被拒绝: {}", file_path));
+        }
+        None
     }
 
     /// 检查文件路径是否会触发权限拒绝

@@ -362,8 +362,12 @@ impl SubagentManager {
     }
 
     /// 构造一个「未产出」的失败子代理结果（join 失败/执行错误等占位用）。
+    ///
+    /// v1.0.670：失败原因统一过 [`enrich_failure_reason`]，把「限流/超时/鉴权/参数」
+    /// 这类可恢复失败标成 `[分类]` 并附上可执行的下一步。此前父代理只看到
+    /// 「推理超时/无响应」，于是原样整批重派、再次限流（2026-12-17 会话实证）。
     pub(super) fn make_failed_subagent(name: String, err: String) -> SubagentResult {
-        SubagentResult {
+        let mut failed = SubagentResult {
             id: uuid::Uuid::new_v4().to_string(),
             name,
             agent_type: SubagentType::General,
@@ -378,7 +382,11 @@ impl SubagentManager {
             files_written: Vec::new(),
             write_failures: 0,
             structured: None,
+        };
+        if let Some(raw) = failed.error.clone() {
+            failed.error = Some(enrich_failure_reason(&raw));
         }
+        failed
     }
 
     /// 为指定配置合成「未执行」失败结果：沿用预生成的 id，保证父层按 id 对账。

@@ -157,6 +157,69 @@ const _: () = assert!(SUBAGENT_BATCH_WALL_SECS + 600 <= crate::agent::TOOL_PHASE
 const _: () = assert!(SUBAGENT_CHUNK_IDLE_SECS > 0);
 const _: () = assert!(SUBAGENT_TOOL_TIMEOUT_SECS > 0);
 
+/// v1.0.670：给子代理失败原因加「分类 + 可执行下一步」（纯函数，幂等）。
+///
+/// # 为什么需要
+/// 父代理看到子代理失败时，唯一的信息就是 `error` 文本。此前它只是一句
+/// 「推理超时/无响应」或原样的 provider 报错，父代理据此**原样整批重派**，随后再次
+/// 限流、再次超时（2026-12-17 会话 `session_202612172137472360001` 与 2026-12-18
+/// 批量任务实证）。这里不加协议字段、不改成功判定，只在文案前标 `[分类]`、后接一句
+/// 该做什么：限流→缩小并发/等待；超时→拆小任务；鉴权→先修凭据；参数→按点名字段
+/// 修正；取消→不要重派。
+///
+/// 幂等：已带 `[分类]` 前缀的文案原样返回，重复经过两个调用点也不会叠前缀。
+pub fn enrich_failure_reason(message: &str) -> String {
+    let raw = message.trim();
+    if raw.is_empty() || raw.starts_with('[') {
+        return message.to_string();
+    }
+    let lower = raw.to_lowercase();
+    let (class, hint) = if ["429", "rate limit", "限流", "too many requests", "quota"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        (
+            "限流",
+            "建议：不要立刻整批重派；先缩小任务数（一次 1~2 个）或等 1~2 分钟再试，\
+             必要时降低并发档位。",
+        )
+    } else if ["推理超时", "无响应", "timed out", "timeout", "静默"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        (
+            "超时",
+            "建议：把该子任务拆小（限定目录/文件数）后重派，或用 run_command 起后台作业\
+             再轮询；同一参数原样重派大概率再次超时。",
+        )
+    } else if ["401", "403", "auth", "unauthorized", "api key", "鉴权"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        (
+            "鉴权",
+            "建议：检查该 provider 的 API Key / 冷却状态，换用可用模型或修复凭据后再派；\
+             原样重派不会自行恢复。",
+        )
+    } else if ["400", "invalid", "not supported", "mode is required"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        (
+            "参数",
+            "建议：按错误里点名的字段/取值域修正参数后重试，不要原样重派（服务端会稳定拒绝）。",
+        )
+    } else if lower.contains("取消") || lower.contains("cancel") {
+        (
+            "取消",
+            "建议：这是用户或批次预算触发的中止，无需重派同一任务；确需结果时先征询用户。",
+        )
+    } else {
+        return message.to_string();
+    };
+    format!("[{}] {} {}", class, raw, hint)
+}
+
 // ── 各类子代理资源预算 ──
 // v1.0.412：max_tokens 提升为**模型上下文窗口（设置项 general.context_window）的 90%**，
 // 由调用方通过 compute_subagent_token_budget() 动态计算。

@@ -793,16 +793,22 @@ async fn send_message_impl(
 
     // 设置子代理管理器（使 task/Review/Simplify 工具可用）
     {
-        // v1.0.410：努力级别真实接线——按 agent_effort_level 调整子代理并发
-        // （Fast=1 串行，Normal=3，High/Ultra=4 硬上限），随后 clone 给本轮 agent。
+        // v1.0.670：并发度改由 core 的 resolve_parallel_concurrency 统一解析
+        // （effort 基线 Fast1/Normal4/High8/Ultra12 × 性能档位），随后 clone 给本轮 agent。
+        //
+        // 【回归根因】v1.0.410 起这里手抄过一张表（Fast=1 / Normal=3 / High|Ultra=4），
+        // 与 core 的策略完全脱节：
+        //   · core 文档与测试承诺 Normal=4、High=8、Ultra=12（v1.0.425 接线），
+        //     走到 GUI 却被压成 3 / 4 / 4，「切档位放大并发」在 GUI 上从未生效；
+        //   · 更严重的是这里覆盖的是**共享** manager 的 AtomicUsize——同一会话派出的
+        //     并行子代理会按第一个调用解析出的值（3）占槽，而后续每轮又把它覆盖回去，
+        //     直到子代理层下一批 `refresh_concurrency_from_perf_tier()` 前无人纠正。
+        // 2026-12-19 10:40 会话实证：回执写着「已派出 4 个子代理」，1 分钟后模型再派
+        // 一个探测任务却报「并发上限 3 个」，两条文案自相矛盾。
+        // 现在 GUI 与 CLI（repl/setup.rs）、core（set_agent_effort_level）共用同一解析。
         let effort_concurrency = {
             let cfg = state.config.read().await;
-            match &cfg.agent.agent_effort_level {
-                sinocode_models::effort::EffortLevel::Fast => 1,
-                sinocode_models::effort::EffortLevel::Normal => 3,
-                sinocode_models::effort::EffortLevel::High
-                | sinocode_models::effort::EffortLevel::Ultra => 4,
-            }
+            resolve_effort_concurrency(&cfg.agent.agent_effort_level)
         };
         // set_max_concurrent 取 &self（内部 AtomicUsize），读锁即可；
         // 与后续 execute_parallel 共享同一原子，热改即时可见。
@@ -2713,6 +2719,19 @@ pub(crate) struct SubagentInfoDto {
     elapsed_secs: u64,
 }
 
+/// GUI 与 core 共用的子代理并发度解析（v1.0.670）。
+///
+/// 抽成函数而非内联，是为了让回归测试能直接对照
+/// `sinocode_core::subagent::resolve_parallel_concurrency`：此前这里手抄的
+/// Fast1 / Normal3 / High|Ultra4 表与 core 的 Normal4 / High8 / Ultra12 脱节，
+/// 并且每轮 `send_message` 都会拿它覆盖**共享** SubagentManager 的 AtomicUsize。
+pub(crate) fn resolve_effort_concurrency(level: &sinocode_models::effort::EffortLevel) -> usize {
+    sinocode_core::subagent::resolve_parallel_concurrency(
+        level.clone(),
+        Some(sinocode_core::perf::current_tier()),
+    )
+}
+
 /// 列出当前活跃的子代理
 #[tauri::command]
 pub(crate) async fn list_subagents(
@@ -3307,5 +3326,40 @@ mod project_root_drift_tests {
             !flat.contains("state.project_root.write()"),
             "装配期不得回写 state.project_root：本窗口的根只由 set_config 写入"
         );
+    }
+}
+
+#[cfg(test)]
+mod subagent_effort_tests {
+    use super::*;
+    use sinocode_models::effort::EffortLevel;
+
+    /// v1.0.670 回归：GUI 不能再用自抄的并发表。
+    ///
+    /// 2026-12-19 10:40 会话实证：回执「已派出 4 个子代理」之后，同一批次再派一个
+    /// 却报「并发上限 3 个」——旧表把 Normal 写成 3，与 core 的
+    /// `resolve_parallel_concurrency`（Normal4 / High8 / Ultra12）以及提示词里
+    /// 「default 4, up to 8/12」的承诺都不一致，且每轮重建 AgentLoop 都重新覆盖
+    /// 共享 AtomicUsize。这里断言两者逐档相等，杜绝再次漂移。
+    #[test]
+    fn gui_effort_concurrency_matches_core_policy() {
+        for level in [
+            EffortLevel::Fast,
+            EffortLevel::Normal,
+            EffortLevel::High,
+            EffortLevel::Ultra,
+        ] {
+            assert_eq!(
+                resolve_effort_concurrency(&level),
+                sinocode_core::subagent::resolve_parallel_concurrency(
+                    level.clone(),
+                    Some(sinocode_core::perf::current_tier())
+                ),
+                "GUI 并发解析必须与 core 策略一致（{:?}）",
+                level
+            );
+        }
+        assert_eq!(resolve_effort_concurrency(&EffortLevel::Normal), 4);
+        assert_eq!(resolve_effort_concurrency(&EffortLevel::Fast), 1);
     }
 }

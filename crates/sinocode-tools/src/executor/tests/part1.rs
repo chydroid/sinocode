@@ -121,6 +121,8 @@ fn full_permission_does_not_bypass_path_traversal() {
 
 // ══════════════════════════════════════════════════════════════════
 // v1.0.438：沙箱外路径 —— 读写一律「不直接失败」
+// （v1.0.670 参考 DSH fs-sandbox：本节契约现针对**写侧** resolve_path /
+//  edit_file；只读工具读取不围项目根，不再弹审批——见 read_file_outside_*）
 //
 // 用户诉求原文：「如果是沙箱外的文件，不管是读还是写，都不能直接失败，
 // 全权情况下要直接允许，其它情况下则弹出权限请求。」
@@ -198,17 +200,19 @@ fn non_full_permission_outside_sandbox_yields_permission_denied() {
 
 #[test]
 fn check_permission_flags_outside_path_for_prompting() {
-    // 预检查侧（check_permission）也要报出来，这样能在**执行前**就弹窗，
-    // 避免白跑一次工具调用。
+    // 写侧（edit_file）预检查仍要在执行前拦截并触发审批（DSH：沙箱只围 mutation）。
     // v1.0.536：沙箱外检查自 check_path_permission 迁到 permission_rejection
     // 的授权短路之后（见该函数 4.5 步），预检查入口统一为 check_permission。
     let (ctx, target) = outside_sandbox_ctx("recommended");
     let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
-    let args = serde_json::json!({"file_path": target.to_string_lossy()});
-    let reason = ex.check_permission("read_file", &args);
+    let args = serde_json::json!({
+        "file_path": target.to_string_lossy(),
+        "content": "x"
+    });
+    let reason = ex.check_permission("edit_file", &args);
     assert!(
         reason.is_some(),
-        "非全权访问沙箱外路径时预检查应给出拦截理由（以触发权限请求）"
+        "非全权写沙箱外路径时预检查应给出拦截理由（以触发权限请求）"
     );
     let msg = reason.unwrap();
     assert!(
@@ -218,62 +222,177 @@ fn check_permission_flags_outside_path_for_prompting() {
     );
 }
 
-/// 回归（v1.0.536，用户实测 TUI 仓库外绝对路径读取无条件失败）：
-/// 沙箱外拒绝此前排在授权短路之前，`grant_can_unblock` 永远为 false，
-/// 审批条亮不出拒绝文案承诺的「本次允许」。现在必须可批准；
-/// allow 规则（[s] 始终允许）仍不得静默打开沙箱边界。
+/// v1.0.670：Windows 下 Git Bash 的 `/tmp/x` 必须映射到 `%TEMP%\x`（不是 `D:\tmp\x`）。
+///
+/// 2026-12-19 13:15 会话：`run_command` 用 `> /tmp/ws_test.log` 写日志，模型随后
+/// `read_file("/tmp/ws_test.log")` 却得到 `D:\tmp\ws_test.log` 不存在——跨工具
+/// 路径不一致导致多轮失败 + 一次无谓审批。映射后 read_file 能读到同一份文件。
 #[test]
-fn sandbox_outside_read_is_grantable() {
-    let (ctx, target) = outside_sandbox_ctx("recommended");
-    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
-    let args = serde_json::json!({"file_path": target.to_string_lossy()});
-    assert!(
-        ex.grant_can_unblock("read_file", &args),
-        "沙箱外拒绝必须可被「本次允许/本会话允许」解锁（拒绝文案承诺的按键必须存在）"
+fn read_path_maps_git_bash_tmp_on_windows() {
+    let (ctx, _) = outside_sandbox_ctx("recommended");
+    let resolved = resolve_read_path("/tmp/sinocode-read-path-test.log", &ctx).unwrap();
+    assert_eq!(
+        resolved.file_name().and_then(|n| n.to_str()),
+        Some("sinocode-read-path-test.log")
     );
-    assert!(
-        !ex.allow_rule_can_unblock("read_file", &args),
-        "allow 规则解不开沙箱外拒绝（持久规则不许静默开边界）"
-    );
+    #[cfg(windows)]
+    {
+        let actual_parent = resolved
+            .parent()
+            .expect("映射后的路径必须有父目录")
+            .canonicalize()
+            .unwrap();
+        let expected_parent = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(
+            actual_parent,
+            expected_parent,
+            "Windows 下 /tmp 应映射到 %TEMP%（Git Bash 语义），实际: {}",
+            resolved.display()
+        );
+    }
 }
 
-/// 端到端：批准（approve_once）之后，仓库外绝对路径 read_file 真的能读到内容
-/// （权限门放行 + resolve_path 已授权分支允许根外文件，两处语义对齐）。
+/// v1.0.670 端到端：`run_command`（Git Bash）写 `/tmp/x` 后，推荐模式下
+/// `read_file("/tmp/x")` 无需审批且能读到同一文件（Windows 专用）。
+#[cfg(windows)]
 #[tokio::test]
-async fn approved_outside_sandbox_read_executes() {
-    let (ctx, target) = outside_sandbox_ctx("recommended");
-    // 夹具里的「另一个」临时目录出函数即被删除，这里重建目录再写文件
-    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-    std::fs::write(&target, "outside-ok").unwrap();
+async fn read_file_posix_tmp_reads_git_bash_temp_without_approval() {
+    let (ctx, _) = outside_sandbox_ctx("recommended");
     let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
-    let args = serde_json::json!({"file_path": target.to_string_lossy()});
+    let name = format!("sinocode_tmp_read_test_{}.log", std::process::id());
+    let real_path = std::env::temp_dir().join(&name);
+    std::fs::write(&real_path, "from-bash-tmp").unwrap();
+    let posix_path = format!("/tmp/{name}");
+    let args = serde_json::json!({ "file_path": posix_path });
 
-    // 批准前：预检查拦截 + 执行返回权限拒绝错误（Agent 据此弹审批）
-    assert!(ex.check_permission("read_file", &args).is_some());
-    match ex.execute("read_file", &args).await {
-        Err(ToolError::PermissionDenied(msg)) => {
-            assert!(msg.contains("沙箱外"), "应为沙箱外拒绝，实际: {msg}");
-        }
-        other => panic!("批准前应返回权限拒绝错误，实际: {other:?}"),
-    }
-
-    // 批准（本次允许）后：预检查放行（短路）+ 执行成功
-    let _grant = ex.approve_once("read_file", None);
     assert!(
         ex.check_permission("read_file", &args).is_none(),
-        "批准后预检查应短路放行"
+        "推荐模式下 /tmp 读取不得弹审批"
     );
     let result = ex.execute("read_file", &args).await.unwrap();
     assert!(
         result.success,
-        "批准后仓库外读取应成功，实际: {:?}",
+        "应读到 Git Bash 临时目录文件: {:?}",
         result.error
     );
     assert!(result
         .content
         .as_deref()
         .unwrap_or("")
+        .contains("from-bash-tmp"));
+    let _ = std::fs::remove_file(&real_path);
+}
+
+/// v1.0.670（参考 DSH `dsh-fs-sandbox` / `dsh-tool-fs`）：读取不受项目根围栏。
+///
+/// 文件沙箱只约束写入/mutation，只读工具不因路径在项目根外或 `..` 触发审批。
+/// 2026-12-19 13:15 会话实证：推荐模式下 `read_file "/tmp/ws_test.log"` 被
+/// `PermissionDenied: 路径超出项目范围` 转成审批条，用户被迫点「始终允许」。
+#[test]
+fn read_file_outside_sandbox_needs_no_approval() {
+    let (ctx, target) = outside_sandbox_ctx("recommended");
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    let read_args = serde_json::json!({"file_path": target.to_string_lossy()});
+    assert!(
+        ex.check_permission("read_file", &read_args).is_none(),
+        "推荐模式下读项目根外文件不得触发审批（DSH：read 不围栏）"
+    );
+    assert!(
+        !ex.needs_user_approval("read_file", &read_args),
+        "read_file 是低风险只读工具，不应进入审批"
+    );
+    // 相对路径的 `..` 读取同样不触发审批
+    assert!(
+        ex.check_permission("read_file", &serde_json::json!({"file_path": "../x.txt"}))
+            .is_none(),
+        "只读工具不应因 .. 触发沙箱审批"
+    );
+    // 写侧仍受围栏：edit_file 沙箱外必须走审批
+    let write_args = serde_json::json!({
+        "file_path": target.to_string_lossy(),
+        "content": "x"
+    });
+    let reason = ex
+        .check_permission("edit_file", &write_args)
+        .expect("写沙箱外路径仍应要求审批");
+    assert!(reason.contains("项目根目录"), "实际: {reason}");
+}
+
+/// 回归（v1.0.536，用户实测 TUI 仓库外绝对路径读取无条件失败）：
+/// 写侧沙箱外拒绝必须可被「本次允许/本会话允许」解锁；allow 规则不得静默开边界。
+#[test]
+fn sandbox_outside_write_is_grantable_but_allow_rule_cannot_open_boundary() {
+    let (ctx, target) = outside_sandbox_ctx("recommended");
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    let args = serde_json::json!({
+        "file_path": target.to_string_lossy(),
+        "content": "x"
+    });
+    assert!(
+        ex.grant_can_unblock("edit_file", &args),
+        "沙箱外写拒绝必须可被「本次允许/本会话允许」解锁（拒绝文案承诺的按键必须存在）"
+    );
+    assert!(
+        !ex.allow_rule_can_unblock("edit_file", &args),
+        "allow 规则解不开沙箱外拒绝（持久规则不许静默开边界）"
+    );
+}
+
+/// 端到端：推荐模式下仓库外 read_file 无需审批直接可读；写入仍需批准。
+#[tokio::test]
+async fn outside_sandbox_read_unconfined_while_write_requires_grant() {
+    let (ctx, target) = outside_sandbox_ctx("recommended");
+    // 夹具里的「另一个」临时目录出函数即被删除，这里重建目录再写文件
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "outside-ok").unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), ctx);
+    let read_args = serde_json::json!({"file_path": target.to_string_lossy()});
+    let write_args = serde_json::json!({
+        "file_path": target.to_string_lossy(),
+        "content": "outside-written"
+    });
+
+    // 读取：推荐模式直接成功，无需审批
+    assert!(
+        ex.check_permission("read_file", &read_args).is_none(),
+        "读不围栏：预检查必须放行"
+    );
+    let result = ex
+        .execute("read_file", &read_args)
+        .await
+        .expect("仓库外读取不应返回权限错误");
+    assert!(result.success, "读取应成功，实际: {:?}", result.error);
+    assert!(result
+        .content
+        .as_deref()
+        .unwrap_or("")
         .contains("outside-ok"));
+
+    // 写入：批准前仍返回权限拒绝错误（Agent 据此弹审批）
+    assert!(ex.check_permission("edit_file", &write_args).is_some());
+    match ex.execute("edit_file", &write_args).await {
+        Err(ToolError::PermissionDenied(msg)) => {
+            assert!(
+                msg.contains("沙箱外") || msg.contains("项目根"),
+                "应为沙箱外拒绝，实际: {msg}"
+            );
+        }
+        other => panic!("批准前写应返回权限拒绝错误，实际: {other:?}"),
+    }
+
+    // 批准（本次允许）后：预检查放行（短路）+ 写执行成功
+    let _grant = ex.approve_once("edit_file", None);
+    assert!(
+        ex.check_permission("edit_file", &write_args).is_none(),
+        "批准后预检查应短路放行"
+    );
+    let result = ex.execute("edit_file", &write_args).await.unwrap();
+    assert!(
+        result.success,
+        "批准后仓库外写入应成功，实际: {:?}",
+        result.error
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside-written");
 }
 
 // ── v1.0.426 双额度模型（脚本可见额度 > 模型可见额度）────────────────────

@@ -1517,3 +1517,49 @@ async fn test_structured_output_validation_error_allows_retry() {
     let structured = result.structured.expect("修正后必须回填 structured");
     assert_eq!(structured["count"], 1);
 }
+
+/// v1.0.670：子代理失败原因必须带「分类 + 可执行下一步」，且幂等。
+///
+/// 2026-12-17 会话限流类失败只回一句「推理超时/无响应」，父代理据此原样整批重派；
+/// 参数类失败（如生图 negative_prompt 不支持）同样只回原样报错。分类话术把下一步
+/// 明确写进 error，父代理不必再靠猜。
+#[test]
+fn failure_reason_is_classified_with_next_step_and_idempotent() {
+    let limited = enrich_failure_reason("HTTP 429 Too Many Requests: rate limit reached");
+    assert!(limited.starts_with("[限流]"), "实际: {limited}");
+    assert!(limited.contains("不要立刻整批重派"), "实际: {limited}");
+    assert_eq!(
+        enrich_failure_reason(&limited),
+        limited,
+        "重复经过两个失败构造点不得叠前缀"
+    );
+
+    let timeout = enrich_failure_reason("推理超时（180s 无响应）");
+    assert!(timeout.starts_with("[超时]"), "实际: {timeout}");
+    assert!(timeout.contains("拆小"), "实际: {timeout}");
+
+    let auth = enrich_failure_reason("HTTP 401 Unauthorized: invalid api key");
+    assert!(auth.starts_with("[鉴权]"), "实际: {auth}");
+
+    let param = enrich_failure_reason(
+        "生成服务返回错误（HTTP 400）：{\"error\":{\"message\":\"negative_prompt is not supported\"}}",
+    );
+    assert!(param.starts_with("[参数]"), "实际: {param}");
+    assert!(param.contains("不要原样重派"), "实际: {param}");
+
+    let cancelled = enrich_failure_reason("用户取消");
+    assert!(cancelled.starts_with("[取消]"), "实际: {cancelled}");
+
+    // 未命中分类的文案原样返回，不硬造假归类
+    assert_eq!(
+        enrich_failure_reason("文件不存在: foo.rs"),
+        "文件不存在: foo.rs"
+    );
+
+    // 统一出口：make_failed_subagent 必须走同一分类逻辑
+    let failed = SubagentManager::make_failed_subagent(
+        "explore-1".to_string(),
+        "HTTP 429 rate limit".to_string(),
+    );
+    assert!(failed.error.as_deref().unwrap_or("").starts_with("[限流]"));
+}

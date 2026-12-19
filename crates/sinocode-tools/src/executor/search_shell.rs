@@ -30,7 +30,7 @@ pub(super) async fn execute_search_files(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let search_dir = get_optional_path_arg(args)
-            .map(|p| resolve_path(p, context))
+            .map(|p| resolve_read_path(p, context))
             .transpose()?
             .unwrap_or_else(|| std::path::PathBuf::from(&context.working_dir));
         // v1.0.462：path 不存在时给可执行引导，而不是透出 rg 的原始 IO error
@@ -78,7 +78,7 @@ pub(super) async fn execute_search_files(
     };
 
     let mut search_dir = get_optional_path_arg(args)
-        .map(|p| resolve_path(p, context))
+        .map(|p| resolve_read_path(p, context))
         .transpose()?
         .unwrap_or_else(|| PathBuf::from(&context.working_dir));
     ensure_search_path_exists(&search_dir, context)?;
@@ -423,11 +423,23 @@ pub(super) fn is_format_disk_command(cmd_normalized: &str) -> bool {
                 } else {
                     0
                 };
-                // 紧接着必须是空格，且空格后还有非空白参数
+                // 紧接着必须是空格，且后面第一项参数必须像盘符（`C:`）或 cmd 开关
+                // （`/q`、`/fs:ntfs`），不能是任意文本——v1.0.670 修复：旧实现只判
+                // 「空格后还有非空白字符」，导致 `echo "=== wiring format ==="`、
+                // `echo '--- claude plugin format ---'` 这类文案被误判成格式化磁盘并硬拒
+                // （2026-12-17 会话两条普通读取/搜索命令因此报「危险命令被阻止」）。
                 if after.get(skip) == Some(&b' ') {
                     let tail = &after[skip + 1..];
-                    let has_arg = tail.iter().any(|b| *b != b' ');
-                    if has_arg {
+                    let arg = tail
+                        .split(|b: &u8| b.is_ascii_whitespace())
+                        .find(|s| !s.is_empty())
+                        .unwrap_or(&[]);
+                    let looks_like_drive =
+                        arg.len() >= 2 && arg[0].is_ascii_alphabetic() && arg[1] == b':';
+                    let looks_like_switch = arg.len() >= 2
+                        && matches!(arg[0], b'/' | b'-')
+                        && arg[1].is_ascii_alphabetic();
+                    if looks_like_drive || looks_like_switch {
                         return true;
                     }
                 }
@@ -1437,6 +1449,99 @@ const CMD_SHADOWED_PROGRAMS: &[&str] = &[
     "timeout", "tree", "more",
 ];
 
+/// Git Bash / POSIX 才有的命令行工具名（cmd.exe 不存在或语义完全不同）。
+///
+/// 用于阻止 [`windows_cmd_dialect`] 把「cmd 原生程序 + POSIX 管道」的混合命令
+/// 整条交给 cmd.exe（见该函数内 v1.0.670 注释）。刻意收窄为常用只读/文本工具，
+/// 不放 echo/printf 这类两侧都有或易出现在参数里的词。
+const POSIX_UTILITY_PROGRAMS: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "head", "tail", "sed", "awk", "gawk", "ls", "cat", "wc", "cut",
+    "rev", "sort", "uniq", "tr", "tee", "xargs", "basename", "dirname", "touch", "rm", "cp", "mv",
+    "chmod", "chown", "ln", "readlink", "realpath", "which", "jq", "perl", "python", "python3",
+    "sleep", "find",
+];
+
+/// 逐个「命令位」检查是否使用 POSIX 专属工具（忽略引号内的文本，按 `| ; & \n`
+/// 与括号切段）。只取每段第一个词（跳过 `FOO=bar` 与重定向前缀），避免把
+/// `echo "use grep"` 这类字符串误判成管道。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn command_uses_posix_utility(command: &str) -> bool {
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for c in command.chars() {
+        if escaped {
+            // 引号外的反斜杠转义只影响下一个字符；引号内原样保留但也不参与命令位识别
+            if !in_single && !in_double {
+                current.push(c);
+            } else {
+                current.push(' ');
+            }
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if !in_single => {
+                escaped = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                current.push(' ');
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                current.push(' ');
+            }
+            '|' | ';' | '&' | '\n' | '(' | ')' if !in_single && !in_double => {
+                segments.push(std::mem::take(&mut current));
+            }
+            _ => {
+                if !in_single && !in_double {
+                    current.push(c);
+                } else {
+                    // 引号内文本不属于命令位（避免 `cmd /c "echo head"` 被误判）
+                    current.push(' ');
+                }
+            }
+        }
+    }
+    segments.push(current);
+    for segment in segments {
+        let mut tokens = segment.split_whitespace().peekable();
+        // 跳过前置 env 赋值与重定向 token
+        let first = loop {
+            let Some(tok) = tokens.peek().copied() else {
+                break None;
+            };
+            let trimmed = tok.trim_matches('"');
+            if trimmed.is_empty()
+                || trimmed.contains('=')
+                || trimmed.starts_with('<')
+                || trimmed.starts_with('>')
+                || trimmed.chars().all(|c| c.is_ascii_digit())
+            {
+                tokens.next();
+                continue;
+            }
+            tokens.next();
+            break Some(trimmed);
+        };
+        let Some(word) = first else { continue };
+        let lower = word.to_ascii_lowercase();
+        let stem = lower
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&lower)
+            .trim_end_matches(".exe");
+        if POSIX_UTILITY_PROGRAMS.contains(&stem) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 识别「高置信度的 cmd.exe 方言命令」。
 ///
 /// # 背景（2026-12-08「B: 弹窗」实证）
@@ -1460,6 +1565,15 @@ pub fn windows_cmd_dialect(command: &str) -> bool {
     }
     // POSIX/PS 专属展开语法出现时绝不改道（bash 的 `$(...)`、`${...}`、反引号）。
     if s.contains("$(") || s.contains("${") || s.contains('`') {
+        return false;
+    }
+    // v1.0.670：整条命令的任一命令位使用了 POSIX 专属工具（grep/head/tail/sed/awk/
+    // ls/cat/wc/...）时也不改道。2026-12-17 会话实证：`tasklist | grep -iE ... | head`
+    // 仅因首词 `tasklist` 在 CMD_ONLY_PROGRAMS 里就被整条交给 cmd.exe，cmd 不认 grep
+    // 与 head，直接报「'grep' 不是内部或外部命令」；`cmd //c "... " | head` 的外层
+    // `| head` 同样被 cmd 吞掉。这些命令在 Git Bash 下本来整条可用（Windows 原生
+    // exe 也在 PATH 中），只有纯 cmd 方言（无 POSIX 工具）才该改道。
+    if command_uses_posix_utility(command) {
         return false;
     }
     // `FOO=bar cmd` 是 POSIX 前缀赋值。
@@ -1668,6 +1782,28 @@ mod shell_selection_tests {
         assert!(dangerous_command_reason_for_context("echo `n", &ctx).is_none());
     }
 
+    /// v1.0.670 回归：文案里的 `format` 字面词不得触发「格式化磁盘」硬拒。
+    ///
+    /// 2026-12-17 会话两起误杀：`echo "=== wiring format ==="` 与
+    /// `echo '--- claude plugin format ---'` 都因 `format` 后跟空格 + 任意参数被
+    /// `is_format_disk_command` 判成 `format C:` 同类的磁盘操作，普通读取/搜索命令
+    /// 直接 PERMISSION_DENIED。现在只认盘符或 `/x` 开关。
+    #[test]
+    fn format_word_in_echo_is_not_disk_format() {
+        assert!(dangerous_command_reason(
+            "cd /repo && sed -n '1,5p' a.rs; echo \"=== wiring format ===\"; grep -n x Cargo.toml | head"
+        )
+        .is_none());
+        assert!(dangerous_command_reason(
+            "head -40 ~/.sinocode/skills/a/SKILL.md; echo '--- claude plugin format ---'; grep -rn \"frontmatter\" src"
+        )
+        .is_none());
+        // 真实格式化命令仍必须拦
+        assert!(dangerous_command_reason("format C: /q").is_some());
+        assert!(dangerous_command_reason("format.com /fs:ntfs D:").is_some());
+        assert!(dangerous_command_reason("format /q C:").is_some());
+    }
+
     #[test]
     fn single_ampersand_splits_command_chain_on_all_platforms() {
         // 回归：单 & 在 POSIX sh 里是后台执行分隔符（`echo ok & rm -rf /etc` 中
@@ -1721,6 +1857,34 @@ mod shell_selection_tests {
         assert!(!windows_cmd_dialect("echo $(whoami)"));
         assert!(!windows_cmd_dialect("cat file.txt | grep foo"));
         assert!(!windows_cmd_dialect("./gradlew test"));
+    }
+
+    /// v1.0.670 回归：cmd 原生程序 + POSIX 管道的混合命令不得改走 cmd.exe。
+    ///
+    /// 2026-12-17 会话实证：`tasklist | grep -iE ... | head` 因首词 tasklist 命中
+    /// CMD_ONLY_PROGRAMS 被整条交给 cmd，报「'grep' 不是内部或外部命令」；
+    /// `cmd //c "tasklist | findstr" | head` 的外层 `| head` 同样在 cmd 里失败。
+    /// 纯 cmd 方言（无 POSIX 工具）仍必须改道。
+    #[test]
+    fn cmd_dialect_detection_keeps_mixed_posix_pipelines_in_bash() {
+        assert!(!windows_cmd_dialect(
+            "tasklist | grep -iE \"cargo|rustc\" | head -20"
+        ));
+        assert!(!windows_cmd_dialect(
+            "tasklist 2>/dev/null | grep -i \"java\" | head; ls -la .sinocode/rea_analyze.log"
+        ));
+        assert!(!windows_cmd_dialect(
+            "cmd //c \"tasklist | findstr /i java\" 2>&1 | head -5; echo ---; ls -la"
+        ));
+        assert!(!windows_cmd_dialect(
+            "MSYS_NO_PATHCONV=1 cmd.exe /c \"echo ok\" | tail -3"
+        ));
+        // 引号内出现工具名不应误判（仍是纯 cmd 方言）
+        assert!(windows_cmd_dialect(
+            "start /b cmd /c \"timeout /t 15 /nobreak\" & echo ready"
+        ));
+        assert!(windows_cmd_dialect("tasklist /FI \"PID eq 32584\""));
+        assert!(windows_cmd_dialect("dir /s | findstr target"));
     }
 }
 

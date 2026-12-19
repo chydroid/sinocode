@@ -67,8 +67,8 @@ impl ToolExecutor {
             return Some(format!("{}:{}{}", tool_name, args_part, mode));
         };
 
-        // 【关键】与工具执行同基准：先按 context.working_dir 解析
-        let resolved = resolve_path(path_arg, context).ok()?;
+        // 【关键】与工具执行同基准：只读缓存键也走只读解析（读不围项目根）
+        let resolved = resolve_read_path(path_arg, context).ok()?;
         let mtime = std::fs::metadata(&resolved)
             .and_then(|m| m.modified())
             .ok()

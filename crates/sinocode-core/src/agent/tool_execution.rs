@@ -1292,19 +1292,33 @@ impl AgentLoop {
         // 2026-11-29 修正：模型把调度指令原样复述给用户（「按指示不空转轮询…
         // 本轮结束，等待子代理结果」），用户误以为会话已结束。现在把调度说明明确
         // 标为「内部提示，不要写进给用户的回复」，并给出唯一允许的对外话术。
+        // v1.0.670：任务数超过当前可用槽位时会由子代理层自动分批，此刻只有
+        // `available_slots` 个真正进入运行态（子代理视图也只列活跃项）。旧占位只写
+        // 「已派出 N 个」，与视图里同时出现的个数对不上——2026-12-19 10:40 会话
+        // 「回执写 4 个、视图只有 3 个」就是这一类（那次并发上限被 GUI 手抄表压成 3）。
+        // 超出时明确写出分批，避免再被当成丢任务。
+        let batch_note = if task_count > available_slots {
+            format!(
+                "（当前并发上限 {}：其中 {} 个立即运行，其余 {} 个在本批内自动分批继续）",
+                max_tasks,
+                available_slots,
+                task_count - available_slots
+            )
+        } else {
+            String::new()
+        };
         let placeholder = format!(
-            "已派出 {} 个子代理并行执行（批次 {}），它们在后台运行；\
+            "已派出 {task_count} 个子代理并行执行{batch_note}（批次 {batch_id}），它们在后台运行；\
              全部完成后结果会自动回填到本条工具结果，并自动继续当前任务。\n\n\
              【内部调度提示 — 只给你自己看，不要写进给用户的回复】\
              立即结束本轮回复，不要马上调用 read_tool_result，也不要用 Start-Sleep 等方式空转等待：\
              子代理通常需数分钟，现在查询只能拿到「运行中 k/N」占位，白烧轮次与 token。\
-             只有确需确认进度时才用 read_tool_result(tool_call_id=\"{}\")：\
+             只有确需确认进度时才用 read_tool_result(tool_call_id=\"{batch_id}\")：\
              运行中返回「已完成 k/N」与各子代理状态，完成后返回聚合结果；请勿猜测其它 id。\
              若本轮还有不依赖这些结论的独立工作，可继续推进。\n\n\
-             【给用户的回复】只说一句简短进度说明，例如「已派出 {} 个子代理在后台审查，\
+             【给用户的回复】只说一句简短进度说明，例如「已派出 {task_count} 个子代理在后台审查，\
              结果稍后自动汇总」。不要复述上面的调度提示（轮询、token、结束本轮等），\
-             也不要说「本轮结束」——用户会误以为会话已结束。",
-            task_count, batch_id, batch_id, task_count
+             也不要说「本轮结束」——用户会误以为会话已结束。"
         );
         Ok(sinocode_tools::types::ToolExecutionResult::success(
             "run_subagents_parallel",

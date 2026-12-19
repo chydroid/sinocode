@@ -18,7 +18,8 @@ pub(super) async fn execute_read_file(
         return uri_result;
     }
 
-    let full_path = resolve_path(file_path, context)?;
+    // 读取不受项目根围栏（DSH fs-sandbox：沙箱只约束写入；2026-12-19）
+    let full_path = resolve_read_path(file_path, context)?;
 
     // ── 参数解析前置（offset/limit/start_line/end_line）：供大文件预检与行切片使用 ──
     // 支持 offset/limit 按行读取（0-based）；同时兼容 start_line/end_line（1-based），
@@ -559,7 +560,18 @@ async fn read_image_file(
         .map_err(|e| file_io_error("read_file", "读取图片", &display_path, &e))?;
 
     // 超限时先尝试降采样；降采样后仍超限才拒绝（3 MB 常量语义不变）。
-    let (bytes, media_type, downsample_note) = if meta.len() > IMAGE_READ_MAX_BYTES {
+    // 尺寸上限不能只看压缩体积：纯色 12000×12000 PNG 压缩后只有几百 KB，
+    // 原样下发会绕过 IMAGE_MAX_DIMENSION / IMAGE_MAX_PIXELS 契约（provider 单图
+    // 边长上限会 400 整轮）。解码探针同步执行，但读数已被 64 MB 硬上限约束，
+    // 典型图解码在几十毫秒量级。
+    let needs_downsample = meta.len() > IMAGE_READ_MAX_BYTES
+        || image::load_from_memory(&raw)
+            .map(|img| {
+                img.width().max(img.height()) > IMAGE_MAX_DIMENSION
+                    || (img.width() as u64 * img.height() as u64) > IMAGE_MAX_PIXELS
+            })
+            .unwrap_or(false);
+    let (bytes, media_type, downsample_note) = if needs_downsample {
         let raw_for_task = raw;
         let (bytes, out_media_type, note) =
             tokio::task::spawn_blocking(move || downsample_image(&raw_for_task, media_type))
@@ -1196,6 +1208,17 @@ pub(crate) fn find_similar_files_deep(path: &Path, search_root: &str) -> Vec<Str
         Some(normalize_path(working))
     };
 
+    // v1.0.670：DSH 语义下读工具不再被项目根拦下，任意不存在的项目外路径
+    // （如 `/definitely/not/exists.txt` → `C:\definitely\...`）会走到这里。
+    // 旧逻辑找不到祖先就回退到盘符根 `C:\` 做 4 层 DFS / `rg --files`，会扫整盘
+    // 直到 20s 超时（工具测试 ok_reflects_tool_success / output_is_not_duplicated
+    // 实测超时）。项目外目标只保留同目录浅扫描（上面已做），不做项目树深搜。
+    let inside_working = working_norm.as_ref().is_some_and(|w| {
+        !w.as_os_str().is_empty() && super::format_helpers::path_lexically_within(path, w)
+    });
+    if !inside_working {
+        return Vec::new();
+    }
     // 搜索根：工作目录（若可达）否则目标最近存在的祖先目录
     let search_base = if let Some(w) = &working_norm {
         if path.starts_with(w) || w.starts_with(path.parent().unwrap_or(w)) {

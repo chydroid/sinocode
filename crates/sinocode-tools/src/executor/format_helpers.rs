@@ -509,6 +509,10 @@ pub(super) fn strip_prefix_compat(full: &Path, root: &Path) -> Option<PathBuf> {
 ///
 /// 对于绝对路径：如果路径在 working_dir 内，自动转为相对路径处理；
 /// 如果在 working_dir 外，拒绝访问。
+///
+/// 这是**写类工具**（edit_file 等）的围栏入口；只读工具（read_file /
+/// list_directory / search_files）按 DSH `fs-sandbox` 语义走
+/// [`resolve_read_path`]（读取不围项目根）。
 pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
     // 安全加固：拒绝包含 NUL 字节 (\0) 的文件名
     //
@@ -811,6 +815,120 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
             "访问受保护文件被拒绝: {}",
             file_path
         )));
+    }
+
+    Ok(full_path)
+}
+
+/// Windows + Git Bash 的 `/tmp` 路径映射（读取用；Unix 原样返回 `None`）。
+///
+/// Git Bash 把 `/tmp` 挂到 `%TEMP%`（实测 `C:\Users\<user>\AppData\Local\Temp`，
+/// `cygpath -w /tmp` 同结果）。Rust 标准库在 Windows 上却会把 `/tmp/x` 解析到
+/// **当前工作盘根** `D:\tmp\x`，导致 `run_command` 写入 `/tmp/x` 后
+/// `read_file("/tmp/x")` 永远找不到（2026-12-19 13:15 会话反复踩中）。
+/// 只做读取映射；写入/编辑仍走 [`resolve_path`] 的围栏与审批。
+fn map_git_bash_tmp_path(file_path: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let trimmed = file_path.trim();
+        let temp = std::env::temp_dir();
+        if trimmed == "/tmp" || trimmed == "/tmp/" {
+            return Some(temp);
+        }
+        if let Some(rest) = trimmed.strip_prefix("/tmp/") {
+            if rest.is_empty() {
+                return Some(temp);
+            }
+            // 保留子路径（`/tmp/a/b.log`），逐段 join 而非把 `/` 解释成根
+            let mut mapped = temp;
+            for part in rest.split('/').filter(|p| !p.is_empty()) {
+                mapped.push(part);
+            }
+            return Some(mapped);
+        }
+        let _ = temp;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file_path;
+        None
+    }
+}
+
+/// 只读工具（read_file / list_directory / search_files）的路径解析。
+///
+/// 参考 DSH `dsh-fs-sandbox` / `dsh-tool-fs` 的权限模型（2026-12-19）：
+/// **文件沙箱只约束写入类操作，读取保持不受项目根限制**（read-only 模式拒绝的是
+/// 一切 mutation，读取/list/stat 照常工作；workspace-write 也只围写）。旧实现让
+/// 读工具与 `edit_file` 共用 [`resolve_path`]，读到项目根外路径（或 Windows 下
+/// `/tmp/...` 这种被解析到项目根外的路径）就返回 `PermissionDenied`，AgentLoop
+/// 把它当「需要用户审批」弹窗——2026-12-19 13:15 会话实证：推荐模式下
+/// `read_file "/tmp/ws_test.log"` 被「路径超出项目范围」拦下并弹出审批条，用户
+/// 被迫点「始终允许」写入 trusted_tools.json。
+///
+/// 语义：
+/// - 相对路径按 `context.working_dir` 解析；绝对路径原样规范化（去 verbatim 前缀）；
+/// - 读路径**不**要求位于项目根内，也不再因 `..` 弹审批（与 DSH 读取不围栏一致）；
+/// - 仍保留 NUL 拒绝与受保护文件（`.env` 等）底线；`full` 模式放行受保护文件
+///   （与 `resolve_path` 的 v1.0.437 口径一致）；
+/// - 写入/编辑仍走 [`resolve_path`]（保留项目根围栏与审批流）。
+pub(crate) fn resolve_read_path(file_path: &str, context: &ToolContext) -> ToolResult<PathBuf> {
+    if file_path.contains('\0') {
+        return Err(ToolError::InvalidArguments {
+            tool: "resolve_path".to_string(),
+            message: format!("文件路径包含非法 NUL 字节: {:?}", file_path),
+        });
+    }
+
+    let path = Path::new(file_path);
+    let working_dir = PathBuf::from(&context.working_dir);
+    let base = if working_dir.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_default()
+    } else {
+        working_dir.clone()
+    };
+    // Windows + Git Bash（默认 shell）：`run_command` 把 `/tmp/x.log` 写到 Git Bash 的
+    // 临时目录（= `%TEMP%`），而 Rust `Path` 会把 `/tmp/x.log` 当成当前盘根下的
+    // `D:\tmp\x.log`。2026-12-19 13:15 会话实证：模型用后台命令重定向
+    // `> /tmp/ws_test.log`，再 `read_file("/tmp/ws_test.log")` 却拿到
+    // `D:\tmp\ws_test.log` 不存在，反复用 bash 读日志。这里按 Git Bash 语义映射，
+    // 让跨工具路径一致（DSH 的 fs 后端同样由同一执行世界解析路径）。
+    let posix_temp = map_git_bash_tmp_path(file_path);
+    let full_path = if let Some(temp_path) = posix_temp {
+        strip_verbatim_prefix(&normalize_path(&temp_path))
+    } else if path.is_absolute() {
+        strip_verbatim_prefix(&normalize_path(path))
+    } else {
+        let joined = normalize_path(&base.join(path));
+        if joined.as_os_str().is_empty() {
+            base
+        } else {
+            strip_verbatim_prefix(&joined)
+        }
+    };
+
+    // 受保护文件底线：与 resolve_path 同口径（按相对项目根的路径比较；full 放行）
+    let full_permission = context
+        .permission_mode
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_str()
+        == "full";
+    if !full_permission {
+        let root_normalized = strip_verbatim_prefix(&normalize_path(&working_dir));
+        let relative_to_root = strip_prefix_compat(&full_path, &root_normalized)
+            .unwrap_or_else(|| full_path.clone())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if ToolExecutor::is_protected_file_hit(false, &context.protected_files, &relative_to_root)
+            && !context.is_path_allowlisted(&full_path.to_string_lossy())
+        {
+            return Err(ToolError::PermissionDenied(format!(
+                "访问受保护文件被拒绝: {}",
+                file_path
+            )));
+        }
     }
 
     Ok(full_path)

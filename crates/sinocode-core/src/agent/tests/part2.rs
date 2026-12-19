@@ -8094,6 +8094,8 @@ async fn wait_agent_unknown_id_reports_failure_with_live_ids() {
 #[tokio::test]
 async fn list_agents_reports_capacity() {
     let mut agent = create_test_agent(MockProvider::new());
+    // v1.0.670：注入前先定档位——set_subagent_manager 会按努力级别重算并发度
+    agent.set_agent_effort_level(AgentEffortLevel::Normal);
     let provider: Arc<dyn sinocode_models::provider::ModelProvider> = Arc::new(MockProvider::new());
     let executor = Arc::new(ToolExecutor::new(
         Arc::new(ToolRegistry::default()),
@@ -8120,7 +8122,91 @@ async fn list_agents_reports_capacity() {
         serde_json::json!(manager.max_concurrent()),
         "{structured}"
     );
+    // v1.0.670：容量必须等于 effort 策略值，而不是 SubagentManager::new 的默认值
+    assert_eq!(
+        structured["limit"],
+        serde_json::json!(crate::subagent::resolve_parallel_concurrency(
+            AgentEffortLevel::Normal,
+            Some(crate::perf::current_tier())
+        )),
+        "list_agents 报出的容量必须与 resolve_parallel_concurrency 一致: {structured}"
+    );
     assert!(structured["agents"].is_array(), "{structured}");
+}
+
+/// v1.0.670 回归：反复 `派生 → 按 effort 解析 → 注入` 必须收敛到同一并发度。
+///
+/// 这是 GUI 每轮重建 AgentLoop 的真实路径（`send_message` 里注入共享 manager 的
+/// 同一个 Arc 副本）。2026-12-19 10:40 会话实证：回执写着「已派出 4 个子代理」，
+/// 同一批次后续再派一个却报「并发上限 3 个」——GUI 手抄的 Fast1/Normal3/High|Ultra4
+/// 覆盖表与 core（Normal4/High8/Ultra12）脱节，且每轮都重新覆盖共享 AtomicUsize。
+#[tokio::test]
+async fn set_subagent_manager_applies_effort_policy_repeatedly() {
+    let provider: Arc<dyn sinocode_models::provider::ModelProvider> = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let shared = Arc::new(SubagentManager::new(provider, executor));
+    for level in [
+        AgentEffortLevel::Normal,
+        AgentEffortLevel::Normal,
+        AgentEffortLevel::High,
+    ] {
+        let mut agent = create_test_agent(MockProvider::new());
+        agent.set_agent_effort_level(level.clone());
+        let derived = shared.clone();
+        agent.set_subagent_manager(derived.clone());
+        assert_eq!(
+            derived.max_concurrent(),
+            crate::subagent::resolve_parallel_concurrency(
+                level.clone(),
+                Some(crate::perf::current_tier()),
+            ),
+            "重复注入后并发度必须与 effort {:?} 的开箱策略一致",
+            level
+        );
+        // 该副本的并发度原子与 shared 共享同一份，故两处读数必须等于策略值；
+        // 偏差意味着派发闸门仍按旧值判定（多派或误拒）。
+        assert_eq!(shared.max_concurrent(), derived.max_concurrent());
+    }
+}
+
+/// v1.0.670 回归：宿主注入子代理管理器时就地按 effort 解析并发度。
+///
+/// 2026-12-19 10:40 会话实证：回执写着「已派出 4 个子代理」，同一批次后续派发却报
+/// 「并发上限 3 个」。根因是宿主（GUI `send_message`）先注入 manager、再由 config
+/// 设置努力级别，core 的 `set_agent_effort_level` 联动分支永远走不到，并发度停在
+/// 构造默认值；GUI 又手抄了一张 Fast1/Normal3/High|Ultra4 的表覆盖共享 AtomicUsize。
+/// 现在注入点统一走 `resolve_parallel_concurrency`，GUI/CLI/core 三处不再漂移。
+#[tokio::test]
+async fn set_subagent_manager_applies_effort_policy() {
+    for level in [
+        AgentEffortLevel::Fast,
+        AgentEffortLevel::Normal,
+        AgentEffortLevel::High,
+        AgentEffortLevel::Ultra,
+    ] {
+        let mut agent = create_test_agent(MockProvider::new());
+        agent.set_agent_effort_level(level.clone());
+        let provider: Arc<dyn sinocode_models::provider::ModelProvider> =
+            Arc::new(MockProvider::new());
+        let executor = Arc::new(ToolExecutor::new(
+            Arc::new(ToolRegistry::default()),
+            ToolContext::default(),
+        ));
+        let manager = Arc::new(SubagentManager::new(provider, executor));
+        agent.set_subagent_manager(manager.clone());
+        assert_eq!(
+            manager.max_concurrent(),
+            crate::subagent::resolve_parallel_concurrency(
+                level.clone(),
+                Some(crate::perf::current_tier()),
+            ),
+            "注入 manager 后并发度必须与 effort {:?} 的开箱策略一致",
+            level
+        );
+    }
 }
 
 /// v1.0.565：`list_agents` 必须与 `read_tool_result(批次id)` 口径一致。

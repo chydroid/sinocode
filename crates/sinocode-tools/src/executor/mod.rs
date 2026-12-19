@@ -919,6 +919,6 @@ pub use search_shell::{
 };
 pub use write_edit::{detect_binary_head_blocking, scan_lines_blocking, ScanStats};
 
-pub(crate) use format_helpers::resolve_path;
+pub(crate) use format_helpers::{resolve_path, resolve_read_path};
 pub(crate) use read_file::MAX_READ_LINE_LEN;
 pub(crate) use web::is_internal_address;

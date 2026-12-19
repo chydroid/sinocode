@@ -1194,7 +1194,7 @@ impl SubagentTaskNodes {
 /// 不复用 `SubagentManager::make_failed_subagent`：它是 `subagent` 模块私有，
 /// 跨模块不可见；这里只需字段齐全，供聚合文本与结果列表使用。
 pub(super) fn failed_subagent_result(name: String, err: String) -> crate::subagent::SubagentResult {
-    crate::subagent::SubagentResult {
+    let mut result = crate::subagent::SubagentResult {
         id: uuid::Uuid::new_v4().to_string(),
         name,
         agent_type: crate::subagent::SubagentType::General,
@@ -1209,6 +1209,25 @@ pub(super) fn failed_subagent_result(name: String, err: String) -> crate::subage
         files_written: Vec::new(),
         write_failures: 0,
         structured: None,
+    };
+    enrich_failure_reason(&mut result);
+    result
+}
+
+/// v1.0.670：子代理失败原因加「分类 + 重试话术」，避免父代理把可恢复类失败
+/// 当成硬失败直接整批重做。
+///
+/// 策略函数在 [`crate::subagent::enrich_failure_reason`]（subagent 执行层与
+/// agent 分波调度层共用，保证两类失败结果同一口径）。2026-12-17 会话
+/// `session_202612172137472360001` 实证：限流类失败只回一句「推理超时/无响应」，
+/// 父代理据此原样重派同一批，再次限流、再重派。
+pub(super) fn enrich_failure_reason(result: &mut crate::subagent::SubagentResult) {
+    let Some(raw) = result.error.as_deref() else {
+        return;
+    };
+    let enriched = crate::subagent::enrich_failure_reason(raw);
+    if enriched != raw {
+        result.error = Some(enriched);
     }
 }
 

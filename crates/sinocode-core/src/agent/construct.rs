@@ -1463,8 +1463,28 @@ impl AgentLoop {
     /// 设置子代理管理器
     ///
     /// 设置后，Agent Loop 可以通过 Task 工具启动子代理执行任务。
+    ///
+    /// v1.0.670：注入前按 `agent_effort_level` 重算并发度（与 CLI `repl/setup.rs`
+    /// 的装配口径一致）。此前并发度完全由宿主各自设置：core 只在
+    /// `set_agent_effort_level` 里联动，宿主先注入 manager 再从 config 设置努力级别时
+    /// （GUI 每轮重建 AgentLoop 正是这个顺序）它永远不会被调用；GUI 又自己手抄了一张
+    /// Fast1/Normal3/High|Ultra4 的表覆盖共享 AtomicUsize，与 core 承诺的
+    /// Normal4/High8/Ultra12 脱节。2026-12-19 10:40 会话因此出现「已派出 4 个子代理」
+    /// 之后同一批次又被判「并发上限 3 个」。收敛到唯一策略函数后两处不会再漂移。
     pub fn set_subagent_manager(&mut self, manager: Arc<SubagentManager>) {
         info!("Agent Loop 已设置子代理管理器");
+        let level = self.agent_effort_level().clone();
+        let resolved = crate::subagent::resolve_parallel_concurrency(
+            level.clone(),
+            Some(crate::perf::current_tier()),
+        );
+        manager.set_max_concurrent(resolved);
+        debug!(
+            "子代理并发度随努力级别 {:?} 解析为 {}（当前性能档位 {:?}）",
+            level,
+            resolved,
+            crate::perf::current_tier()
+        );
         self.subagent_manager = Some(manager);
     }
 
