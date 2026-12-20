@@ -1547,6 +1547,14 @@ impl AgentLoop {
                         // 重复工具自纠偏、低产出分级提示、无正文硬停四层重复，属于
                         // 用户明确要求削减的「过多干扰」。硬停路径保持不变。
                     }
+                    // 推理推进判定被「低产出」与「落盘停滞」两个守卫共用；
+                    // 它要对最多 8 条、每条 48K 字符的推理做 shingle 哈希，
+                    // 每轮只算一次（此前两个守卫各算一次，等于双倍开销）。
+                    // 两个守卫都关闭时不做任何计算（零开销）。
+                    let reasoning_guard_needed = max_low_output_enabled
+                        || (mutation_stall_applicable && !first_mutation_seen);
+                    let reasoning_progress = reasoning_guard_needed
+                        && super::heuristics::reasoning_has_new_content(&self.messages);
                     if max_low_output_enabled {
                         let iter_tools: Vec<(&str, bool)> = self
                             .last_inference_tool_calls
@@ -1647,8 +1655,6 @@ impl AgentLoop {
                             // 用户规则（2026-12-17）：推理只要有推进就不算空转。
                             // 本轮推理带来新内容（未复述更早的推理）时，即使全是
                             // 只读工具、正文很短，也按"有效推进"处理并归零。
-                            let reasoning_progress =
-                                super::heuristics::reasoning_has_new_content(&self.messages);
                             if reasoning_progress {
                                 low_output_iterations = 0;
                                 low_output_nudge_stage = 0;
@@ -1767,10 +1773,18 @@ impl AgentLoop {
                     // 任一成立即复位墙钟与提示档位——提示要针对「连续无推进」，
                     // 而不是针对「累计耗时」。
                     if mutation_stall_applicable && !first_mutation_seen {
+                        // 只读目标只提取一次：指纹判定与「已见目标」更新共用同一份
+                        // （`run_command` 的目标要做命令族归一，重复提取等于双倍解析）。
+                        let readonly_targets = self
+                            .last_inference_tool_calls
+                            .as_deref()
+                            .map(super::heuristics::readonly_targets_of)
+                            .unwrap_or_default();
                         let progress_fingerprint = super::heuristics::mutation_progress_fingerprint(
                             &self.messages,
-                            self.last_inference_tool_calls.as_deref(),
+                            &readonly_targets,
                             &mutation_stall_seen_targets,
+                            reasoning_progress,
                         );
                         if progress_fingerprint.is_some()
                             && progress_fingerprint != mutation_stall_progress_fingerprint
@@ -1783,15 +1797,13 @@ impl AgentLoop {
                             mutation_stall_directive_sent = false;
                             mutation_stall_progress_fingerprint = progress_fingerprint;
                         }
-                        if let Some(tcs) = self.last_inference_tool_calls.as_deref() {
-                            for target in super::heuristics::readonly_targets_of(tcs) {
-                                mutation_stall_seen_targets.insert(target);
-                            }
-                            // 长时间大项目探索时防止无界增长（只用于「是否新目标」
-                            // 判定，清空只会让下一轮重新计入，不改变止损语义）。
-                            if mutation_stall_seen_targets.len() > 4096 {
-                                mutation_stall_seen_targets.clear();
-                            }
+                        for target in readonly_targets {
+                            mutation_stall_seen_targets.insert(target);
+                        }
+                        // 长时间大项目探索时防止无界增长（只用于「是否新目标」
+                        // 判定，清空只会让下一轮重新计入，不改变止损语义）。
+                        if mutation_stall_seen_targets.len() > 4096 {
+                            mutation_stall_seen_targets.clear();
                         }
                     }
                     info!("Inferring 步骤完成，当前状态={:?}", self.state.state);

@@ -2282,6 +2282,9 @@ pub(super) fn readonly_targets_of(tool_calls: &[ToolCall]) -> Vec<String> {
 /// 1. 推理在深入（本轮推理不是复述更早轮次的方案）；
 /// 2. 只读探索读到了**此前没查过**的目标，且上一轮工具结果确有信息量。
 ///
+/// `reasoning_progress` 由调用方传入：同一轮的低产出守卫已经算过同一件事，
+/// 这里复用结果，避免对 8×48K 字符的推理做两遍 shingle 哈希。
+///
 /// 返回值语义：
 /// - `Some(fp)`：本轮存在实质推进，`fp` 是推进内容的指纹（变化即复位计时）；
 /// - `None`：本轮没有可判定的推进（保持计时累计）。
@@ -2289,11 +2292,12 @@ pub(super) fn readonly_targets_of(tool_calls: &[ToolCall]) -> Vec<String> {
 /// 指纹只用于「是否变化」的比较，不参与任何用户可见文案。
 pub(super) fn mutation_progress_fingerprint(
     messages: &[ChatMessage],
-    tool_calls: Option<&[ToolCall]>,
+    targets: &[String],
     seen_targets: &std::collections::HashSet<String>,
+    reasoning_progress: bool,
 ) -> Option<String> {
     // ① 推理推进：与低产出守卫共用同一份判据，避免两套口径。
-    if reasoning_has_new_content(messages) {
+    if reasoning_progress {
         if let Some(reasoning) = messages
             .iter()
             .rev()
@@ -2306,7 +2310,6 @@ pub(super) fn mutation_progress_fingerprint(
     }
 
     // ② 只读探索推进：新目标 + 上一轮结果有信息量。
-    let targets = readonly_targets_of(tool_calls?);
     if targets.is_empty() {
         return None;
     }

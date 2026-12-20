@@ -1249,17 +1249,19 @@ async fn blocking_batch_wait_does_not_trip_mutation_stall() {
 
 /// v1.0.674 端到端回归：**只读探索持续推进时不得被落盘停滞守卫止损**。
 ///
-/// 专门覆盖「新只读目标算推进」这条接线，且必须真的跨过 4× 阈值：
-/// `SlowQueueProvider` 每轮推理加 400ms（远小于阈值，避免并行跑测试时抖动），
-/// 阈值 1s（4× = 4s），连续读 20 个**不同**文件。20 轮 × 400ms ≈ 8s 累计时长
-/// 已远超 4s，但每轮都因读到新文件而复位——若推进判定失效，第 5 轮前后即硬停。
+/// 覆盖「新只读目标算推进」这条接线。判定必须依赖真实墙钟（阈值是秒级墙钟，
+/// 没有可注入的时钟），所以边距要足够大：
+/// - 阈值 1s（4× = 4s 才止损），每轮推理 300ms；
+/// - 连续读 24 个**不同**文件（每个都命中真实内容），累计约 7.2s > 4s；
+/// - 每轮都因读到新目标复位墙钟，故 elapsed 每轮只有 ~300ms。
+///
+/// 假失败需要**单轮**卡顿 4s（相对 300ms 即 13 倍降速），并行跑全量测试时
+/// 也不会出现；用例另持 `test_batch_lock` 进一步降低争用。
 ///
 /// 变异验证：把 `if mutation_stall_applicable && !first_mutation_seen` 改成
-/// `if false`，本用例精确失败于「连续 N s 只读探索…已自动停止」。
+/// `if false`，墙钟不再复位，约第 14 轮撞 4s 止损，本用例精确失败。
 #[tokio::test]
 async fn readonly_exploration_of_new_targets_is_progress() {
-    // 墙钟守卫用例必须串行：并行跑测试时 CPU 争用会把单轮推理拉长，
-    // 让「每轮 200ms」变成「每轮 1s+」，从而误撞 4× 阈值（假失败）。
     let _guard = crate::test_batch_lock().await;
     let temp = tempfile::tempdir().unwrap();
     let mut executor = ToolExecutor::new(
@@ -1273,7 +1275,7 @@ async fn readonly_exploration_of_new_targets_is_progress() {
     let executor = Arc::new(executor);
 
     let mut responses = Vec::new();
-    for i in 0..30 {
+    for i in 0..24 {
         let name = format!("f{i}.txt");
         std::fs::write(
             temp.path().join(&name),
@@ -1286,10 +1288,10 @@ async fn readonly_exploration_of_new_targets_is_progress() {
     responses.push(MockQueueProvider::text_response("审计完成"));
     let provider = SlowQueueProvider {
         inner: MockQueueProvider::new(responses),
-        delay: std::time::Duration::from_millis(200),
+        delay: std::time::Duration::from_millis(300),
     };
     let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
-    agent.config.max_iterations = 80;
+    agent.config.max_iterations = 60;
     // 隔离变量：只留「首次写操作停滞」守卫。
     agent.config.max_low_output_iterations = 0;
     agent.config.max_consecutive_no_content_iterations = 0;
@@ -1307,8 +1309,8 @@ async fn readonly_exploration_of_new_targets_is_progress() {
         "只读探索持续读到新文件时不得被落盘停滞守卫止损，实际: {output:?}"
     );
     assert!(
-        agent.state.iteration >= 15,
-        "用例必须真的跑过多轮（累计超阈值）才有效，实际只走了 {} 轮",
+        agent.state.iteration >= 20,
+        "用例必须真的走完 24 轮只读探索（累计 > 4s），实际只走了 {} 轮",
         agent.state.iteration
     );
 }
@@ -1403,7 +1405,7 @@ fn mutation_progress_fingerprint_detects_reasoning_and_new_targets() {
     // 纯函数级验证：没有任何 assistant 推理 / 工具调用时不产生指纹
     let empty: Vec<ChatMessage> = Vec::new();
     assert_eq!(
-        mutation_progress_fingerprint(&empty, None, &Default::default()),
+        mutation_progress_fingerprint(&empty, &[], &Default::default(), false),
         None
     );
 
@@ -1420,16 +1422,31 @@ fn mutation_progress_fingerprint_detects_reasoning_and_new_targets() {
         ),
     ];
     let calls = vec![make_tool_call("read_file", r#"{"file_path":"src/a.rs"}"#)];
-    let fp = mutation_progress_fingerprint(&messages, Some(&calls), &Default::default());
+    let targets = readonly_targets_of(&calls);
+    let fp = mutation_progress_fingerprint(&messages, &targets, &Default::default(), false);
     assert!(fp.is_some(), "新目标 + 有信息量应视为推进");
 
     // 同一目标已查过 → 不再产生指纹
     let mut seen = std::collections::HashSet::new();
     seen.insert("read_file:src/a.rs".to_string());
     assert_eq!(
-        mutation_progress_fingerprint(&messages, Some(&calls), &seen),
+        mutation_progress_fingerprint(&messages, &targets, &seen, false),
         None,
         "重复读同一目标不算推进"
+    );
+
+    // 推理有新增内容 → 即使没有新目标也产生指纹
+    let mut with_reasoning = messages.clone();
+    with_reasoning[1].reasoning_content = Some("新的分析结论".to_string());
+    assert!(
+        mutation_progress_fingerprint(&with_reasoning, &targets, &seen, true).is_some(),
+        "推理有新增内容时，即使目标已查过也算推进"
+    );
+    // 调用方判定推理无新增（reasoning_progress = false）时不得凭推理复位
+    assert_eq!(
+        mutation_progress_fingerprint(&with_reasoning, &targets, &seen, false),
+        None,
+        "reasoning_progress 为 false 时不得据推理产生指纹"
     );
 }
 

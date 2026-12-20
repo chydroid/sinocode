@@ -34,13 +34,18 @@
     （`mutation_stall_seen_targets` 记录已查目标，超过 4096 条清空以限内存）。
   - `Responding` 等待后台任务、`WaitingApproval` 等待审批这两段阻塞时长从
     「无落盘」墙钟里扣除，并复位提示档位——等待别人干活不是模型空转。
+  - 两处每轮重复计算收成一次：① `reasoning_has_new_content` 要对最多 8 条 × 48K
+    字符的推理做 shingle 哈希（约 38 万次），低产出守卫与落盘停滞守卫此前各算一次；
+    现在按需算一次共用，两个守卫都关闭时零开销。② `readonly_targets_of` 会对
+    `run_command` 做命令族归一，此前在指纹判定与「已见目标」更新里各调一次；
+    现在提取一次共用（`mutation_progress_fingerprint` 改收 `&[String]`）。
 
 **回归**：
 
 - `mutation_stall_never_stops_without_prior_notices`（2932s 越级时只 Advise →
   再 Direct → 两档都发过才 Stop）。
 - `mutation_progress_fingerprint_detects_reasoning_and_new_targets`（新目标 +
-  有信息量算推进；重复读同一目标不算）。
+  有信息量算推进；重复读同一目标不算；`reasoning_progress` 为 false 时不得凭推理复位）。
 - `blocking_batch_wait_does_not_trip_mutation_stall`（端到端：阈值 1s、批次 5s
   完成，旧实现回填后立刻 Stop；修复后正常收尾。变异验证：去掉扣减即精确失败）。
 - `readonly_exploration_of_new_targets_is_progress`（端到端：30 轮各读一个新文件、
