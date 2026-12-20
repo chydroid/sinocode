@@ -525,6 +525,26 @@ async fn handle_event(
         AgentStreamEvent::TaskSteps { steps, current } => {
             let _ = tx.send(AppEvent::TaskSteps { steps, current });
         }
+        // 并行子代理的运行期进展：TUI 底部面板按名字一行（2026-12-20 用户要求）。
+        // 此前这两个事件被 `_ => {}` 静默丢弃，子代理在 TUI 上完全不可见。
+        // 只喂展示状态，不进对话历史（core 侧 `should_persist=false`）。
+        AgentStreamEvent::SubagentStep {
+            name,
+            completed,
+            total,
+            action,
+        } => {
+            let _ = tx.send(AppEvent::SubagentStep {
+                name,
+                action,
+                completed,
+                total,
+            });
+        }
+        // 完成即收口：面板移除该行，没有正在工作的子代理就恢复原状。
+        AgentStreamEvent::SubagentProgress { name, .. } => {
+            let _ = tx.send(AppEvent::SubagentFinished { name });
+        }
         // 正文已由 Token/InferenceComplete 输出；Done 只作终态收口，
         // 不再重复推一条 assistant 消息（旧循环也是靠 InferenceComplete）。
         // 不 return true：MessagesSynced 还在后面（外层 run_turn 发）。
@@ -535,8 +555,8 @@ async fn handle_event(
         }
         AgentStreamEvent::Done { .. } => {}
         // 其余事件（User / StateChanged / InferenceStart / IterationProgress /
-        // SessionStats / Subagent* / 计划审查 / 心跳 …）在 TUI 既有 AppEvent
-        // 里没有对应展示项，静默忽略。TaskSteps 已单独回灌只读快照（见上）。
+        // SessionStats / 计划审查 / 心跳 …）在 TUI 既有 AppEvent
+        // 里没有对应展示项，静默忽略。TaskSteps / Subagent* 已单独回灌（见上）。
         _ => {}
     }
     false
@@ -1429,5 +1449,71 @@ mod tests {
             vec![("other-call".to_string(), "read_file".to_string())],
             "带 id 的回填不得消费无关的 FIFO 条目"
         );
+    }
+
+    /// 子代理运行期进展必须回灌给 TUI：此前 `Subagent*` 被 `_ => {}` 静默
+    /// 丢弃，TUI 上完全看不到子代理在工作（2026-12-20 用户反馈）。
+    /// 步骤事件 → `SubagentStep`（底部面板建行/更新），
+    /// 完成事件 → `SubagentFinished`（移除该行）。
+    #[tokio::test]
+    async fn subagent_step_and_progress_reach_app() {
+        let cancel = CancellationToken::new();
+        let mut streamed = false;
+        let mut history = Vec::new();
+        let mut pending = None;
+        let mut pending_calls = Vec::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        handle_event(
+            AgentStreamEvent::SubagentStep {
+                name: "explore-1".into(),
+                completed: 1,
+                total: 3,
+                action: "read_file src/a.rs".into(),
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        match rx.try_recv().expect("步骤事件应映射为 SubagentStep") {
+            AppEvent::SubagentStep {
+                name,
+                action,
+                completed,
+                total,
+            } => {
+                assert_eq!(name, "explore-1");
+                assert_eq!(action, "read_file src/a.rs");
+                assert_eq!((completed, total), (1, 3));
+            }
+            _ => panic!("步骤事件应映射为 AppEvent::SubagentStep"),
+        }
+
+        handle_event(
+            AgentStreamEvent::SubagentProgress {
+                name: "explore-1".into(),
+                completed: 1,
+                total: 3,
+                success: true,
+                detail: "完成".into(),
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        match rx.try_recv().expect("完成事件应映射为 SubagentFinished") {
+            AppEvent::SubagentFinished { name } => assert_eq!(name, "explore-1"),
+            _ => panic!("完成事件应映射为 AppEvent::SubagentFinished"),
+        }
     }
 }

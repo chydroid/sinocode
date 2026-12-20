@@ -3523,3 +3523,55 @@ fn sticky_prompt_follows_scrolled_past_user_inputs() {
         "回到底部后消失"
     );
 }
+
+// ── 底部「子代理工作」面板（2026-12-20 用户要求）──
+//
+// 位置：输入框之下、状态栏之上；一行一个正在工作的子代理。
+// 没有正在工作的子代理时整块 0 行——渲染输出必须与没有该面板时逐字一致。
+
+#[test]
+fn subagent_panel_sits_between_input_and_status_bar() {
+    let mut a = app();
+    let (before, _) = render(&mut a, 80, 24);
+    assert!(
+        !before.iter().any(|l| l.contains("explore-1")),
+        "没有子代理时不得出现面板行"
+    );
+
+    a.handle_app_event(AppEvent::SubagentStep {
+        name: "explore-1".into(),
+        action: "read_file src/a.rs".into(),
+        completed: 1,
+        total: 3,
+    });
+    let (during, _) = render(&mut a, 80, 24);
+    let row = during
+        .iter()
+        .position(|l| l.contains("explore-1"))
+        .expect("子代理行应出现在底部面板");
+    assert_eq!(
+        row,
+        during.len() - 2,
+        "面板紧贴状态栏之上（状态栏占最后一行）"
+    );
+    // 输入框只画上下两条边线（左右不封闭），下边线是一整行「─」；
+    // 面板必须紧贴在这条下边线之下（即「输入行之下、状态栏之上」）。
+    let above = during[row - 1].trim_end();
+    assert!(
+        !above.is_empty() && above.chars().all(|c| c == '─'),
+        "面板上一行应是输入框下边线: {above:?}"
+    );
+    let line = &during[row];
+    assert!(
+        line.contains("read_file src/a.rs"),
+        "行内应含当前动作（动态信息）: {line}"
+    );
+    assert!(line.contains("1/3"), "行内应含本批进度: {line}");
+
+    // 完成 → 面板收成 0 行，整帧输出与加面板之前逐字一致（恢复原状）
+    a.handle_app_event(AppEvent::SubagentFinished {
+        name: "explore-1".into(),
+    });
+    let (after, _) = render(&mut a, 80, 24);
+    assert_eq!(after, before, "没有正在工作的子代理时应恢复原状");
+}

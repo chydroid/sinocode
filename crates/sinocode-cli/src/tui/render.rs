@@ -106,13 +106,18 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
     } else {
         0
     };
+    let input_h = input_height(app, left_area.width);
+    // 底部「子代理工作」面板：输入框之下、状态栏之上；无子代理时 0 行
+    // （布局与历史版本完全一致，用户要求「没有工作时恢复原状」）。
+    let subagent_h = subagent_panel_height(app, left_area.height, approval_height, input_h);
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(5), // 对话区
             Constraint::Length(approval_height),
-            Constraint::Length(input_height(app, left_area.width)), // 输入框：单行 3，多行自适应长高（上限 8）
-            Constraint::Length(1),                                  // 状态栏（顶栏/底栏合并成一条）
+            Constraint::Length(input_h), // 输入框：单行 3，多行自适应长高（上限 8）
+            Constraint::Length(subagent_h),
+            Constraint::Length(1), // 状态栏（顶栏/底栏合并成一条）
         ])
         .split(left_area);
 
@@ -122,7 +127,8 @@ pub(super) fn ui(f: &mut Frame, app: &App) -> FrameInfo {
         ApprovalBar.render(f, left_layout[1], app);
     }
     let input_view = render_input_box(f, left_layout[2], app);
-    StatusBar.render(f, left_layout[3], app);
+    SubagentPanel.render(f, left_layout[3], app);
+    StatusBar.render(f, left_layout[4], app);
 
     // 右侧面板（Component，按需绘制）
     match app.side_panel {
@@ -244,6 +250,17 @@ pub(super) struct ApprovalBar;
 impl Component for ApprovalBar {
     fn render(&self, f: &mut Frame, area: Rect, app: &App) {
         render_approval_bar(f, area, app);
+    }
+}
+
+/// 底部「子代理工作」面板（输入框之下、状态栏之上）
+///
+/// 高度由 [`subagent_panel_height`] 决定：没有正在工作的子代理时是 0 行，
+/// 组件空跑不画——布局与没有这个面板时完全一致（用户要求恢复原状）。
+pub(super) struct SubagentPanel;
+impl Component for SubagentPanel {
+    fn render(&self, f: &mut Frame, area: Rect, app: &App) {
+        render_subagent_panel(f, area, app);
     }
 }
 
@@ -1447,6 +1464,80 @@ pub(super) fn input_height(app: &App, area_width: u16) -> u16 {
     let width = (area_width.saturating_sub(INPUT_LEAD + INPUT_RIGHT_PAD) as usize).max(1);
     let (physical, _) = wrap::wrap_rows(&input_logical_rows(app), width);
     (physical.len() as u16 + 2).clamp(3, INPUT_MAX_HEIGHT)
+}
+
+/// 底部「子代理工作」面板高度：一行一个正在工作的子代理，无子代理时为 0。
+///
+/// 0 行时布局与历史版本逐行一致（用户要求「没有工作时恢复原状」）。
+/// 上限取「对话区至少留 5 行、且给审批条/输入框/状态栏让位」后的剩余空间：
+/// 子代理并发默认 4、推理档位可到 12，不允许把对话区挤没；超出部分由
+/// [`render_subagent_panel`] 折成最后一行「另 N 个」。
+pub(super) fn subagent_panel_height(app: &App, area_height: u16, approval: u16, input: u16) -> u16 {
+    let rows = app.subagents.len();
+    if rows == 0 {
+        return 0;
+    }
+    let fixed = 5u16
+        .saturating_add(approval)
+        .saturating_add(input)
+        .saturating_add(1);
+    let avail = area_height.saturating_sub(fixed);
+    (rows as u16).min(avail)
+}
+
+/// 底部「子代理工作」面板：一行一个正在工作的子代理。
+///
+/// 形态：` ⠹ explore-2 · read_file src/a.rs · 2/6 · 12s`
+/// - 首列 spinner 帧随 `animation_frame`（80ms 一帧）推进：等推理期间也在动；
+/// - `action` 由 core 的 `SubagentStep` 每轮工具调用更新（启动时为「启动」）；
+/// - `completed/total` 是本批进度，`total <= 1`（单任务路径）时省略；
+/// - 末列是该子代理自己的已耗时，随每帧重绘跳动。
+///
+/// 只读 `app.subagents`，不改任何状态；行数超出区域时末行显示「另 N 个」。
+fn render_subagent_panel(f: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 || app.subagents.is_empty() {
+        return;
+    }
+    let t = app.theme;
+    let frame = SPINNER_FRAMES[(app.animation_frame % SPINNER_FRAMES.len() as u64) as usize];
+    let max_rows = area.height as usize;
+    let shown = if app.subagents.len() > max_rows {
+        max_rows.saturating_sub(1)
+    } else {
+        app.subagents.len()
+    };
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_rows);
+    for row in app.subagents.iter().take(shown) {
+        // 前缀（spinner + 名字）着色，正文压暗：名字是「谁」，其余是细节。
+        let head = format!(" {frame} {}", row.name);
+        let head_w = UnicodeWidthStr::width(head.as_str());
+        let mut tail = format!(" · {}", row.action);
+        if row.total > 1 {
+            tail.push_str(&format!(" · {}/{}", row.completed, row.total));
+        }
+        tail.push_str(&format!(
+            " · {}",
+            super::chat_doc::format_elapsed(row.started.elapsed())
+        ));
+        let tail_w = area.width.saturating_sub(head_w as u16);
+        let mut spans = vec![Span::styled(head, Style::default().fg(t.code))];
+        // 极窄终端：名字本身就占满一行时不再拼尾段，避免多出 1 列（省略号）。
+        if tail_w > 0 {
+            spans.push(Span::styled(
+                clip_display_width(&tail, tail_w),
+                Style::default().fg(t.muted),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    if app.subagents.len() > shown {
+        let more = app.subagents.len() - shown;
+        lines.push(Line::from(Span::styled(
+            format!(" … 另 {more} 个子代理工作中"),
+            Style::default().fg(t.muted),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 /// 光标在输入内容里的物理行号与列

@@ -498,6 +498,27 @@ impl SubagentManager {
         // 获取过滤后的工具定义
         let tools = self.filter_tools(config);
 
+        // 2026-12-20：子代理一启动就先上报一条「启动」步骤事件。
+        //
+        // 此前只有「每轮工具调用前」才上报（见下方循环内），首个推理动辄
+        // 数十秒，这期间前端完全看不到这个子代理在工作——TUI 底部子代理
+        // 面板因此整段空白，用户以为没派发。启动事件只喂展示（步骤事件
+        // 本就不持久化、不进模型上下文），代价是每个子代理多一条事件。
+        if let Some(cb) = self.step_callback_ref().as_ref() {
+            cb(SubagentStepEvent {
+                id: id.to_string(),
+                name: config.name.clone(),
+                iteration: 0,
+                max_iterations: config.max_iterations,
+                tool: "启动".to_string(),
+                target: String::new(),
+                tokens_used: 0,
+                completed_before: self
+                    .batch_completed
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            });
+        }
+
         // v1.0.392：输入/输出分别累计，父代理任务总结才能回流子代理真实用量；
         // total_tokens 保持为两者之和，继续服务于预算闸门。
         let mut total_input_tokens = 0usize;

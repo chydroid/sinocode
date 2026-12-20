@@ -54,6 +54,49 @@
 `cargo check -p sinocode-cli -p sinocode-gui --lib` 通过；
 `check-wiring.ps1` 200 条契约 0 失败。
 
+## [1.0.674] — 2026-12-20
+
+### 改进
+
+- **TUI 底部「子代理工作」面板**：子代理此前在 TUI 上完全不可见（`Subagent*` 事件被适配层
+  `_ => {}` 静默丢弃）。现在输入框之下、状态栏之上按子代理各占一行：
+  `⠹ explore-2 · read_file src/a.rs · 2/6 · 12s`——spinner 随 80ms 动画帧转动、动作每轮
+  工具调用更新、本批 `completed/total`、本行已耗时；数据只读 `SubagentStep`/
+  `SubagentProgress` 两个展示事件（不进对话历史、不影响模型上下文）。完成即移除该行，
+  全部完成时面板收成 0 行、整帧输出与没有该面板时逐字一致。为让行在「首个推理」
+  （常达数十秒）期间就出现，core 在子代理启动时补发一条「启动」步骤事件
+  （`subagent/impl_loop.rs`，同样不持久化、不进上下文）。
+  回归：`subagent_panel_rows_upsert_and_finish` / `subagent_panel_clears_when_turn_finishes` /
+  `subagent_panel_sits_between_input_and_status_bar`（位置：输入框下边线之下、状态栏之上，
+  移除后整帧逐字一致）/ `subagent_step_and_progress_reach_app`（适配层映射）。
+- **TUI 思考内容折叠/展开（Ctrl+T + `/thoughts`）**：快捷键 Ctrl+T 与新增的 `/thoughts`
+  同源切换。折叠后对话流与实时区不再绘制思考正文（模型照常推理、`reasoning_content`
+  仍随消息持久化），历史消息保留一行 `🧠 思考（已折叠 · N 字 · 点击展开，或 Ctrl+T）`
+  占位，实时段保留「思考中」状态行；状态栏 flash、`/hotkeys` 文案与帮助提示同步改为
+  「折叠/展开」。命名避让：`/thinking` 已是 `/think`（推理强度）的别名，本命令用
+  `/thoughts`，并有回归断言守住该别名不被抢走。
+  回归：`thoughts_command_toggles_history_reasoning`（折叠隐藏正文、保留占位、正文不受
+  影响、再切换恢复；同时断言 `/thinking` 仍归 `/think`）。
+- **TUI 鼠标展开单条思考**：全局折叠时，每条带思考的消息画一行
+  `🧠 思考（已折叠 · N 字 · 点击展开，或 Ctrl+T）`；鼠标点这一行只展开该条
+  （标题变 `已展开 · 点击收起`，再点收起），其他消息保持折叠，且点行不启动文本选区。
+  单条展开按展示消息下标记在 `expanded_thinking`，并入归档段/实时历史段缓存键；
+  全局 Ctrl+T / `/thoughts` 切换、换会话、上下文压缩、回滚与清屏都会清空它。可点击行沿用
+  卡片同一套「逻辑行 → 物理行」映射（`ChatDocument::thinking_rows`，`finish_document` 换算）。
+  回归：`clicking_collapsed_thinking_expands_only_that_message`（只展开点击那条、
+  不启动选区、再点收起后逐字回到折叠视图）。
+
+### 验证
+
+- `cargo test -p sinocode-cli --bin sinocode` 807 passed；
+  `cargo test -p sinocode-core --lib subagent` 136 passed；
+  `cargo clippy -p sinocode-cli --all-targets -- -D warnings` exit 0；
+  `rustfmt --check`（改动文件）exit 0；`check-wiring.ps1` 0 失败。
+- 思考折叠：`cargo test -p sinocode-cli --bin sinocode` 808 passed；
+  `cargo clippy -p sinocode-cli -p sinocode-core --all-targets -- -D warnings` exit 0。
+- 鼠标展开单条思考：`cargo test -p sinocode-cli --bin sinocode` 809 passed；
+  `cargo clippy -p sinocode-cli --all-targets` 无告警。
+
 ## [1.0.673] — 2026-12-20
 
 第四轮全面 bug 审计（4 个并行只读子代理广扫 + 主会话按 `文件:行号` 逐条复核，

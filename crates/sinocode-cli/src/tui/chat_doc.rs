@@ -44,6 +44,12 @@ pub(super) struct ChatDocument {
     pub card_rows: Vec<(String, usize)>,
     /// 每条用户消息的首个物理行下标（跳转上/下一条用户消息用）
     pub prompt_rows: Vec<usize>,
+    /// 思考折叠/展开的可点击行：(展示消息下标, 物理行)。
+    ///
+    /// 折叠态是占位行、单条展开态是「🧠 思考」标题行——点击这两行切换该条
+    /// 思考的展开状态（鼠标交互，2026-12-20）。全局展开（`!hide_thinking`）时
+    /// 不登记：那时没有可折叠的目标。
+    pub thinking_rows: Vec<(usize, usize)>,
 }
 
 impl ChatDocument {
@@ -107,6 +113,7 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
     let mut lines: Vec<CachedRow> = Vec::new();
     let mut card_rows: Vec<(String, usize)> = Vec::new();
     let mut prompt_rows: Vec<usize> = Vec::new();
+    let mut thinking_rows: Vec<(usize, usize)> = Vec::new();
 
     let mut display_idx = 0usize;
     for msg in &app.archived_messages {
@@ -139,6 +146,7 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
                 &mut lines,
                 &mut card_rows,
                 &mut prompt_rows,
+                &mut thinking_rows,
             );
             continue;
         }
@@ -150,6 +158,7 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
             &mut lines,
             &mut card_rows,
             &mut prompt_rows,
+            &mut thinking_rows,
         );
         display_idx += 1;
     }
@@ -166,7 +175,7 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
             format!("  {notice}"),
         ));
     }
-    finish_document(lines, card_rows, prompt_rows, width)
+    finish_document(lines, card_rows, prompt_rows, thinking_rows, width)
 }
 
 /// 构建实时段的**历史部分**（权威历史消息 + 其下挂的工具卡片）
@@ -182,6 +191,7 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
     let mut lines: Vec<CachedRow> = Vec::new();
     let mut card_rows: Vec<(String, usize)> = Vec::new();
     let mut prompt_rows: Vec<usize> = Vec::new();
+    let mut thinking_rows: Vec<(usize, usize)> = Vec::new();
 
     let mut display_idx = 0usize;
     for msg in &app.messages {
@@ -216,6 +226,7 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
                 &mut lines,
                 &mut card_rows,
                 &mut prompt_rows,
+                &mut thinking_rows,
             );
             continue;
         }
@@ -227,11 +238,12 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
             &mut lines,
             &mut card_rows,
             &mut prompt_rows,
+            &mut thinking_rows,
         );
         display_idx += 1;
     }
 
-    finish_document(lines, card_rows, prompt_rows, width)
+    finish_document(lines, card_rows, prompt_rows, thinking_rows, width)
 }
 
 /// 构建实时段的**流式尾部**（工具调用预览 / 思考 / 当前输出 / 轮次摘要 /
@@ -406,8 +418,9 @@ fn live_status_row(app: &App) -> CachedRow {
     if app.is_generating {
         // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
         // sync_chat_cache 重建实时段 → 重绘，动画就转起来了。
-        // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源。
-        let frames: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源；帧表在 tui 模块根部
+        // 统一一份（底部子代理面板共用）。
+        let frames = &super::SPINNER_FRAMES;
         let frame = frames[(app.animation_frame % frames.len() as u64) as usize];
         spans.push((Style::default().fg(t.code), format!(" {frame}")));
     }
@@ -580,10 +593,18 @@ pub(super) fn combine(archived: &ChatDocument, live: ChatDocument) -> ChatDocume
     let mut prompt_rows = archived.prompt_rows.clone();
     prompt_rows.extend(live.prompt_rows.into_iter().map(|row| row + row_offset));
 
+    let mut thinking_rows = archived.thinking_rows.clone();
+    thinking_rows.extend(
+        live.thinking_rows
+            .into_iter()
+            .map(|(msg, row)| (msg, row + row_offset)),
+    );
+
     ChatDocument {
         rows,
         card_rows,
         prompt_rows,
+        thinking_rows,
     }
 }
 
@@ -600,6 +621,7 @@ fn push_message_rows(
     lines: &mut Vec<CachedRow>,
     card_rows: &mut Vec<(String, usize)>,
     prompt_rows: &mut Vec<usize>,
+    thinking_rows: &mut Vec<(usize, usize)>,
 ) {
     let t = app.theme;
     match msg.role.as_str() {
@@ -622,10 +644,24 @@ fn push_message_rows(
         "assistant" => {
             // 思考内容先于正文：流式阶段结束后 `current_thinking` 会清空，
             // 历史里的 reasoning_content 是它唯一的留存形态。
-            // Ctrl+T 隐藏思考块时整段收起（正文与工具卡片不受影响）。
+            // 全局展开（Ctrl+T / `/thoughts`）→ 照常画；全局折叠时该条被鼠标
+            // 单独展开过 → 画正文并在标题行提示可点击收起，否则 → 一行占位。
+            // 占位行/标题行登记进 `thinking_rows`：鼠标点它就切换这一条。
             if !app.hide_thinking {
                 if let Some(reasoning) = msg.reasoning_content.as_deref() {
-                    push_reasoning_rows(lines, reasoning, &t);
+                    push_reasoning_rows(lines, reasoning, &t, "  🧠 思考");
+                }
+            } else if let Some(reasoning) = msg.reasoning_content.as_deref() {
+                let start = lines.len();
+                let pushed = if app.expanded_thinking.contains(&msg_index) {
+                    push_reasoning_rows(lines, reasoning, &t, "  🧠 思考（已展开 · 点击收起）")
+                } else {
+                    push_collapsed_thinking_row(lines, reasoning, &t)
+                };
+                // 本地展示消息（`msg_index = usize::MAX`）没有稳定展示下标，
+                // 登记进来会让所有本地消息共用一个展开状态，故跳过。
+                if pushed && msg_index != usize::MAX {
+                    thinking_rows.push((msg_index, start));
                 }
             }
             // 简单 Markdown 渲染：代码块高亮 + 管道表格
@@ -679,6 +715,7 @@ fn finish_document(
     lines: Vec<CachedRow>,
     card_rows: Vec<(String, usize)>,
     prompt_rows: Vec<usize>,
+    thinking_rows: Vec<(usize, usize)>,
     width: usize,
 ) -> ChatDocument {
     let (rows, mapping) = wrap::wrap_rows(&lines, width);
@@ -693,28 +730,39 @@ fn finish_document(
         .into_iter()
         .map(|logical| mapping.get(logical).copied().unwrap_or(logical))
         .collect();
+    let thinking_rows = thinking_rows
+        .into_iter()
+        .map(|(msg, logical)| (msg, mapping.get(logical).copied().unwrap_or(logical)))
+        .collect();
     ChatDocument {
         rows,
         card_rows,
         prompt_rows,
+        thinking_rows,
     }
 }
 
 /// 历史 assistant 消息的思考内容：暗色斜体，逐行限制到 600 字符（与流式
 /// 尾部的 `current_thinking` 同口径），避免超长思考吃掉整屏。
 ///
-/// 不跟随 `general.reasoning_preview_len`：那是 GUI 的折叠预览配置，TUI
-/// 没有展开交互，按它折叠等于再次「思考看不到」。
-fn push_reasoning_rows(lines: &mut Vec<CachedRow>, reasoning: &str, t: &Theme) {
+/// 不跟随 `general.reasoning_preview_len`：那是 GUI 的折叠预览配置。TUI 只做
+/// 整段展开/折叠（Ctrl+T、`/thoughts`，或点击单条），没有按字符数截断的预览，
+/// 按它折叠等于再次「思考看不到」。
+fn push_reasoning_rows(
+    lines: &mut Vec<CachedRow>,
+    reasoning: &str,
+    t: &Theme,
+    header: &str,
+) -> bool {
     let text = textutil::strip_internal_scheduling(&textutil::strip_ansi(reasoning));
     if text.trim().is_empty() {
-        return;
+        return false;
     }
     lines.push(CachedRow::styled(
         Style::default()
             .fg(t.muted)
             .add_modifier(Modifier::ITALIC | Modifier::BOLD),
-        "  🧠 思考",
+        header.to_string(),
     ));
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -726,6 +774,25 @@ fn push_reasoning_rows(lines: &mut Vec<CachedRow>, reasoning: &str, t: &Theme) {
             format!("  {trimmed}"),
         ));
     }
+    true
+}
+
+/// 折叠态的思考占位行：保留「这里原本有思考」与字数，正文一行不画。
+///
+/// 与展开态首行同形（`🧠 思考`），只多一句折叠说明——用户据此知道内容仍在、
+/// 以及怎么展开（鼠标点击本行，或 Ctrl+T / `/thoughts` 全局切换）。
+/// 空思考不占行（与展开态一致）。返回是否真的画了这一行。
+fn push_collapsed_thinking_row(lines: &mut Vec<CachedRow>, reasoning: &str, t: &Theme) -> bool {
+    let text = textutil::strip_internal_scheduling(&textutil::strip_ansi(reasoning));
+    let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+    if chars == 0 {
+        return false;
+    }
+    lines.push(CachedRow::styled(
+        Style::default().fg(t.muted),
+        format!("  🧠 思考（已折叠 · {chars} 字 · 点击展开，或 Ctrl+T）"),
+    ));
+    true
 }
 
 /// 用户消息框线：占满给定宽度（正文可用宽，已扣掉滚动条那一列）

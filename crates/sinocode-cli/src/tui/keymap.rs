@@ -45,7 +45,7 @@ pub(crate) enum TuiAction {
     TogglePlan,
     /// 循环切换权限模式（strict → recommended → relaxed → full）
     CyclePermission,
-    /// 显示/隐藏思考块（Ctrl+T，两模式通用）
+    /// 折叠/展开思考块（Ctrl+T，两模式通用）
     ToggleThinking,
     ClearScreen,
     // ── Normal ──
@@ -237,7 +237,7 @@ impl TuiAction {
             CyclePanel => "切换右侧面板",
             TogglePlan => "切换 Plan 模式",
             CyclePermission => "循环切换权限模式（本会话生效，落盘用 /permissions mode）",
-            ToggleThinking => "显示/隐藏思考块",
+            ToggleThinking => "折叠/展开思考块",
             ClearScreen => "清屏",
             Quit => "退出",
             EnterEdit => "进入编辑模式",

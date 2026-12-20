@@ -45,7 +45,7 @@ pub(super) fn help_text() -> String {
         "\n使用技巧（默认键位，改键后以 /hotkeys 为准）：\
          \n  · 输入框双模式：Esc 在「编辑」与「普通」间切换；普通态按 i 或 Enter 进入编辑，q 退出 TUI。\
          \n  · 命令与参数：输入 / 开头按 Tab 补全；/help <命令> 查看单条用法与别名。\
-         \n  · 常用切换：Shift+Tab 循环权限模式；Ctrl+P 切换 Plan 模式；Ctrl+T 显示/隐藏思考块；Tab 补全（无候选时切换右侧面板）。\
+         \n  · 常用切换：Shift+Tab 循环权限模式；Ctrl+P 切换 Plan 模式；Ctrl+T 折叠/展开思考块（或 /thoughts）；Tab 补全（无候选时切换右侧面板）。\
          \n  · 生成中继续输入：Enter 发送（生成中进入排队）；Ctrl+Enter 立即插话，输入为空时升级排队最早一条。\
          \n  · 编辑按键：Delete 删后一个字符、Alt+D 删后一个词、Ctrl+W 删前一个词；Ctrl+Y 粘贴剪切内容、Alt+Y 轮换更早的剪切；Ctrl+Z 撤销。\
          \n  · 换行：Alt+Enter 或 Ctrl+J（支持 kitty 键盘协议的终端 Shift+Enter 也可）。\
@@ -332,6 +332,10 @@ impl App {
             "loop" => self.cmd_loop(args),
             "reload" => self.cmd_reload(),
             "theme" => self.cmd_theme(),
+            // 与 Ctrl+T 同源：折叠/展开思考内容（只影响展示，模型照常推理）。
+            // 名字用 `thoughts`：`/thinking` 已是 `/think`（推理强度）的别名，
+            // 不能抢——`/think` 改的是模型参数，本命令只改展示。
+            "thoughts" => self.toggle_thinking(),
             "hotkeys" => self.push_notice(&format!(
                 "TUI 键位表（生效值，可在 ~/.sinocode/keybindings.json 或项目 .sinocode/keybindings.json 覆盖）：\n{}",
                 self.keymap.summary_text()

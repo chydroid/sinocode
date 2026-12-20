@@ -7271,13 +7271,14 @@ fn hide_thinking_invalidates_archived_segment() {
     msg.reasoning_content = Some("归档里的思考".to_string());
     app.archived_messages = vec![msg];
     app.sync_chat_cache(80);
-    let before = app.chat_cache.archived_key;
+    let before = app.chat_cache.archived_key.clone();
 
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     app.handle_key_event(ctrl(KeyCode::Char('t')), &tx);
     app.sync_chat_cache(80);
     assert_ne!(
-        app.chat_cache.archived_key, before,
+        app.chat_cache.archived_key.clone(),
+        before,
         "hide_thinking 必须进归档签名，否则 Ctrl+T 后归档段不重建"
     );
     let rows: String = app
@@ -7366,6 +7367,64 @@ fn toggle_thinking_hides_reasoning_rows_but_keeps_status() {
     assert!(!app.hide_thinking, "再按一次恢复显示");
     let shown = text_of(&super::chat_doc::build_live_tail(&app, 80));
     assert!(shown.contains("先读文件再改"), "显示态应画回思考: {shown}");
+}
+
+/// `/thoughts` 与 Ctrl+T 同源：折叠/展开历史思考块。
+///
+/// 折叠态不再绘制思考正文，但保留一行占位（字数 + 展开方式），
+/// 正文与工具卡片不受影响。名字不叫 `/thinking`——那已是 `/think`
+/// （推理强度）的别名，本命令只改展示、不碰模型参数。
+#[test]
+fn thoughts_command_toggles_history_reasoning() {
+    // 防回归：`/thinking` 必须仍归 `/think`，不能被展示开关抢走
+    let spec = sinocode_core::slash_catalog::canonical("thinking").expect("别名应已登记");
+    assert_eq!(spec.name, "think", "`/thinking` 是推理强度命令的别名");
+
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let mut msg = ChatMessage::assistant("正文照常显示");
+    msg.reasoning_content = Some("先读后端路由文件，再核对 schema".to_string());
+    app.messages.push(msg);
+
+    let text_of = |doc: &super::chat_doc::ChatDocument| -> String {
+        doc.rows
+            .iter()
+            .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let shown = text_of(&super::chat_doc::build_live(&app, 80, 0));
+    assert!(
+        shown.contains("先读后端路由文件"),
+        "默认应展开思考: {shown}"
+    );
+    assert!(!shown.contains("已折叠"), "展开态不该有折叠占位: {shown}");
+
+    assert!(app.handle_slash_command("/thoughts", &tx));
+    assert!(app.hide_thinking, "/thoughts 应切到折叠态");
+    let hidden = text_of(&super::chat_doc::build_live(&app, 80, 0));
+    assert!(
+        !hidden.contains("先读后端路由文件"),
+        "折叠态不该绘制思考正文: {hidden}"
+    );
+    assert!(hidden.contains("已折叠"), "折叠态应留占位行: {hidden}");
+    assert!(
+        hidden.contains("点击展开"),
+        "占位应说明鼠标展开方式: {hidden}"
+    );
+    assert!(
+        hidden.contains("正文照常显示"),
+        "正文不受折叠影响: {hidden}"
+    );
+
+    assert!(app.handle_slash_command("/thoughts", &tx));
+    assert!(!app.hide_thinking, "再次 /thoughts 应切回展开");
+    let back = text_of(&super::chat_doc::build_live(&app, 80, 0));
+    assert!(
+        back.contains("先读后端路由文件"),
+        "展开后思考应回来: {back}"
+    );
 }
 
 /// 编辑态前向删除：Delete 删光标后一个字符，Alt+D 删后一个词
@@ -8716,4 +8775,141 @@ async fn dsh_runtime_reloaded_event_swaps_skills_and_hooks() {
         .map(|m| m.content.as_text())
         .unwrap_or_default();
     assert!(last.contains("已热加载"), "{last}");
+}
+
+// ── 底部「子代理工作」面板（2026-12-20 用户要求）──
+//
+// 面板一行一个正在工作的子代理：启动事件建行、步骤事件就地更新、
+// 完成事件移除；全部完成后 `subagents` 为空，布局由渲染层恢复原状。
+
+#[test]
+fn subagent_panel_rows_upsert_and_finish() {
+    let mut app = test_app();
+    assert!(app.subagents.is_empty(), "初始无子代理");
+
+    app.handle_app_event(AppEvent::SubagentStep {
+        name: "explore-1".into(),
+        action: "启动".into(),
+        completed: 0,
+        total: 3,
+    });
+    app.handle_app_event(AppEvent::SubagentStep {
+        name: "explore-2".into(),
+        action: "启动".into(),
+        completed: 0,
+        total: 3,
+    });
+    assert_eq!(app.subagents.len(), 2, "每个子代理一行");
+    assert_eq!(app.subagents[0].name, "explore-1", "顺序按首次出现");
+
+    // 同名步骤只更新该行（动作/进度），不叠出新行
+    app.handle_app_event(AppEvent::SubagentStep {
+        name: "explore-1".into(),
+        action: "read_file src/a.rs".into(),
+        completed: 1,
+        total: 3,
+    });
+    assert_eq!(app.subagents.len(), 2);
+    assert_eq!(app.subagents[0].action, "read_file src/a.rs");
+    assert_eq!((app.subagents[0].completed, app.subagents[0].total), (1, 3));
+
+    // 完成即移除该行，其余子代理不受影响
+    app.handle_app_event(AppEvent::SubagentFinished {
+        name: "explore-1".into(),
+    });
+    assert_eq!(app.subagents.len(), 1);
+    assert_eq!(app.subagents[0].name, "explore-2");
+
+    // 全部完成 → 面板清空（渲染层据此收成 0 行）
+    app.handle_app_event(AppEvent::SubagentFinished {
+        name: "explore-2".into(),
+    });
+    assert!(app.subagents.is_empty());
+}
+
+#[test]
+fn subagent_panel_clears_when_turn_finishes() {
+    // 完成事件在收尾竞态里丢失时，轮次收尾必须兜底清空，不能留幽灵行。
+    let mut app = test_app();
+    app.turn_started_at = Some(std::time::Instant::now());
+    app.handle_app_event(AppEvent::SubagentStep {
+        name: "explore-1".into(),
+        action: "启动".into(),
+        completed: 0,
+        total: 2,
+    });
+    assert_eq!(app.subagents.len(), 1);
+    app.finish_turn("已完成", true);
+    assert!(app.subagents.is_empty(), "轮次收尾应清空子代理面板");
+}
+
+/// 鼠标点「思考（已折叠…）」行：只展开这一条，其余保持折叠；再点收起。
+#[test]
+fn clicking_collapsed_thinking_expands_only_that_message() {
+    let mut app = test_app();
+    app.hide_thinking = true;
+    for (i, thinking) in ["第一条思考正文", "第二条思考正文"].iter().enumerate() {
+        let mut msg = ChatMessage::assistant(format!("正文{i}"));
+        msg.reasoning_content = Some((*thinking).to_string());
+        app.messages.push(msg);
+    }
+    app.chat_inner = Some(Rect::new(0, 0, 80, 24));
+    app.follow_bottom = true;
+    app.sync_chat_cache(80);
+    // 让视口恰好装下全文：max_scroll = 0，物理行号 == 屏幕行号
+    app.chat_viewport = app.chat_cache.doc.rows.len();
+
+    let rows: Vec<usize> = app
+        .chat_cache
+        .doc
+        .thinking_rows
+        .iter()
+        .map(|(_, row)| *row)
+        .collect();
+    assert_eq!(rows.len(), 2, "两条带思考的消息各登记一行可点击折叠行");
+
+    let doc_text = |app: &App| -> String {
+        app.chat_cache
+            .doc
+            .rows
+            .iter()
+            .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let collapsed = doc_text(&app);
+    assert!(!collapsed.contains("第一条思考正文"));
+
+    // 点第一条的折叠行：只展开它，且不启动文本选区
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        rows[0] as u16,
+    ));
+    assert!(app.selection.is_none(), "点折叠行不该开始文本选区");
+    assert_eq!(app.expanded_thinking.len(), 1, "只展开点击的那一条");
+    app.sync_chat_cache(80);
+    // 展开后行数变多，重设视口保持 max_scroll = 0（屏幕行号仍等于物理行号）
+    app.chat_viewport = app.chat_cache.doc.rows.len();
+    let one_open = doc_text(&app);
+    assert!(one_open.contains("第一条思考正文"), "{one_open}");
+    assert!(
+        !one_open.contains("第二条思考正文"),
+        "第二条应保持折叠: {one_open}"
+    );
+    assert!(
+        one_open.contains("点击收起"),
+        "展开态标题应提示可点击收起: {one_open}"
+    );
+
+    // 再点同一行（此时是「已展开」标题行）：收起
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        rows[0] as u16,
+    ));
+    assert!(app.expanded_thinking.is_empty(), "再次点击应收起");
+    app.sync_chat_cache(80);
+    app.chat_viewport = app.chat_cache.doc.rows.len();
+    let back = doc_text(&app);
+    assert!(!back.contains("第一条思考正文"), "{back}");
+    assert_eq!(back, collapsed, "收起后回到逐字一致的折叠视图");
 }

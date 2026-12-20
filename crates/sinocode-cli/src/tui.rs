@@ -227,6 +227,22 @@ pub(crate) enum AppEvent {
     /// **不进对话历史、不触发推理、不打断当前工作进程**。空 `steps` 表示
     /// 新一轮任务开始/清单清空。
     TaskSteps { steps: Vec<String>, current: usize },
+    /// 并行子代理的运行期进展（core `SubagentStep`）：底部面板按 `name` 一行。
+    ///
+    /// `action` 是该子代理当前在做的事（工具名 + 目标，启动时为「启动」）；
+    /// `completed`/`total` 是本批已完成数/总数（单任务 `task` 路径恒为 0/1）。
+    /// 只喂展示：面板高度随行数变化，全部完成即收成 0 行、布局恢复原状。
+    SubagentStep {
+        name: String,
+        action: String,
+        completed: usize,
+        total: usize,
+    },
+    /// 子代理完成（core `SubagentProgress`）：底部面板移除该行。
+    ///
+    /// 成败与结论由主流程的工具卡片承载，面板不重复展示——用户要求
+    /// 「没有正在工作的子代理时恢复原状」，所以完成即移除而不是留一行。
+    SubagentFinished { name: String },
     /// `/resume` 恢复了历史会话：整体替换对话与当前会话标识
     SessionLoaded {
         session_id: String,
@@ -467,6 +483,8 @@ struct ChatCacheKey {
     diff_full: bool,
     /// 隐藏思考块（Ctrl+T）：实时思考区可见性由它决定
     hide_thinking: bool,
+    /// 单条展开的思考消息下标（升序）：鼠标点开某条后历史段要重建
+    expanded_thinking: Vec<usize>,
     /// 思考动画帧号：spinner 帧由它选取，生成期间每帧推进都要重建实时段。
     animation_frame: u64,
     /// 对话区内宽（折行宽度）：resize 触发一次重折，其余时候内容签名
@@ -489,6 +507,8 @@ struct LiveHistoryKey {
     diff_full: bool,
     /// 隐藏思考块（Ctrl+T）：历史思考块可见性变化要重建行
     hide_thinking: bool,
+    /// 单条展开的思考消息下标（升序）：与全局折叠正交，变了也要重建
+    expanded_thinking: Vec<usize>,
     width: u16,
     /// 实时段首条展示消息的下标（= 归档段条数）：卡片挂靠位置由它换算
     msg_index_base: usize,
@@ -505,7 +525,7 @@ struct ChatCache {
     /// 归档只增不改，条数 + 末条长度足以检测追加；宽度变化要重折行；
     /// `hide_thinking` 与主题明暗决定归档段里思考块的可见性与着色，必须入键，
     /// 否则 Ctrl+T / `/theme` 之后归档前缀仍是旧外观。
-    archived_key: (usize, usize, usize, bool, bool, u16),
+    archived_key: (usize, usize, usize, bool, bool, u16, Vec<usize>),
     /// 归档段展示消息条数（只数 user/assistant；实时段卡片下标基准）
     archived_count: usize,
     /// 实时段历史部分的构建缓存（新消息 / 卡片更新 / 换宽度才重建）
@@ -667,6 +687,25 @@ struct InputRowsMemo {
     theme: crate::tui::theme::Theme,
     selection: Option<(usize, usize)>,
     rows: Vec<rows::CachedRow>,
+}
+
+/// 底部「子代理工作」面板的一行：一个正在工作的子代理。
+///
+/// 只在 `App.subagents` 里存活于「工作中」区间：启动事件创建、完成事件移除。
+/// 字段全部来自 core 的 `SubagentStep`（展示用），`started` 由本端记时，
+/// 让每行的已耗时随时间跳动（配合 spinner 帧，面板才是「动态变化」的）。
+#[derive(Debug, Clone)]
+struct SubagentLine {
+    /// 子代理名（如 `explore-2`；core 保证同批唯一）
+    name: String,
+    /// 当前动作（工具名 + 目标；启动阶段为「启动」）
+    action: String,
+    /// 本批已完成数（单任务路径恒 0）
+    completed: usize,
+    /// 本批总数（单任务路径恒 1）
+    total: usize,
+    /// 首次见到该子代理的时刻（行内「已耗时」基准）
+    started: std::time::Instant,
 }
 
 /// 应用状态
@@ -970,6 +1009,14 @@ pub struct App {
     task_steps: Vec<String>,
     task_current: usize,
 
+    /// 底部「子代理工作」面板：正在工作的子代理（2026-12-20 用户要求）。
+    ///
+    /// 每行一个子代理（名字 + 当前动作 + 本批进度 + 已耗时），画在输入框
+    /// 与状态栏之间；**空 = 面板收成 0 行、布局与原来完全一致**。
+    /// 数据只来自 `SubagentStep`/`SubagentProgress` 两个展示事件，
+    /// 不进 `messages`、不影响模型上下文。
+    subagents: Vec<SubagentLine>,
+
     /// 上次已投递的终端程序状态（OSC 9;4 / 7501）映射名，用于去重：
     /// Generating 与 ToolCalling 都映射 working，工具密集轮次不重复写序列。
     last_osc_state: Option<&'static str>,
@@ -984,6 +1031,9 @@ pub struct App {
     /// 隐藏思考块（Ctrl+T 切换）：开启后对话流与实时区不渲染思考内容，
     /// 只保留「思考中」状态行。模型仍照常推理，仅展示层折叠。
     hide_thinking: bool,
+    /// 单条思考的展开状态（鼠标点击折叠行）：只在全局折叠时覆盖该条。
+    /// 全局展开（Ctrl+T / `/thoughts` 关掉折叠）时无意义，切换全局即清空。
+    expanded_thinking: std::collections::HashSet<usize>,
 
     /// 思考动画帧计数器（每帧递增，用于 spinner 帧选取）
     ///
@@ -1101,6 +1151,12 @@ pub struct App {
 /// 进行中卡片的流式输出尾部最多保留这么多行（命令类工具逐行产出，
 /// 有界避免长输出撑爆内存；完整结果在 `result_full`）。
 const OUTPUT_TAIL_MAX: usize = 8;
+
+/// 运行态 spinner 的 braille 帧（TUI 思考行与底部子代理面板共用同一份）。
+///
+/// 与 `spinner.rs`（REPL 的独立线程指示器）同源帧序；那边是私有常量，
+/// TUI 侧统一引用这一份，避免两处各写一套后帧序分叉。
+pub(super) const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Debug, Clone)]
 pub struct ToolCallStatus {
@@ -1653,9 +1709,11 @@ impl App {
             update_installed: None,
             task_steps: Vec::new(),
             task_current: 0,
+            subagents: Vec::new(),
             last_osc_state: None,
             diff_full: false,
             hide_thinking: false,
+            expanded_thinking: std::collections::HashSet::new(),
             animation_frame: 0,
             animation_clock: std::time::Instant::now(),
             splash: crate::pixel_logo::SplashAnim::new(std::time::Instant::now()),
@@ -1699,6 +1757,7 @@ impl App {
                     // 为 Ctrl+O diff 全量开关与思考动画帧补的键位维度
                     diff_full: false,
                     hide_thinking: false,
+                    expanded_thinking: Vec::new(),
                     animation_frame: 0,
                     width: 0,
                 },
@@ -1706,18 +1765,21 @@ impl App {
                     rows: Vec::new(),
                     card_rows: Vec::new(),
                     prompt_rows: Vec::new(),
+                    thinking_rows: Vec::new(),
                 },
                 archived: chat_doc::ChatDocument {
                     rows: Vec::new(),
                     card_rows: Vec::new(),
                     prompt_rows: Vec::new(),
+                    thinking_rows: Vec::new(),
                 },
-                archived_key: (0, 0, 0, false, false, 0),
+                archived_key: (0, 0, 0, false, false, 0, Vec::new()),
                 archived_count: 0,
                 live_history: chat_doc::ChatDocument {
                     rows: Vec::new(),
                     card_rows: Vec::new(),
                     prompt_rows: Vec::new(),
+                    thinking_rows: Vec::new(),
                 },
                 live_history_key: LiveHistoryKey::default(),
             },
@@ -2377,6 +2439,9 @@ impl App {
         self.turn_cache_read_tokens = 0;
         self.turn_cache_creation_tokens = 0;
         self.turn_summary = None;
+        // 新的一轮开始：上一轮的子代理面板必须清空（正常情况下批次收口时
+        // 已完成事件已逐行移除，这里兜住「完成事件在收尾竞态里丢失」）。
+        self.subagents.clear();
         // 本轮摘要的「做了什么」计数同样归零（card 记录本身跨轮保留，见下）
         self.turn_tool_calls = 0;
         self.turn_tool_failures = 0;
@@ -2624,8 +2689,31 @@ impl App {
         crate::turn_metrics::cache_hit_rate(self.turn_cache_read_tokens, self.turn_prompt_tokens)
     }
 
+    /// 记录/更新底部面板里的一个子代理（同名只更新，保持首次出现顺序）。
+    ///
+    /// 事件侧保证同批 `name` 唯一；这里仍按名字去重，避免跨批重名
+    /// （两批都派 `explore-1`）时叠出两行同名。
+    fn upsert_subagent(&mut self, name: String, action: String, completed: usize, total: usize) {
+        if let Some(row) = self.subagents.iter_mut().find(|r| r.name == name) {
+            row.action = action;
+            row.completed = completed;
+            row.total = total;
+            return;
+        }
+        self.subagents.push(SubagentLine {
+            name,
+            action,
+            completed,
+            total,
+            started: std::time::Instant::now(),
+        });
+    }
+
     /// 定格本轮摘要；未处于进行中轮次时无操作
     fn finish_turn(&mut self, label: &'static str, ok: bool) {
+        // 本轮已结束：子代理不可能还在工作（批次随轮收口）。清空是兜底——
+        // 即便某个完成事件在收尾竞态里丢了，面板也不会永久留一行幽灵。
+        self.subagents.clear();
         let Some(started) = self.turn_started_at.take() else {
             return;
         };
@@ -3067,6 +3155,9 @@ impl App {
                         focus: offset,
                     });
                     self.input_selecting = true;
+                } else if self.toggle_thinking_at_mouse(mouse) {
+                    // 点「🧠 思考（已折叠…）」占位行或已展开的标题行：切换这一条
+                    // 的展开状态。命中即消费这次按下，不再启动文本选区。
                 } else if let Some(pos) = self.sel_pos(mouse) {
                     // 内容区按下（普通/Shift 同效）= 开始选区；冻结自动跟随，
                     // 否则流式输出的自动滚屏会把正在选的内容拖走
@@ -3122,6 +3213,38 @@ impl App {
             row: top + (mouse.row - inner.y) as usize,
             col: (mouse.column - inner.x) as usize,
         })
+    }
+
+    /// 鼠标点击「思考」折叠行/已展开标题行：展开或收起这一条思考。
+    ///
+    /// 只在全局折叠（`hide_thinking`）时有意义——全局展开时思考本来就在，
+    /// 没有可点的折叠目标。命中返回 true：这次按下被消费，不启动文本选区
+    /// （否则点占位行会顺带拖出一个空选区）。行号来自文档的 `thinking_rows`
+    /// （逻辑行 → 物理行映射与卡片同一套，见 `finish_document`）。
+    fn toggle_thinking_at_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if !self.hide_thinking {
+            return false;
+        }
+        let Some(pos) = self.sel_pos(mouse) else {
+            return false;
+        };
+        let Some(msg_index) = self
+            .chat_cache
+            .doc
+            .thinking_rows
+            .iter()
+            .find(|(_, row)| *row == pos.row)
+            .map(|(msg, _)| *msg)
+        else {
+            return false;
+        };
+        if self.expanded_thinking.remove(&msg_index) {
+            self.status_flash = Some("已折叠这条思考".to_string());
+        } else {
+            self.expanded_thinking.insert(msg_index);
+            self.status_flash = Some("已展开这条思考（再次点击标题收起）".to_string());
+        }
+        true
     }
 
     /// 复制当前选区到剪贴板（OSC52），**保留**选区（可 Ctrl+C 反复复制）
@@ -4106,6 +4229,7 @@ impl App {
             self.hide_thinking,
             self.theme == theme::Theme::light(),
             width,
+            self.expanded_thinking_sig(),
         );
         let archived_changed = self.chat_cache.archived_key != archived_key;
         if archived_changed {
@@ -4172,12 +4296,30 @@ impl App {
                     .cloned()
                     .map(|row| row + archived_rows),
             );
+            // 思考可点击行：消息下标是展示口径（归档/实时段各自连续），
+            // 只有物理行要加上归档段的行偏移。
+            doc.thinking_rows.clear();
+            doc.thinking_rows
+                .extend(self.chat_cache.archived.thinking_rows.iter().cloned());
+            doc.thinking_rows.extend(
+                self.chat_cache
+                    .live_history
+                    .thinking_rows
+                    .iter()
+                    .cloned()
+                    .map(|(msg, row)| (msg, row + archived_rows)),
+            );
         }
         // 尾部每帧替换：历史段原样保留，只截断旧尾部再追加新尾部。
         doc.rows.truncate(history_len);
         doc.rows.extend(tail);
         debug_assert_eq!(doc.card_rows.len(), history_cards);
         debug_assert_eq!(doc.prompt_rows.len(), history_prompts);
+        debug_assert_eq!(
+            doc.thinking_rows.len(),
+            self.chat_cache.archived.thinking_rows.len()
+                + self.chat_cache.live_history.thinking_rows.len()
+        );
 
         self.chat_cache.key = key;
     }
@@ -4239,6 +4381,13 @@ impl App {
 
     /// 实时历史段的缓存键（`chat_doc::build_live_history` 读到的状态快照）
     ///
+    /// 单条展开的思考消息下标（升序）：缓存键用（集合迭代顺序不稳定）。
+    fn expanded_thinking_sig(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.expanded_thinking.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
     /// 与 [`Self::chat_cache_key`] 分开：流式尾部的字段（输出长度、思考长度、
     /// 动画帧、轮次摘要、排队）变化不该让历史段重跑 markdown。
     fn live_history_key(&self, width: u16, msg_index_base: usize) -> LiveHistoryKey {
@@ -4253,6 +4402,7 @@ impl App {
             theme_light: self.theme == theme::Theme::light(),
             diff_full: self.diff_full,
             hide_thinking: self.hide_thinking,
+            expanded_thinking: self.expanded_thinking_sig(),
             width,
             msg_index_base,
         }
@@ -4304,6 +4454,7 @@ impl App {
             ),
             theme_light: self.theme == theme::Theme::light(),
             hide_thinking: self.hide_thinking,
+            expanded_thinking: self.expanded_thinking_sig(),
             diff_full: self.diff_full,
             animation_frame: self.animation_frame,
             width,
@@ -5987,16 +6138,20 @@ impl App {
         });
     }
 
-    /// 显示/隐藏思考块（Ctrl+T）
+    /// 折叠/展开思考块（Ctrl+T 与 `/thoughts` 同源）
     ///
     /// 只影响展示层：模型照常推理、思考内容仍随消息持久化（`reasoning_content`），
-    /// 只是对话流与实时区不再绘制它们，屏幕留给正文与工具卡片。
+    /// 只是对话流与实时区不再绘制它们，屏幕留给正文与工具卡片；历史消息保留
+    /// 一行「已折叠」占位（字数 + 展开方式），实时段保留「思考中」状态行。
     fn toggle_thinking(&mut self) {
         self.hide_thinking = !self.hide_thinking;
+        // 全局展开后单条展开状态无意义（都看得见）；全局折叠时从「全部收起」
+        // 重新开始，避免上一轮的展开集合让新折叠看起来没生效。
+        self.expanded_thinking.clear();
         self.status_flash = Some(if self.hide_thinking {
-            "已隐藏思考块（再按一次显示）".to_string()
+            "已折叠思考块（Ctrl+T 或 /thoughts 展开）".to_string()
         } else {
-            "已显示思考块".to_string()
+            "已展开思考块".to_string()
         });
     }
 
@@ -6025,6 +6180,7 @@ impl App {
         self.turn_cache_read_tokens = 0;
         self.turn_cache_creation_tokens = 0;
         self.turn_summary = None;
+        self.expanded_thinking.clear();
         self.turn_tool_calls = 0;
         self.turn_tool_failures = 0;
         self.turn_files.clear();
@@ -6450,6 +6606,9 @@ impl App {
                 // 但用户上滚时仍应看得见。追加在 messages 之前，保留段的
                 // 展示下标与滚动位置都不动。
                 self.archived_messages.extend(dropped);
+                // 压缩把实时消息挪进归档段后展示下标整体平移，单条展开的
+                // 记账随之失效；统一收回「全部折叠」，避免展开到别的消息上。
+                self.expanded_thinking.clear();
             }
             AppEvent::CompactionNotice(text) => {
                 // 压缩提示独立保存：MessagesSynced 会整体替换 messages，放那里
@@ -6545,6 +6704,21 @@ impl App {
                 // （否则会把历史任务的清单当成本轮成果）
                 self.turn_saw_task_steps = true;
             }
+            AppEvent::SubagentStep {
+                name,
+                action,
+                completed,
+                total,
+            } => {
+                // 面板一行一个子代理：同名只更新（顺序按首次出现稳定），
+                // 新名字追加。启动事件先到，所以行在子代理一开始工作就出现。
+                self.upsert_subagent(name, action, completed, total);
+            }
+            AppEvent::SubagentFinished { name } => {
+                // 完成即移除：没有正在工作的子代理时面板收成 0 行、恢复原状。
+                // 成败与结论由主流程的工具卡片展示，这里不重复。
+                self.subagents.retain(|r| r.name != name);
+            }
             AppEvent::SessionLoaded {
                 session_id,
                 title,
@@ -6563,6 +6737,8 @@ impl App {
                 // 换会话 = 换整套展示历史：上一个会话的压缩归档/提示不能带进来
                 self.archived_messages.clear();
                 self.compaction_notices.clear();
+                // 单条展开按「展示消息下标」记账，换会话后下标整体失效
+                self.expanded_thinking.clear();
                 // 本地命令记录属于上一个会话的本端展示，不跨会话携带
                 self.local_commands.clear();
                 // 插话回显同理：跨会话残留会让用户在新会话里看到自己没说过的话
@@ -6715,6 +6891,8 @@ impl App {
                 self.sig_memo.borrow_mut().valid = false;
                 self.archived_messages.clear();
                 self.compaction_notices.clear();
+                // 回滚换了整套历史：单条思考展开按展示下标记账，整体失效
+                self.expanded_thinking.clear();
                 self.local_commands.clear();
                 self.interjections.clear();
                 self.task_steps.clear();
