@@ -1,3 +1,53 @@
+## [Unreleased] — 2026-12-20 落盘停滞守卫：等待子代理/审批期间不再计入墙钟
+
+**问题**：2026-12-20 16:48 会话以
+「任务要求落盘，但连续 2932s 只读探索、尚未修改任何文件。已给出收敛提示仍无落笔，
+任务已自动停止」结束，但该提示是假的——模型一次收敛提示都没收到。
+
+**根因（三处口径问题，不是阈值问题）**：
+
+1. **越级止损**：`mutation_stall_action` 只看 `elapsed_secs`，跨过 4× 阈值直接
+   返回 `Stop`；`advisory_sent` 仅用于抑制 `Advise` 重复。于是「一次提示都没有」
+   也能止损，用户看到「已给出收敛提示仍无落笔」与实际不符。
+2. **阻塞段计入墙钟**：4 个只读审计子代理在飞 → 主代理输出收尾文本 →
+   `Responding` 的 `wait_async_tools_at_settlement` 阻塞 **3228s** → 批次回填后
+   第一次迭代 `elapsed` 从 0 一步跳到 **2932s** → 直接命中 4× 阈值。等待子代理
+   干活的时间被当成了「模型只读空转」。审批等待（`WaitingApproval`）同属这一类。
+3. **推进判定过窄**：旧口径只在「首次成功写操作」或「后台回填」时复位墙钟。
+   按用户口径（2026-12-20）「只要有推进就算有推进」——推理在深入（未复述更早
+   轮次方案）、只读探索读到**此前没查过**的目标且结果有信息量，都是真实推进。
+
+**修复**：
+
+- `crates/sinocode-core/src/agent/heuristics.rs`
+  - `mutation_stall_action` 增加 `directive_sent` 参数，把「先提示 → 再强指令 →
+    最后止损」写成硬约束：提示与强指令未投递时绝不 `Stop`，越级到达高阈值时
+    按顺序补发最靠前的一档。
+  - 新增 `readonly_targets_of` / `mutation_progress_fingerprint`：把「新推理内容」
+    与「新只读目标 + 有信息量结果」折算成推进指纹（纯函数，复用
+    `reasoning_has_new_content` / `recent_tool_results_are_informative` /
+    `readonly_call_target`，不另立口径）。
+- `crates/sinocode-core/src/agent/run_loop.rs`
+  - 守卫每轮先算推进指纹：指纹变化即复位墙钟与提示档位（`mutation_stall_seen_targets`
+    记录已查目标，超过 4096 条清空以限内存）。
+  - `Responding` 等待后台任务、`WaitingApproval` 等待审批这两段阻塞时长从
+    「无落盘」墙钟里扣除，并复位提示档位——等待别人干活不是模型空转。
+
+**回归**：
+
+- `mutation_stall_never_stops_without_prior_notices`（2932s 越级时只 Advise →
+  再 Direct → 两档都发过才 Stop）。
+- `mutation_progress_fingerprint_detects_reasoning_and_new_targets`（新目标 +
+  有信息量算推进；重复读同一目标不算）。
+- `blocking_batch_wait_does_not_trip_mutation_stall`（端到端：阈值 1s、批次 5s
+  完成，旧实现回填后立刻 Stop；修复后正常收尾。变异验证：去掉扣减即精确失败）。
+- `test_mutation_stall_action_escalates` 同步新增 `directive_sent` 维度。
+
+**验证**：`cargo test -p sinocode-core --lib` 2822 passed；
+`cargo clippy -p sinocode-core --lib --tests -- -D warnings` 通过；
+`cargo check -p sinocode-cli -p sinocode-gui --lib` 通过；
+`check-wiring.ps1` 200 条契约 0 失败。
+
 ## [1.0.673] — 2026-12-20
 
 第四轮全面 bug 审计（4 个并行只读子代理广扫 + 主会话按 `文件:行号` 逐条复核，

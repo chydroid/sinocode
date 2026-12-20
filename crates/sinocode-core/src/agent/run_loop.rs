@@ -899,6 +899,14 @@ impl AgentLoop {
         let mut mutation_stall_advisory_sent = false;
         let mut mutation_stall_directive_sent = false;
         let mut first_mutation_seen = self.task_mutation_observed;
+        // 首次写操作停滞守卫的「有效推进」基准（2026-12-20 会话事故）：
+        // 旧实现只在「首次成功写操作」或「后台任务回填」时复位墙钟，于是
+        // 「推理在深入 / 只读探索持续命中新信息」都被当成空转。现在把这两类
+        // 真实推进也记进指纹，指纹变化即复位（见下方守卫分支）。
+        let mut mutation_stall_progress_fingerprint: Option<String> = None;
+        // 本次守卫段内已探查过的只读目标：读到**新目标且结果有信息量**才算推进。
+        let mut mutation_stall_seen_targets: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         // §9-5：轮次边界触发标志。true 表示当前迭代的工具结果已落地，
         // 进入 BuildingPrompt 时须触发一次 PrepareNextTurn（对齐 Pi `lastCompletedTurn`
         // 语义：assistant+工具结果之后、下一次 provider 请求前），触发后清零。
@@ -1000,11 +1008,45 @@ impl AgentLoop {
                 && !background_in_flight
                 && !about_to_write
             {
+                // ── 推进判定（2026-12-20 会话事故）─────────────────────────
+                // 旧口径只在「首次成功写操作」时复位墙钟，于是「推理持续深入、
+                // 只读探索持续命中新信息」都被算成空转，最终在 4× 阈值处硬停。
+                // 这里补两类真实推进：
+                //   ① 本轮推理带来新内容（未复述更早轮次的方案）；
+                //   ② 本轮只读目标里有**此前没查过**的目标，且上一轮结果有信息量。
+                // 任一成立即复位墙钟与提示档位——提示要针对「连续无推进」，
+                // 而不是针对「累计耗时」。
+                let progress_fingerprint = super::heuristics::mutation_progress_fingerprint(
+                    &self.messages,
+                    self.last_inference_tool_calls.as_deref(),
+                    &mutation_stall_seen_targets,
+                );
+                if progress_fingerprint.is_some()
+                    && progress_fingerprint != mutation_stall_progress_fingerprint
+                {
+                    debug!("首次写操作停滞守卫：检测到实质推进（新推理/新只读目标），复位计时");
+                    mutation_stall_started = std::time::Instant::now();
+                    mutation_stall_advisory_sent = false;
+                    mutation_stall_directive_sent = false;
+                    mutation_stall_progress_fingerprint = progress_fingerprint;
+                }
+                if let Some(tcs) = self.last_inference_tool_calls.as_deref() {
+                    for target in super::heuristics::readonly_targets_of(tcs) {
+                        mutation_stall_seen_targets.insert(target);
+                    }
+                    // 长时间大项目探索时防止无界增长（只用于「是否新目标」判定，
+                    // 清空只会让下一轮重新计入，不改变止损语义）。
+                    if mutation_stall_seen_targets.len() > 4096 {
+                        mutation_stall_seen_targets.clear();
+                    }
+                }
+
                 let elapsed = mutation_stall_started.elapsed().as_secs();
                 match super::heuristics::mutation_stall_action(
                     elapsed,
                     mutation_stall_secs,
                     mutation_stall_advisory_sent,
+                    mutation_stall_directive_sent,
                 ) {
                     super::heuristics::MutationStallAction::None => {}
                     super::heuristics::MutationStallAction::Advise => {
@@ -2006,10 +2048,20 @@ impl AgentLoop {
                             hard_cap.as_secs()
                         );
                         let before = self.async_tools.len();
+                        let wait_started = std::time::Instant::now();
                         let got = self.wait_async_tools_at_settlement(hard_cap).await;
                         // 等待本身是有效活动：不刷新会让「产出感知超时」
                         // 把这段时间算成模型卡死（后台任务跑 5 分钟很常见）。
                         last_activity_instant = std::time::Instant::now();
+                        // 2026-12-20 会话事故：批次在飞时主循环不迭代，但
+                        // `mutation_stall_started` 仍在走。本次实测 4 个只读子代理
+                        // 批次阻塞 3228s，回填后第一次迭代墙钟从 0 一步跳到 2932s，
+                        // 直接命中 4× 阈值硬停，提示一次都没发过。
+                        // 等子代理/后台任务是**真实推进**（它们正在干活），必须
+                        // 从「无落盘」墙钟里扣除；扣除后若本轮仍无推进才重新累计。
+                        mutation_stall_started += wait_started.elapsed();
+                        mutation_stall_advisory_sent = false;
+                        mutation_stall_directive_sent = false;
                         if got {
                             // 拿到阻塞型结论：回到主循环让模型基于真实结果继续。
                             self.handle_event(AgentEvent::UserMessage(
@@ -2219,6 +2271,12 @@ impl AgentLoop {
                 AgentState::WaitingApproval => {
                     // 等待审批状态：阻塞等待外部审批信号
                     // 同时处理风险等级审批、执行器权限拒绝、doom_loop 三种场景
+                    //
+                    // 2026-12-20 会话事故（同类）：审批等待同样是「主循环不迭代」的
+                    // 阻塞段。旧实现只在判定处 `about_to_write` 跳过，墙钟仍在走，
+                    // 用户思考几分钟再批准就会被算成「只读空转」。这里记下等待
+                    // 起点，分支结束时把这段时长从「无落盘」墙钟里扣除。
+                    let approval_wait_started = std::time::Instant::now();
 
                     // PermissionRequest hook：进入审批等待即触发（生态对齐
                     // Claude Code 的 PermissionRequest；Observer，不阻断审批本身）。
@@ -2812,6 +2870,11 @@ impl AgentLoop {
                             self.handle_event(AgentEvent::UserRejected).await?;
                         }
                     }
+                    // 审批等待属于「用户决策时间」，不是模型空转：从「无落盘」
+                    // 墙钟里扣除，并复位提示档位（批准后模型是新的一轮推进）。
+                    mutation_stall_started += approval_wait_started.elapsed();
+                    mutation_stall_advisory_sent = false;
+                    mutation_stall_directive_sent = false;
                 }
             }
         }

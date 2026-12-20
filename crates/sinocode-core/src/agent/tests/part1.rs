@@ -617,6 +617,18 @@ fn test_detect_ghost_mcp_servers() {
     );
 }
 
+/// 构造一个最小 ToolCall（测试夹具，避免各用例重复写结构体）。
+fn make_tool_call(name: &str, args: &str) -> ToolCall {
+    ToolCall {
+        id: format!("call_{name}"),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: args.into(),
+        },
+    }
+}
+
 /// 回归测试：tool_calls_signature 必须区分不同工具调用、识别相同调用
 #[test]
 fn test_tool_calls_signature() {
@@ -1150,41 +1162,186 @@ fn test_default_max_low_output_iterations_is_actionable() {
     );
 }
 
+/// v1.0.674 端到端回归（2026-12-20 会话事故）：阻塞等待子代理批次期间
+/// 不得把等待时长算进「首次写操作」墙钟。
+///
+/// 事故现场：4 个只读审计子代理在飞 → 主代理输出收尾文本 → `Responding`
+/// 分支 `wait_async_tools_at_settlement` 阻塞 3228s → 批次回填后第一次迭代
+/// 墙钟从 0 跳到 2932s → 直接命中 4× 阈值硬停，且提示一次都没发过。
+///
+/// 夹具刻意做成确定性时序：阈值 1s（4× = 4s）、批次 5s 后才完成。
+/// 旧实现回填后第一次迭代立刻越线（5s ≥ 4s）→ Stop；修复后等待时长被扣除，
+/// 回填后墙钟约 0，正常收尾。
+#[tokio::test]
+async fn blocking_batch_wait_does_not_trip_mutation_stall() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("probe.txt");
+    std::fs::write(&target, "hello").unwrap();
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    );
+    executor.set_doom_loop_threshold(99);
+    let executor = Arc::new(executor);
+    let args = serde_json::json!({ "file_path": target.to_string_lossy() }).to_string();
+    // 1) 读一个文件（只读）；2) 输出收尾文本 → 进入 Responding 等批次；
+    // 3) 批次回填后重入推理，直接给出最终结论。
+    let responses = vec![
+        bg_tool_resp("read_file", &args),
+        MockQueueProvider::text_response("4 个子代理仍在后台扫描，等它们回填后统一复核。"),
+        MockQueueProvider::text_response("审计完成，结论见上。"),
+    ];
+    let provider = MockQueueProvider::new(responses);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 30;
+    agent.config.max_low_output_iterations = 0;
+    agent.config.max_consecutive_no_content_iterations = 0;
+    agent.config.no_content_wall_clock_timeout_secs = 0;
+    // 阈值 1s（4× = 4s）：批次等 5s 若被计入墙钟，回填后立刻越线。
+    agent.config.no_mutation_stall_secs = 1;
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: "call_batch_wait".to_string(),
+            tool_name: "run_subagents_parallel".to_string(),
+            label: "4 个子代理并行执行".to_string(),
+            max_wait_secs: 1800,
+            total: 4,
+            blocking: true,
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            crate::async_tool::AsyncToolOutcome::success("批次完成")
+        },
+    );
+
+    let (output, _) = agent
+        .run_turn("检查项目并修复问题".to_string())
+        .await
+        .expect("run_turn 不应返回 Err");
+
+    // 关键断言：不得以「尚未修改任何文件」硬停。
+    assert!(
+        !matches!(&output, AgentOutput::Error(msg) if msg.contains("尚未修改任何文件")),
+        "等待子代理批次的时长不得触发落盘停滞硬停，实际: {output:?}"
+    );
+    // 且未提示过就不得报「已给出收敛提示仍无落笔」。
+    let mut warnings = Vec::new();
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::Warning(text) = event {
+                warnings.push(text);
+            }
+        }
+    }
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("已给出收敛提示仍无落笔")),
+        "未提示过就不得报「已给出收敛提示仍无落笔」: {:?}",
+        warnings
+    );
+}
+
 /// 首次写操作停滞守卫：先警告、两倍阈值才恢复，0 表示禁用。
 #[test]
 fn test_mutation_stall_action_escalates() {
     assert_eq!(default_no_mutation_stall_secs(), 600);
     assert_eq!(
-        mutation_stall_action(599, 600, false),
+        mutation_stall_action(599, 600, false, false),
         MutationStallAction::None
     );
     assert_eq!(
-        mutation_stall_action(600, 600, false),
+        mutation_stall_action(600, 600, false, false),
         MutationStallAction::Advise
     );
     // 已经警告过：阈值到两倍之间不再重复提醒
     assert_eq!(
-        mutation_stall_action(900, 600, true),
+        mutation_stall_action(900, 600, true, false),
         MutationStallAction::None
     );
     // 2× 阈值只强制行动（可见提示），不终止
     assert_eq!(
-        mutation_stall_action(1200, 600, true),
+        mutation_stall_action(1200, 600, true, false),
         MutationStallAction::Direct
     );
-    // 4× 阈值才止损
+    // 强指令已发：4× 阈值才止损
     assert_eq!(
-        mutation_stall_action(2399, 600, true),
-        MutationStallAction::Direct
+        mutation_stall_action(2399, 600, true, true),
+        MutationStallAction::None
     );
     assert_eq!(
-        mutation_stall_action(2400, 600, true),
+        mutation_stall_action(2400, 600, true, true),
         MutationStallAction::Stop
     );
     // 0 = 用户显式禁用
     assert_eq!(
-        mutation_stall_action(99_999, 0, false),
+        mutation_stall_action(99_999, 0, false, false),
         MutationStallAction::None
+    );
+}
+
+/// v1.0.674 回归（2026-12-20 会话事故）：**必须先提示再止损**。
+///
+/// 事故现场：4 个只读审计子代理在飞，主代理 `Responding` 阻塞等待 3228s，
+/// 批次回填后第一次迭代 `elapsed` 从 0 跳到 2932s，旧实现直接返回 `Stop`，
+/// 用户看到「已给出收敛提示仍无落笔」——模型实际一次提示都没收到。
+#[test]
+fn mutation_stall_never_stops_without_prior_notices() {
+    // 越级到达 4× 阈值：只给提示，不停止
+    assert_eq!(
+        mutation_stall_action(2932, 600, false, false),
+        MutationStallAction::Advise
+    );
+    // 提示已发、强指令未发：只补强指令
+    assert_eq!(
+        mutation_stall_action(2932, 600, true, false),
+        MutationStallAction::Direct
+    );
+    // 两档都已投递后才允许止损
+    assert_eq!(
+        mutation_stall_action(2932, 600, true, true),
+        MutationStallAction::Stop
+    );
+}
+
+/// 推进指纹：推理有新增内容 / 只读命中新目标且有信息量 → 视为推进。
+#[test]
+fn mutation_progress_fingerprint_detects_reasoning_and_new_targets() {
+    // 纯函数级验证：没有任何 assistant 推理 / 工具调用时不产生指纹
+    let empty: Vec<ChatMessage> = Vec::new();
+    assert_eq!(
+        mutation_progress_fingerprint(&empty, None, &Default::default()),
+        None
+    );
+
+    // 只读新目标 + 有信息量的结果 → 指纹出现
+    let messages = vec![
+        ChatMessage::user("审计项目"),
+        ChatMessage::assistant_with_tools(
+            "",
+            vec![make_tool_call("read_file", r#"{"file_path":"src/a.rs"}"#)],
+        ),
+        ChatMessage::tool_result(
+            "call_1",
+            "1 fn main() {}\n2 // 实际源码内容，足够长以通过信息量阈值",
+        ),
+    ];
+    let calls = vec![make_tool_call("read_file", r#"{"file_path":"src/a.rs"}"#)];
+    let fp = mutation_progress_fingerprint(&messages, Some(&calls), &Default::default());
+    assert!(fp.is_some(), "新目标 + 有信息量应视为推进");
+
+    // 同一目标已查过 → 不再产生指纹
+    let mut seen = std::collections::HashSet::new();
+    seen.insert("read_file:src/a.rs".to_string());
+    assert_eq!(
+        mutation_progress_fingerprint(&messages, Some(&calls), &seen),
+        None,
+        "重复读同一目标不算推进"
     );
 }
 

@@ -2216,23 +2216,110 @@ pub(super) enum MutationStallAction {
 ///
 /// - `threshold_secs == 0` 表示用户禁用该守卫；
 /// - 1× 提示、2× 强指令、4× 止损：与低产出守卫同一套升级节奏。
+///
+/// # 升级顺序必须被强制（2026-12-20 会话事故）
+///
+/// 旧实现只看 `elapsed_secs`：只要跨过 4× 阈值就直接 `Stop`，`advisory_sent`
+/// 仅用来抑制 `Advise` 的重复。而 `elapsed_secs` 是**墙钟**——阻塞等待后台
+/// 子代理批次（本次 3228s）期间主循环不迭代，等批次回填后的第一次迭代
+/// `elapsed` 就从 0 一步跳到 2932s，直接命中 `Stop`：用户看到的
+/// 「已给出收敛提示仍无落笔」是假的，模型**一次提示都没收到**。
+///
+/// 现在把「先提醒、再强制、最后止损」写成硬约束：`Stop` 只在提示与强指令
+/// 都已投递之后才允许返回；越级到达高阈值时按顺序补发最靠前的一档。
 pub(super) fn mutation_stall_action(
     elapsed_secs: u64,
     threshold_secs: u64,
     advisory_sent: bool,
+    directive_sent: bool,
 ) -> MutationStallAction {
     if threshold_secs == 0 {
         return MutationStallAction::None;
     }
+    // 提示是止损的前置：没提示过就绝不 Stop，先补提示。
+    if !advisory_sent {
+        return if elapsed_secs >= threshold_secs {
+            MutationStallAction::Advise
+        } else {
+            MutationStallAction::None
+        };
+    }
+    // 强指令是止损的第二个前置：2× 阈值起补强指令。
+    if !directive_sent {
+        return if elapsed_secs >= threshold_secs.saturating_mul(2) {
+            MutationStallAction::Direct
+        } else {
+            MutationStallAction::None
+        };
+    }
     if elapsed_secs >= threshold_secs.saturating_mul(4) {
         MutationStallAction::Stop
-    } else if elapsed_secs >= threshold_secs.saturating_mul(2) {
-        MutationStallAction::Direct
-    } else if elapsed_secs >= threshold_secs && !advisory_sent {
-        MutationStallAction::Advise
     } else {
         MutationStallAction::None
     }
+}
+
+/// 本轮只读调用的调查目标（与低产出守卫同一提取器）。
+///
+/// 供「首次写操作停滞守卫」判断「是否读到了此前没查过的目标」。
+pub(super) fn readonly_targets_of(tool_calls: &[ToolCall]) -> Vec<String> {
+    tool_calls
+        .iter()
+        .filter_map(|tc| readonly_call_target(&tc.function.name, &tc.function.arguments))
+        .collect()
+}
+
+/// 「首次写操作停滞守卫」的推进指纹（纯函数，便于单元测试）。
+///
+/// # 为什么不能只看墙钟（2026-12-20 会话事故）
+///
+/// 事故现场：派出 4 个只读审计子代理 → 主代理输出收尾文本 → `Responding`
+/// 分支阻塞等待批次 3228s → 批次回填后第一次迭代 `elapsed` 从 0 跳到 2932s
+/// → 直接命中 4× 阈值硬停，且提示一次都没发过。
+///
+/// 用户口径（2026-12-20）：「只要有推进就算有推进，时间应及时重置」——
+/// 推进不限于落盘，至少包含：
+/// 1. 推理在深入（本轮推理不是复述更早轮次的方案）；
+/// 2. 只读探索读到了**此前没查过**的目标，且上一轮工具结果确有信息量。
+///
+/// 返回值语义：
+/// - `Some(fp)`：本轮存在实质推进，`fp` 是推进内容的指纹（变化即复位计时）；
+/// - `None`：本轮没有可判定的推进（保持计时累计）。
+///
+/// 指纹只用于「是否变化」的比较，不参与任何用户可见文案。
+pub(super) fn mutation_progress_fingerprint(
+    messages: &[ChatMessage],
+    tool_calls: Option<&[ToolCall]>,
+    seen_targets: &std::collections::HashSet<String>,
+) -> Option<String> {
+    // ① 推理推进：与低产出守卫共用同一份判据，避免两套口径。
+    if reasoning_has_new_content(messages) {
+        if let Some(reasoning) = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .and_then(|m| m.reasoning_content.as_deref())
+            .filter(|r| !r.trim().is_empty())
+        {
+            return Some(format!("reasoning:{}", fnv1a_64(reasoning.as_bytes())));
+        }
+    }
+
+    // ② 只读探索推进：新目标 + 上一轮结果有信息量。
+    let targets = readonly_targets_of(tool_calls?);
+    if targets.is_empty() {
+        return None;
+    }
+    let novel: Vec<&String> = targets
+        .iter()
+        .filter(|t| !seen_targets.contains(*t))
+        .collect();
+    if novel.is_empty() || !recent_tool_results_are_informative(messages) {
+        return None;
+    }
+    let mut keys: Vec<String> = novel.into_iter().cloned().collect();
+    keys.sort();
+    Some(format!("readonly:{}", keys.join("|")))
 }
 
 /// 生成「任务要求落盘、却一直只读」的守卫提示（纯函数，便于单元测试）。
