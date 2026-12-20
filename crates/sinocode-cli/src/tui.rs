@@ -4379,8 +4379,6 @@ impl App {
         )
     }
 
-    /// 实时历史段的缓存键（`chat_doc::build_live_history` 读到的状态快照）
-    ///
     /// 单条展开的思考消息下标（升序）：缓存键用（集合迭代顺序不稳定）。
     fn expanded_thinking_sig(&self) -> Vec<usize> {
         let mut v: Vec<usize> = self.expanded_thinking.iter().copied().collect();
@@ -4388,6 +4386,8 @@ impl App {
         v
     }
 
+    /// 实时历史段的缓存键（`chat_doc::build_live_history` 读到的状态快照）
+    ///
     /// 与 [`Self::chat_cache_key`] 分开：流式尾部的字段（输出长度、思考长度、
     /// 动画帧、轮次摘要、排队）变化不该让历史段重跑 markdown。
     fn live_history_key(&self, width: u16, msg_index_base: usize) -> LiveHistoryKey {
