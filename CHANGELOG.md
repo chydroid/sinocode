@@ -28,8 +28,10 @@
     `reasoning_has_new_content` / `recent_tool_results_are_informative` /
     `readonly_call_target`，不另立口径）。
 - `crates/sinocode-core/src/agent/run_loop.rs`
-  - 守卫每轮先算推进指纹：指纹变化即复位墙钟与提示档位（`mutation_stall_seen_targets`
-    记录已查目标，超过 4096 条清空以限内存）。
+  - 推进指纹在 **`Inferring` 分支内、`step_decide` 之前**计算：`last_inference_tool_calls`
+    会被 `step_decide` `take()` 掉，放在循环顶部读到的恒为 `None`（第一版实现就是
+    这样成了假接线，读新文件永远不算推进）。指纹变化即复位墙钟与提示档位
+    （`mutation_stall_seen_targets` 记录已查目标，超过 4096 条清空以限内存）。
   - `Responding` 等待后台任务、`WaitingApproval` 等待审批这两段阻塞时长从
     「无落盘」墙钟里扣除，并复位提示档位——等待别人干活不是模型空转。
 
@@ -41,9 +43,13 @@
   有信息量算推进；重复读同一目标不算）。
 - `blocking_batch_wait_does_not_trip_mutation_stall`（端到端：阈值 1s、批次 5s
   完成，旧实现回填后立刻 Stop；修复后正常收尾。变异验证：去掉扣减即精确失败）。
+- `readonly_exploration_of_new_targets_is_progress`（端到端：30 轮各读一个新文件、
+  全程不写盘、累计墙钟远超 4× 阈值仍正常收尾；用例持 `test_batch_lock` 串行，
+  避免并行 CPU 争用把单轮推理拉长造成假失败。变异验证：把推进判定置为
+  `if false` 即精确失败于「连续 4s 只读探索…已自动停止」）。
 - `test_mutation_stall_action_escalates` 同步新增 `directive_sent` 维度。
 
-**验证**：`cargo test -p sinocode-core --lib` 2822 passed；
+**验证**：`cargo test -p sinocode-core --lib` 2823 passed（连跑 3 次稳定）；
 `cargo clippy -p sinocode-core --lib --tests -- -D warnings` 通过；
 `cargo check -p sinocode-cli -p sinocode-gui --lib` 通过；
 `check-wiring.ps1` 200 条契约 0 失败。

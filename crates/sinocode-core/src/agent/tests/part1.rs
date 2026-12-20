@@ -1247,6 +1247,94 @@ async fn blocking_batch_wait_does_not_trip_mutation_stall() {
     );
 }
 
+/// v1.0.674 端到端回归：**只读探索持续推进时不得被落盘停滞守卫止损**。
+///
+/// 专门覆盖「新只读目标算推进」这条接线，且必须真的跨过 4× 阈值：
+/// `SlowQueueProvider` 每轮推理加 400ms（远小于阈值，避免并行跑测试时抖动），
+/// 阈值 1s（4× = 4s），连续读 20 个**不同**文件。20 轮 × 400ms ≈ 8s 累计时长
+/// 已远超 4s，但每轮都因读到新文件而复位——若推进判定失效，第 5 轮前后即硬停。
+///
+/// 变异验证：把 `if mutation_stall_applicable && !first_mutation_seen` 改成
+/// `if false`，本用例精确失败于「连续 N s 只读探索…已自动停止」。
+#[tokio::test]
+async fn readonly_exploration_of_new_targets_is_progress() {
+    // 墙钟守卫用例必须串行：并行跑测试时 CPU 争用会把单轮推理拉长，
+    // 让「每轮 200ms」变成「每轮 1s+」，从而误撞 4× 阈值（假失败）。
+    let _guard = crate::test_batch_lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    );
+    executor.set_doom_loop_threshold(99);
+    let executor = Arc::new(executor);
+
+    let mut responses = Vec::new();
+    for i in 0..30 {
+        let name = format!("f{i}.txt");
+        std::fs::write(
+            temp.path().join(&name),
+            format!("file {i} 的真实源码内容，足够长以通过信息量阈值，用于证明这是有效探索"),
+        )
+        .unwrap();
+        let args = serde_json::json!({ "file_path": name }).to_string();
+        responses.push(bg_tool_resp("read_file", &args));
+    }
+    responses.push(MockQueueProvider::text_response("审计完成"));
+    let provider = SlowQueueProvider {
+        inner: MockQueueProvider::new(responses),
+        delay: std::time::Duration::from_millis(200),
+    };
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+    agent.config.max_iterations = 80;
+    // 隔离变量：只留「首次写操作停滞」守卫。
+    agent.config.max_low_output_iterations = 0;
+    agent.config.max_consecutive_no_content_iterations = 0;
+    agent.config.no_content_wall_clock_timeout_secs = 0;
+    agent.config.no_mutation_stall_secs = 1;
+    *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+
+    let (output, _) = agent
+        .run_turn("检查项目并修复问题".to_string())
+        .await
+        .expect("run_turn 不应返回 Err");
+
+    assert!(
+        !matches!(&output, AgentOutput::Error(msg) if msg.contains("尚未修改任何文件")),
+        "只读探索持续读到新文件时不得被落盘停滞守卫止损，实际: {output:?}"
+    );
+    assert!(
+        agent.state.iteration >= 15,
+        "用例必须真的跑过多轮（累计超阈值）才有效，实际只走了 {} 轮",
+        agent.state.iteration
+    );
+}
+
+/// 每轮推理加固定延迟的 provider 包装（用于让墙钟守卫真正跨过阈值）。
+struct SlowQueueProvider {
+    inner: MockQueueProvider,
+    delay: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for SlowQueueProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.chat(request).await
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        self.inner.provider_type()
+    }
+
+    fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
 /// 首次写操作停滞守卫：先警告、两倍阈值才恢复，0 表示禁用。
 #[test]
 fn test_mutation_stall_action_escalates() {
@@ -7654,7 +7742,7 @@ async fn test_churn_convergence_hint_reaches_model_through_run_turn() {
     });
     let provider = MockQueueProvider::new(responses);
     let mut agent = create_test_agent(provider);
-    agent.config.max_iterations = 60;
+    agent.config.max_iterations = 80;
     let _ = agent.run_turn("审计一下".to_string()).await;
 
     // 守卫提示走一次性通道（window 后 drain 到 Tier3），不再作为独立 system

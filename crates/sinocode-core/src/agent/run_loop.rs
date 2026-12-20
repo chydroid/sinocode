@@ -1008,39 +1008,10 @@ impl AgentLoop {
                 && !background_in_flight
                 && !about_to_write
             {
-                // ── 推进判定（2026-12-20 会话事故）─────────────────────────
-                // 旧口径只在「首次成功写操作」时复位墙钟，于是「推理持续深入、
-                // 只读探索持续命中新信息」都被算成空转，最终在 4× 阈值处硬停。
-                // 这里补两类真实推进：
-                //   ① 本轮推理带来新内容（未复述更早轮次的方案）；
-                //   ② 本轮只读目标里有**此前没查过**的目标，且上一轮结果有信息量。
-                // 任一成立即复位墙钟与提示档位——提示要针对「连续无推进」，
-                // 而不是针对「累计耗时」。
-                let progress_fingerprint = super::heuristics::mutation_progress_fingerprint(
-                    &self.messages,
-                    self.last_inference_tool_calls.as_deref(),
-                    &mutation_stall_seen_targets,
-                );
-                if progress_fingerprint.is_some()
-                    && progress_fingerprint != mutation_stall_progress_fingerprint
-                {
-                    debug!("首次写操作停滞守卫：检测到实质推进（新推理/新只读目标），复位计时");
-                    mutation_stall_started = std::time::Instant::now();
-                    mutation_stall_advisory_sent = false;
-                    mutation_stall_directive_sent = false;
-                    mutation_stall_progress_fingerprint = progress_fingerprint;
-                }
-                if let Some(tcs) = self.last_inference_tool_calls.as_deref() {
-                    for target in super::heuristics::readonly_targets_of(tcs) {
-                        mutation_stall_seen_targets.insert(target);
-                    }
-                    // 长时间大项目探索时防止无界增长（只用于「是否新目标」判定，
-                    // 清空只会让下一轮重新计入，不改变止损语义）。
-                    if mutation_stall_seen_targets.len() > 4096 {
-                        mutation_stall_seen_targets.clear();
-                    }
-                }
-
+                // 推进判定在 `Inferring` 分支完成（那里 `last_inference_tool_calls`
+                // 才是新鲜的；`step_decide` 会 `take()` 掉它，此处读到的是 None）。
+                // 本处只按墙钟决定动作——而 `mutation_stall_action` 已把
+                // 「先提示 → 再强指令 → 最后止损」写成硬约束。
                 let elapsed = mutation_stall_started.elapsed().as_secs();
                 match super::heuristics::mutation_stall_action(
                     elapsed,
@@ -1781,6 +1752,45 @@ impl AgentLoop {
                                     stage + 1,
                                     low_output_iterations
                                 );
+                            }
+                        }
+                    }
+                    // ── 首次写操作停滞守卫：推进判定（2026-12-20 会话事故）──────
+                    // 必须放在 `Inferring` 分支内、`step_decide` 之前：
+                    // `last_inference_tool_calls` 会被 `step_decide` `take()` 掉，
+                    // 放到循环顶部读到的恒为 `None`（那会变成假接线）。
+                    //
+                    // 旧口径只在「首次成功写操作」时复位墙钟，于是「推理持续深入、
+                    // 只读探索持续命中新信息」都被算成空转。这里补两类真实推进：
+                    //   ① 本轮推理带来新内容（未复述更早轮次的方案）；
+                    //   ② 本轮只读目标里有**此前没查过**的目标，且上一轮结果有信息量。
+                    // 任一成立即复位墙钟与提示档位——提示要针对「连续无推进」，
+                    // 而不是针对「累计耗时」。
+                    if mutation_stall_applicable && !first_mutation_seen {
+                        let progress_fingerprint = super::heuristics::mutation_progress_fingerprint(
+                            &self.messages,
+                            self.last_inference_tool_calls.as_deref(),
+                            &mutation_stall_seen_targets,
+                        );
+                        if progress_fingerprint.is_some()
+                            && progress_fingerprint != mutation_stall_progress_fingerprint
+                        {
+                            debug!(
+                                "首次写操作停滞守卫：检测到实质推进（新推理/新只读目标），复位计时"
+                            );
+                            mutation_stall_started = std::time::Instant::now();
+                            mutation_stall_advisory_sent = false;
+                            mutation_stall_directive_sent = false;
+                            mutation_stall_progress_fingerprint = progress_fingerprint;
+                        }
+                        if let Some(tcs) = self.last_inference_tool_calls.as_deref() {
+                            for target in super::heuristics::readonly_targets_of(tcs) {
+                                mutation_stall_seen_targets.insert(target);
+                            }
+                            // 长时间大项目探索时防止无界增长（只用于「是否新目标」
+                            // 判定，清空只会让下一轮重新计入，不改变止损语义）。
+                            if mutation_stall_seen_targets.len() > 4096 {
+                                mutation_stall_seen_targets.clear();
                             }
                         }
                     }
