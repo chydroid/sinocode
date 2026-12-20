@@ -215,23 +215,40 @@ describe("周期更新检测", () => {
     }
   });
 
-  it("下载中重复调用 downloadUpdate 不会重来一遍", async () => {
+  it("下载中重复调用 downloadUpdate 共享同一个 Promise，都拿到真实路径", async () => {
     // 用独立实例，避免把本模块的 phase 永久停在 downloading
     vi.resetModules();
+    // 前面测试的 afterEach 里 vi.restoreAllMocks() 会清掉 setup 中 listen 的
+    // mockResolvedValue 实现；downloadUpdate 完成路径的 finally 会调用 unlisten，
+    // 这里为新模块实例恢复 listen mock，否则 onProgress 是 undefined。
+    const eventMod = await import("@tauri-apps/api/event");
+    vi.mocked(eventMod.listen).mockResolvedValue(() => Promise.resolve());
     const mod = await import("./update");
+    let resolveDownload: (path: string) => void = () => {};
     mockInvoke((cmd) =>
-      cmd === "update_download" ? new Promise(() => {}) : Promise.resolve(undefined),
+      cmd === "update_download"
+        ? new Promise<string>((r) => {
+            resolveDownload = r;
+          })
+        : Promise.resolve(undefined),
     );
 
-    void mod.downloadUpdate("https://example.com/a.zip", 100, "9.9.9");
+    const first = mod.downloadUpdate("https://example.com/a.zip", 100, "9.9.9");
     await vi.advanceTimersByTimeAsync(0);
     expect(mod.getDownloadState().phase).toBe("downloading");
 
-    // 第二次调用必须直接返回，不重置进度、不重复发起下载
+    // 第二次调用复用同一个进行中的 Promise，不重置进度、不重复发起下载
     const second = mod.downloadUpdate("https://example.com/a.zip", 100, "9.9.9");
     await vi.advanceTimersByTimeAsync(0);
     expect(invokeMock().mock.calls.filter((c) => c[0] === "update_download").length).toBe(1);
-    expect(await second).toBe("");
+
+    // 下载完成后两个调用方都拿到真实路径。旧实现第二次调用直接返回空串
+    // （`_downloadState.exePath` 此刻仍为 ""），调用方据此误报「下载完成」。
+    resolveDownload("C:/tmp/setup.exe");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first).toBe("C:/tmp/setup.exe");
+    expect(await second).toBe("C:/tmp/setup.exe");
+    expect(mod.getDownloadState().phase).toBe("ready");
   });
 
   it("周期检查与手动检查撞车时只发一次请求（请求级去重）", async () => {

@@ -25,7 +25,7 @@ import { InlineEditInput, InlineEditDiff } from "./InlineEditInput";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import ReferencesWidget, { type ReferenceItem } from "./ReferencesWidget";
 import type { DiagnosticItem } from "./ProblemsPanel";
-import { diffEditorDisplayOptions, editorDisplayOptions } from "../utils/editorDisplayOptions";
+import { diffEditorDisplayOptions, editorDisplayOptions, isDiffNarrow } from "../utils/editorDisplayOptions";
 import { contentVersion, decideExternalSync } from "../utils/textVersionSync";
 import { sortTabsForDisplay } from "../utils/editorTabs";
 import { disambiguateTabTitles, tabTitleFor } from "../utils/editorTabTitles";
@@ -251,6 +251,9 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   const [fontSize, setFontSize] = useState(14);
   // Diff 视图模式：split（分屏对比）或 inline（内联 +/- 标记）
   const [diffViewMode, setDiffViewMode] = useState<"split" | "inline">("split");
+  // 窄容器下内联 diff 只保留修改侧行号（见 diffEditorDisplayOptions 的 compactMode）
+  const diffContainerRef = useRef<HTMLDivElement | null>(null);
+  const [diffNarrow, setDiffNarrow] = useState(false);
   // 诊断列表（保存后更新，同时作为 @problems 上下文源）
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
 
@@ -1527,6 +1530,24 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
   const sortedTabs = useMemo(() => sortTabsForDisplay(tabs), [tabs]);
   const tabTitles = useMemo(() => disambiguateTabTitles(tabs), [tabs]);
 
+  // Monaco 在宽度 ≤ DIFF_INLINE_BREAKPOINT 时会把 split diff 自动降级为 inline；
+  // 降级后的内联视图默认并排画「原始 / 修改」两列行号，4~5 位行号在窄容器里会
+  // 挤成一串甚至越界。这里量 DiffEditor 容器宽度，窄时开 compactMode 只保留
+  // 修改侧行号；拉宽后自动恢复左右两列。
+  useEffect(() => {
+    const el = diffContainerRef.current;
+    if (!el) return;
+    const publish = () => setDiffNarrow(isDiffNarrow(el.clientWidth));
+    publish();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", publish);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", publish);
+    };
+  }, [currentTab?.isDiffMode, currentTab?.path, previewMode]);
+
   // 当前文件联动资源管理器：用户切换标签、点击文件、LLM 修改后自动进入 diff 时
   // 通知 FileTree 展开唯一的目标目录分支并高亮该文件。
   const activeFileForTree =
@@ -1886,19 +1907,21 @@ export default function EditorPanel({ activeSessionId }: { activeSessionId?: str
               htmlPreviewUrl={htmlPreviewUrl}
             />
           ) : currentTab.isDiffMode && currentTab.diffOriginalContent !== undefined ? (
-            <DiffEditor
-              height="100%"
-              original={currentTab.diffOriginalContent}
-              modified={currentTab.content}
-              language={currentTab.language}
-              theme={monacoTheme}
-              options={{
-                ...diffEditorDisplayOptions({ fontSize, diffViewMode }),
-                // DiffEditor 仅用于审查变更，设为只读避免用户编辑丢失
-                // （DiffEditor 未绑定 onChange，编辑不会回写到 tab.content）
-                unicodeHighlight: UNICODE_HIGHLIGHT_OPTIONS,
-              }}
-            />
+            <div ref={diffContainerRef} className="h-full w-full">
+              <DiffEditor
+                height="100%"
+                original={currentTab.diffOriginalContent}
+                modified={currentTab.content}
+                language={currentTab.language}
+                theme={monacoTheme}
+                options={{
+                  ...diffEditorDisplayOptions({ fontSize, diffViewMode, diffNarrow }),
+                  // DiffEditor 仅用于审查变更，设为只读避免用户编辑丢失
+                  // （DiffEditor 未绑定 onChange，编辑不会回写到 tab.content）
+                  unicodeHighlight: UNICODE_HIGHLIGHT_OPTIONS,
+                }}
+              />
+            </div>
           ) : (
             <Editor
               height="100%"

@@ -402,11 +402,13 @@ struct ChatCacheKey {
     /// 历史段重跑 markdown。
     compaction_notices: usize,
     /// 卡片摘要：(条数, 完成数, 成功数, 参数总长, 结果总长, diff 总长, 耗时之和,
-    /// 行号之和, 增删统计之和, 目的总长)
+    /// 行号之和, 增删统计之和, 目的总长, 输出尾部总长)
     ///
     /// 行号与增删统计单独入摘要：diff 内容长度不随它们变化（同一段文本换了
     /// 行号或统计值时内容总长可以完全相同），漏掉就会渲染旧行。目的同理：
     /// 流式阶段 intent 先到、参数长度可能还没变，漏掉会让目的行画不出来。
+    /// 输出尾部同理：ToolOutputDelta 只改 output_tail，漏掉会让运行中卡片的
+    /// 实时输出因脏标记判定「无变化」而永不重绘。
     cards: (
         usize,
         usize,
@@ -415,6 +417,7 @@ struct ChatCacheKey {
         usize,
         usize,
         u64,
+        usize,
         usize,
         usize,
         usize,
@@ -580,6 +583,7 @@ type CardSignature = (
     usize,
     usize,
     usize,
+    usize,
 );
 
 /// 消息的思考内容长度：`message_sig` 的字节摘要必须包含它。
@@ -591,7 +595,7 @@ fn reasoning_len(msg: &ChatMessage) -> usize {
 }
 
 fn card_signature(cards: &[ToolCallStatus]) -> CardSignature {
-    let mut sig: CardSignature = (cards.len(), 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let mut sig: CardSignature = (cards.len(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     for c in cards {
         sig.1 += c.completed as usize;
         sig.2 += c.success as usize;
@@ -613,6 +617,14 @@ fn card_signature(cards: &[ToolCallStatus]) -> CardSignature {
         // 目的行也要进签名：流式阶段 intent 先于参数收全到达，漏掉会让
         // 「参数长度没变」的帧复用旧渲染、目的行迟迟画不出来
         sig.9 += c.intent.len();
+        // 运行中工具卡片的实时输出尾部也进签名：ToolOutputDelta 只 push
+        // output_tail，若签名不含它，脏标记渲染会判定「无变化」而跳过重绘，
+        // 流式输出永远画不出来（render_card.rs 确实渲染 output_tail）。
+        sig.10 += c
+            .output_tail
+            .iter()
+            .map(|(stream_type, line)| stream_type.len() + line.len())
+            .sum::<usize>();
     }
     sig
 }
@@ -1670,7 +1682,7 @@ impl App {
                 key: ChatCacheKey {
                     messages: (0, 0, None),
                     compaction_notices: 0,
-                    cards: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                    cards: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
                     preview: (0, 0, 0, 0),
                     expanded: (0, 0),
                     focused: None,

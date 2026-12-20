@@ -263,65 +263,80 @@ async function runCheckRequest(
   }
 }
 
+/**
+ * 进行中的下载 Promise。周期检测与用户手动点「下载」可能并发进入，
+ * 共享同一个 Promise 既避免重复下载，又让两个调用方都 await 到真实路径。
+ * 旧实现在 downloading 时直接返回 `_downloadState.exePath`（此刻仍为空串），
+ * 调用方据此误报「下载完成」。
+ */
+let _inflightDownload: Promise<string> | null = null;
+
 /** 下载更新（带进度事件） */
 export async function downloadUpdate(
   url: string,
   expectedSize: number,
   latestVersion: string,
 ): Promise<string> {
-  // 并发守卫：周期检测与用户手动点「下载」都可能触发下载。重复进入会把
-  // 同一次下载重来一遍（重置 percent、多一个进度监听、后完成者覆盖前者）。
-  // 已在下载时直接返回当前进度对应的路径（未完成则返回空串，调用方按需处理）。
-  if (_downloadState.phase === "downloading") {
-    return _downloadState.exePath;
+  // 并发守卫：已有下载在飞时返回同一个 Promise，调用方 await 后拿到真实路径。
+  if (_inflightDownload) {
+    return _inflightDownload;
   }
 
-  setState({
-    phase: "downloading",
-    latestVersion,
-    percent: 0,
-    error: "",
-  });
-
-  const onProgress = await listen<DownloadProgress>(
-    "update://download-progress",
-    (evt) => {
-      const p = evt.payload;
-      setState({
-        phase: "downloading",
-        percent: p.percent,
-        exeSize: p.total_bytes,
-      });
-    },
-  );
-
-  let filePath = "";
-  try {
-    filePath = await invoke<string>("update_download", {
-      url,
-      expectedSize,
-    });
-
+  const task = (async (): Promise<string> => {
     setState({
-      phase: "ready",
-      percent: 100,
-      exePath: filePath,
-      exeSize: expectedSize,
+      phase: "downloading",
+      latestVersion,
+      percent: 0,
+      error: "",
     });
-    // 持久化"已下载就绪"信息，供页面切换后恢复"立即安装"、避免重新下载
-    saveReadyDownload({
-      version: latestVersion,
-      exePath: filePath,
-      exeSize: expectedSize,
-    });
-  } catch (e: any) {
-    setState({ phase: "error", error: String(e) });
-    throw e;
-  } finally {
-    onProgress(); // 清理进度监听
-  }
 
-  return filePath;
+    const onProgress = await listen<DownloadProgress>(
+      "update://download-progress",
+      (evt) => {
+        const p = evt.payload;
+        setState({
+          phase: "downloading",
+          percent: p.percent,
+          exeSize: p.total_bytes,
+        });
+      },
+    );
+
+    let filePath = "";
+    try {
+      filePath = await invoke<string>("update_download", {
+        url,
+        expectedSize,
+      });
+
+      setState({
+        phase: "ready",
+        percent: 100,
+        exePath: filePath,
+        exeSize: expectedSize,
+      });
+      // 持久化"已下载就绪"信息，供页面切换后恢复"立即安装"、避免重新下载
+      saveReadyDownload({
+        version: latestVersion,
+        exePath: filePath,
+        exeSize: expectedSize,
+      });
+    } catch (e: any) {
+      setState({ phase: "error", error: String(e) });
+      throw e;
+    } finally {
+      onProgress(); // 清理进度监听
+    }
+
+    return filePath;
+  })();
+
+  _inflightDownload = task;
+  try {
+    return await task;
+  } finally {
+    _inflightDownload = null;
+  }
 }
 
 /** 触发安装流程：写 pending 标记 + 启动安装引导脚本 + 自杀退出（脚本装完自动重启新版本） */

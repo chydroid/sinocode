@@ -1005,12 +1005,16 @@ impl AgentLoop {
         }
 
         match tool_name {
-            // 工具使用 file_path 参数
-            // v1.0.655：write_file 收编进 edit_file，只保留 edit_file 匹配。
+            // 工具接受 path / file_path / file 任一别名，且执行器 get_path_arg
+            // 优先取 path。v1.0.655：write_file 收编进 edit_file，只保留 edit_file 匹配。
+            // 修复：旧实现只查 file_path——模型同时传 path=".git/config" 与
+            // file_path="ok.txt" 时，保护检查看后者放行、执行侧却写前者，绕过配置保护。
+            // 改为复用执行器同一份 path_arg_values，覆盖所有别名与数组形态。
             "edit_file" | "delete_file" => {
-                let file_path = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
-                if should_block(file_path, full_permission) {
-                    return Some(deny(file_path));
+                for path in sinocode_tools::executor::ToolExecutor::path_arg_values(args) {
+                    if should_block(path, full_permission) {
+                        return Some(deny(path));
+                    }
                 }
                 None
             }
@@ -1329,5 +1333,29 @@ impl AgentLoop {
             }
         }
         exec_result
+    }
+}
+
+#[cfg(test)]
+mod config_protection_tests {
+    /// edit_file / delete_file 的配置保护必须覆盖 path / file_path / file 全部别名，
+    /// 与执行器 get_path_arg 同口径。旧实现只查 file_path——模型同时传
+    /// path=".git/config" 与 file_path="ok.txt" 时保护检查看后者放行、执行侧写前者，
+    /// 绕过配置保护。用源码契约锁定分支复用 path_arg_values。
+    #[test]
+    fn edit_file_protection_checks_all_path_aliases() {
+        let src = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/agent/hooks_sandbox.rs"
+        ));
+        // 拼接构造 needle 防自指：include_str! 读整个文件，含本测试。
+        let branch = ["\"edit_file\" | \"delete_file\" => {", ""].concat();
+        let api = ["ToolExecutor::path_arg_values", "(args)"].concat();
+        let start = src.find(&branch).expect("edit_file 保护分支应存在");
+        let window = &src[start..start + 500.min(src.len() - start)];
+        assert!(
+            window.contains(&api),
+            "edit_file/delete_file 配置保护必须复用 path_arg_values 覆盖全部路径别名"
+        );
     }
 }

@@ -1511,6 +1511,9 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
             tracing::warn!(
                 "pending 更新 v{version} 应用失败（copy/rename 均失败），保留 staging 待下次启动重试"
             );
+            // 与 Windows 分支口径对齐：写入失败必须返回 None，不能继续走到
+            // 函数尾部的 Some(version) 误报「已应用」。staging 已保留，下次启动重试。
+            return None;
         }
     }
 
@@ -3346,6 +3349,28 @@ mod tests {
     }
 
     // ── staging / apply 回归（2026-11-17 自动安装：TUI/REPL 打开期间安装、重启应用）──
+
+    /// POSIX 分支写盘失败必须返回 None（与 Windows 分支口径对齐）。旧实现
+    /// 失败只 warn 却继续走到函数尾部 `Some(version)`，误报「已应用更新」。
+    /// 用源码契约锁定：失败 warn 分支之后必须紧跟 return None。
+    #[test]
+    fn posix_apply_failure_returns_none() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/updater.rs"));
+        // 拼接构造 needle 防自指：include_str! 读整个文件，含本测试。
+        let warn = [
+            "pending 更新 v{version} 应用失败（copy/rename 均失败）",
+            "，保留 staging",
+        ]
+        .concat();
+        let ret = ["return", " None;"].concat();
+        let start = src.find(&warn).expect("POSIX 失败 warn 分支应存在");
+        // 按字符取窗口，避免中文字符的字节边界 panic。
+        let window: String = src[start..].chars().take(400).collect();
+        assert!(
+            window.contains(&ret),
+            "POSIX 写盘失败分支必须 return None，不能误报已应用"
+        );
+    }
 
     fn make_fake_exe_dir() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");

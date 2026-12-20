@@ -1521,6 +1521,28 @@ fn running_card_renders_streaming_output_tail() {
     assert!(text.contains("错误行"), "stderr 尾部应显示: {lines:?}");
 }
 
+/// 卡片签名必须随 output_tail 变化，否则脏标记渲染会判定「无变化」，
+/// 运行中工具卡片的实时输出永远画不出来（render_card.rs 确实渲染它）。
+#[test]
+fn card_signature_tracks_streaming_output_tail() {
+    let empty = card("t0:0", 0);
+    let sig_empty = super::card_signature(&[empty]);
+
+    let mut with_line = card("t0:0", 0);
+    with_line
+        .output_tail
+        .push_back(("stdout".into(), "第一行".into()));
+    let sig_line = super::card_signature(&[with_line]);
+    assert_ne!(sig_empty, sig_line, "output_tail 从无到有必须改变签名");
+
+    let mut with_more = card("t0:0", 0);
+    with_more
+        .output_tail
+        .push_back(("stdout".into(), "内容更长的一行输出".into()));
+    let sig_more = super::card_signature(&[with_more]);
+    assert_ne!(sig_line, sig_more, "output_tail 内容长度变化必须改变签名");
+}
+
 /// 进行中徽标底色走主题 warn（浅色主题下不再黑字黄底刺眼），
 /// 与「思考中」徽标同源。
 #[test]

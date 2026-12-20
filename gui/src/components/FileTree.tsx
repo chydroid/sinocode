@@ -353,7 +353,7 @@ const FileTreeNode = memo(function FileTreeNode({
     <div key={entry.path}>
       <div
         ref={rowRef}
-        className={`group flex items-center gap-1.5 px-2 py-[3px] cursor-pointer text-[13px] ${
+        className={`group file-tree-row flex items-center gap-1.5 px-2 py-[2px] leading-[19px] cursor-pointer text-[13px] ${
           isActiveFile
             ? "file-tree-active-file"
             : "text-text-secondary hover:bg-surface-hover hover:text-text"
@@ -384,7 +384,7 @@ const FileTreeNode = memo(function FileTreeNode({
           </>
         ) : (
           <>
-            <span className="w-4 flex-shrink-0" />
+            <span className="w-3 flex-shrink-0" />
             {getFileIcon(entry.name)}
           </>
         )}
@@ -1281,7 +1281,7 @@ export default function FileTree() {
   };
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="file-tree-panel flex flex-col h-full">
       {/* 标题栏（不显示「资源管理器」标题文字，只保留右侧操作按钮） */}
       <div className="panel-header">
         <div className="flex gap-1 ml-auto">
