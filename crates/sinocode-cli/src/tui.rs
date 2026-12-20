@@ -4128,11 +4128,19 @@ impl App {
 
         let doc = &mut self.chat_cache.doc;
         if history_changed {
-            // 历史段整体换掉：归档前缀 clone（低频），历史段用新构建的行
-            doc.rows.truncate(archived_rows);
+            // 归档段 + 实时段整体重建，与 `chat_doc::combine()` 同口径。
+            // 旧实现只 truncate 旧前缀再 extend live，从未把 archived.rows 拼进 doc：
+            // resume 已压缩会话（archived 非空、doc 初始空）或 resize 时归档段整段丢失，
+            // 且 doc 里残留的旧前缀行数即使碰巧相等内容也不对（bug-audit-2026-12-20 G）。
+            // 归档/实时段都已是缓存好的 clone（低频），这里只做拼接。
+            doc.rows.clear();
+            doc.rows
+                .extend(self.chat_cache.archived.rows.iter().cloned());
             doc.rows
                 .extend(self.chat_cache.live_history.rows.iter().cloned());
-            doc.card_rows.truncate(archived_cards);
+            doc.card_rows.clear();
+            doc.card_rows
+                .extend(self.chat_cache.archived.card_rows.iter().cloned());
             doc.card_rows.extend(
                 self.chat_cache
                     .live_history
@@ -4141,7 +4149,9 @@ impl App {
                     .cloned()
                     .map(|(id, row)| (id, row + archived_rows)),
             );
-            doc.prompt_rows.truncate(archived_prompts);
+            doc.prompt_rows.clear();
+            doc.prompt_rows
+                .extend(self.chat_cache.archived.prompt_rows.iter().cloned());
             doc.prompt_rows.extend(
                 self.chat_cache
                     .live_history

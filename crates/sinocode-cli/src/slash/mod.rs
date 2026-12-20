@@ -2132,11 +2132,82 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
             // /explain、/optimize、/tests、/docs、/fix、/commit 等 GUI 可用但此前
             // CLI 未实现分发、会误报"未知命令"的命令）
             if let Some((slash_cmd, _)) = SlashCommand::parse(command) {
-                // Custom 表示未内置识别的命令（含用户配置的自定义命令）；将其留给
-                // 下方的自定义命令逻辑判断，不能被当作"未知命令"误杀，也不能误触发
-                // 通用 build_prompt 渲染（那样会绕过自定义命令自己的渲染模板）。
-                let is_custom = matches!(&slash_cmd, SlashCommand::Custom(_));
-                if !is_custom {
+                // Custom 表示未内置识别的命令（含用户配置的自定义命令）。
+                // 注意：`SlashCommand::parse` 对任意 `/xxx` 恒返回 Some(Custom)，
+                // 因此下方 `else if let Some(custom_cmd)` 分支永远走不到——必须在
+                // Custom 这里直接查自定义命令（bug-audit-2026-12-20 B）。
+                if let SlashCommand::Custom(_) = &slash_cmd {
+                    if let Some(custom_cmd) = session
+                        .custom_commands
+                        .iter()
+                        .find(|c| c.name == cmd_name)
+                        .cloned()
+                    {
+                        let rendered = custom_cmd.render_prompt(args);
+                        println!("[自定义命令 /{}] 执行中...", custom_cmd.name);
+
+                        // 保存状态
+                        let saved_model = session.current_model.clone();
+                        let saved_tools = session.tools.clone();
+                        let saved_override = session.router.user_override();
+                        let saved_override_explicit = session.router.user_override_is_explicit();
+
+                        // 应用命令配置
+                        let mut rebuilt = false;
+                        if let Some(model) = &custom_cmd.model {
+                            println!("[命令] 使用模型: {}", model);
+                            session.current_model = model.clone();
+                            session.router.set_user_override(Some(model.clone()));
+                            // 引擎构造时绑定 provider，仅改 override 不生效（/model 切换
+                            // 之所以专门 rebuild 就是这个原因）——切完必须重建
+                            session.rebuild_agent_loop();
+                            rebuilt = true;
+                        }
+                        if let Some(allowed) = &custom_cmd.allowed_tools {
+                            if !allowed.is_empty() {
+                                if session.agent_loop.is_some() {
+                                    println!("⚠️  AgentLoop 激活时 allowed_tools 暂不生效（仅简化循环路径生效）: {:?}", allowed);
+                                }
+                                println!("[命令] 限制工具: {}", allowed.join(", "));
+                                session.tools = session
+                                    .tools
+                                    .iter()
+                                    .filter(|t| {
+                                        allowed.iter().any(|a| a == &t.function.name || a == "All")
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                            }
+                        }
+
+                        let result = session.process_user_message(&rendered).await;
+
+                        // 恢复状态
+                        session.current_model = saved_model;
+                        session.tools = saved_tools;
+                        // 连同显式语义一起还原：自动恢复写入的 override 不因命令还原
+                        // 而被重新标记成用户显式选择（否则会绕过提供商冷却）。
+                        session
+                            .router
+                            .restore_user_override(saved_override, saved_override_explicit);
+                        if rebuilt {
+                            // 恢复覆盖值后重建，绑定回原提供商
+                            session.rebuild_agent_loop();
+                        }
+
+                        if let Err(e) = result {
+                            println!("[错误] 执行自定义命令失败: {}", e);
+                        }
+                    } else {
+                        // 未命中自定义命令：报未知命令（不再静默无输出）。
+                        println!("未知命令: {}。输入 /help 查看可用命令", command);
+                        if let Some(s) = sinocode_core::slash_commands::suggest_command(command) {
+                            println!("你是要输入 {} 吗？", s);
+                        }
+                    }
+                    return true;
+                }
+                {
                     match &slash_cmd {
                         // 这组命令 CLI 有专门实现（在其它 match 分支处理），无需走到这里
                         SlashCommand::Review
@@ -2168,66 +2239,9 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         }
                     }
                 }
-            } else if let Some(custom_cmd) = session
-                .custom_commands
-                .iter()
-                .find(|c| c.name == cmd_name)
-                .cloned()
-            {
-                let rendered = custom_cmd.render_prompt(args);
-                println!("[自定义命令 /{}] 执行中...", custom_cmd.name);
-
-                // 保存状态
-                let saved_model = session.current_model.clone();
-                let saved_tools = session.tools.clone();
-                let saved_override = session.router.user_override();
-                let saved_override_explicit = session.router.user_override_is_explicit();
-
-                // 应用命令配置
-                let mut rebuilt = false;
-                if let Some(model) = &custom_cmd.model {
-                    println!("[命令] 使用模型: {}", model);
-                    session.current_model = model.clone();
-                    session.router.set_user_override(Some(model.clone()));
-                    // 引擎构造时绑定 provider，仅改 override 不生效（/model 切换
-                    // 之所以专门 rebuild 就是这个原因）——切完必须重建
-                    session.rebuild_agent_loop();
-                    rebuilt = true;
-                }
-                if let Some(allowed) = &custom_cmd.allowed_tools {
-                    if !allowed.is_empty() {
-                        if session.agent_loop.is_some() {
-                            println!("⚠️  AgentLoop 激活时 allowed_tools 暂不生效（仅简化循环路径生效）: {:?}", allowed);
-                        }
-                        println!("[命令] 限制工具: {}", allowed.join(", "));
-                        session.tools = session
-                            .tools
-                            .iter()
-                            .filter(|t| allowed.iter().any(|a| a == &t.function.name || a == "All"))
-                            .cloned()
-                            .collect::<Vec<_>>();
-                    }
-                }
-
-                let result = session.process_user_message(&rendered).await;
-
-                // 恢复状态
-                session.current_model = saved_model;
-                session.tools = saved_tools;
-                // 连同显式语义一起还原：自动恢复写入的 override 不因命令还原
-                // 而被重新标记成用户显式选择（否则会绕过提供商冷却）。
-                session
-                    .router
-                    .restore_user_override(saved_override, saved_override_explicit);
-                if rebuilt {
-                    // 恢复覆盖值后重建，绑定回原提供商
-                    session.rebuild_agent_loop();
-                }
-
-                if let Err(e) = result {
-                    println!("[错误] 执行自定义命令失败: {}", e);
-                }
             } else {
+                // SlashCommand::parse 对任意 /xxx 都返回 Some(Custom)，此分支理论上
+                // 不可达；保留作为兜底，避免未来 parse 语义变化时静默无输出。
                 println!("未知命令: {}。输入 /help 查看可用命令", command);
                 if let Some(s) = sinocode_core::slash_commands::suggest_command(command) {
                     println!("你是要输入 {} 吗？", s);
@@ -2618,6 +2632,36 @@ mod tests {
         assert!(
             text.contains("识别得出的会话标题"),
             "应显示会话标题: {text}"
+        );
+    }
+
+    /// 回归（bug-audit-2026-12-20 B）：`SlashCommand::parse` 对任意 `/xxx` 恒返回
+    /// Some(Custom)，所以自定义命令必须在 `Custom` 分支里内联分发。
+    ///
+    /// 旧实现把自定义命令执行体放在 `else if let Some(custom_cmd)` 里，但该分支
+    /// 永远不可达（parse 已先返回 Custom），导致所有自定义命令静默失效。
+    #[test]
+    fn custom_command_dispatched_inside_custom_branch() {
+        // needle 用拼接构造：include_str! 读整个文件，若整串字面出现在测试里会自指
+        // （断言「不存在」时假失败、断言「存在」时假通过）。
+        fn has(src: &str, parts: &[&str]) -> bool {
+            src.contains(&parts.concat())
+        }
+        let src = include_str!("mod.rs");
+
+        // Custom 分支必须存在，且分支内直接查自定义命令。
+        assert!(
+            has(src, &["if let SlashCommand::Custom(_) = &", "slash_cmd"]),
+            "必须在 Custom 分支内处理自定义命令"
+        );
+        assert!(
+            has(src, &[".custom_", "commands"]) && has(src, &[".find(|c| c.name == ", "cmd_name)"]),
+            "Custom 分支必须内联查找自定义命令"
+        );
+        // 旧不可达分支不得复活。
+        assert!(
+            !has(src, &["} else if let Some(", "custom_cmd) ="]),
+            "不可达的 else if 自定义命令分支必须删除"
         );
     }
 }

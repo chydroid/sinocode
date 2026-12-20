@@ -654,8 +654,19 @@ impl AgentLoop {
         // 系统提示词已明确要求使用工具完成任务；实测弱模型（agnes 会话）首轮
         // 看到"第 1/N 轮"提醒后幻觉出自造的 <system-reminder>（"你的自主循环
         // 即将耗尽…"）并直接空回复终止任务。从第 2 轮（iteration>=1）起注入。
-        // 移至 dynamic_parts，避免影响核心缓存前缀
-        if self.config.max_iterations > 1 && self.state.iteration > 0 {
+        // 移至 dynamic_parts，避免影响核心缓存前缀。
+        //
+        // v1.0.672：阻塞型后台任务（并行子代理批次）在飞时**不注入**。
+        // 此刻批次协议要求「结束本轮回复、等自动回填」（见 run_subagents_parallel
+        // 占位文案与 tool_result_store 的批次进度文案），Task Gate / Goal Gate 也已
+        // 按同一口径放行收尾；再注入「继续下一步，任务未真正完成前不要停止」会与
+        // 调度提示直接冲突。2026-12-20 会话实证：模型在 reasoning 里同时看到两条
+        // 相反指令（"the reminder says continue"），据此反复查询批次，52 轮仍未收尾，
+        // 白烧 token 与墙钟。批次完成后阻塞任务出清，提醒自动恢复。
+        if self.config.max_iterations > 1
+            && self.state.iteration > 0
+            && !self.has_blocking_async_tools()
+        {
             let reminder =
                 build_autonomous_loop_reminder(self.state.iteration, self.config.max_iterations);
             dynamic_parts.push(reminder);

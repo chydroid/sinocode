@@ -277,7 +277,10 @@ pub fn sync_after_upsert(
     if let Some(old) = outcome.renamed_from.as_deref() {
         let old_keys = keys_for(old);
         if !old_keys.is_empty() {
-            if keys_for(&outcome.name).is_empty() {
+            // plaintext_key_cleared 时新名已被明确清空（改设环境变量），不能再把旧名
+            // 明文搬回新名，否则「凭证文件优先级最高」让环境变量永远不生效
+            // （bug-audit-2026-12-20 C）。旧名条目仍照常清理。
+            if !outcome.plaintext_key_cleared && keys_for(&outcome.name).is_empty() {
                 save_keys(&outcome.name, &old_keys)?;
             }
             save_keys(old, &[])?;
@@ -727,6 +730,29 @@ INVALID-LINE
 
         sync_after_upsert(&mut config, &outcome).unwrap();
         assert_eq!(keys_for("new"), vec!["sk-keep"]);
+        assert!(keys_for("old").is_empty());
+    }
+
+    /// 回归（bug-audit-2026-12-20 C）：改名且改设环境变量（明文被清）时，
+    /// 旧名的明文绝不能搬回新名，否则凭证文件优先级最高，让环境变量永远不生效。
+    #[test]
+    fn sync_after_upsert_rename_never_restores_cleared_plaintext() {
+        let _home = IsolatedHome::new();
+        save_keys("old", &["sk-legacy".to_string()]).unwrap();
+        let mut config = SinoCodeConfig::default();
+        let outcome = crate::provider_config::ProviderUpsertOutcome {
+            created: false,
+            name: "new".to_string(),
+            renamed_from: Some("old".to_string()),
+            plaintext_key_cleared: true,
+        };
+
+        sync_after_upsert(&mut config, &outcome).unwrap();
+        // 新名必须保持为空（走环境变量），旧名条目照常清理。
+        assert!(
+            keys_for("new").is_empty(),
+            "改名+清明文时旧明文不得复活到新名"
+        );
         assert!(keys_for("old").is_empty());
     }
 }

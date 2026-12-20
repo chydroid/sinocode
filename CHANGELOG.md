@@ -1,3 +1,81 @@
+## [1.0.672] — 2026-12-20
+
+第三轮全面 bug 审计（4 个并行只读子代理广扫 + 主会话逐条按 `文件:行号` 复核，
+审计记录仅本地留存、不随仓库发布）。口径「确定是 bug 才修」：广扫确认并修复 7 项（A–G）、
+会话实证追加修复 1 项（H），逐项配回归测试；8 项存疑/设计取舍只记录不改。
+
+### 修复项
+
+- **A（配置热重载桥密钥被清空，桥永久断）**：`gui/src-tauri/src/state.rs` 上一轮只把
+  `hydrate_secrets` 回填到内存 config（`reload_cfg`），但飞书/QQ 桥仍取磁盘读回的
+  `new_config.general.*_app_secret`——落盘前 `strip_secrets_in_value` 已把密钥写成空串，
+  任一 config.toml 变更都让桥拿到空 secret、`reload_config` 只停不启，永久断到重启 App。
+  桥配置改从 hydrate 后的 `reload_cfg` 取密钥。回归：`state.rs` 源码契约测试。
+- **B（CLI 自定义命令完全失效）**：`crates/sinocode-cli/src/slash/mod.rs` 中
+  `SlashCommand::parse` 对任意 `/xxx` 恒返回 `Some(Custom)`，原自定义命令执行体放在
+  `else if let Some(custom_cmd)` 分支——该分支永远不可达，自定义命令既不渲染也不执行、
+  未识别命令零输出。改为在 `Custom` 分支内联查 `session.custom_commands` 并执行，未命中才报
+  未知命令。回归：`slash/mod.rs` 源码契约测试。
+- **C（改名 + 改设环境变量时凭据失效）**：`crates/sinocode-core/src/credentials.rs`
+  `sync_after_upsert` 在 `plaintext_key_cleared=true` 时先清空新名密钥，随后 `renamed_from`
+  分支又把旧名明文搬到新名——「凭证文件优先级最高」让环境变量配置永远不生效。改名迁移仅在
+  非 `plaintext_key_cleared` 时执行（旧名条目照常清理）。回归：`credentials.rs` 单测。
+- **D（推荐模式受保护文件大小写绕过）**：`crates/sinocode-tools/src/executor/impl_core.rs`
+  `is_protected_file_hit` 仍为大小写敏感字面比较；Windows 文件系统大小写不敏感，
+  `.ENV`/`.Git/config` 与受保护项指向同一文件却漏判（sandbox 侧 `permission.rs` 的
+  `windows_path_key` 已有归一化，两侧口径分裂）。Windows 下按同口径归一化（大小写/尾点/ADS）
+  后比较，后缀匹配改逐组件比较。回归：`impl_core.rs` 跨平台基线 + Windows 变体测试。
+- **E（新建文件大小写敏感查重致覆盖）**：`gui/src/components/FileTree.tsx` 新建文件查重
+  `e.name === trimmedName` 大小写敏感；Windows/macOS 大小写不敏感文件系统上，已有
+  `readme.md` 时新建 `README.md` 通过查重 → `write_file` 裸写覆盖截断已有文件。查重改大小写
+  无关比较。回归：`FileTree.newFile.test.tsx` 交互测试。
+- **F（Goal Gate 编号误判放行）**：`crates/sinocode-core/src/agent/task_completion.rs` 逐项点名
+  豁免用无词边界 substring 匹配编号，`p1-1` 命中 `p1-10`、`#1` 命中 `#11` → 未完成项被误判
+  「已交代」。编号匹配加词边界（空 id 返回 false）。回归：`task_completion.rs` 单测。
+- **G（resume 已压缩会话归档段不显示）**：`crates/sinocode-cli/src/tui.rs` `sync_chat_cache`
+  生产路径只 `truncate` doc 旧前缀、从未把 `archived.rows` 拼进去（`combine()` 仅测试可用），
+  resume 已压缩会话或 resize 时归档段整段丢失。history_changed 时清空三段后按
+  `archived + live(+偏移)` 重建，与 `combine()` 同口径。回归：`render_tests.rs` resume 场景测试。
+- **H（阻塞批次在飞时提醒冲突致空转）**：`crates/sinocode-core/src/agent/step_prompt.rs` 从第 2 轮起
+  无条件注入「自主循环…任务未真正完成前不要停止」提醒；当阻塞型后台任务（并行子代理批次）在飞时，
+  批次协议要求「结束本轮回复、等自动回填」，Task/Goal Gate 也按同口径放行收尾——两条相反指令让模型
+  反复查询批次、实测 52 轮不收尾、白烧 token 与墙钟。阻塞批次在飞时不注入该提醒，出清后自动恢复。
+  回归：`tests/part1.rs` 两例（无阻塞任务时保留提醒 / 阻塞批次在飞时抑制提醒）。
+
+### 验证
+
+- 7 项回归测试逐项通过（A/B/C/D/F/G 后端 + E 前端），逐项证据见本轮本地审计记录。
+- 复查发现并修正 A/B 源码契约测试的字符串自指问题（假失败/假通过），改拼接构造 needle 后重跑通过。
+- H 追加回归：`test_autonomous_loop_reminder_injected_without_blocking_batch` /
+  `..._suppressed_while_blocking_batch_in_flight` 与 `test_goal_gate_allows_stop_while_blocking_batch_in_flight`
+  共 3 passed；`cargo clippy -p sinocode-core --all-targets -- -D warnings` exit 0。
+- Linux 全量回归曾因 `tui::tests::send_message_sends_the_bare_model_to_the_bound_provider` 假失败：
+  该测试 `App::new` 默认 `project_dir="."`，在含大量 `.sinocode/` 历史状态的项目根下，异步引擎初始化
+  拖过 64×50ms 轮询窗口，provider 从未被调用（`sent=None`）。决定性证据：同一基线二进制 CWD=`/tmp`
+  0.24s 通过、CWD=项目根 3.41s 失败；全量回退源码后仍失败，确认与 A–H 改动无关，属测试隔离缺陷。
+  测试内将 `project_dir` 隔离到空 tempdir，Linux 靶向重跑 0.24s 通过。
+- 提交前 `preflight.ps1 -Full` / `check-wiring.ps1` / 前端全量回归见发布记录。
+
+### 追加修复（GUI Diff 窄容器行号）
+
+- **窄宽度 Diff 预览出现两列行号（用户反馈）**：`gui/src/components/Editor.tsx` 的 DiffEditor
+  在宽度 ≤ Monaco 内联断点（900px）时自动降级为 inline，inline 视图默认并排画
+  「原始 / 修改」两列行号——4 位行号看起来像 `12341234`，5 位会越界/重叠。现在用
+  ResizeObserver 量 DiffEditor 容器宽度，窄时向 `diffEditorDisplayOptions` 传 `diffNarrow`
+  （映射为 Monaco `compactMode`，隐藏 inline 的原始侧行号），拉宽后自动恢复左右两列；
+  显式锁定 `renderSideBySideInlineBreakpoint = 900`，保证阈值与量宽度一致。
+  回归：`editorDisplayOptions.test.ts`（断点/选项映射）+ `Editor.diffNarrow.test.ts`
+  （Editor 接线），7 passed；`npm run typecheck` exit 0；前端全量 908 passed / 1 skipped。
+
+### 追加调整（文件树图标/行距，用户反馈）
+
+- **文件树图标偏大、行距偏宽**：`gui/src/components/FileTree.tsx` 列表行图标 16→12px（-25%），
+  行高 25.5→23px（约 -10%，`py-[3px]`→`py-[2px]` + `leading-[19px]`）；`gui/src/index.css`
+  对 `.file-tree-panel svg` 统一描边 1.35（约 -1/3），`.file-tree-row > svg` 固定 12px。
+  顶部工具栏图标保持 14px 控制尺寸、仅同步细描边；项目根目录行保持 14px 层级。
+  回归：`FileTree.iconMetrics.test.ts`（源码契约）+ `e2e/treeMetrics.spec.ts`（真实 DOM
+  断言行高 23 / 图标 12 / 描边 1.35px）；前端全量 908 passed / 1 skipped，e2e 15 passed。
+
 ## [1.0.671] — 2026-12-19
 
 第二轮全面 bug 审计（4 个并行只读子代理广扫 + 主会话逐条按 `文件:行号` 复核，

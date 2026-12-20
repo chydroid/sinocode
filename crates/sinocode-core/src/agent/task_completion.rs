@@ -2129,6 +2129,29 @@ fn extract_todo_ids(title: &str) -> Vec<String> {
         .collect()
 }
 
+/// 编号是否作为独立 token 出现在归一化摘要里（词边界匹配）。
+///
+/// 编号前后若紧邻 ASCII 字母/数字/`#`/`-`，说明它是更长编号的一部分，不算点名：
+/// `p1-1` 不命中 `p1-10`，`#1` 不命中 `#11`（bug-audit-2026-12-20 F）。
+/// 中文等非 ASCII 字符视为边界（如「p1-1已跳过」仍算点名）。
+fn summary_mentions_id(summary_norm: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '#' || c == '-';
+    let mut start = 0;
+    while let Some(rel) = summary_norm[start..].find(id) {
+        let idx = start + rel;
+        let before = summary_norm[..idx].chars().next_back();
+        let after = summary_norm[idx + id.len()..].chars().next();
+        if !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char) {
+            return true;
+        }
+        start = idx + id.len();
+    }
+    false
+}
+
 /// 虚词字符：只由虚词组成的 CJK bigram 没有区分度，不计入覆盖。
 fn is_function_char(c: char) -> bool {
     matches!(
@@ -2270,7 +2293,7 @@ fn todo_item_accounted_for(
     }
     // 编号是唯一引用：总结用编号说明「未实施/已跳过」同样算点名。
     let ids = extract_todo_ids(&title_norm);
-    if !ids.is_empty() && ids.iter().any(|id| summary_norm.contains(id.as_str())) {
+    if !ids.is_empty() && ids.iter().any(|id| summary_mentions_id(summary_norm, id)) {
         return true;
     }
     // 标题按 `/`、`+`、`、` 分段（如「Gitee/GitHub 双源回读 + 最终总结」）：
@@ -2289,4 +2312,27 @@ fn todo_item_accounted_for(
     }
     is_meta_todo_segment(&title_norm)
         || todo_token_coverage(&title_norm, summary_norm, summary_tokens) >= 0.6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归（bug-audit-2026-12-20 F）：编号引用必须有词边界。
+    /// 旧实现用无边界 substring，`p1-1` 命中 `p1-10`、`#1` 命中 `#11`，
+    /// 让未点名的编号项被误判「已交代」，门控错误放行。
+    #[test]
+    fn summary_mentions_id_respects_word_boundaries() {
+        // 更长编号不应被短编号命中
+        assert!(!summary_mentions_id("p1-10已跳过", "p1-1"));
+        assert!(!summary_mentions_id("#11已跳过", "#1"));
+        assert!(!summary_mentions_id("bug-17已完成", "bug-1"));
+        // 独立编号（含中文等非 ASCII 边界）应命中
+        assert!(summary_mentions_id("p1-1已跳过", "p1-1"));
+        assert!(summary_mentions_id("p1-1、p1-2", "p1-1"));
+        assert!(summary_mentions_id("执行 #1 完成", "#1"));
+        assert!(summary_mentions_id("bug-17 已修复", "bug-17"));
+        // 空 id 不命中
+        assert!(!summary_mentions_id("任意内容", ""));
+    }
 }

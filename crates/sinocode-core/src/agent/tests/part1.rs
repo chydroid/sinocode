@@ -7154,6 +7154,84 @@ async fn test_goal_gate_allows_stop_while_blocking_batch_in_flight() {
     assert_eq!(agent.state.goal_gate_react_count, 0, "不应增加续写反应计数");
 }
 
+/// 回归：无阻塞批次时保留「自主循环…不要停止」提醒（防乐观停止）。
+///
+/// 与之配对的是下方 `..._suppressed_while_blocking_batch_in_flight`：
+/// 提醒本身不能删，只在批次在飞时让位给「结束本轮回复、等自动回填」。
+#[tokio::test]
+async fn test_autonomous_loop_reminder_injected_without_blocking_batch() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    agent
+        .handle_event(AgentEvent::UserMessage("审查这批改动".to_string()))
+        .await
+        .unwrap();
+    agent.state.iteration = 2;
+
+    agent.step_build_prompt().await.unwrap();
+    let sys: String = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        sys.contains("自主循环第 3/50 轮"),
+        "无阻塞批次时应保留防乐观停止提醒: {sys}"
+    );
+}
+
+/// 回归：阻塞型后台批次在飞时，不再注入「自主循环…任务未真正完成前不要停止」。
+///
+/// 【根因】批次协议要求模型结束本轮回复、由 Responding 分支等待自动回填
+/// （见 `run_subagents_parallel` 占位文案与 `tool_result_store` 批次进度文案）；
+/// Task Gate / Goal Gate 已按同一口径放行收尾，唯独这条每轮注入的提醒没让位，
+/// 同一提示里出现「立即结束本轮回复」与「任务未真正完成前不要停止」两条相反指令。
+/// 2026-12-20 会话实证：模型 reasoning 明说 "the reminder says continue"，
+/// 据此反复查询批次，52 轮仍未收尾，白烧 token 与墙钟。
+#[tokio::test]
+async fn test_autonomous_loop_reminder_suppressed_while_blocking_batch_in_flight() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 50;
+    // 登记一个在飞的阻塞任务（未来 60s 才完成，测试期间保持 in-flight）
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: "call_batch_1".to_string(),
+            tool_name: "run_subagents_parallel".to_string(),
+            label: "4 个子代理并行执行".to_string(),
+            max_wait_secs: 1800,
+            total: 4,
+            blocking: true,
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            crate::async_tool::AsyncToolOutcome::success("全部完成")
+        },
+    );
+    assert!(agent.has_blocking_async_tools(), "前置：阻塞任务应在飞");
+    agent
+        .handle_event(AgentEvent::UserMessage("审查这批改动".to_string()))
+        .await
+        .unwrap();
+    agent.state.iteration = 2;
+
+    agent.step_build_prompt().await.unwrap();
+    let sys: String = agent
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !sys.contains("自主循环第"),
+        "阻塞批次在飞时不得注入「不要停止」提醒（与调度提示直接冲突）: {sys}"
+    );
+}
+
 /// 纯函数回归：待办「被总结点名」的三种口径（编号 / 分段 / 元条目）。
 #[test]
 fn test_summary_accounts_for_unfinished_todos_naming_rules() {

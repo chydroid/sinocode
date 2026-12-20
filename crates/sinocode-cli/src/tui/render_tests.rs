@@ -1721,6 +1721,37 @@ fn archived_messages_stay_visible_after_compaction_sync() {
     );
 }
 
+/// 回归（bug-audit-2026-12-20 G）：resume 一段**已压缩**的会话时，
+/// 归档段非空而 `chat_cache.doc` 初始为空。旧实现只 truncate 旧前缀再 extend
+/// 实时段，从未把 archived.rows 拼进 doc → 归档段整段丢失（对话区看不到旧消息）。
+#[test]
+fn resumed_compressed_session_shows_archived_segment() {
+    let mut a = app();
+    // 直接收到「已归档」事件（resume 已压缩会话的形态）：此前的 doc 从未同步过，
+    // 归档行数与 doc 现有行数不匹配——这正是旧实现丢归档段的触发条件。
+    a.handle_app_event(AppEvent::MessagesArchived(vec![
+        ChatMessage::user("恢复会话后的旧问题"),
+        ChatMessage::assistant("恢复会话后的旧回答"),
+    ]));
+    a.handle_app_event(AppEvent::MessagesSynced(vec![ChatMessage::user(
+        "恢复会话后的新问题",
+    )]));
+
+    a.input_mode = InputMode::Normal;
+    a.follow_bottom = false;
+    a.scroll_offset = 0;
+    let (lines, _) = render(&mut a, 60, 20);
+    let text = squeezed(&lines.join(""));
+    assert!(
+        text.contains("恢复会话后的旧问题") && text.contains("恢复会话后的旧回答"),
+        "resume 已压缩会话时归档段必须显示: {lines:?}"
+    );
+    assert!(
+        text.contains("恢复会话后的新问题"),
+        "实时段也应显示: {lines:?}"
+    );
+}
+
 #[test]
 fn live_update_after_compaction_keeps_archived_prefix() {
     let mut a = app();

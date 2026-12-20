@@ -705,28 +705,56 @@ impl ToolExecutor {
         if permission_mode_full {
             return false;
         }
+        // Windows 文件系统大小写不敏感，且 Win32 会忽略组件末尾的 `.`/空格、
+        // `::$DATA` 指向默认数据流；须按 sandbox 侧 windows_path_key 同口径归一化
+        // 后再比较，否则 `.ENV` / `.Git/config` 变体可绕过受保护文件底线
+        // （bug-audit-2026-12-20 D）。非 Windows 保持精确比较。
+        #[cfg(windows)]
+        let key = |s: &str| {
+            s.strip_suffix(":$DATA")
+                .unwrap_or(s)
+                .trim_end_matches(['.', ' ', ':'])
+                .to_ascii_lowercase()
+        };
+        #[cfg(not(windows))]
+        let key = |s: &str| s.to_string();
+
         let rel = relative_to_root
             .replace('\\', "/")
             .trim_start_matches("./")
             .trim_end_matches('/')
             .to_string();
-        let components: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+        let rel_key = key(&rel);
+        let components: Vec<String> = rel.split('/').filter(|c| !c.is_empty()).map(&key).collect();
         protected_files.iter().any(|protected| {
             let protected_normalized = protected.replace('\\', "/");
             let protected_trimmed = protected_normalized.trim_end_matches('/');
             if protected_trimmed.is_empty() {
                 return false;
             }
-            if rel == protected_trimmed || rel.starts_with(&format!("{}/", protected_trimmed)) {
+            let protected_key = key(protected_trimmed);
+            if rel_key == protected_key || rel_key.starts_with(&format!("{}/", protected_key)) {
                 return true;
             }
             // 根外读取时 relative_to_root 会回落为完整绝对路径（strip_prefix_compat 失败）。
             // 仍需命中受保护文件底线：按路径组件/后缀匹配，口径同
             // sinocode-sandbox 的 `path_matches_protected`（文件名/组件精确或后缀）。
             if protected_trimmed.contains('/') {
-                rel.ends_with(&format!("/{}", protected_trimmed))
+                let protected_parts: Vec<String> = protected_trimmed
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(&key)
+                    .collect();
+                if protected_parts.is_empty() || protected_parts.len() > components.len() {
+                    return false;
+                }
+                let start = components.len() - protected_parts.len();
+                components[start..]
+                    .iter()
+                    .zip(protected_parts.iter())
+                    .all(|(a, b)| a == b)
             } else {
-                components.contains(&protected_trimmed)
+                components.iter().any(|c| c == &protected_key)
             }
         })
     }
@@ -1909,5 +1937,64 @@ impl ToolExecutor {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod protected_file_tests {
+    use super::*;
+
+    fn pf(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn protected_file_hit_exact_and_full_access() {
+        // 精确命中 / 无关文件不命中 / 全权模式放行（跨平台基线）
+        assert!(ToolExecutor::is_protected_file_hit(
+            false,
+            &pf(&[".env"]),
+            ".env"
+        ));
+        assert!(!ToolExecutor::is_protected_file_hit(
+            false,
+            &pf(&[".env"]),
+            "src/main.rs"
+        ));
+        assert!(!ToolExecutor::is_protected_file_hit(
+            true,
+            &pf(&[".env"]),
+            ".env"
+        ));
+    }
+
+    /// 回归（bug-audit-2026-12-20 D）：Windows 文件系统大小写不敏感且忽略组件
+    /// 末尾点/空格、`:$DATA` 为默认数据流。旧实现字面比较让 `.ENV`/`.Git/config`
+    /// 绕过受保护文件底线；须与 sandbox `windows_path_key` 同口径归一化后比较。
+    #[cfg(windows)]
+    #[test]
+    fn protected_file_hit_normalizes_windows_variants() {
+        assert!(ToolExecutor::is_protected_file_hit(
+            false,
+            &pf(&[".env"]),
+            ".ENV"
+        ));
+        assert!(ToolExecutor::is_protected_file_hit(
+            false,
+            &pf(&[".git/config"]),
+            ".GIT/CONFIG"
+        ));
+        // 尾点 + ADS 变体
+        assert!(ToolExecutor::is_protected_file_hit(
+            false,
+            &pf(&[".env"]),
+            ".env::$DATA"
+        ));
+        // 组件后缀匹配也要归一化（根外读取回落为绝对路径的场景）
+        assert!(ToolExecutor::is_protected_file_hit(
+            false,
+            &pf(&[".ssh"]),
+            "C:/Users/me/.SSH/id_rsa"
+        ));
     }
 }

@@ -5486,6 +5486,12 @@ async fn send_message_sends_the_bare_model_to_the_bound_provider() {
     app.history_persist = false;
     // 会话落盘同理：默认用例不碰真实用户的 `~/.sinocode/sessions/`
     app.session_persist = false;
+    // 隔离项目根：App::new 默认 project_dir="."，本地工作树会命中根目录的
+    // .sinocode/（历史状态/脚本/日志）。异步引擎据此初始化可能拖过本用例
+    // 3.2s 轮询窗口，令 provider 从未被调用而假失败。本用例只验证发请求前
+    // 剥掉模型前缀，与项目根内容无关，故固定到空 tempdir。
+    let project_dir = tempfile::tempdir().unwrap();
+    app.project_dir = project_dir.path().to_path_buf();
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
     set_input(&mut app, "你好", 6);

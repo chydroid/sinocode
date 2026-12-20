@@ -901,7 +901,15 @@ export default function FileTree() {
         // 父目录清单里查重（拿不到清单就放行，交由后端权限校验兜底）。
         try {
           const entries = await invoke<FileEntry[]>("list_files", { path: parentPath });
-          if (entries.some(e => e.name === trimmedName && !e.is_dir)) {
+          // Windows/macOS 文件系统大小写不敏感：README.md 与 readme.md 是同一文件，
+          // 大小写敏感查重会让 write_file 裸写覆盖已有文件（bug-audit-2026-12-20 E）。
+          if (
+            entries.some(
+              e =>
+                !e.is_dir &&
+                e.name.toLowerCase() === trimmedName.toLowerCase(),
+            )
+          ) {
             toast("error", `文件「${trimmedName}」已存在，不能覆盖`);
             return;
           }

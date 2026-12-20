@@ -746,17 +746,18 @@ impl AppState {
                 tracing::info!("GUI 收到配置热重载通知");
 
                 // 1. 更新 config
-                {
-                    let mut cfg = app_state.config.write().await;
-                    // 热重载读回的配置已被落盘前剥成空串（config_store.rs 的
-                    // strip_secrets_in_value），直接整体替换会把内存里的密钥抹掉：
-                    // 设置页密钥框变空、渠道桥拿到空 secret 判定「凭证未变」不重启，
-                    // 桥永久断到重启 App。与启动恢复（migrate_legacy_and_hydrate）
-                    // 同口径：先回填再替换。
-                    let mut reload_cfg = new_config.clone();
-                    crate::secret_store::hydrate_secrets(&mut reload_cfg);
-                    *cfg = reload_cfg;
-                }
+                // 热重载读回的配置已被落盘前剥成空串（config_store.rs 的
+                // strip_secrets_in_value），直接整体替换会把内存里的密钥抹掉：
+                // 设置页密钥框变空、渠道桥拿到空 secret 判定「凭证未变」不重启，
+                // 桥永久断到重启 App。与启动恢复（migrate_legacy_and_hydrate）
+                // 同口径：先回填再替换。回填后的一份必须暴露给下游渠道桥，
+                // 否则桥仍拿 new_config 的空 secret（bug-audit-2026-12-20 A）。
+                let reload_cfg = {
+                    let mut hydrated = new_config.clone();
+                    crate::secret_store::hydrate_secrets(&mut hydrated);
+                    *app_state.config.write().await = hydrated.clone();
+                    hydrated
+                };
 
                 // 2. 重建 router（rebuild_router 内部会重建 SubagentManager）
                 app_state.rebuild_router().await;
@@ -892,7 +893,8 @@ impl AppState {
                     let fc = feishu::FeishuConfig {
                         enabled: new_config.general.feishu_enabled,
                         app_id: new_config.general.feishu_app_id.clone(),
-                        app_secret: new_config.general.feishu_app_secret.clone(),
+                        // 取 hydrate 后的密钥：new_config 来自磁盘且已被 strip 成空串
+                        app_secret: reload_cfg.general.feishu_app_secret.clone(),
                         target_open_id: new_config.general.feishu_target_open_id.clone(),
                         timeout_minutes: new_config.general.feishu_timeout_minutes,
                     };
@@ -910,7 +912,8 @@ impl AppState {
                     let qc = qq::QQConfig {
                         enabled: new_config.general.qq_enabled,
                         app_id: new_config.general.qq_app_id.clone(),
-                        app_secret: new_config.general.qq_app_secret.clone(),
+                        // 取 hydrate 后的密钥：new_config 来自磁盘且已被 strip 成空串
+                        app_secret: reload_cfg.general.qq_app_secret.clone(),
                         timeout_minutes: 30,
                     };
                     let bridge = app_state.qq_bridge.clone();
@@ -1536,6 +1539,61 @@ mod tests {
         assert_eq!(
             reloaded.general.default_provider, "touched",
             "第二实例自己的修改必须落地"
+        );
+    }
+
+    /// 回归（bug-audit-2026-12-20 A）：配置热重载必须把 **hydrate 后**的密钥交给
+    /// 飞书 / QQ 桥。
+    ///
+    /// 热重载读回的 `new_config` 来自磁盘，密钥已被 strip 成空串；旧实现直接用
+    /// `new_config.general.*_app_secret` 装配桥 → 桥拿到空 secret 判定「凭证未变」
+    /// 不重启，桥永久断到重启 App。
+    #[test]
+    fn hot_reload_passes_hydrated_secrets_to_channel_bridges() {
+        // needle 用拼接构造：include_str! 读整个文件，若整串字面出现在测试里会自指
+        // （断言「不存在」时假失败、断言「存在」时假通过）。
+        fn has(src: &str, parts: &[&str]) -> bool {
+            src.contains(&parts.concat())
+        }
+        let src = include_str!("state.rs");
+
+        // 桥必须取 hydrate 后的 reload_cfg，而不是磁盘读回的 new_config。
+        assert!(
+            has(
+                src,
+                &[
+                    "app_secret: reload_cfg",
+                    ".general.feishu_app_secret.clone()"
+                ]
+            ),
+            "飞书桥必须使用 hydrate 后的 reload_cfg 密钥"
+        );
+        assert!(
+            has(
+                src,
+                &["app_secret: reload_cfg", ".general.qq_app_secret.clone()"]
+            ),
+            "QQ 桥必须使用 hydrate 后的 reload_cfg 密钥"
+        );
+        // 旧写法（空 secret 来源）不得复活。
+        assert!(
+            !has(
+                src,
+                &["app_secret: new_config", ".general.feishu_app_secret"]
+            ),
+            "飞书桥不得再取磁盘读回的空 secret"
+        );
+        assert!(
+            !has(src, &["app_secret: new_config", ".general.qq_app_secret"]),
+            "QQ 桥不得再取磁盘读回的空 secret"
+        );
+        // reload_cfg 必须确实是 hydrate 后的那份配置。
+        assert!(
+            has(
+                src,
+                &["crate::secret_store::", "hydrate_secrets(&mut hydrated)"]
+            ),
+            "热重载必须先 hydrate 再把配置暴露给下游"
         );
     }
 }
