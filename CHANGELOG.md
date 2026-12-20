@@ -1,3 +1,70 @@
+## [1.0.673] — 2026-12-20
+
+第四轮全面 bug 审计（4 个并行只读子代理广扫 + 主会话按 `文件:行号` 逐条复核，
+审计记录见 `docs/bug-audit-2026-12-20-r2.md`）。口径「确定是 bug 才修」：确认并修复 4 项，
+逐项配回归测试；其余广扫候选判为存疑/设计取舍/需独立立项，只记录不改。
+
+### 修复项
+
+- **A（POSIX 更新误报已应用）**：`crates/sinocode-cli/src/updater.rs` `apply_pending_update_at`
+  POSIX 分支 copy/rename 均失败时只 `warn!` 保留 staging，却未 `return`，继续走到尾部 `Some(version)`
+  → 上层误报「更新已应用」但新 exe 从未落盘，重启仍是旧版；Windows 分支同场景正确返回 `None`。
+  失败分支补 `return None` 与 Windows 对齐。回归：`updater.rs` 源码契约测试。
+- **B（运行中工具卡片实时输出不刷新）**：`crates/sinocode-cli/src/tui.rs` `card_signature` 10 元组
+  漏掉 `output_tail`——`ToolOutputDelta` 只 push `output_tail`，脏标记渲染判定「无变化」跳过重绘，
+  流式输出永远画不出来（`render_card.rs` 确实渲染它）。签名扩为 11 元组并累加 `output_tail` 长度，
+  同步 `ChatCacheKey.cards` 与所有构造点。回归：`render_tests.rs` 行为测试。
+- **C（并发下载误报完成）**：`gui/src/services/update.ts` `downloadUpdate` 并发守卫在 downloading 时
+  直接返回 `_downloadState.exePath`（此刻仍为空串）→ 周期检测与手动下载并发时第二个调用方拿到 `""`
+  误报「下载完成」。改为模块级 `_inflightDownload` 缓存进行中的 Promise，并发调用共享同一 Promise，
+  都 await 到真实路径。回归：`update.test.ts` 并发下载共享 Promise 测试。
+- **D（配置保护别名绕过）**：`crates/sinocode-core/src/agent/hooks_sandbox.rs` `check_config_protection`
+  对 `edit_file`/`delete_file` 只查 `args["file_path"]`，而执行器 `get_path_arg` 优先取 `path` 且接受
+  `path`/`file_path`/`file` 多别名；同时传 `path=".git/config"` 与 `file_path="ok.txt"` 时保护看后者放行、
+  执行侧写前者，绕过受保护文件。改复用 `ToolExecutor::path_arg_values(args)` 遍历全部别名。
+  回归：`hooks_sandbox.rs` 源码契约测试。
+
+### 改进
+
+- **TUI 欢迎页空闲重播间隔 3 分钟 → 30 秒**：`crates/sinocode-cli/src/pixel_logo.rs`
+  `IDLE_REPLAY` 由 `Duration::from_secs(180)` 改为 `Duration::from_secs(30)`——打开后
+  暂时无任务输入/输出时，启动徽标动画的重播间隔由 3 分钟缩短为 30 秒，动态展示更容易
+  看到。触发语义不变：仅欢迎页空态触发、任意用户输入重置计时、重播即刷新空闲基准防连播。
+  回归：`splash_replays_after_thirty_seconds_idle_at_welcome` 与
+  `splash_input_resets_idle_clock` 改按 `IDLE_REPLAY` 常量断言（此前写死 179/180/181s，
+  再调间隔就会失效）。
+- **TUI 欢迎页第 15 秒「左右转眼」**：在 30 秒空闲周期的正中间补一次动态反馈——静止
+  满 15 秒（`IDLE_LOOK = IDLE_REPLAY / 2`）时两只 2×2 眼睛整体左右平移
+  （`look_grid`，8 帧 × 120ms ≈ 1s：原位 → 看左 3 帧 → 看右 3 帧 → 回正），第 30 秒
+  仍按原逻辑重播整段启动动画。实现要点：`look_grid` 是独立帧源，不并入
+  `ANIM_FRAME_COUNT`（否则 REPL 横幅会多 8 帧）；状态机新增 `look` / `look_shown`，
+  每 30 秒周期只转一次、任意输入重置、重播优先于转眼（时钟跳变时不会两套帧同时画）；
+  `render.rs` 按「启动动画 → 转眼 → 静态」三态选帧。
+  回归：`splash_looks_left_right_at_half_idle_once_per_cycle` /
+  `splash_look_only_in_welcome_state` / `splash_input_resets_look_clock` /
+  `look_grid_shifts_eyes_only` / `look_render_keeps_banner_shape` /
+  `welcome_splash_renders_idle_look_frames`（渲染级：只改眼睛所在一行、恰好 4 个字符格变化）。
+- **GUI「正在压缩上下文...」改为文字左右滑动**：原金色光线扫字不明显（用户反馈），改为纯位移动效——
+  一个循环 5 秒：左移 50px（0%→25%）→ 右移 100px（25%→75%，从 -50px 到 +50px）→ 回到原位
+  （75%→100%）；只动 `transform`，不触发布局重排，文字保持主题金色（`--compaction-text-gold`），
+  `prefers-reduced-motion` 下退回静态警告色。旧扫光类 `compaction-progress-shimmer`、关键帧
+  `compaction-gold-sweep` 与 `--gold-sweep-*` 变量一并移除，避免两套动效并存。
+  回归：`compactionProgress.test.ts` 源码契约（5s / ±50px / 阶段百分比 / 旧扫光不得回潮）、
+  `message-item.test.tsx` 类名断言；Chromium 实测 0/1.25/2.5/3.75/5s 五个时点位移
+  0 / -50 / 0 / +50 / 0 px（`ease-in-out`，5s）。
+
+### 验证
+
+- `cargo check -p sinocode-cli -p sinocode-core --all-targets`：exit 0。
+- `cargo test` 三项 Rust 回归各 1 passed；`gui npm run typecheck` exit 0；`gui npm run test` 96 文件/908 测试通过。
+- 修复复查发现并修正两处测试自身问题：A 测试中文字符字节边界 panic（改按字符取窗口）、
+  C 测试 `vi.restoreAllMocks` 清掉 listen mock 致 `onProgress is not a function`（测试内恢复 listen mock）。
+- 空闲重播间隔调整：`cargo test -p sinocode-cli --bin sinocode -- welcome_splash look pixel_logo`
+  28 passed，整个 `--bin sinocode` 套件 803 passed；`cargo clippy -p sinocode-cli --all-targets -- -D warnings`
+  exit 0。
+- GUI 压缩提示动效：`gui npm run typecheck` exit 0；`gui npm run test` 97 文件 / 911 测试通过
+  （另 1 文件 / 1 测试 skipped）；Chromium 实测位移曲线 0 / -50 / 0 / +50 / 0 px。
+
 ## [1.0.672] — 2026-12-20
 
 第三轮全面 bug 审计（4 个并行只读子代理广扫 + 主会话逐条按 `文件:行号` 复核，

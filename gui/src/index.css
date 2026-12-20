@@ -70,9 +70,8 @@
   --scrollbar-thumb: #303030;
   --scrollbar-thumb-hover: #454545;
 
-  /* 压缩进度金色扫光 */
-  --gold-sweep-base: #facc15;
-  --gold-sweep-highlight: #fff8d6;
+  /* 压缩进度提示文字的金色（左右滑动动效） */
+  --compaction-text-gold: #facc15;
 
   /* 文件树当前文件高亮（深色主题：深青底 + 白字） */
   --file-tree-active-bg: #0f4c46;
@@ -141,9 +140,8 @@
   --scrollbar-thumb: #b8bfca;
   --scrollbar-thumb-hover: #969eac;
 
-  /* 压缩进度金色扫光（浅色背景上基色压深保证可读） */
-  --gold-sweep-base: #b45309;
-  --gold-sweep-highlight: #f59e0b;
+  /* 压缩进度提示文字的金色（浅色背景上压深保证可读） */
+  --compaction-text-gold: #b45309;
 
   /* 文件树当前文件高亮（浅色主题：浅青底 + 深青字） */
   --file-tree-active-bg: #d5f2ed;
@@ -210,9 +208,8 @@
   --scrollbar-thumb: #6c7086;
   --scrollbar-thumb-hover: #9ca0ac;
 
-  /* 压缩进度金色扫光 */
-  --gold-sweep-base: #ffff00;
-  --gold-sweep-highlight: #ffffff;
+  /* 压缩进度提示文字的金色 */
+  --compaction-text-gold: #ffff00;
 
   /* 文件树当前文件高亮（高对比度：深青底 + 白字 + 强调描边） */
   --file-tree-active-bg: #004d47;
@@ -580,36 +577,28 @@ button {
   .tip-swap { animation: none; }
 }
 
-/* 压缩进度「正在压缩上下文...」金色光线扫字：每 2 秒从左到右扫过一次。
-   用 background-clip:text 把一条高亮金色带裁切到文字笔画上，文字本身仍是
-   可读的金色；扫光经过时仅局部提亮，不改变布局宽度。 */
-@keyframes compaction-gold-sweep {
-  from { background-position: 100% 0; }
-  to { background-position: 0% 0; }
+/* 压缩进度「正在压缩上下文...」：文字左右滑动（2026-12-20 用户要求，替换原来的
+   金色扫光——扫光在深/浅主题下都不够明显）。
+   一个循环 5 秒，按位移比例分配时长（左 50px + 右 100px + 回 50px）：
+     0% → 25%   左移 50px（1.25s）
+     25% → 75%  右移 100px（2.5s，从 -50px 移到 +50px）
+     75% → 100% 回到原位（1.25s）
+   只动 transform，不触发布局重排；文字保持主题金色。 */
+@keyframes compaction-text-slide {
+  0% { transform: translateX(0); }
+  25% { transform: translateX(-50px); }
+  75% { transform: translateX(50px); }
+  100% { transform: translateX(0); }
 }
-.compaction-progress-shimmer {
-  background-image: linear-gradient(
-    100deg,
-    var(--gold-sweep-base) 0%,
-    var(--gold-sweep-base) 38%,
-    var(--gold-sweep-highlight) 50%,
-    var(--gold-sweep-base) 62%,
-    var(--gold-sweep-base) 100%
-  );
-  background-size: 250% 100%;
-  background-repeat: no-repeat;
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
-  -webkit-text-fill-color: transparent;
-  animation: compaction-gold-sweep 2s linear infinite;
+.compaction-progress-slide {
+  color: var(--compaction-text-gold);
+  animation: compaction-text-slide 5s ease-in-out infinite;
+  will-change: transform;
 }
 @media (prefers-reduced-motion: reduce) {
-  .compaction-progress-shimmer {
+  .compaction-progress-slide {
     animation: none;
-    background-image: none;
     color: var(--warning);
-    -webkit-text-fill-color: currentColor;
   }
 }
 

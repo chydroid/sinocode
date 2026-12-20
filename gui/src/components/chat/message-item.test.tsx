@@ -215,8 +215,8 @@ describe("压缩进行中的临时提示（不套警告卡片框）", () => {
     // 居中：外层 justify-center + 文本 text-center
     expect(box.className).toContain("text-center");
     expect(box.parentElement?.className).toContain("justify-center");
-    // 金色光线扫字动效（每 2 秒扫过一次，样式见 index.css）
-    expect(box.className).toContain("compaction-progress-shimmer");
+    // 压缩进度文字左右滑动（5 秒一个循环：左 50px → 右 100px → 回原位，样式见 index.css）
+    expect(box.className).toContain("compaction-progress-slide");
   });
 
   it("其它警告保持原有卡片样式（边框 + 底色）", () => {
@@ -225,8 +225,8 @@ describe("压缩进行中的临时提示（不套警告卡片框）", () => {
     expect(box.dataset.compactionProgress).toBeUndefined();
     expect(box.className).toContain("border-warning/30");
     expect(box.className).toContain("bg-warning/15");
-    // 普通警告不带压缩进度扫光动效
-    expect(box.className).not.toContain("compaction-progress-shimmer");
+    // 普通警告不带压缩进度滑动动效
+    expect(box.className).not.toContain("compaction-progress-slide");
   });
 });
 

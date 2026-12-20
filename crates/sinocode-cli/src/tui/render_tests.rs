@@ -248,6 +248,65 @@ fn welcome_splash_shows_pixel_logo_beside_brand_text() {
     assert!(flat.contains("懂你的编码伙伴"), "欢迎页应含副标语: {flat}");
 }
 
+/// 空闲 15 秒的「左右转眼」必须真的画到屏幕上（守住 `render.rs` 的帧源分支）：
+/// 只改眼睛所在的一行（像素行 6/7 = 徽标第 4 个半块行），两只 2×2 眼睛
+/// 整体左移一列恰好改动 4 个字符格，其余行与静态徽标逐字相同。
+#[test]
+fn welcome_splash_renders_idle_look_frames() {
+    let mut a = app();
+    advance_splash_until(&mut a, crate::pixel_logo::TAGLINE_ROWS);
+    let (still, _) = render(&mut a, 80, 24);
+
+    // 用 `note_input` 把空闲基准钉在 base：不依赖 App 的构造时刻，
+    // 避免测试机卡顿超过 15 秒时先触发 30 秒重播、让断言误判。
+    let base = std::time::Instant::now();
+    a.splash.note_input(base);
+    assert!(
+        a.splash.tick(base + crate::pixel_logo::IDLE_LOOK, true),
+        "满 15 秒应开始左右转眼"
+    );
+    // 第 0 步是原位；再推进一帧到「看左」，确保画面确实变化。
+    assert!(a.splash.tick(
+        base + crate::pixel_logo::IDLE_LOOK
+            + std::time::Duration::from_millis(crate::pixel_logo::LOOK_FRAME_MS),
+        true
+    ));
+    assert_eq!(a.splash.look_frame(), Some(1), "应推进到「看左」帧");
+    let (look, _) = render(&mut a, 80, 24);
+
+    let diffs: Vec<usize> = still
+        .iter()
+        .zip(look.iter())
+        .enumerate()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(diffs.len(), 1, "转眼只应改动眼睛所在的一行: {diffs:?}");
+    let row = diffs[0];
+
+    // 徽标像素行 0–1 全透明，首个出现像素的半块行是第 2 行；眼睛在像素行
+    // 6/7（第 4 个半块行），与首个含像素行相差 2。
+    let logo_top = still
+        .iter()
+        .position(|l| l.chars().any(|c| matches!(c, '▀' | '▄' | '█')))
+        .expect("欢迎页应有像素徽标");
+    assert_eq!(
+        row,
+        logo_top + 2,
+        "眼睛像素行 6/7 对应徽标第 4 个半块行（首个含像素行 + 2）"
+    );
+
+    let before: Vec<char> = still[row].chars().collect();
+    let after: Vec<char> = look[row].chars().collect();
+    assert_eq!(before.len(), after.len(), "转眼不改变行宽");
+    let changed = before
+        .iter()
+        .zip(after.iter())
+        .filter(|(b, a)| b != a)
+        .count();
+    assert_eq!(changed, 4, "眼睛左移一列应恰好改动 4 个字符格");
+}
+
 /// 用户要求（2026-12-01）：LOGO 动画播完后右侧文字才逐行出现，且每行之间
 /// 空一行。这里锁住三个时点：动画中无文案 → 播完仅品牌 → 全部显示时行距为 2。
 #[test]

@@ -33,6 +33,8 @@
 //   → 眨眼两下（5 帧，眼下方像素抹除成眯眼）
 //   → 静止（1 帧，等于原始 GRID）
 // 共 20 帧 / 90ms ≈ 1.8s。动画只影响展示，不碰任何状态机/输入路径。
+// TUI 欢迎页另有空闲彩蛋：静止后第 15 秒「左右转眼」一次（`look_grid`，
+// 8 帧 / 120ms ≈ 1s），与第 30 秒重播整段启动动画交替出现。
 // =============================================================================
 
 use ratatui::style::{Color, Style};
@@ -288,6 +290,8 @@ const BLINK_CLOSED: [bool; BLINK_FRAMES] = [true, false, true, false, false];
 /// 闭眼时把这 4 列在 y=7 的下半像素抹成透明，半块渲染即「眯眼」。
 const EYE_X: [usize; 4] = [7, 8, 11, 12];
 const EYE_BOTTOM_Y: usize = 7;
+/// 眼睛上沿像素行（与 [`EYE_BOTTOM_Y`] 一起构成 2×2 眼睛）。
+const EYE_TOP_Y: usize = EYE_BOTTOM_Y - 1;
 
 /// 生成第 `frame` 帧的像素网格。超界帧号钳到静止帧（防御调用方溢出）。
 ///
@@ -356,6 +360,49 @@ pub(crate) fn tui_animation_frame(frame: usize, light: bool) -> Vec<Line<'static
     render_tui_grid(&animation_grid(frame), light)
 }
 
+// -----------------------------------------------------------------------------
+// 空闲「左右转眼」：欢迎页静止满 15 秒时的一瞥
+// -----------------------------------------------------------------------------
+// 与启动动画分开成独立帧源：启动动画是「从无到有」的一次性登场（REPL 也播），
+// 转眼只属于 TUI 欢迎页的空闲彩蛋，不能塞进 `ANIM_FRAME_COUNT`——否则 REPL
+// 横幅会多出 8 帧、总时长翻倍。
+
+/// 每帧眼睛整体的水平偏移：0 = 原位，-1 = 看左，+1 = 看右。
+/// 中心 → 看左（3 帧）→ 看右（3 帧）→ 回正，读起来是「左右扫一眼」。
+const LOOK_OFFSETS: [i8; 8] = [0, -1, -1, -1, 1, 1, 1, 0];
+/// 转眼动画总帧数（8 帧）。
+pub(crate) const LOOK_FRAME_COUNT: usize = LOOK_OFFSETS.len();
+/// 转眼每帧时长（毫秒）：8 帧 × 120ms ≈ 1s，比启动动画略慢，像真的在转头看。
+pub(crate) const LOOK_FRAME_MS: u64 = 120;
+
+/// 生成「左右转眼」第 `step` 步的像素网格：两枚 2×2 眼睛整体水平平移一格，
+/// 头部轮廓、耳罩、嘴一律不动。超界步号钳到末帧（防御调用方溢出）。
+pub(crate) fn look_grid(step: usize) -> Grid {
+    let step = step.min(LOOK_FRAME_COUNT - 1);
+    let dx = LOOK_OFFSETS[step];
+    let mut grid = static_grid();
+    // 先抹掉原位眼睛，再按偏移重画：x=7..8 / 11..12 左右各留 1 列空格，
+    // 平移到 6..7 / 10..11 或 8..9 / 12..13 都不会碰到头部轮廓与耳罩。
+    for &x in &EYE_X {
+        for row in grid[EYE_TOP_Y..=EYE_BOTTOM_Y].iter_mut() {
+            row[x] = b'.';
+        }
+    }
+    for &x in &EYE_X {
+        let nx = x as i8 + dx;
+        debug_assert!((0..WIDTH as i8).contains(&nx), "转眼偏移越出网格");
+        for row in grid[EYE_TOP_Y..=EYE_BOTTOM_Y].iter_mut() {
+            row[nx as usize] = b'E';
+        }
+    }
+    grid
+}
+
+/// TUI「左右转眼」帧：第 `step` 步的 8 行 `Line`。
+pub(crate) fn tui_look_frame(step: usize, light: bool) -> Vec<Line<'static>> {
+    render_tui_grid(&look_grid(step), light)
+}
+
 /// REPL 动画的完整帧序列：每帧是 `BANNER_ROWS` 行横幅（徽标 + 右侧文案）。
 /// 调用方逐帧打印并用光标上移覆盖，播完最后一帧即为静态横幅。
 pub(crate) fn ansi_animation_banners(colored: bool, right: &[String]) -> Vec<Vec<String>> {
@@ -367,15 +414,20 @@ pub(crate) fn ansi_animation_banners(colored: bool, right: &[String]) -> Vec<Vec
         .collect()
 }
 
-/// 空态停留多久无用户输入后重播一次动画（3 分钟）。
-const IDLE_REPLAY: Duration = Duration::from_secs(180);
+/// 空态停留多久无用户输入后重播一次动画（30 秒）。
+const IDLE_REPLAY: Duration = Duration::from_secs(30);
+
+/// 空态停留多久后「左右转眼」一次：取重播间隔的一半（30 秒 → 第 15 秒），
+/// 让 30 秒周期中间也有一次动态反馈，而不是等满 30 秒才整段重播。
+pub(crate) const IDLE_LOOK: Duration = Duration::from_secs(IDLE_REPLAY.as_secs() / 2);
 
 /// 启动徽标的播放状态机（纯逻辑，不含 I/O，便于独立单测）。
 ///
 /// 语义：
 ///   - 构造即启动一次（`frame = Some(0)`）；
 ///   - [`Self::tick`] 按 `ANIM_FRAME_MS` 推进帧，播完置 `frame = None`；
-///   - 静止后若「停留在欢迎页 + 距最后一次用户输入 ≥ 3 分钟」，再播一次；
+///   - 静止后若「停留在欢迎页 + 距最后一次用户输入 ≥ 15 秒」，眼睛左右转一圈；
+///   - 再满 30 秒重播整段启动动画；
 ///   - 任意用户输入调 [`Self::note_input`] 重置空闲计时（不打断正在播的动画）。
 #[derive(Debug)]
 pub(crate) struct SplashAnim {
@@ -390,8 +442,17 @@ pub(crate) struct SplashAnim {
     text_clock: Instant,
     /// 最后一次用户输入的时刻（空闲重播基准）。
     last_input: Instant,
+    /// `Some(step)` = 正在播「左右转眼」第 step 步；`None` = 未在转眼。
+    look: Option<usize>,
+    /// 上次推进转眼帧的时刻（120ms 节流）。
+    look_clock: Instant,
+    /// 本轮空闲周期是否已经转过眼：防止 15 秒后每帧都重新触发。
+    /// 输入或重播会重置为 `false`，于是每 30 秒周期各转一次。
+    look_shown: bool,
     /// 自动重播累计次数（诊断用，测试据此断言「只重播该重播的次数」）。
     replays: u32,
+    /// 转眼累计次数（诊断用）。
+    looks: u32,
 }
 
 impl SplashAnim {
@@ -403,13 +464,22 @@ impl SplashAnim {
             text_reveal: 0,
             text_clock: now,
             last_input: now,
+            look: None,
+            look_clock: now,
+            look_shown: false,
             replays: 0,
+            looks: 0,
         }
     }
 
     /// 当前应渲染的动画帧；`None` 表示展示静态徽标。
     pub(crate) fn frame(&self) -> Option<usize> {
         self.frame
+    }
+
+    /// 当前「左右转眼」帧；`None` 表示未在转眼（展示静态徽标）。
+    pub(crate) fn look_frame(&self) -> Option<usize> {
+        self.look
     }
 
     /// 右侧文案当前应显示的行数；`0` 表示 LOGO 动画尚未播完（文案整体隐藏）。
@@ -422,12 +492,14 @@ impl SplashAnim {
     /// 之后欢迎页因对话区非空而不再显示，动画自然收尾。
     pub(crate) fn note_input(&mut self, now: Instant) {
         self.last_input = now;
+        // 新的空闲周期重新允许一次「左右转眼」；正在播的那一瞥不打断。
+        self.look_shown = false;
     }
 
     /// 推进一帧；返回 `true` 表示状态变化、需要重绘。
     ///
-    /// `at_welcome`：当前对话区是否处于空态欢迎页。空闲重播只在此态下发生，
-    /// 避免用户离开任务 3 分钟后动画在对话区「凭空重播」。
+    /// `at_welcome`：当前对话区是否处于空态欢迎页。空闲重播/转眼只在此态下发生，
+    /// 避免用户离开任务后动画在对话区「凭空重播」。
     pub(crate) fn tick(&mut self, now: Instant, at_welcome: bool) -> bool {
         if let Some(frame) = self.frame {
             if now.duration_since(self.clock) < Duration::from_millis(ANIM_FRAME_MS) {
@@ -456,10 +528,35 @@ impl SplashAnim {
             self.frame = Some(0);
             self.text_reveal = 0; // 重播动画时文案重新隐藏，播完再逐行出现
             self.clock = now;
+            // 重播优先于转眼：万一时钟跳变让两者同时到期，先播完整的启动动画，
+            // 并结束正在播的那一瞥，避免两套帧源同时画徽标。
+            self.look = None;
+            self.look_shown = false;
             // 关键：重播本身把空闲基准推到当前时刻。否则 last_input 仍是启动
-            // 时刻，重播播完的下一帧又满足 ≥180s，导致「播完立刻再播」的死循环。
+            // 时刻，重播播完的下一帧又满足 ≥IDLE_REPLAY，导致「播完立刻再播」的死循环。
             self.last_input = now;
             self.replays += 1;
+            true
+        } else if let Some(step) = self.look {
+            // 转眼进行中：按 LOOK_FRAME_MS 推进，播完回到静止。
+            if now.duration_since(self.look_clock) < Duration::from_millis(LOOK_FRAME_MS) {
+                return false;
+            }
+            let next = step + 1;
+            self.look = if next >= LOOK_FRAME_COUNT {
+                None
+            } else {
+                Some(next)
+            };
+            self.look_clock = now;
+            true
+        } else if at_welcome && !self.look_shown && now.duration_since(self.last_input) >= IDLE_LOOK
+        {
+            // 30 秒周期的正中间（15 秒）：眼睛左右转一圈，给空态一点动态反馈。
+            self.look = Some(0);
+            self.look_clock = now;
+            self.look_shown = true;
+            self.looks += 1;
             true
         } else {
             false
@@ -470,6 +567,12 @@ impl SplashAnim {
     #[cfg(test)]
     pub(crate) fn replays(&self) -> u32 {
         self.replays
+    }
+
+    /// 转眼次数（测试/诊断用）。
+    #[cfg(test)]
+    pub(crate) fn looks(&self) -> u32 {
+        self.looks
     }
 }
 
@@ -873,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn splash_replays_after_three_minutes_idle_at_welcome() {
+    fn splash_replays_after_thirty_seconds_idle_at_welcome() {
         let t0 = Instant::now();
         let mut s = SplashAnim::new(t0);
         let mut now = t0 + Duration::from_millis((ANIM_FRAME_COUNT as u64) * ANIM_FRAME_MS);
@@ -887,21 +990,33 @@ mod tests {
             now += Duration::from_millis(ANIM_FRAME_MS);
         }
 
-        let just_before = t0 + Duration::from_secs(179);
-        assert!(!s.tick(just_before, true), "未满 3 分钟不重播");
+        // 第 15 秒：先播一次「左右转眼」并播完，避免 29s 那一 tick 抢先触发它。
+        let mut look_at = t0 + IDLE_LOOK;
+        assert!(s.tick(look_at, true), "满 15 秒应开始左右转眼");
+        assert_eq!(s.look_frame(), Some(0));
+        while s.look_frame().is_some() {
+            look_at += Duration::from_millis(LOOK_FRAME_MS);
+            s.tick(look_at, true);
+        }
+        assert_eq!(s.looks(), 1);
+        assert_eq!(s.frame(), None, "转眼不应触发整段重播");
+
+        let just_before = t0 + IDLE_REPLAY - Duration::from_secs(1);
+        assert!(!s.tick(just_before, true), "未满 30 秒不重播，也不重复转眼");
         assert_eq!(s.frame(), None);
+        assert_eq!(s.look_frame(), None);
         assert!(
-            !s.tick(t0 + Duration::from_secs(200), false),
+            !s.tick(t0 + IDLE_REPLAY + Duration::from_secs(20), false),
             "非欢迎页不重播"
         );
         assert_eq!(s.frame(), None);
 
-        let at_180 = t0 + Duration::from_secs(180);
-        assert!(s.tick(at_180, true), "满 3 分钟应重播");
+        let at_idle = t0 + IDLE_REPLAY;
+        assert!(s.tick(at_idle, true), "满 30 秒应重播");
         assert_eq!(s.frame(), Some(0));
         assert_eq!(s.replays(), 1);
 
-        let mut now2 = at_180;
+        let mut now2 = at_idle;
         while s.frame().is_some() {
             s.tick(now2, true);
             now2 += Duration::from_millis(ANIM_FRAME_MS);
@@ -911,8 +1026,8 @@ mod tests {
             now2 += Duration::from_millis(ANIM_FRAME_MS);
         }
         assert!(!s.tick(now2, true), "刚播完不该立刻再触发");
-        let at_next = at_180 + Duration::from_secs(181);
-        assert!(s.tick(at_next, true), "再次空闲满 3 分钟应再重播");
+        let at_next = at_idle + IDLE_REPLAY + Duration::from_secs(1);
+        assert!(s.tick(at_next, true), "再次空闲满 30 秒应再重播");
         assert_eq!(s.replays(), 2);
     }
 
@@ -936,15 +1051,152 @@ mod tests {
             at += step;
         }
 
-        s.note_input(t0 + Duration::from_secs(170));
+        s.note_input(t0 + Duration::from_secs(20));
         assert!(
-            !s.tick(t0 + Duration::from_secs(180), true),
-            "输入重置计时后，第 180s 不应重播"
+            !s.tick(t0 + IDLE_REPLAY, true),
+            "输入重置计时后，距输入未满 30 秒不应重播"
         );
         assert!(
-            s.tick(t0 + Duration::from_secs(350), true),
-            "距输入满 3 分钟应重播"
+            s.tick(t0 + Duration::from_secs(20) + IDLE_REPLAY, true),
+            "距输入满 30 秒应重播"
         );
         assert_eq!(s.replays(), 1);
+    }
+
+    /// 把启动动画与文案逐行显现跑完，把状态机推进到「静止」。
+    fn run_splash_to_still(s: &mut SplashAnim, t0: Instant) -> Instant {
+        let step = Duration::from_millis(ANIM_FRAME_MS);
+        let mut at = t0 + step;
+        while s.frame().is_some() {
+            s.tick(at, true);
+            at += step;
+        }
+        while s.text_reveal() < TAGLINE_ROWS {
+            s.tick(at, true);
+            at += step;
+        }
+        at
+    }
+
+    #[test]
+    fn splash_looks_left_right_at_half_idle_once_per_cycle() {
+        let t0 = Instant::now();
+        let mut s = SplashAnim::new(t0);
+        run_splash_to_still(&mut s, t0);
+
+        assert!(
+            !s.tick(t0 + IDLE_LOOK - Duration::from_secs(1), true),
+            "未满 15 秒不转眼"
+        );
+        assert_eq!(s.look_frame(), None);
+
+        let mut at = t0 + IDLE_LOOK;
+        assert!(s.tick(at, true), "满 15 秒应开始左右转眼");
+        assert_eq!(s.look_frame(), Some(0));
+        assert_eq!(s.looks(), 1);
+
+        // 逐帧推进：每步都要重绘，且必须按固定帧数播完（防死循环）。
+        let mut ticks = 0;
+        while s.look_frame().is_some() {
+            at += Duration::from_millis(LOOK_FRAME_MS);
+            assert!(s.tick(at, true), "转眼期间每步都应重绘");
+            ticks += 1;
+            assert!(ticks <= LOOK_FRAME_COUNT, "转眼应在固定帧数内结束");
+        }
+        assert_eq!(ticks, LOOK_FRAME_COUNT);
+        assert_eq!(s.looks(), 1);
+
+        assert!(
+            !s.tick(at + Duration::from_secs(1), true),
+            "同一空闲周期只转眼一次"
+        );
+        assert_eq!(s.frame(), None, "转眼不触发整段重播");
+        assert_eq!(s.replays(), 0);
+    }
+
+    #[test]
+    fn splash_look_only_in_welcome_state() {
+        let t0 = Instant::now();
+        let mut s = SplashAnim::new(t0);
+        run_splash_to_still(&mut s, t0);
+
+        assert!(
+            !s.tick(t0 + IDLE_LOOK + Duration::from_secs(5), false),
+            "非欢迎页不转眼"
+        );
+        assert_eq!(s.look_frame(), None);
+        assert_eq!(s.looks(), 0);
+    }
+
+    #[test]
+    fn splash_input_resets_look_clock() {
+        let t0 = Instant::now();
+        let mut s = SplashAnim::new(t0);
+        run_splash_to_still(&mut s, t0);
+
+        s.note_input(t0 + Duration::from_secs(10));
+        assert!(
+            !s.tick(t0 + IDLE_LOOK, true),
+            "距输入未满 15 秒不转眼（仅 5 秒）"
+        );
+        assert_eq!(s.look_frame(), None);
+        assert!(
+            s.tick(t0 + Duration::from_secs(10) + IDLE_LOOK, true),
+            "距输入满 15 秒应转眼"
+        );
+        assert_eq!(s.look_frame(), Some(0));
+        assert_eq!(s.looks(), 1);
+    }
+
+    #[test]
+    fn look_grid_shifts_eyes_only() {
+        let base = static_grid();
+        let count_e = |g: &Grid| g.iter().flatten().filter(|&&c| c == b'E').count();
+        let base_eyes = count_e(&base);
+
+        for (step, &dx) in LOOK_OFFSETS.iter().enumerate() {
+            let g = look_grid(step);
+            assert_eq!(
+                count_e(&g),
+                base_eyes,
+                "step={step} 转眼只移动眼睛，不增删像素"
+            );
+            // 眼睛两行以外的像素一律不动（头轮廓/耳罩/嘴/腿）。
+            for y in 0..HEIGHT {
+                if y == EYE_TOP_Y || y == EYE_BOTTOM_Y {
+                    continue;
+                }
+                assert_eq!(g[y], base[y], "step={step} 第 {y} 行不该被转眼改动");
+            }
+            // 眼睛两行：耳罩（x<5、x>=15）不动，中段 x=5..15 恰好是整体平移后的眼睛。
+            for y in [EYE_TOP_Y, EYE_BOTTOM_Y] {
+                for x in 0..5 {
+                    assert_eq!(g[y][x], base[y][x], "step={step} 左耳罩不该动");
+                }
+                for x in 15..WIDTH {
+                    assert_eq!(g[y][x], base[y][x], "step={step} 右耳罩不该动");
+                }
+                let mid: Vec<usize> = (5..15).filter(|&x| g[y][x] == b'E').collect();
+                let mut expect: Vec<usize> =
+                    EYE_X.iter().map(|&x| (x as i8 + dx) as usize).collect();
+                expect.sort_unstable();
+                assert_eq!(mid, expect, "step={step} 第 {y} 行眼睛应整体平移 {dx}");
+            }
+        }
+        // 首末帧都是原位，循环回正不跳变。
+        assert_eq!(look_grid(0), base);
+        assert_eq!(look_grid(LOOK_FRAME_COUNT - 1), base);
+    }
+
+    #[test]
+    fn look_render_keeps_banner_shape() {
+        for step in 0..LOOK_FRAME_COUNT {
+            let lines = tui_look_frame(step, false);
+            assert_eq!(lines.len(), BANNER_ROWS);
+            for line in &lines {
+                let width: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+                assert_eq!(width, WIDTH, "step={step} 每行必须 {WIDTH} 显示列");
+            }
+        }
     }
 }

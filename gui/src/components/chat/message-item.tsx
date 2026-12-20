@@ -921,7 +921,7 @@ export const MessageItem = memo(
             <div
               className={
                 isCompactionProgress
-                  ? "max-w-[90%] text-sm text-warning whitespace-pre-wrap text-center compaction-progress-shimmer"
+                  ? "max-w-[90%] text-sm text-warning whitespace-pre-wrap text-center compaction-progress-slide"
                   : "max-w-[90%] rounded-xl px-3 py-2 text-sm bg-warning/15 text-warning border border-warning/30"
               }
               data-compaction-progress={
