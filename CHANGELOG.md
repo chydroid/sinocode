@@ -1,4 +1,6 @@
-## [Unreleased] — 2026-12-20 落盘停滞守卫：等待子代理/审批期间不再计入墙钟
+## [1.0.674] — 2026-12-20
+
+### 修复：落盘停滞守卫——等待子代理/审批期间不再计入墙钟
 
 **问题**：2026-12-20 16:48 会话以
 「任务要求落盘，但连续 2932s 只读探索、尚未修改任何文件。已给出收敛提示仍无落笔，
@@ -59,7 +61,49 @@
 `cargo check -p sinocode-cli -p sinocode-gui --lib` 通过；
 `check-wiring.ps1` 200 条契约 0 失败。
 
-## [1.0.674] — 2026-12-20
+### 修复：全面审计（r3）确认的 6 项 bug
+
+详见 `docs/bug-audit-2026-12-20-r3.md`。
+
+- **TUI `Alt+Y` 轮换粘贴 panic（高）**：`yank` 记录的是插入前的字节区间，用户随后
+  编辑会让 `range.end` 落进多字节字符内部；旧实现只校验 `range.start` 的字符边界，
+  `self.input[range.clone()]` 直接 panic（`byte index N is not a char boundary`），
+  整个 TUI 崩掉。现在两端都校验，失效时清 `last_yank` 并提示「已编辑过，Alt+Y 轮换不可用」。
+  回归：`alt_y_with_range_end_inside_multibyte_char_does_not_panic`。
+- **极小终端下输入框渲染 panic（高）**：终端总高放不下「对话区最小 5 + 输入框 3 +
+  状态栏 1」时，垂直布局把输入框矩形推到 frame 之外，而引导符/占位提示/光标都按
+  `area.y + 1` 绝对定位写入 → ratatui Buffer 索引 panic（终端一缩小 TUI 就崩）。
+  `render_input_box` 入口先 `area.intersection(f.area())` 夹进 frame，不足
+  「上下边框 + 1 行内容」时只返回几何、不绘制。
+- **补全菜单 u16 下溢（中）**：`rows = total.min(MENU_MAX_ROWS).min(rect.y).max(1)`
+  先夹 `rect.y` 再 `.max(1)`，破坏 `rows <= rect.y` 不变量；`rect.y == 1` 时
+  `underline = y - 1` 在 u16 下溢（debug panic / release 画出 y=65535 的矩形）。
+  改为 `rect.y < 2` 直接不画、`rows = total.min(5).min(rect.y - 1)`。
+  以上两项回归：`completion_menu_survives_tiny_terminal_heights`（高度 1..=6 跑真实
+  `ui()` 管线；修复前高度 1 即 panic）。
+- **检查点索引并发写静默丢失（中）**：`atomic_write_json` 用固定临时名
+  `path.with_extension("json.tmp")`，而 `create_checkpoint_background` 由
+  `tokio::spawn` 并发执行、各自 `save_index()` → 抢写同一 tmp：先完成的 rename 走它，
+  后完成的 rename 找不到源文件返回 Err，极端交错下还会把别人的半截内容 rename 成正式文件。
+  临时名改 `json.tmp.{pid}.{seq}`（`TMP_WRITE_COUNTER`），与 `session_store` 同口径。
+  回归：`test_atomic_write_json_concurrent_writers_do_not_collide`（32 并发：零失败、
+  最终内容为某次完整结果、无残留 tmp）。
+- **UNC 工作区全部文件操作报 PermissionDenied（中）**：`strip_verbatim_prefix` 只剥
+  `\\?\`，对 `canonicalize` 网络共享得到的 `\\?\UNC\srv\share\…` 剥完变成
+  `UNC\srv\share\…`（既非 UNC 也非盘符），与模型传入的 `\\srv\share\…` 永远比不上。
+  改为先按 `\\?\UNC\` 剥并还原成 `\\srv\share\…`，与 `file_mutation_queue.rs` 对齐。
+  回归：`test_strip_verbatim_prefix_restores_unc_paths`。
+- **GUI 消息卡片 memo 漏比字段（中）**：比较函数漏比 `msgFocused` / `selfCorrected` /
+  `conflictFiles`，而三者变化都**不改 `item` 引用**——`#msg-<id>` 跳转高亮画不出、
+  失败工具被同工具成功调用覆盖后仍停在红色「失败」、文件冲突提示不出现。补齐三字段；
+  `conflictFiles` 用新增 `sameConflictFiles` 做内容比较（父级 `?? []` 每次新建数组，
+  引用比较会让 memo 永久失效）。
+
+**验证**：`cargo check -p sinocode-cli -p sinocode-core -p sinocode-tools --all-targets`
+通过；`cargo clippy`（三 crate，`--all-targets -D warnings`）通过；`cargo fmt --all --check`
+通过；`cargo test -p sinocode-cli tui::` 492 passed、`-p sinocode-core checkpoint::`
+43 passed、`-p sinocode-tools executor::` 444 passed；GUI `npm run typecheck` 0 错、
+`npm run test` 97 文件 / 911 测试通过。
 
 ### 改进
 

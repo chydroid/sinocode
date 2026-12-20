@@ -5881,8 +5881,16 @@ impl App {
             self.status_flash = Some("先 Ctrl+Y 粘贴，再用 Alt+Y 轮换".to_string());
             return;
         };
-        if range.end > self.input.len() || !self.input.is_char_boundary(range.start) {
+        // 两个端点都必须落在字符边界上：`yank` 记下的是插入前的字节区间，
+        // 用户随后删除/编辑可能让区间末尾落进多字节字符内部（如先粘贴 "ab"
+        // 再 Backspace 删掉 'b'，range.end 就指向中文字符的中间字节）。
+        // 只校验 start 会在下面 `self.input[range.clone()]` 处 panic。
+        if range.end > self.input.len()
+            || !self.input.is_char_boundary(range.start)
+            || !self.input.is_char_boundary(range.end)
+        {
             self.last_yank = None;
+            self.status_flash = Some("已编辑过，Alt+Y 轮换不可用".to_string());
             return;
         }
         let current = self.kill_ring.get(idx).unwrap_or_default().to_string();

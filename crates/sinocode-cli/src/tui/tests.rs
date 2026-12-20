@@ -7478,6 +7478,41 @@ fn alt_y_yank_pop_cycles_kill_ring() {
     assert_eq!(app.input, "bbb", "再轮换回到最近一条（循环）");
 }
 
+/// Alt+Y 必须校验**区间两端**都在字符边界上。
+///
+/// 回归：旧实现只校验 `range.start`，于是「Ctrl+Y 贴回一段、再在它后面输入中文」
+/// 之后，`range.end` 会落在多字节字符内部；`self.input[range]` 直接 panic
+/// （byte index N is not a char boundary），把整个 TUI 打挂。
+#[test]
+fn alt_y_with_range_end_inside_multibyte_char_does_not_panic() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // 把 "ab" 放进剪切环，再 Ctrl+Y 贴回（last_yank = 0..2）
+    set_input(&mut app, "ab", 2);
+    app.handle_key_event(ctrl(KeyCode::Char('u')), &tx);
+    app.handle_key_event(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "ab");
+
+    // 光标移到 1、前向删掉 'b'、再输入一个中文：区间末尾 2 落进 '中' 内部
+    app.handle_key_event(key(KeyCode::Left), &tx);
+    app.handle_key_event(key(KeyCode::Delete), &tx);
+    assert_eq!(app.input, "a");
+    app.handle_key_event(key(KeyCode::Char('中')), &tx);
+    assert_eq!(app.input, "a中");
+    assert!(
+        !app.input.is_char_boundary(2),
+        "前提：区间末尾确实落在字符内部，否则本测试没有覆盖到该分支"
+    );
+
+    // 旧实现在这里 panic；修复后应安全放弃轮换并保留输入
+    app.handle_key_event(
+        crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert_eq!(app.input, "a中", "越界轮换必须原样保留输入");
+    assert!(app.last_yank.is_none(), "失效的轮换区间必须被清掉");
+}
+
 // =============================================================================
 // v1.0.567 启动崩溃回归：kitty keyboard enhancement 必须 best-effort
 // =============================================================================

@@ -3040,6 +3040,51 @@ fn test_path_lexically_within_empty_root_is_vacuously_true_by_design() {
     ));
 }
 
+/// `strip_verbatim_prefix` 必须把 `\\?\UNC\srv\share\…` 还原成 `\\srv\share\…`。
+///
+/// 回归：旧实现只剥 `\\?\`，网络共享上的项目根经 `canonicalize` 后是
+/// `\\?\UNC\srv\share\proj`，剥完变成 `UNC\srv\share\proj`（既非 UNC 也非盘符），
+/// 与模型传入的 `\\srv\share\proj\a.txt` 永远比不上 → 项目内文件被误判越界，
+/// 所有读写都报 PermissionDenied。同仓 `file_mutation_queue.rs` 早已按此口径实现。
+#[test]
+fn test_strip_verbatim_prefix_restores_unc_paths() {
+    use std::path::{Path, PathBuf};
+
+    let strip = |s: &str| super::strip_verbatim_prefix(Path::new(s));
+
+    // UNC：剥前缀后必须还原双反斜杠，而不是留下 `UNC\...`
+    assert_eq!(
+        strip(r"\\?\UNC\srv\share\proj\a.txt"),
+        PathBuf::from(r"\\srv\share\proj\a.txt")
+    );
+    // 盘符 verbatim：既有行为不变
+    assert_eq!(
+        strip(r"\\?\E:\develop\proj\a.txt"),
+        PathBuf::from(r"E:\develop\proj\a.txt")
+    );
+    // 无前缀：原样返回
+    assert_eq!(
+        strip(r"E:\develop\proj\a.txt"),
+        PathBuf::from(r"E:\develop\proj\a.txt")
+    );
+
+    // 边界判定：还原后的 UNC 根必须能容纳其下的文件
+    assert!(
+        super::path_lexically_within(
+            &strip(r"\\?\UNC\srv\share\proj\a.txt"),
+            &strip(r"\\?\UNC\srv\share\proj")
+        ),
+        "UNC 项目根下的文件必须判为在根内"
+    );
+    assert!(
+        !super::path_lexically_within(
+            &strip(r"\\?\UNC\srv\share\other\a.txt"),
+            &strip(r"\\?\UNC\srv\share\proj")
+        ),
+        "UNC 相邻目录不得判为在根内"
+    );
+}
+
 /// R13-DEEP-004 回归：`working_dir = "."` + **绝对**路径必须被拒且**不得递归**。
 ///
 /// 这是本次崩溃的**真实触发条件**：

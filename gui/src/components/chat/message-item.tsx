@@ -340,6 +340,26 @@ function useElapsedSeconds(
   return secs !== undefined && secs >= ELAPSED_VISIBLE_THRESHOLD_SEC ? secs : undefined;
 }
 
+/// 冲突提示列表的**内容**比较（用于 memo 的 props 相等判定）。
+///
+/// 不能用引用比较：父组件 `ChatPanel` 的 `?? []` 在每次渲染都会新建空数组，
+/// 引用比较会让 memo 永远判不等、整条消息每次都重渲染（虚拟列表下代价明显）。
+/// 按 file/priorEditCount 逐项比对，长度与内容都相同才算相等。
+function sameConflictFiles(
+  a: MessageItemProps["conflictFiles"],
+  b: MessageItemProps["conflictFiles"]
+): boolean {
+  if (a === b) return true;
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i].file !== right[i].file) return false;
+    if (left[i].priorEditCount !== right[i].priorEditCount) return false;
+  }
+  return true;
+}
+
 export const MessageItem = memo(
   ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, permissionResolved = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand, expandedToolIds }: MessageItemProps) => {
     const { t } = useI18n();
@@ -978,5 +998,16 @@ export const MessageItem = memo(
     prevProps.processExpanded === nextProps.processExpanded &&
     // 必须比较 expandedToolIds：process_collapse 子项工具卡片的展开状态由它传入，
     // 不比较则点击子卡片后容器被 memo 拦截，子项永远展不开（同 v1.0.402 教训）。
-    prevProps.expandedToolIds === nextProps.expandedToolIds
+    prevProps.expandedToolIds === nextProps.expandedToolIds &&
+    // msgFocused：`#msg-<id>` 跳转高亮只改这个 prop，item 引用与 index 都不变，
+    // 不比较则 memo 拦截，高亮环永远画不出来（跳转看起来"没反应"）。
+    prevProps.msgFocused === nextProps.msgFocused &&
+    // selfCorrected：失败工具被同工具成功调用覆盖后，`retriedToolCalls` 变化只
+    // 影响这个 prop；item 仍是同一条 error 记录，不比较则错误卡片永远停在红色
+    // 「失败」而不显示「已重试成功」（与 v1.0.402 的 processExpanded 同类）。
+    prevProps.selfCorrected === nextProps.selfCorrected &&
+    // conflictFiles：由 renderItems 派生的 `fileEditWarnings` 传入，同一条
+    // tool_call 的冲突提示会随后续编辑增长，而 item 引用不变。这里按内容比较
+    // （父级 `?? []` 每次渲染都新建空数组，用引用比较会让 memo 永远失效）。
+    sameConflictFiles(prevProps.conflictFiles, nextProps.conflictFiles)
 );

@@ -17,7 +17,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sinocode_tools::types::CheckpointCallback;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// 原子写入临时文件的进程内自增计数器。
+///
+/// 与 `session_store::TMP_WRITE_COUNTER` 同口径：`create_checkpoint_background`
+/// 在 `tokio::spawn` 里并发跑快照，每个任务结束都会 `save_index()`；固定名
+/// `index.json.tmp` 会让两个任务写同一个临时文件（后写者截断前写者），并在
+/// rename 时互相偷走/删除对方的 tmp，表现为索引内容错乱或 rename 失败。
+static TMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// R13-CKPT-002 修复：二进制文件快照的前缀标记。
 ///
@@ -34,7 +43,9 @@ const BINARY_CONTENT_PREFIX: &str = "@@sinocode-binary-hex-v1:";
 /// 确保数据落盘后再原子替换。否则在 OS 崩溃/断电时，rename 可能
 /// 先于数据落盘，导致目标文件存在但内容为空或部分写入。
 async fn atomic_write_json(path: &Path, content: &str) -> CoreResult<()> {
-    let tmp_path = path.with_extension("json.tmp");
+    // 唯一临时名：进程 id + 自增序号。并发写同一目标时各自独立，互不覆盖。
+    let unique = TMP_WRITE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_path = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), unique));
 
     // PERSIST-BUG-001 修复：用 File + sync_all 替代 tokio::fs::write，
     // 确保数据落盘后再 rename
@@ -2292,6 +2303,64 @@ mod tests {
         .unwrap();
 
         (project_dir, storage_dir, manager)
+    }
+
+    /// `atomic_write_json` 并发写同一目标时，临时文件必须各自唯一。
+    ///
+    /// 回归：旧实现固定用 `path.with_extension("json.tmp")` 作为临时名，
+    /// 而 `create_checkpoint_background` 由 `tokio::spawn` 并发执行、各自
+    /// `save_index()`，于是多个任务会抢写同一个 tmp：先完成的 rename 走它，
+    /// 后完成的 rename 找不到源文件 → `Err`（检查点索引静默丢失），
+    /// 极端交错下还会把别人的半截内容 rename 成正式文件。
+    /// 修复后临时名带 pid + 自增序号（与 `session_store` 同口径），
+    /// 所有并发写入都应成功，且最终文件内容是其中一次写入的完整结果。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_atomic_write_json_concurrent_writers_do_not_collide() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(INDEX_FILE_NAME);
+
+        // 32 个并发写入，内容互不相同且足够大，放大交错窗口
+        let payloads: Vec<String> = (0..32)
+            .map(|i| serde_json::to_string_pretty(&vec![i; 256]).unwrap())
+            .collect();
+
+        let mut handles = Vec::new();
+        for payload in payloads.clone() {
+            let target = path.clone();
+            handles.push(tokio::spawn(async move {
+                atomic_write_json(&target, &payload).await
+            }));
+        }
+
+        let mut failures = Vec::new();
+        for h in handles {
+            match h.await.expect("写入任务不应 panic") {
+                Ok(()) => {}
+                Err(e) => failures.push(e.to_string()),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "并发原子写不应有失败（旧实现固定 tmp 名会 rename 失败）: {:?}",
+            failures
+        );
+
+        // 最终文件必须是某一次写入的**完整**内容，不能是半截或空文件
+        let final_content = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(
+            payloads.contains(&final_content),
+            "最终内容必须是某次写入的完整结果，实际长度 {}",
+            final_content.len()
+        );
+
+        // 不应残留任何临时文件
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {:?}", leftovers);
     }
 
     /// 回归：GUI 每条用户消息都会新建 CheckpointCallbackWrapper（内存注册表为空），

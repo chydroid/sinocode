@@ -3088,6 +3088,35 @@ fn completion_menu_scrolls_window_to_selection() {
     assert!(joined.contains("(7/8)"), "指示按全局序号: {joined}");
 }
 
+/// 极小终端下补全菜单不得 panic / 不得画出越界矩形。
+///
+/// 回归：旧实现 `rows = total.min(MENU_MAX_ROWS).min(rect.y).max(1)`
+/// 先夹 `rect.y` 再 `.max(1)`，破坏了 `rows <= rect.y` 不变量；当对话区被
+/// 压成 0 行（`text_rect.y == 1`）时得到 `rows=1`、`y=0`，随后
+/// `underline = Rect::new(x, y - 1, ...)` 在 u16 上**下溢**：debug 构建
+/// 直接 panic（终端一缩小 TUI 就崩），release 会画出 y=65535 的矩形。
+#[test]
+fn completion_menu_survives_tiny_terminal_heights() {
+    for height in 1..=6u16 {
+        let mut app = app();
+        app.completion = Some(complete::Completion {
+            span: (0, 2),
+            candidates: (0..8)
+                .map(|i| complete::Candidate {
+                    label: format!("@file{i}.txt"),
+                    desc: String::new(),
+                })
+                .collect(),
+            index: 3,
+        });
+        app.input = "@f".to_string();
+        app.cursor_position = 2;
+        // 只要不 panic 即达标；有空间时还应画出候选
+        let (lines, _) = render(&mut app, 40, height);
+        assert_eq!(lines.len(), height as usize, "行数应与终端高度一致");
+    }
+}
+
 #[test]
 fn no_completion_menu_when_session_absent() {
     let mut app = app();

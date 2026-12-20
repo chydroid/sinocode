@@ -395,6 +395,13 @@ pub(super) fn normalize_path(path: &Path) -> PathBuf {
 /// 导致 `starts_with` 比较失败，所有文件操作都返回 PermissionDenied。
 pub(super) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
+    // `canonicalize` 对网络共享路径返回 `\\?\UNC\srv\share\…`。只剥 `\\?\`
+    // 会得到 `UNC\srv\share\…`——既不是 UNC 也不是盘符路径，与模型传入的
+    // `\\srv\share\…` 永远比不上，项目内文件被误判越界（PermissionDenied）。
+    // 必须先按更长的 `\\?\UNC\` 前缀剥，再还原成 `\\srv\share\…`。
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
         PathBuf::from(stripped)
     } else {

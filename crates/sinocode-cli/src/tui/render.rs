@@ -1567,6 +1567,23 @@ fn input_cursor_phys(app: &App, width: usize, mapping: &[usize]) -> (usize, usiz
 
 /// 画输入框；返回文本区几何（鼠标命中/选区拖拽要用与渲染同源的坐标）
 fn render_input_box(f: &mut Frame, area: Rect, app: &App) -> InputView {
+    // 极小终端（总高放不下「对话区最小 5 + 输入框 3 + 状态栏 1」）时，垂直布局
+    // 会把输入框矩形推到 frame 之外；下面的引导符、占位提示与光标都按
+    // `area.y + 1` **绝对定位**写入，越界即触发 ratatui 的 Buffer 索引 panic
+    // （终端一缩小 TUI 就崩）。先夹到 frame 内；连「上下边框 + 1 行内容」
+    // 都不够时只返回几何、不绘制。
+    let area = area.intersection(f.area());
+    if area.height < 2 || area.width == 0 {
+        return InputView {
+            text_rect: Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 0,
+            },
+            scroll: 0,
+        };
+    }
     let shell_input = ShellInputKind::from_input(&app.input);
     // 边框不再写键位串（完整键位表在 `/hotkeys`，底栏只报权限模式与切换键）。
     // 普通态保留「按 i 编辑」：vim 式双模式的唯一入口提示，删了新用户不知道
@@ -2367,7 +2384,15 @@ fn render_completion_menu(f: &mut Frame, input_view: InputView, app: &App) {
     if rect.width < 8 {
         return;
     }
-    let rows = total.min(MENU_MAX_ROWS).min(rect.y as usize).max(1) as u16;
+    // 候选区 + 上方细底线至少需要 2 行。极小终端（对话区被压成 0 行、
+    // `text_rect.y` 只剩 1）时没有空间画下拉，直接不画——旧实现
+    // `total.min(MENU_MAX_ROWS).min(rect.y).max(1)` 在 `rect.y == 1` 时
+    // 得到 rows=1、`y = 0`、`underline = y - 1`，u16 下溢（debug 构建
+    // 直接 panic，release 会画出 y=65535 的矩形）。
+    if rect.y < 2 {
+        return;
+    }
+    let rows = total.min(MENU_MAX_ROWS).min((rect.y - 1) as usize) as u16;
     let y = rect.y - rows;
     let area = Rect::new(rect.x, y, rect.width, rows);
     // 细底线画在候选区**上方**一整行（`y-1`），既不占候选行也不靠 Clear
