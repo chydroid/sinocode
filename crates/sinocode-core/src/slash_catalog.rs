@@ -820,7 +820,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         "thoughts",
         &[],
         Category::Config,
-        "折叠/展开思考内容（TUI 同 Ctrl+T）",
+        "折叠/展开思考内容（TUI 与 GUI 同 Ctrl+T）",
         "thoughts",
         CommandKind::Local,
     ),

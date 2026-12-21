@@ -94,7 +94,7 @@ export default function Layout() {
   const [showSearchPanel, setShowSearchPanel] = useState(false);
   // 搜索面板初始模式
   const [searchInitialMode, setSearchInitialMode] = useState<"files" | "content" | "replace">("files");
-  // 符号搜索（Ctrl+T）
+  // 符号搜索（Ctrl+Shift+O）
   const [showSymbolSearch, setShowSymbolSearch] = useState(false);
   // 诊断列表（从 Editor 通过事件接收）
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
@@ -726,8 +726,8 @@ export default function Layout() {
         setSearchInitialMode("content");
         setShowSearchPanel(true);
       }
-      // Ctrl+T - 工作区符号搜索
-      if (e.ctrlKey && e.key === "t" && !e.shiftKey) {
+      // Ctrl+Shift+O - 工作区符号搜索（原 Ctrl+T 已让位给「折叠/展开思考内容」，与 TUI 对齐）
+      if (e.ctrlKey && e.shiftKey && (e.key === "o" || e.key === "O")) {
         e.preventDefault();
         setShowSymbolSearch(true);
       }
@@ -882,7 +882,7 @@ export default function Layout() {
       {
         id: "symbol-search",
         label: "转到符号...",
-        shortcut: "Ctrl+T",
+        shortcut: "Ctrl+Shift+O",
         group: t("cmd.palette.group.file"),
         action: () => setShowSymbolSearch(true),
       },
@@ -1259,7 +1259,7 @@ export default function Layout() {
         projectRoot={config?.project_root || ""}
       />
 
-      {/* 工作区符号搜索 (Ctrl+T) */}
+      {/* 工作区符号搜索 (Ctrl+Shift+O) */}
       <SymbolSearch
         isOpen={showSymbolSearch}
         onClose={() => setShowSymbolSearch(false)}

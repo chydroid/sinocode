@@ -2,10 +2,11 @@
 // SinoCode GUI - ChatPanel 子模块：思考过程与 Markdown 渲染
 // =============================================================================
 
-import { memo, useMemo, useState, useEffect } from "react";
+import { memo, useMemo } from "react";
 import { FiChevronDown, FiChevronRight } from "react-icons/fi";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import { stripEmptyLinkRefs } from "../../utils/summary";
+import { useI18nOptional } from "../../i18n";
 
 /// 预处理 Markdown 内容（实现见 ../utils/summary）
 export const MarkdownContent = memo(({ content }: { content: string }) => (
@@ -15,8 +16,8 @@ export const MarkdownContent = memo(({ content }: { content: string }) => (
 /// 默认思考过程段落折叠预览长度（字符数）
 export const DEFAULT_REASONING_PREVIEW_LEN = 150;
 
-/// 单个思考段落：流式期间最近若干段全展开，更早的段落折叠为预览，
-/// 回合整体完成后超长段自动折叠
+/// 单个思考段落：内容用 MarkdownRenderer 渲染（支持思考里的列表/代码块/伪代码等），
+/// 但不启 enableSkillInstall（思考里不会有 skill:// 链接）。
 ///
 /// 自定义比较器：ReasoningBlocks 每次 reasoning 变化都会重新 split 生成全新的
 /// 字符串对象，默认 memo 的引用比较（Object.is）会全部失效，导致所有段落随每次
@@ -30,10 +31,6 @@ const ReasoningBlock = memo(
     block: string;
     showCursor: boolean;
   }) {
-    // 单段思考始终全量展开，不再按长度单独折叠。
-    // 折叠统一由父级 ReasoningBlocks 在"完整思考过程结束后"整轮折叠。
-    // 内容用 MarkdownRenderer 渲染（支持思考里的列表/代码块/伪代码等），
-    // 但不启 enableSkillInstall（思考里不会有 skill:// 链接）。
     return (
       <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-sm text-text-secondary bg-surface-active/40 rounded-r-md">
         <div className="leading-[1.6]">
@@ -55,20 +52,38 @@ const ReasoningBlock = memo(
   (prev, next) => prev.block === next.block && prev.showCursor === next.showCursor
 );
 
-/// 思考过程渲染：按 \n\n 分段。流式期间展示最近若干段（DOM 安全防冻结）；
-/// 完整思考过程结束后，若整轮超长则"整轮折叠"为单一预览块（保留字符数由
-/// reasoningPreviewLen 控制），单段不再按长度单独折叠。最后一段显示流式光标。
+/// 思考过程渲染：与 TUI 同源的两级控制。
+///
+/// 1. 全局（隐藏/显示，Ctrl+T 或 `/thoughts`）：由父级通过 hidden 传入。隐藏时：
+///    - 未结束（isStreaming）→ 连标题一起隐藏（TUI 只保留实时「思考中」状态行）；
+///    - 已结束 → 只显示一行折叠占位（字数 + 点击展开 + Ctrl+T 提示），
+///      不渲染任何思考正文；
+///    - 隐藏态下若该条被鼠标点击单独展开（expanded），则该条显示完整思考，
+///      标题行提示「点击标题收起」，点击即收起。
+/// 2. 展开态按段落拆分，流式期间仅展示最近若干段（DOM 安全防冻结），
+///    完成态最多展示 MAX_FINAL_BLOCKS 段；超长流式尾部由 reasoningPreviewLen
+///    控制（realtime 只保留最新 N 字，previewLen=0 时不限）。
 ///
 /// 导出供单元测试直接验证「思考折叠预览字符数」设置（0=不折叠）。
 export const ReasoningBlocks = memo(function ReasoningBlocks({
   reasoning,
   isStreaming,
   reasoningPreviewLen,
+  hidden = false,
+  expanded = false,
+  onToggleExpand,
 }: {
   reasoning: string;
   isStreaming: boolean;
   reasoningPreviewLen?: number;
+  /// 全局隐藏思考（Ctrl+T / `/thoughts`；只影响展示，模型照常推理）
+  hidden?: boolean;
+  /// 全局隐藏时，该条是否被鼠标点击单独展开
+  expanded?: boolean;
+  /// 鼠标点击折叠占位行 / 已展开标题行：切换该条单独展开状态
+  onToggleExpand?: () => void;
 }) {
+  const { t } = useI18nOptional();
   const blocks = useMemo(() => {
     return reasoning
       .split(/\n\n+/)
@@ -76,31 +91,71 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
       .filter((b) => b.length > 0);
   }, [reasoning]);
 
+  // 占位行字数口径与 TUI 一致：非空白字符数
+  const placeholderChars = useMemo(
+    () => (reasoning.match(/\S/g) ?? []).length,
+    [reasoning],
+  );
+
   // 预览长度为 0 表示永不折叠
   const noCollapse = reasoningPreviewLen === 0;
   const previewLen = reasoningPreviewLen ?? DEFAULT_REASONING_PREVIEW_LEN;
-  // 整轮思考是否超长（决定完成态是否折叠整轮）
-  const wholeLong = !noCollapse && reasoning.length > previewLen;
-  // v1.0.387：流式期间同样尊重预览字符数。实时思考可能一次输出成千上万字，
-  // 完整展开会把最新输出与任务过程挤出视口；超长时只保留最新的 previewLen 字符
-  // （尾部 = 最新流出的内容），保证用户始终看到最新思考。previewLen=0 时不限。
+  // 流式期间尊重预览字符数：实时思考可能一次输出成千上万字，完整展开会把最新
+  // 输出与任务过程挤出视口；超长时只保留最新的 previewLen 字符串（尾部 = 最新流出的
+  // 内容），保证用户始终看到最新思考。previewLen=0 时不限。
   const streamingCapped = isStreaming && !noCollapse && reasoning.length > previewLen;
 
-  // 整轮折叠开关：流式期间始终展开；完整思考过程结束且超长时折叠为整轮预览。
-  const [collapsed, setCollapsed] = useState(false);
-  useEffect(() => {
-    if (!isStreaming && wholeLong) {
-      setCollapsed(true);
-    } else {
-      setCollapsed(false);
-    }
-  }, [isStreaming, wholeLong, reasoningPreviewLen]);
+  const headerLabel = t("chat.reasoning.header");
 
   if (blocks.length === 0) return null;
 
-  // 流式进行中且超出预览长度：只渲染最新的 previewLen 字符（尾部纯文本，
-  // 与完成态折叠预览一致），顶部渐隐提示更早的实时思考已被收起；点击暂停跟随
-  // 可滚动查看历史（完整思考在该轮结束后仍可展开）。previewLen=0 时不走此分支。
+  if (hidden) {
+    // 流式进行中被全局折叠：实时区留「思考中」状态行（Footer），不画思考标题/正文
+    if (isStreaming) return null;
+    // 全局折叠 + 点开单条（仅完成态）
+    if (expanded) {
+      return (
+        <div className="mb-2 space-y-1.5">
+          <div className="flex items-center gap-1 text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide">
+            <button
+              type="button"
+              className="flex items-center gap-1 hover:text-accent transition-colors"
+              onClick={onToggleExpand}
+              aria-label={t("chat.reasoning.collapse")}
+              aria-expanded={true}
+              title={t("chat.reasoning.expandedItem")}
+            >
+              <FiChevronDown className="w-3 h-3" />
+              <span>{headerLabel}</span>
+            </button>
+            <span className="normal-case tracking-normal text-text-tertiary/80">
+              · {t("chat.reasoning.expandedItem")}
+            </span>
+          </div>
+          {blocks.map((block, idx) => (
+            <ReasoningBlock key={idx} block={block} showCursor={false} />
+          ))}
+        </div>
+      );
+    }
+    // 全局折叠：只画一行占位，正文一行不画；整行可点击展开这一条
+    return (
+      <div className="mb-2">
+        <button
+          type="button"
+          className="reasoning-block w-full text-left border-l-2 border-accent/40 rounded-r-md flex items-center gap-1 px-2.5 py-1 text-sm text-text-tertiary hover:text-accent bg-surface-active/40 transition-colors"
+          onClick={onToggleExpand}
+          aria-label={t("chat.reasoning.expand")}
+          aria-expanded={false}
+          title={t("chat.reasoning.collapsed", { chars: placeholderChars })}
+        >
+          <FiChevronRight className="w-3 h-3 shrink-0" />
+          <span>{t("chat.reasoning.collapsed", { chars: placeholderChars })}</span>
+        </button>
+      </div>
+    );
+  }
+
   if (streamingCapped) {
     const tail = stripEmptyLinkRefs(reasoning.slice(-previewLen));
     return (
@@ -108,9 +163,9 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
         <div className="reasoning-block border-l-2 border-accent/40 pl-2.5 py-1 text-sm text-text-secondary bg-surface-active/40 rounded-r-md">
           <div className="flex items-center gap-1 text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
             <FiChevronRight className="w-3 h-3" />
-            <span>思考过程</span>
+            <span>{headerLabel}</span>
             <span className="normal-case tracking-normal text-text-tertiary/80">
-              · 实时输出中，仅显示最新 {previewLen} 字
+              · {t("chat.reasoning.streaming", { len: previewLen })}
             </span>
             <span className="streaming-cursor" />
           </div>
@@ -133,52 +188,11 @@ export const ReasoningBlocks = memo(function ReasoningBlocks({
   const visibleBlocks = blocks.slice(renderStartEffective);
   const showCursor = isStreaming && visibleBlocks.length > 0;
 
-  // 完成态 + 超长 + 收起 → 整轮折叠为单一预览块（保留字符数由设置控制）
-  if (!isStreaming && wholeLong && collapsed) {
-    const previewText = stripEmptyLinkRefs(reasoning.slice(0, previewLen) + "…");
-    return (
-      <div className="mb-2">
-        <div className="reasoning-block border-l-2 border-accent/40 rounded-r-md flex items-start gap-1">
-          <button
-            type="button"
-            className="mt-[7px] text-text-tertiary hover:text-accent transition-colors shrink-0"
-            onClick={() => setCollapsed(false)}
-            aria-label="展开此思考过程"
-          >
-            <FiChevronRight className="w-3 h-3" />
-          </button>
-          <div className="flex-1 min-w-0 py-1 pr-1">
-            <div className="text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide mb-0.5">
-              思考过程
-            </div>
-            <div className="whitespace-pre-wrap break-words text-text-secondary text-sm leading-[1.6]">
-              {previewText}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="mb-2 space-y-1.5">
       <div className="flex items-center gap-1 text-2xs font-medium text-text-tertiary select-none uppercase tracking-wide">
-        {!isStreaming && wholeLong ? (
-          <button
-            type="button"
-            className="flex items-center gap-1 hover:text-accent transition-colors"
-            onClick={() => setCollapsed(true)}
-            aria-label="收起此思考过程"
-          >
-            <FiChevronDown className="w-3 h-3" />
-            <span>思考过程</span>
-          </button>
-        ) : (
-          <>
-            <FiChevronRight className="w-3 h-3" />
-            <span>思考过程</span>
-          </>
-        )}
+        <FiChevronDown className="w-3 h-3" />
+        <span>{headerLabel}</span>
       </div>
       {visibleBlocks.map((block, idx) => (
         <ReasoningBlock

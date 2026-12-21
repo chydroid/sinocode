@@ -78,6 +78,8 @@ enum Route {
     Config,
     /// `/theme`
     Theme,
+    /// `/thoughts`：折叠/展开思考内容（与 Ctrl+T / TUI 同源）
+    Thoughts,
     /// `/hotkeys`
     Hotkeys,
     /// `/copy`
@@ -145,6 +147,7 @@ const ROUTES: &[(&str, Route)] = &[
     ("agents", Route::Agents),
     ("config", Route::Config),
     ("theme", Route::Theme),
+    ("thoughts", Route::Thoughts),
     ("hotkeys", Route::Hotkeys),
     ("copy", Route::Copy),
     ("plan", Route::Plan),
@@ -401,7 +404,7 @@ fn command_detail(name: &str) -> String {
         // 用户在 GUI 里等一个永远不会发生的登录/导入。
         text.push_str(if matches!(route(spec.name), Some(Route::Guide)) {
             "\n状态：GUI 只给指引——运行它会说清该在哪个面板或命令行里做，不代做。"
-        } else if gui_executable(spec.name) {
+        } else if route(spec.name) == Some(Route::Thoughts) || gui_executable(spec.name) {
             "\n状态：GUI 已接入，可直接使用。"
         } else {
             "\n状态：GUI 端未接入，请在 CLI/TUI 中使用。"
@@ -512,6 +515,12 @@ pub(crate) async fn dispatch(
         Route::Hotkeys => {
             send_ui(app, "open-command-palette", None, None);
             hotkeys_text()
+        }
+        Route::Thoughts => {
+            // `/thoughts` 与 Ctrl+T / TUI 同源：折叠/展开思考内容（只影响展示）。
+            // 真相在前端（ChatPanel 的 hideThinking 状态），后端只把动作送过去。
+            send_ui(app, "toggle-thinking", None, None);
+            "🧠 已切换思考内容显示（与 Ctrl+T 同源）。".to_string()
         }
         Route::Copy => {
             // 复制走前端：剪贴板 API 只在 WebView 里有，正文也在前端渲染着。
@@ -2047,7 +2056,8 @@ fn hotkeys_text() -> String {
     let rows = [
         "全局：Ctrl+Shift+P 命令面板 / Ctrl+, 设置 / Ctrl+Shift+M 纯交互模式 / Ctrl+N 新对话",
         "面板（Ctrl+Shift+字母）：E 会话历史 / X 插件 / Y 记忆 / G Git / A 子智能体 / T 任务图 / K Diff / H 提示记录 / D 仪表盘",
-        "编辑器：Ctrl+P 文件搜索 / Ctrl+Shift+F 内容搜索 / Ctrl+T 符号搜索 / Ctrl+H 替换 / Ctrl+B 文件树 / Ctrl+` 终端",
+        "编辑器：Ctrl+P 文件搜索 / Ctrl+Shift+F 内容搜索 / Ctrl+Shift+O 符号搜索 / Ctrl+H 替换 / Ctrl+B 文件树 / Ctrl+` 终端",
+        "聊天：Ctrl+T 折叠/展开思考内容（与 TUI 同源）/ Ctrl+. 折叠展开全部执行过程 / Ctrl+Shift+S 停止当前任务",
     ];
     let mut s = String::from("⌨️ GUI 快捷键（已打开命令面板，可按名字搜索全部动作）\n");
     for row in rows {

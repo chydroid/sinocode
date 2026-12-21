@@ -1,3 +1,95 @@
+## [1.0.676] — 2026-12-21
+
+### 新增：GUI 侧 Ctrl+T 折叠/展开思考内容（与 TUI 同源）+ 鼠标点击单独展开某条思考
+
+**问题**（2026-12-21 用户反馈）：GUI 无法像 TUI 那样用 Ctrl+T 显示/关闭思考内容显示，
+也不能鼠标点击单独展开某一项思考内容。
+
+**改动**：
+
+- **快捷键注册表**（`utils/hotkeys.ts`）：新增 `chat.toggleThinking` 动作，默认 `Ctrl+T`
+  （与 TUI 同源：只影响展示，模型照常推理）；原 `search.symbols`（工作区符号）默认键位
+  由 `Ctrl+T` 让位为 `Ctrl+Shift+O`。`useHotkeys` 的 `runDefaultAction` 增加
+  `sinocode:toggle-thinking` 事件分发；`Layout.tsx` 硬编码的 Ctrl+T 符号搜索同步改为
+  Ctrl+Shift+O（符号搜索弹窗/命令面板/快捷键提示文案一并更新）。
+- **ChatPanel**（`ChatPanel.tsx`）：新增 `hideThinking`（全局折叠态，跨会话保留，同 TUI 的
+  `app.hide_thinking`）与 `expandedReasoningIds`（全局折叠时被鼠标单独展开的消息下标集合，
+  同 TUI 的 `expanded_thinking`）。监听 `sinocode:toggle-thinking` 事件；全局切换、切会话、
+  `/resume`、回放都清空单条展开集合。`/thoughts` 在 GUI 经后端 `slash-ui`
+  （`action=toggle-thinking`）转发到同一事件，与 Ctrl+T 同源。
+- **ReasoningBlocks**（`chat/markdown.tsx`）：与 TUI 同源的两级控制。全局折叠（`hidden`）时：
+  流式中连标题/正文一起隐藏（「思考中」状态行由 Footer 保留）；已完成只显示一行折叠占位
+  `🧠 思考（已折叠 · N 字 · 点击展开，或 Ctrl+T）`（非空白字数，同 TUI 口径），点击展开
+  这一条、标题行点击收起，不影响其他条目。默认展开态不再按长度自动折叠（折叠统一走
+  Ctrl+T / `/thoughts`，与 TUI 一致）；`reasoningPreviewLen` 仍控制流式尾部实时预览长度。
+- **MessageItem**：`hideThinking` / `expandedReasoningIds` / `onToggleReasoningExpand` 透传并
+  补进 memo 比较器。
+- **i18n**：新增 `chat.reasoning.*` 中英文案；`useI18nOptional` 的静态回退 `t` 补齐插值
+  （此前仅包 ThemeProvider 的渲染里会原样出现 `{chars}`）。
+- 其它文案：`thinkingTips.ts` 的「Ctrl+T 搜索工作区符号」改为「Ctrl+T 折叠/展开思考内容」；
+  `/hotkeys`（`gui/src-tauri/src/commands/slash.rs`）与 `slash_catalog.rs` 的 `/thoughts`
+  描述同步为 GUI/TUI 同源。
+- **旧配置迁移**（`useHotkeys.ts`）：改动前保存过 `gui_hotkeys` 的用户若仍带旧默认
+  `search.symbols=Ctrl+T`，该条会覆盖新默认并抢走 Ctrl+T（注册表顺序在前）——挂载时
+  仅清理值仍是 `Ctrl+T` 的这条旧默认，用户其它自定义值不动。
+- **`/thoughts` 路由**（`gui/src-tauri/src/commands/slash.rs`）：新增 `Route::Thoughts`
+  走 `slash-ui` 的 `toggle-thinking` 动作转发到前端，与 Ctrl+T 同源；`/help` 详情对
+  `/thoughts` 不再报「未接入」。清屏/回滚（`sinocode:clear-chat` 事件与 `slash-ui`
+  `clear-chat`）清空单条展开集合。
+
+**验证**：
+
+- `npm run typecheck` 通过。
+- `npm run test`：98 passed / 1 skipped（923 tests passed），含新增
+  `ChatPanel.thinkingFold.test.tsx`（Ctrl+T 事件折叠/展开、点击单条展开/收起与多条隔离、
+  `/thoughts` slash-ui 同源、清屏清空单条集合）、`ReasoningBlocks.test.tsx` 重写（全局折叠
+  占位、单条展开、流式隐藏）、`useHotkeys.test.ts`（Ctrl+T 唯一归属、符号搜索让位
+  Ctrl+Shift+O、旧配置迁移、输入框内生效）、`LayoutViewSwitch.test.tsx`（Ctrl+Shift+O
+  打开符号搜索、Ctrl+T 不再被 Layout 拦截）。
+- `npm run test:e2e`：15 passed。
+- `pwsh ./scripts/check-wiring.ps1` 通过；`cargo check -p sinocode-gui`、`cargo test -p sinocode-gui --lib slash`（26 passed）通过。
+
+## [1.0.675] — 2026-12-21
+
+### 修复：TUI 插话回显钉在对话区最底 → 按插入点锚定，输出增长时自然上移
+
+**问题**（2026-12-21 用户反馈）：生成中插话后，本端插话回显气泡一直固定在对话区
+最底下、占用显示空间，新输出在它上方继续流；期望气泡停在「插入会话中的位置」，
+随输出自动向上走。
+
+**根因**：`App.interjections` 是「本端临时回显」，只在 `chat_doc::build_live_tail`
+（流式尾部）每帧拼在对话最尾渲染。权威历史里的插话是 `user_injected` 协议包装消息，
+展示层按注入标记跳过、等 `MessagesSynced` 后由 `push_interject_rows` 在正确历史位置
+重画——在那之前气泡只能停在尾部。
+
+**修复**：
+
+- `InterjectionEcho { text, anchor }`（`tui.rs`）：`anchor` = 插话时的展示消息下标
+  （`display_message_count()` 口径）。回复正在流式（`InferenceStart` 已到、尚未落进
+  `messages`）时锚点 +1——core 先提交这条回复、下一个迭代边界才注入插话，气泡应排在
+  这条回复之后（否则会画到回复之前）。
+- `InferenceStart` 透出为 `AppEvent::InferenceStarted` 维护 `reply_in_flight`
+  （`engine_adapter.rs` / `tui.rs`）；`StreamDone` / `InferenceComplete` / 停止 / 出错 /
+  换会话 / 清屏 / `MessagesSynced` 复位。
+- `build_live_history`（`chat_doc.rs`）在展示下标 `anchor` 的消息之前用
+  `push_interject_rows` 画气泡（前缀消费、每条只画一次；不改 `display_messages()`
+  口径，工具卡片 `msg_index` 不漂移）。
+- `build_live_tail` 只画锚点尚未落进历史段的那部分，并按锚点相对「下一条展示消息」
+  分组：`anchor <= next_idx` 画在流式内容之上（新 token 在气泡下面长），
+  `anchor > next_idx` 画在流式内容之下（回复进行中插话）。
+- 缓存键：`interjection_signature()` 改为 `(条数, 总字节, 锚点之和)` 并进
+  `LiveHistoryKey` 与 `ChatCacheKey`，避免锚点/内容变动时历史段不重建。
+
+**验证**：
+
+- 新增回归：`interjection_echo_anchors_to_insert_point_as_output_grows`（气泡停在插入点、
+  后续输出在下方生长）、`interjection_echo_during_streaming_lands_after_inflight_reply`
+  （在飞回复之后落位、新流式输出在其下）、`interject_anchor_reserves_slot_for_inflight_reply`
+  （锚点 +1 与 `reply_in_flight` 复位）、`inference_start_is_forwarded_for_interjection_anchor`
+  （事件接线）。
+- `cargo test -p sinocode-cli`：815 passed / 0 failed / 1 ignored。
+- `pwsh ./scripts/preflight.ps1`：12 项全绿（542s，含 Linux cfg clippy 与接线棘轮）。
+
 ## [1.0.674] — 2026-12-20
 
 ### 修复：落盘停滞守卫——等待子代理/审批期间不再计入墙钟

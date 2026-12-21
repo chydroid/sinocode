@@ -151,7 +151,17 @@ export function translateStatic(key: TranslationKey): string {
 /// 需要新增翻译的通用渲染组件请用这个 Hook（新增文案仍要中英双份注册）。
 const STATIC_FALLBACK_I18N: I18nContextValue = {
   language: "zh-CN",
-  t: translateStatic,
+  // 插值必须与 useI18n 的 t 同口径：静态回退时也替换 {param}，
+  // 否则仅包 ThemeProvider 的渲染里会原样出现 "{chars}"。
+  t: (key, params) => {
+    let resolved = translateStatic(key);
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        resolved = resolved.split(`{${k}}`).join(String(v));
+      }
+    }
+    return resolved;
+  },
   setLanguage: writeLocalLanguage,
   ready: true,
 };

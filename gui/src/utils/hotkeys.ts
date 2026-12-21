@@ -72,7 +72,7 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
   // ── 搜索导航 ──
   { id: "search.files", group: "navigation", label: "文件搜索", default: "Ctrl+P" },
   { id: "search.content", group: "navigation", label: "内容搜索", default: "Ctrl+Shift+F" },
-  { id: "search.symbols", group: "navigation", label: "工作区符号", default: "Ctrl+T" },
+  { id: "search.symbols", group: "navigation", label: "工作区符号", default: "Ctrl+Shift+O" },
   { id: "search.replace", group: "navigation", label: "在文件中替换", default: "Ctrl+H" },
   { id: "sidenav.filetree", group: "navigation", label: "文件树", default: "Ctrl+B" },
   // ── 聊天 ──
@@ -82,6 +82,13 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
     label: "折叠/展开执行过程",
     default: "Ctrl+.",
     note: "焦点不在输入框时生效，一键切换全部",
+  },
+  {
+    id: "chat.toggleThinking",
+    group: "chat",
+    label: "折叠/展开思考内容",
+    default: "Ctrl+T",
+    note: "与 TUI 同源：全局收起/展开思考块（只影响展示，模型照常推理）；收起后亦可单独点击某条思考展开",
   },
   { id: "chat.stop", group: "chat", label: "停止当前任务", default: "Ctrl+Shift+S" },
   {

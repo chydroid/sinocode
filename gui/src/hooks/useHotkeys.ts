@@ -41,6 +41,25 @@ export function useHotkeys(opts: UseHotkeysOptions = {}): () => void {
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
 
+  // 旧配置迁移：本次改动之前保存过 gui_hotkeys 的用户，若里面仍带着旧的出厂
+  // 默认 search.symbols=Ctrl+T，它会覆盖新的默认 Ctrl+Shift+O，且按注册表顺序
+  // 排在 chat.toggleThinking 之前抢走 Ctrl+T（升级后按 Ctrl+T 打开的是符号搜索
+  // 而不是折叠思考）。仅在值仍是旧默认 Ctrl+T 时移除该条（用户自行改过的值
+  // 不动）。注意不能用自己派发的 sinocode:hotkeys-changed 通知本 hook：
+  // 本 hook 关闭 withDefaults 时也会在 Layout 挂载，需同步写 ref。
+  useEffect(() => {
+    const raw = loadHotkeys();
+    if (raw["search.symbols"] === "Ctrl+T") {
+      const migrated = { ...raw };
+      delete migrated["search.symbols"];
+      saveHotkeys(migrated);
+      if (!opts.bindings) bindingsRef.current = migrated;
+      window.dispatchEvent(new CustomEvent("sinocode:hotkeys-changed"));
+    }
+    // 只在挂载时迁移一次；opts.bindings 显式传入时由调用方自行管理。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const reload = () => {
     bindingsRef.current = opts.bindings ?? loadHotkeys();
   };
@@ -148,6 +167,9 @@ function runDefaultAction(id: string): void {
       break;
     case "search.symbols":
       window.dispatchEvent(new CustomEvent("sinocode:symbol-search"));
+      break;
+    case "chat.toggleThinking":
+      window.dispatchEvent(new CustomEvent("sinocode:toggle-thinking"));
       break;
     case "search.replace":
       window.dispatchEvent(new CustomEvent("sinocode:search", { detail: { mode: "replace" } }));

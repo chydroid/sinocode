@@ -107,7 +107,7 @@ export const BUILTIN_THINKING_TIPS: readonly string[] = [
   "Ctrl+N 新建会话",
   "Ctrl+P 按文件名快速跳转",
   "Ctrl+Shift+F 全局搜索内容",
-  "Ctrl+T 搜索工作区符号",
+  "Ctrl+T 折叠/展开思考内容",
   "Ctrl+H 在文件中替换",
   "Ctrl+B 收起或展开文件树",
   "Ctrl+` 开关底部终端",

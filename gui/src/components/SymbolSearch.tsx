@@ -163,7 +163,7 @@ export default function SymbolSearch({ isOpen, onClose, onOpenFile, workingDir }
           )}
           {!isSearching && results.length === 0 && !query.trim() && (
             <div className="text-center text-text-tertiary text-sm py-4">
-              输入符号名称进行搜索 (Ctrl+T)
+              输入符号名称进行搜索 (Ctrl+Shift+O)
             </div>
           )}
           {results.map((symbol, i) => (

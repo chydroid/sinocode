@@ -24,8 +24,10 @@ beforeEach(() => {
 });
 
 // 「思考折叠预览字符数」设置（reasoning_preview_len）的回归测试。
-// 设置约定：0 = 永不折叠；>0 = 思考结束后整轮超长时折叠并保留前 N 字符。
-describe("ReasoningBlocks 思考折叠设置", () => {
+// 设置约定：0 = 永不折叠；>0 = 流式期间超出只显示尾部 N 字；完成态超长思考
+// 由全局开关（Ctrl+T / /thoughts，hidden 属性）统一收起/展开，不再按长度自动折叠。
+// 与 TUI 同源：全局收起后每条只显示一行折叠占位，点击可单独展开。
+describe("ReasoningBlocks 思考显示控制", () => {
   // 用 0..99 拼接的数字串（190 字符）：任意 10 字符窗口唯一，
   // 避免重复文本让「头部包含尾部」类断言失真。
   const LONG = Array.from({ length: 100 }, (_, i) => String(i)).join("");
@@ -42,18 +44,15 @@ describe("ReasoningBlocks 思考折叠设置", () => {
     expect(screen.queryByLabelText("展开此思考过程")).toBeNull();
   });
 
-  it("previewLen=20 时，完成态超长思考自动折叠为前 20 字符预览，点击可展开", () => {
+  it("默认展开态：完成态超长思考也完整显示（折叠统一走 Ctrl+T 全局开关，与 TUI 一致）", () => {
     const { container } = renderWithTheme(
       <ReasoningBlocks reasoning={LONG} isStreaming={false} reasoningPreviewLen={20} />,
     );
-    // 折叠态：仅保留前 20 字符 + 省略号，尾部内容不在 DOM 中
     expect(container.textContent).toContain(HEAD);
-    expect(container.textContent).not.toContain(TAIL);
-
-    // 点击展开按钮后全文出现
-    const expandBtn = screen.getByLabelText("展开此思考过程");
-    fireEvent.click(expandBtn);
     expect(container.textContent).toContain(TAIL);
+    // 展开态没有可点的收起按钮：收起只能由全局 Ctrl+T 触发
+    expect(screen.queryByLabelText("展开此思考过程")).toBeNull();
+    expect(screen.queryByLabelText("收起此思考过程")).toBeNull();
   });
 
   it("流式进行中设置同样生效：超长时只显示最新 previewLen 字符（尾部），头部不渲染", () => {
@@ -67,7 +66,7 @@ describe("ReasoningBlocks 思考折叠设置", () => {
     // 流式态不出现完成态的"展开此思考过程"按钮
     expect(screen.queryByLabelText("展开此思考过程")).toBeNull();
     // 有实时折叠提示
-    expect(container.textContent).toContain("实时输出中");
+    expect(container.textContent).toContain("仅显示最新 20 字");
   });
 
   it("previewLen=0（不折叠）时流式进行中超长思考也完整展开", () => {
@@ -76,7 +75,7 @@ describe("ReasoningBlocks 思考折叠设置", () => {
     );
     expect(container.textContent).toContain(HEAD);
     expect(container.textContent).toContain(TAIL);
-    expect(container.textContent).not.toContain("实时输出中");
+    expect(container.textContent).not.toContain("仅显示最新");
   });
 
   it("流式内容未超过 previewLen 时正常展开，不显示实时折叠提示", () => {
@@ -84,24 +83,62 @@ describe("ReasoningBlocks 思考折叠设置", () => {
       <ReasoningBlocks reasoning="短思考" isStreaming={true} reasoningPreviewLen={200} />,
     );
     expect(container.textContent).toContain("短思考");
-    expect(container.textContent).not.toContain("实时输出中");
+    expect(container.textContent).not.toContain("仅显示最新");
   });
 
-  it("思考长度未超过 previewLen 时不折叠，也不显示收起按钮", () => {
+  it("思考内容为空时不渲染占位行（与 TUI 一致）", () => {
     const { container } = renderWithTheme(
-      <ReasoningBlocks reasoning="短思考" isStreaming={false} reasoningPreviewLen={200} />,
+      <ReasoningBlocks reasoning="   " isStreaming={false} reasoningPreviewLen={150} hidden />,
     );
-    expect(container.textContent).toContain("短思考");
-    expect(screen.queryByLabelText("收起此思考过程")).toBeNull();
-    expect(screen.queryByLabelText("展开此思考过程")).toBeNull();
+    expect(container.textContent).toBe("");
   });
 
-  it("未传 previewLen 时沿用默认值 150：超长完成态折叠", () => {
+  it("全局折叠（hidden）：完成态只显示一行折叠占位，正文不在 DOM 中", () => {
+    const onToggleExpand = vi.fn();
     const { container } = renderWithTheme(
-      <ReasoningBlocks reasoning={LONG} isStreaming={false} />,
+      <ReasoningBlocks
+        reasoning={LONG}
+        isStreaming={false}
+        reasoningPreviewLen={20}
+        hidden
+        onToggleExpand={onToggleExpand}
+      />,
     );
-    // 默认 150：尾部内容（TAIL 仅在 190 字符串末尾出现）应被折叠隐藏
+    // 占位行带字数（非空白字符数），正文头部/尾部都不渲染
+    expect(container.textContent).toContain("已折叠思考");
+    expect(container.textContent).toContain("190 字");
     expect(container.textContent).not.toContain(TAIL);
-    expect(screen.getByLabelText("展开此思考过程")).toBeTruthy();
+    expect(container.textContent).not.toContain(HEAD);
+    // 点击占位行：请求展开这一条
+    const expandBtn = screen.getByLabelText("展开此思考过程");
+    fireEvent.click(expandBtn);
+    expect(onToggleExpand).toHaveBeenCalledTimes(1);
+  });
+
+  it("全局折叠（hidden）：流式进行中连标题/正文一起隐藏（「思考中」状态行由 Footer 保留）", () => {
+    const { container } = renderWithTheme(
+      <ReasoningBlocks reasoning={LONG} isStreaming={true} reasoningPreviewLen={20} hidden />,
+    );
+    expect(container.textContent).toBe("");
+  });
+
+  it("全局折叠 + 单条点开（expanded）：显示完整思考，点标题收起这一条", () => {
+    const onToggleExpand = vi.fn();
+    const { container } = renderWithTheme(
+      <ReasoningBlocks
+        reasoning={LONG}
+        isStreaming={false}
+        reasoningPreviewLen={20}
+        hidden
+        expanded
+        onToggleExpand={onToggleExpand}
+      />,
+    );
+    expect(container.textContent).toContain(HEAD);
+    expect(container.textContent).toContain(TAIL);
+    expect(container.textContent).toContain("已展开思考");
+    const collapseBtn = screen.getByLabelText("收起此思考过程");
+    fireEvent.click(collapseBtn);
+    expect(onToggleExpand).toHaveBeenCalledTimes(1);
   });
 });

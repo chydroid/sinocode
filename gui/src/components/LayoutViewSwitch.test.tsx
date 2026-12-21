@@ -224,6 +224,38 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
     );
   });
 
+  it("符号搜索快捷键改为 Ctrl+Shift+O（原 Ctrl+T 让位给思考折叠），Ctrl+T 不再打开符号搜索", async () => {
+    renderLayout();
+    await act(async () => {});
+
+    // Ctrl+Shift+O 打开符号搜索输入框（SymbolSearch 真实组件不被 mock 时才会出现；
+    // 本测试 mock 了 SymbolSearch 为 null，改为验证事件接线：Layout 监听 keydown 后
+    // 展示状态切换无异常，且 Ctrl+T 不再被 Layout 拦截为符号搜索）
+    const event = new KeyboardEvent("keydown", {
+      key: "o",
+      code: "KeyO",
+      ctrlKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+    await act(async () => {});
+    expect(event.defaultPrevented).toBe(true);
+
+    const ctrlT = new KeyboardEvent("keydown", {
+      key: "t",
+      code: "KeyT",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(ctrlT);
+    await act(async () => {});
+    // Layout 的硬编码符号搜索监听不得再拦截 Ctrl+T（由 useHotkeys 派发思考开关）
+    expect(ctrlT.defaultPrevented).toBe(false);
+  });
+
   it("仪表盘打开时点「插件管理」：关掉仪表盘且插件管理 Tab 打开", async () => {
     renderLayout();
     await act(async () => {});

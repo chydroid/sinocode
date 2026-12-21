@@ -74,6 +74,12 @@ interface MessageItemProps {
   permissionResolved?: boolean;
   /// 思考过程折叠预览字符数
   reasoningPreviewLen?: number;
+  /// 全局隐藏思考内容（Ctrl+T / `/thoughts` 折叠态；只影响展示）
+  hideThinking?: boolean;
+  /// 全局隐藏时被鼠标单独展开的思考所属消息 index 集合
+  expandedReasoningIds?: ReadonlySet<number>;
+  /// 点击某条思考的折叠占位行/标题行：切换该条单独展开状态
+  onToggleReasoningExpand?: (index: number) => void;
   /// 消息锚点 ID（user/assistant 才有）：用于 `#msg-<id>` 定位跳转，渲染为 DOM id 与链接
   msgAnchorId?: string;
   /// 是否为 `#msg-<id>` 跳转目标（短暂高亮提示用户定位到哪条消息）
@@ -361,7 +367,7 @@ function sameConflictFiles(
 }
 
 export const MessageItem = memo(
-  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, permissionResolved = false, reasoningPreviewLen, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand, expandedToolIds }: MessageItemProps) => {
+  ({ item, index, isStreaming, streamingLikelySummary, isExpanded, onToggleExpand, onApproval, isRunning, onRetry, onAccept, onReject, acceptRejectState = "none", roundIndex, onRollback, onAskUserAnswer, askUserAnswered = false, permissionResolved = false, reasoningPreviewLen, hideThinking = false, expandedReasoningIds, onToggleReasoningExpand, msgAnchorId, msgFocused = false, conflictFiles = [], selfCorrected = false, isFirstAfterUser = false, summarySlot, processExpanded = false, onToggleProcessExpand, expandedToolIds }: MessageItemProps) => {
     const { t } = useI18n();
     // v1.0.436：工具卡片的「已用 Ns」。**必须在组件顶层调用**——
     // 工具卡片的 JSX 位于 `if (item.type === "tool_call")` 分支内，
@@ -508,6 +514,9 @@ export const MessageItem = memo(
                   reasoning={item.reasoning}
                   isStreaming={!!isStreaming}
                   reasoningPreviewLen={reasoningPreviewLen}
+                  hidden={hideThinking}
+                  expanded={expandedReasoningIds?.has(index) ?? false}
+                  onToggleExpand={() => onToggleReasoningExpand?.(index)}
                 />
               )}
               <CollapsibleAssistantContent
@@ -843,6 +852,9 @@ export const MessageItem = memo(
                         onApproval={() => {}}
                         isRunning={false}
                         reasoningPreviewLen={reasoningPreviewLen}
+                        hideThinking={hideThinking}
+                        expandedReasoningIds={expandedReasoningIds}
+                        onToggleReasoningExpand={onToggleReasoningExpand}
                       />
                     </div>
                   );
@@ -992,6 +1004,10 @@ export const MessageItem = memo(
     // 字符数」后，已渲染消息项被 memo 拦截跳过重渲染，新值传不到 ReasoningBlocks，
     // 表现为"设置了没有效果"。
     prevProps.reasoningPreviewLen === nextProps.reasoningPreviewLen &&
+    // 全局折叠思考（Ctrl+T）与单条展开集合属于思考可见性状态；不比较则 memo 拦截，
+    // 已渲染消息项停在旧状态（与 reasoningPreviewLen 同一条教训）。
+    prevProps.hideThinking === nextProps.hideThinking &&
+    prevProps.expandedReasoningIds === nextProps.expandedReasoningIds &&
     // v1.0.402：必须比较 processExpanded，否则点击「执行过程（N 步）」后
     // expandedProcessIds 虽已更新，但 item/index 等其余 props 未变 → memo
     // 拦截重渲染，折叠条永远展不开/收不起（手动展开/折叠失效）。

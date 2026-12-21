@@ -301,6 +301,35 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   useEffect(() => {
     setExpandedProcessIds(new Set());
   }, [activeSessionId]);
+
+  // 全局折叠思考内容（Ctrl+T 或 /thoughts，与 TUI 同源）。只影响展示：
+  // 模型照常推理、思考仍随消息持久化；开启后已完成的思考只留一行占位，流式中的
+  // 思考标题/正文不画（「思考中」状态行保留）。跨会话切换保留，与 TUI 的
+  // app.hide_thinking 一致。
+  const [hideThinking, setHideThinking] = useState(false);
+  // 全局折叠时被鼠标单独展开的思考条目（按 renderItems 里的消息下标索引，对应
+  // TUI 的 expanded_thinking: HashSet<usize>）。全局切换（Ctrl+T / /thoughts）、
+  // 换会话、清屏、回滚都会清空；虚拟化卸载重挂由 ChatPanel 层状态兜住。
+  const [expandedReasoningIds, setExpandedReasoningIds] = useState<Set<number>>(new Set());
+  const toggleThinking = useCallback(() => {
+    // 清空单条展开集合放在状态更新函数之外：全局展开后单条展开状态无意义（都看得见），
+    // 全局折叠时从「全部收起」重新开始，避免上一轮的展开集合让新折叠看起来没生效；
+    // 放外面可保证 StrictMode 下纯 updater 不被重复执行带来副作用。
+    setExpandedReasoningIds(new Set());
+    setHideThinking((prev) => !prev);
+  }, []);
+  const toggleReasoningExpand = useCallback((index: number) => {
+    setExpandedReasoningIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  }, []);
+  // 切会话 / 换会话加载：单条展开还原为「全部收起」（TUI 同口径）
+  useEffect(() => {
+    setExpandedReasoningIds(new Set());
+  }, [activeSessionId, loadedSession]);
   // 文件编辑工具调用的 Accept/Reject 状态（按 call_id 索引）
   const [toolCallDecisions, setToolCallDecisions] = useState<Map<string, "accepted" | "rejected">>(new Map());
   // 历史会话事件回放状态
@@ -2695,6 +2724,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     }
 
     agent.clearEvents();
+    setExpandedReasoningIds(new Set());
     runningSessionIdRef.current = targetSessionId;
     processedEventCountRef.current = 0;
     toolCallIndexRef.current = new Map();
@@ -3439,31 +3469,38 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     return () => window.removeEventListener("sinocode:new-session", handler);
   }, []);
 
-  // 消费 useHotkeys 分发器派发的三个聊天动作事件（快捷键绑定的消费方）：
+  // 消费 useHotkeys 分发器派发的聊天动作事件（快捷键绑定的消费方）：
   // - sinocode:toggle-all-processes：一键切换全部执行过程折叠/展开
+  // - sinocode:toggle-thinking：折叠/展开思考内容（Ctrl+T，与 TUI 同源）
   // - sinocode:stop-inference：停止当前任务（让用户可改绑；硬编码
   //   Ctrl+Shift+S 监听保留，两者并存不冲突）
   // - sinocode:compact-session：等价于在输入框输入 /compact 并发送
   // 用 ref 持有最新闭包，监听器只注册一次（与上方 new-session 同模式）。
   const hotkeyActionsRef = useRef({
     toggleAllProcesses,
+    toggleThinking,
     handleStopInference,
     isRunning: agent.isRunning,
     handleSend,
+    resetExpandedReasoning: () => setExpandedReasoningIds(new Set()),
   });
   hotkeyActionsRef.current = {
     toggleAllProcesses,
+    toggleThinking,
     handleStopInference,
     isRunning: agent.isRunning,
     handleSend,
+    resetExpandedReasoning: () => setExpandedReasoningIds(new Set()),
   };
   useEffect(() => {
     const onToggleAll = () => hotkeyActionsRef.current.toggleAllProcesses();
+    const onToggleThinking = () => hotkeyActionsRef.current.toggleThinking();
     const onStop = () => {
       if (hotkeyActionsRef.current.isRunning) {
         hotkeyActionsRef.current.handleStopInference();
       }
     };
+    const onClear = () => hotkeyActionsRef.current.resetExpandedReasoning();
     const onCompact = () => {
       // 等价于在输入框输入 /compact 并发送：用 textOverride 直接传 "/compact"，
       // 不碰输入框 state（避免与用户已输入内容竞态）；走正常 compact 分支
@@ -3471,11 +3508,16 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       void hotkeyActionsRef.current.handleSend("/compact");
     };
     window.addEventListener("sinocode:toggle-all-processes", onToggleAll);
+    window.addEventListener("sinocode:toggle-thinking", onToggleThinking);
     window.addEventListener("sinocode:stop-inference", onStop);
+    // 清屏（TUI 同口径：清屏/回滚后单条思考展开状态一并清空）
+    window.addEventListener("sinocode:clear-chat", onClear);
     window.addEventListener("sinocode:compact-session", onCompact);
     return () => {
       window.removeEventListener("sinocode:toggle-all-processes", onToggleAll);
+      window.removeEventListener("sinocode:toggle-thinking", onToggleThinking);
       window.removeEventListener("sinocode:stop-inference", onStop);
+      window.removeEventListener("sinocode:clear-chat", onClear);
       window.removeEventListener("sinocode:compact-session", onCompact);
     };
   }, []);
@@ -3529,6 +3571,12 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             actions.findInConversation(title);
           } else if (action === "copy-last-reply") {
             await actions.copyLastReply();
+          } else if (action === "clear-chat") {
+            // 清屏（TUI 同口径）：单条思考展开集合一并清空
+            window.dispatchEvent(new CustomEvent("sinocode:clear-chat"));
+          } else if (action === "toggle-thinking") {
+            // `/thoughts` 与 Ctrl+T 同源：折叠/展开思考内容（只影响展示）
+            window.dispatchEvent(new CustomEvent("sinocode:toggle-thinking"));
           } else if (action === "refresh-plugins") {
             // 聊天 /plugin install 装完后，与面板安装同事件刷新插件列表
             window.dispatchEvent(new CustomEvent("plugins-changed"));
@@ -3965,6 +4013,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           message: string;
         }>("rewind_to_round", { sessionId: targetSessionId, roundIndex });
         if (result.success) {
+          // 回滚重载会话：单条思考展开集合一并清空（TUI 同口径：回滚清空）
+          setExpandedReasoningIds(new Set());
           toast("success", result.message);
           // 重新加载会话，使对话历史与文件状态保持一致
           const detail = await invoke<SessionDetail>("get_session", { id: targetSessionId });
@@ -4011,6 +4061,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     // 历史 index、流式思考/工具卡片不渲染）。用 epoch 强制 Virtuoso 整体重挂载，
     // 以干净状态开始回放。
     setVirtuosoEpoch((n) => n + 1);
+    setExpandedReasoningIds(new Set());
     // 回放也恢复任务进度（clearEvents 会清空 taskSteps）
     restoreTaskStepsFromEvents(events);
     setReplay({ sessionId, current: 0, total: events.length, speed: 1 });
@@ -4597,6 +4648,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                         : false
                     }
                     reasoningPreviewLen={effectiveReasoningPreviewLen}
+                    hideThinking={hideThinking}
+                    expandedReasoningIds={expandedReasoningIds}
+                    onToggleReasoningExpand={toggleReasoningExpand}
                     selfCorrected={
                       typedItem.type === "tool_call" && typedItem.status === "error"
                         ? retriedToolCalls.has(typedItem.call_id || String(index))
