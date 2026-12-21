@@ -20,12 +20,16 @@ use crate::types::SharedSseEvent;
 use crate::types::SseEvent;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, error::TrySendError, Receiver};
 
 /// 每会话环形回放缓冲容量（最近 N 个事件可断线补发）
 pub const RING_BUFFER_CAPACITY: usize = 256;
 /// 单 attachment 的实时事件通道容量；满则断开该 attachment
 pub const ATTACHMENT_CHANNEL_CAPACITY: usize = 128;
+/// 空闲总线回收阈值：无在线 attachment 且超过该时长无事件/attach/detach 活动时，
+/// 总线连同其环形回放缓冲被移除（保留足够长的 Last-Event-ID 断线重连窗口）。
+pub const IDLE_BUS_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// 投递给 attachment 的事件（带会话内单调递增序号）
 #[derive(Debug, Clone)]
@@ -46,6 +50,8 @@ struct BusInner {
     attachments: HashMap<String, mpsc::Sender<RoutedEvent>>,
     /// 因缓冲满被断开的 attachment 计数（诊断用）
     dropped_attachments: u64,
+    /// 最后一次活动时间（publish / attach / detach），用于空闲总线回收
+    last_activity: Instant,
 }
 
 /// 单会话事件总线
@@ -61,6 +67,7 @@ impl SessionBus {
                 next_seq: 1,
                 attachments: HashMap::new(),
                 dropped_attachments: 0,
+                last_activity: Instant::now(),
             }),
         }
     }
@@ -85,6 +92,7 @@ impl SessionBus {
         let mut dead: Vec<String> = Vec::new();
         let seq = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.last_activity = Instant::now();
             let seq = inner.next_seq;
             inner.next_seq += 1;
             inner.ring.push_back((seq, Arc::clone(&shared)));
@@ -128,6 +136,7 @@ impl SessionBus {
         let (tx, rx) = mpsc::channel(ATTACHMENT_CHANNEL_CAPACITY);
         let replay_unavailable = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.last_activity = Instant::now();
 
             let oldest = inner.ring.front().map(|(seq, _)| *seq);
             // 缺口判定：客户端要 from+1，而缓冲最旧已大于它 → 中间事件永久丢失
@@ -170,7 +179,20 @@ impl SessionBus {
     /// 摘除一个 attachment，返回它是否存在（幂等：不存在返回 false）
     fn detach(&self, attachment_id: &str) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_activity = Instant::now();
         inner.attachments.remove(attachment_id).is_some()
+    }
+
+    /// 刷新最后活动时间（bus_for 命中已有总线的快路径使用）
+    fn touch(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_activity = Instant::now();
+    }
+
+    /// 是否可回收：没有任何在线 attachment，且距最后活动已超过 `ttl`
+    fn is_idle(&self, now: Instant, ttl: Duration) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.attachments.is_empty() && now.saturating_duration_since(inner.last_activity) >= ttl
     }
 
     /// 当前在线 attachment 数（测试/诊断用）
@@ -207,12 +229,41 @@ impl SessionEventRouter {
     }
 
     /// 获取（或惰性创建）某会话的总线
+    ///
+    /// 创建新条目时顺带回收空闲总线（无在线 attachment 且超过 [`IDLE_BUS_TTL`]），
+    /// 防止按会话的事件总线映射与环形回放缓冲只增不减。
     fn bus_for(&self, session_id: &str) -> Arc<SessionBus> {
+        self.bus_for_at(session_id, Instant::now())
+    }
+
+    /// `bus_for` 的可注入时钟版本（`now` 仅用于空闲判定；测试用它推进时间）
+    fn bus_for_at(&self, session_id: &str, now: Instant) -> Arc<SessionBus> {
         let mut buses = self.buses.lock().unwrap_or_else(|p| p.into_inner());
-        buses
-            .entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(SessionBus::new()))
-            .clone()
+        if let Some(bus) = buses.get(session_id) {
+            // 刷新活动时间：防止被别的会话插入时的回收误删（即使刚被取走句柄）
+            bus.touch();
+            return Arc::clone(bus);
+        }
+        buses.retain(|_, bus| !bus.is_idle(now, IDLE_BUS_TTL));
+        let bus = Arc::new(SessionBus::new());
+        buses.insert(session_id.to_string(), Arc::clone(&bus));
+        bus
+    }
+
+    /// 回收空闲总线，返回回收数量（测试直接驱动；生产走 `bus_for` 插入时回收）
+    #[cfg(test)]
+    fn prune_idle(&self, now: Instant, ttl: Duration) -> usize {
+        let mut buses = self.buses.lock().unwrap_or_else(|p| p.into_inner());
+        let before = buses.len();
+        buses.retain(|_, bus| !bus.is_idle(now, ttl));
+        before - buses.len()
+    }
+
+    /// 当前持有总线条目数（测试/诊断用）
+    #[cfg(test)]
+    pub fn bus_count(&self) -> usize {
+        let buses = self.buses.lock().unwrap_or_else(|p| p.into_inner());
+        buses.len()
     }
 
     /// 向会话发布事件（总线不存在时惰性创建）。
@@ -421,5 +472,57 @@ mod tests {
         let (id, _rx, _) = router.attach("s4", Some("client-123".to_string()), 0);
         assert_eq!(id, "client-123");
         assert!(router.detach("s4", "client-123"));
+    }
+
+    /// 回归：长连接断开（detach）后，反复建/断会话不会让总线映射与环形缓冲只增不减；
+    /// 空闲 TTL 内保留回放缓冲，超过后回收，在线 attachment 的总线永不回收。
+    #[tokio::test]
+    async fn test_idle_buses_pruned_after_attachments_detach() {
+        let router = SessionEventRouter::new();
+        for round in 0..50 {
+            let sid = format!("s-{round}");
+            let (id, _rx, _) = router.attach(&sid, None, 0);
+            router.publish(&sid, token("e1"));
+            assert!(router.detach(&sid, &id));
+            assert_eq!(router.attachment_count(&sid), 0);
+        }
+        // detach 后总线仍在（保留 Last-Event-ID 回放窗口）
+        assert_eq!(router.bus_count(), 50);
+
+        // 另建一个在线附件，验证有订阅者的总线不被回收
+        let (live_id, _live_rx, _) = router.attach("live", None, 0);
+
+        // TTL 内不回收
+        assert_eq!(router.prune_idle(Instant::now(), IDLE_BUS_TTL), 0);
+        assert_eq!(router.bus_count(), 51);
+
+        // 超过 TTL：50 个空闲总线全部回收，在线的那条保留
+        let later = Instant::now() + IDLE_BUS_TTL + Duration::from_secs(1);
+        assert_eq!(router.prune_idle(later, IDLE_BUS_TTL), 50);
+        assert_eq!(router.bus_count(), 1);
+        assert_eq!(router.attachment_count("live"), 1);
+
+        // 回收后重新 attach 仍可用（惰性重建，seq 从 1 开始）
+        assert!(router.detach("live", &live_id));
+        let (_id, mut rx, unavailable) = router.attach("s-0", None, 0);
+        assert!(unavailable.is_none());
+        assert_eq!(router.publish("s-0", token("x")), 1);
+        assert_eq!(recv_seq(&mut rx).await.unwrap(), (1, "x".to_string()));
+    }
+
+    /// 生产路径：插入新会话总线时顺带回收已过 TTL 的空闲总线
+    #[tokio::test]
+    async fn test_bus_for_insert_prunes_idle_buses() {
+        let router = SessionEventRouter::new();
+        let (id, _rx, _) = router.attach("old", None, 0);
+        assert!(router.detach("old", &id));
+        assert_eq!(router.bus_count(), 1);
+
+        // 时钟推进到 TTL 之后，新会话插入条目时旧空闲总线被回收
+        let later = Instant::now() + IDLE_BUS_TTL + Duration::from_secs(1);
+        let _new_bus = router.bus_for_at("new", later);
+        assert_eq!(router.bus_count(), 1);
+        assert!(!router.buses.lock().unwrap().contains_key("old"));
+        assert!(router.buses.lock().unwrap().contains_key("new"));
     }
 }
