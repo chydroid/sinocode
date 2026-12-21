@@ -13,6 +13,7 @@ use crate::types::{
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
+use sinocode_core::agent::{AgentLoop, SandboxVerdict};
 use std::path::{Component, Path, PathBuf};
 
 /// 需要忽略的目录名称
@@ -174,6 +175,44 @@ async fn validate_path_within_root(
     Ok(full_path)
 }
 
+/// 把文件目标展开成绝对路径（沙箱 `allowed_paths` 是绝对口径，相对路径直接比较会误判越界）
+fn absolute_sandbox_target(path: &Path) -> String {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    resolved.to_string_lossy().into_owned()
+}
+
+/// 对 HTTP 文件操作执行与 CLI/TUI/GUI 同一份共享实现的沙箱检查
+///
+/// 复用 `AgentLoop::check_sandbox_for_tool`（三端共享实现）：受保护文件（`.env` 等）、
+/// 路径白名单/严格模式、审批策略与审计写入 `guard_operation` 一次做完，
+/// 避免 HTTP 端点绕开沙箱或自行拼一套漂移的判定。
+/// 拒绝原因原样带入 API 错误；`Ask`（需审批）在 server 无交互通道时同样拒绝。
+async fn enforce_sandbox(
+    state: &AppState,
+    tool_name: &str,
+    path: &Path,
+    display_path: &str,
+) -> Result<(), ApiError> {
+    let args = serde_json::json!({ "path": absolute_sandbox_target(path) });
+    match AgentLoop::check_sandbox_for_tool(
+        state.executor.as_ref(),
+        &state.sandbox_guard,
+        tool_name,
+        &args,
+    )
+    .await
+    {
+        SandboxVerdict::Allow => Ok(()),
+        SandboxVerdict::Ask(reason) | SandboxVerdict::Hard(reason) => Err(ApiError::forbidden(
+            format!("沙箱策略拒绝访问 {}: {}", display_path, reason),
+        )),
+    }
+}
+
 /// 获取文件树
 ///
 /// GET /api/files/tree
@@ -197,6 +236,14 @@ pub async fn get_file_tree(
     } else {
         PathBuf::from(&project_root)
     };
+
+    enforce_sandbox(
+        &state,
+        "read_file",
+        &root_path,
+        query.path.as_deref().unwrap_or(&project_root),
+    )
+    .await?;
 
     if !root_path.exists() {
         return Err(ApiError::file_not_found(
@@ -238,6 +285,7 @@ pub async fn get_file_tree_post(
 
     // 统一使用 validate_path_within_root 校验路径，防止绝对路径、目录遍历和符号链接逃逸
     let root_path = validate_path_within_root(&req.path, Path::new(&root_path)).await?;
+    enforce_sandbox(&state, "read_file", &root_path, &req.path).await?;
 
     if !root_path.exists() {
         return Err(ApiError::file_not_found(&req.path));
@@ -271,6 +319,7 @@ pub async fn read_file(
     drop(config);
 
     let path = validate_path_within_root(&query.path, Path::new(&project_root)).await?;
+    enforce_sandbox(&state, "read_file", &path, &query.path).await?;
 
     // R17-DEEP-005: 消除 TOCTOU 竞态和文件大小检查窗口
     // 原实现先 exists()/is_file() 同步检查，再 metadata() 异步检查，再 read_to_string() 异步读取，
@@ -343,6 +392,8 @@ pub async fn write_file(
     drop(config);
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
+    // 写路径按写工具映射（FileWrite / Medium），受保护文件与严格模式策略与 CLI 一致
+    enforce_sandbox(&state, "edit_file", &path, &req.path).await?;
 
     // 写入内容大小限制：防止超大写入导致 OOM 或磁盘耗尽
     const MAX_WRITE_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
@@ -402,6 +453,7 @@ pub async fn edit_file(
     drop(config);
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
+    enforce_sandbox(&state, "edit_file", &path, &req.path).await?;
 
     // R17-DEEP-006: 移除冗余的 exists() 检查，消除 TOCTOU 竞态
     // （exists() 与 read_to_string() 之间文件可能被删除）

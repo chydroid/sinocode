@@ -1136,4 +1136,153 @@ mod tests {
         let detail = detail_then_delete(&app, &id).await;
         assert_eq!(detail["plan_mode"], false, "显式 false 应覆盖全局默认");
     }
+
+    // ==================================================================
+    // HTTP 文件操作的沙箱检查（SandboxGuard 接线回归）
+    // ==================================================================
+
+    /// 构造文件 handler 测试状态：project_root 指向临时目录，
+    /// 沙箱守卫 allowed_paths 仅放行该目录（保留默认受保护文件清单）。
+    async fn make_files_test_state(root: &std::path::Path) -> AppState {
+        let state = make_test_state();
+        {
+            let mut cfg = state.config.write().await;
+            cfg.general.project_root = Some(root.to_string_lossy().into_owned());
+        }
+        let sandbox_config = sinocode_sandbox::config::SandboxConfig {
+            allowed_paths: vec![root.to_path_buf()],
+            ..Default::default()
+        };
+        let log_dir = root.join(".sandbox-audit-logs");
+        let guard = sinocode_sandbox::guard::SandboxGuard::with_log_dir(sandbox_config, log_dir);
+        *state.sandbox_guard.write().await = guard;
+        state
+    }
+
+    /// 允许路径：read/tree/write/edit 均通过沙箱并写入审计（total 增长、denied=0）
+    #[tokio::test]
+    async fn test_files_http_allowed_paths_pass_through_sandbox_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("hello.txt"), "hello world\n").unwrap();
+
+        let state = make_files_test_state(root).await;
+        let app = create_app(state.clone());
+
+        let get = Request::builder()
+            .uri("/api/files/read?path=hello.txt")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(get).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(read_json(resp).await["content"], "hello world\n");
+
+        let get = Request::builder()
+            .uri("/api/files/tree")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(get).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let write = json_request(
+            "/api/files/write",
+            r#"{"path":"written.txt","content":"abc"}"#,
+            &[],
+        );
+        let resp = app.clone().oneshot(write).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(root.join("written.txt")).unwrap(),
+            "abc"
+        );
+
+        let edit = json_request(
+            "/api/files/edit",
+            r#"{"path":"hello.txt","old_str":"hello","new_str":"hi"}"#,
+            &[],
+        );
+        let resp = app.clone().oneshot(edit).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(root.join("hello.txt")).unwrap(),
+            "hi world\n"
+        );
+
+        let stats = state.sandbox_guard.read().await.query_deny_stats();
+        assert!(
+            stats.total >= 4,
+            "HTTP 文件操作应经过沙箱检查并写审计: {:?}",
+            stats
+        );
+        assert_eq!(stats.denied, 0, "合法路径不应被拒绝: {:?}", stats);
+    }
+
+    /// 被沙箱策略拒绝（受保护文件）：返回 FORBIDDEN + 原因、不落盘、审计记录拒绝
+    #[tokio::test]
+    async fn test_files_http_sandbox_denied_returns_forbidden_with_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+
+        let state = make_files_test_state(root).await;
+        let app = create_app(state.clone());
+
+        let get = Request::builder()
+            .uri("/api/files/read?path=.env")
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(get).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = read_json(resp).await;
+        assert_eq!(body["code"], "FORBIDDEN");
+        let msg = body["message"].as_str().unwrap();
+        assert!(
+            msg.contains("受保护类型文件") && msg.contains(".env"),
+            "拒绝原因缺失: {msg}"
+        );
+
+        let write = json_request(
+            "/api/files/write",
+            r#"{"path":".env","content":"HACKED"}"#,
+            &[],
+        );
+        let resp = app.clone().oneshot(write).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "SECRET=1\n",
+            "被沙箱拒绝的写请求不得落盘"
+        );
+
+        let edit = json_request(
+            "/api/files/edit",
+            r#"{"path":".env","old_str":"SECRET=1","new_str":"x"}"#,
+            &[],
+        );
+        let resp = app.clone().oneshot(edit).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "SECRET=1\n",
+            "被沙箱拒绝的编辑请求不得落盘"
+        );
+
+        let guard = state.sandbox_guard.read().await;
+        let entries = guard.query_audit(sinocode_sandbox::audit::AuditFilter {
+            denied_only: true,
+            ..Default::default()
+        });
+        assert!(entries.len() >= 3, "沙箱拒绝应写入审计: {}", entries.len());
+        assert!(entries.iter().any(|e| matches!(
+            e.operation,
+            sinocode_sandbox::permission::OperationType::FileRead
+        )));
+        assert!(entries.iter().any(|e| matches!(
+            e.operation,
+            sinocode_sandbox::permission::OperationType::FileWrite
+        )));
+    }
 }
