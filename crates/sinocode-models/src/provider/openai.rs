@@ -460,9 +460,23 @@ impl OpenAiProvider {
             if m.name.is_some() {
                 v["name"] = serde_json::Value::String(m.name.clone().unwrap());
             }
-            if m.reasoning_content.is_some() {
-                v["reasoning_content"] =
-                    serde_json::Value::String(m.reasoning_content.clone().unwrap());
+            // reasoning_content 回放策略（OpenAI 兼容协议）：
+            // 只有「纯思考轮」（assistant、无工具调用、无可见正文）才回传 reasoning_content，
+            // 供纯思考停滞恢复与思考连续性使用；已落地的推进轮（带 tool_calls 或可见正文）
+            // 一律不回传——其结论已固化在 tool_calls / 正文 / 工具结果里，回传只是把历史思考
+            // 原样喂回模型。实测（session_202612210938279400000 第一轮）历史思考占消息体积
+            // 70%+，把上下文推过压缩阈值 → 压缩省略早期工具结果 → 模型重复读取已读文件
+            // （50 对重叠读取、27 对完全相同），简单任务被拖成 30 分钟 185 步。
+            // 推进轮统一省略后，历史消息字节跨轮稳定（每条消息的「推进/纯思考」属性创建即固定），
+            // 不击穿前缀缓存；也符合 DeepSeek 等协议「reasoning_content 仅作输出、不得进入输入」
+            // 的约定。Anthropic 路径在 convert_messages 另行回放带签名的 thinking 块，不受此影响。
+            let is_pure_thinking = m.role == "assistant"
+                && !m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty())
+                && m.content.as_text_cow().trim().is_empty();
+            if is_pure_thinking {
+                if let Some(ref reasoning) = m.reasoning_content {
+                    v["reasoning_content"] = serde_json::Value::String(reasoning.clone());
+                }
             }
             return v;
         }

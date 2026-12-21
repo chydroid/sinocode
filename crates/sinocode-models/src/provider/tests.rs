@@ -942,6 +942,92 @@ fn test_openai_messages_preserves_assistant_tool_calls() {
     assert!(values[0]["content"].is_null(), "空 content 应序列化为 null");
 }
 
+// =============================================================================
+// reasoning_content 回放策略（OpenAI 兼容协议）回归
+//
+// 推进轮（带 tool_calls 或可见正文）不回传历史思考，纯思考轮保留。
+// 根因取证：session_202612210938279400000 第一轮历史思考占消息体积 70%+，
+// 回放把上下文推过压缩阈值 → 压缩省略工具结果 → 重复读取（50 对重叠）。
+// =============================================================================
+
+#[test]
+fn test_openai_omits_reasoning_for_tool_call_turn() {
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
+    let tc = ToolCall {
+        id: "call_1".into(),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: "read_file".into(),
+            arguments: r#"{"file_path":"a.rs"}"#.into(),
+        },
+    };
+    let mut assistant = ChatMessage::assistant_with_tools("", vec![tc]);
+    assistant.reasoning_content = Some("我先读 a.rs 确认调用点，再决定是否修改。".into());
+    let values = provider.openai_messages(&[assistant]);
+    assert_eq!(values[0]["role"], "assistant");
+    assert!(
+        values[0]["tool_calls"].is_array(),
+        "推进轮的工具调用必须保留"
+    );
+    assert!(
+        values[0].get("reasoning_content").is_none(),
+        "带工具调用的推进轮不得回传历史 reasoning_content（上下文膨胀根因）"
+    );
+}
+
+#[test]
+fn test_openai_omits_reasoning_for_visible_content_turn() {
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
+    let mut assistant = ChatMessage::assistant("最终回答：已修复。");
+    assistant.reasoning_content = Some("总结本轮结论。".into());
+    let values = provider.openai_messages(&[assistant]);
+    assert_eq!(values[0]["content"], "最终回答：已修复。");
+    assert!(
+        values[0].get("reasoning_content").is_none(),
+        "带可见正文的推进轮不得回传历史 reasoning_content"
+    );
+}
+
+#[test]
+fn test_openai_keeps_reasoning_for_pure_thinking_turn() {
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
+    // 纯思考轮：无工具调用、无可见正文，仅思考。保留 reasoning 供停滞恢复连续性。
+    let mut assistant = ChatMessage::assistant("");
+    assistant.reasoning_content = Some("还在权衡两种方案，尚未落地。".into());
+    let values = provider.openai_messages(&[assistant]);
+    assert_eq!(
+        values[0]["reasoning_content"], "还在权衡两种方案，尚未落地。",
+        "纯思考轮必须保留 reasoning_content"
+    );
+}
+
+#[test]
+fn test_openai_progress_reasoning_omission_is_prefix_stable() {
+    let provider =
+        OpenAiProvider::new(ProviderConfig::openai("test-key")).expect("OpenAI provider 应能创建");
+    let tc = ToolCall {
+        id: "call_1".into(),
+        call_type: "function".into(),
+        function: FunctionCall {
+            name: "read_file".into(),
+            arguments: r#"{"file_path":"a.rs"}"#.into(),
+        },
+    };
+    let mut assistant = ChatMessage::assistant_with_tools("", vec![tc]);
+    assistant.reasoning_content = Some("历史思考不应改变跨轮字节。".into());
+    // 同一条推进轮消息：作为「最新轮」与作为「历史轮」序列化必须字节一致，
+    // 否则每轮都会击穿其后全部前缀缓存。
+    let as_latest = provider.openai_messages(&[assistant.clone()]);
+    let as_history = provider.openai_messages(&[ChatMessage::user("读 a.rs"), assistant]);
+    assert_eq!(
+        as_latest[0], as_history[1],
+        "推进轮省略 reasoning 后跨轮字节必须稳定（前缀缓存）"
+    );
+}
+
 #[test]
 fn test_provider_config_openai() {
     let config = ProviderConfig::openai("test-key");
