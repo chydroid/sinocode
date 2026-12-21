@@ -1,4 +1,4 @@
-## [Unreleased]
+## [1.0.678] — 2026-12-21
 
 ### 修复：HTTP 文件接口补接 SandboxGuard 路径策略与审计
 
