@@ -3068,21 +3068,29 @@ fn test_strip_verbatim_prefix_restores_unc_paths() {
         PathBuf::from(r"E:\develop\proj\a.txt")
     );
 
-    // 边界判定：还原后的 UNC 根必须能容纳其下的文件
-    assert!(
-        super::path_lexically_within(
-            &strip(r"\\?\UNC\srv\share\proj\a.txt"),
-            &strip(r"\\?\UNC\srv\share\proj")
-        ),
-        "UNC 项目根下的文件必须判为在根内"
-    );
-    assert!(
-        !super::path_lexically_within(
-            &strip(r"\\?\UNC\srv\share\other\a.txt"),
-            &strip(r"\\?\UNC\srv\share\proj")
-        ),
-        "UNC 相邻目录不得判为在根内"
-    );
+    // 边界判定：还原后的 UNC 根必须能容纳其下的文件。
+    // UNC/verbatim 的「组件」语义是 Windows 专属：std::path 只在 Windows 把
+    // `\\srv\share\…` 解析成 Prefix(UNC)+Normal…；Linux 上整串是单个文件名组件，
+    // path_lexically_within 按 POSIX 语义逐段比较必然不等。故边界断言只在 Windows
+    // 跑（与同文件 test_strip_prefix_compat_matches_within_semantics 的 cfg 块同口径）；
+    // 上面 1–3 的 strip 还原是纯字符串逻辑，跨平台均验证。
+    #[cfg(windows)]
+    {
+        assert!(
+            super::path_lexically_within(
+                &strip(r"\\?\UNC\srv\share\proj\a.txt"),
+                &strip(r"\\?\UNC\srv\share\proj")
+            ),
+            "UNC 项目根下的文件必须判为在根内"
+        );
+        assert!(
+            !super::path_lexically_within(
+                &strip(r"\\?\UNC\srv\share\other\a.txt"),
+                &strip(r"\\?\UNC\srv\share\proj")
+            ),
+            "UNC 相邻目录不得判为在根内"
+        );
+    }
 }
 
 /// R13-DEEP-004 回归：`working_dir = "."` + **绝对**路径必须被拒且**不得递归**。
