@@ -3756,3 +3756,193 @@ async fn drain_follow_up_syncs_cursor_after_overwriting_input() {
     );
     app.insert_char('中'); // 证明修复后插入不 panic
 }
+
+/// 暂存归档在收口时按「是否仍在权威历史里」去重（手动压缩与引擎路径同口径）。
+///
+/// core 侧的移除判定在保留段被裁剪/改写时可能偏保守；若把仍在历史里的消息也
+/// 并进归档段，同一条内容会在展示序列里出现两次，后续卡片 `msg_index` 再次漂移。
+#[test]
+fn pending_archived_drops_messages_still_in_history() {
+    let mut app = app();
+    app.messages.push(ChatMessage::user("仍在历史里"));
+    app.handle_app_event(AppEvent::MessagesArchived(vec![
+        ChatMessage::user("仍在历史里"),
+        ChatMessage::user("真的被压缩掉了"),
+    ]));
+    assert!(
+        app.archived_messages.is_empty(),
+        "暂存期间不得提前并入展示归档"
+    );
+
+    // 权威历史保留「仍在历史里」，只去掉另一条
+    app.handle_app_event(AppEvent::MessagesSynced(vec![ChatMessage::user(
+        "仍在历史里",
+    )]));
+
+    let archived: Vec<String> = app
+        .archived_messages
+        .iter()
+        .map(|m| m.content.as_text())
+        .collect();
+    assert_eq!(
+        archived,
+        vec!["真的被压缩掉了".to_string()],
+        "仍在历史里的消息必须剔除，否则展示序列重复计数"
+    );
+    assert_eq!(app.display_message_count(), 2, "展示序列 = 归档 1 + 实时 1");
+}
+
+/// 暂存归档去重同样要覆盖「保留段被压缩收尾改写」的形态。
+#[test]
+fn pending_archived_drops_rewritten_retained_messages() {
+    let mut app = app();
+    app.messages.push(ChatMessage::assistant(
+        "<summary-start>\n旧总结\n<summary-end>\n收尾正文",
+    ));
+    app.handle_app_event(AppEvent::MessagesArchived(vec![
+        ChatMessage::assistant("<summary-start>\n旧总结\n<summary-end>\n收尾正文"),
+        ChatMessage::user("真的被压缩掉了"),
+    ]));
+
+    // 权威历史里保留项被改写：摘要块被剥离、正文被裁剪
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        ChatMessage::assistant("收尾正文"),
+        ChatMessage::user("本轮新任务"),
+    ]));
+
+    let archived: Vec<String> = app
+        .archived_messages
+        .iter()
+        .map(|m| m.content.as_text())
+        .collect();
+    assert_eq!(
+        archived,
+        vec!["真的被压缩掉了".to_string()],
+        "改写后的保留项仍须剔除，否则归档段与实时段会显示重复"
+    );
+    assert_eq!(app.display_message_count(), 3, "归档 1 + 实时 2");
+}
+
+/// 中途压缩后的卡片挂靠必须按权威历史重新对齐（2026-12-21 用户实测）。
+///
+/// 现场：长任务在第 N 轮中途触发压缩（`BuildingPrompt` 阶段），压缩把历史前缀
+/// 折进摘要并把被移除的旧消息上报给界面；随后本轮推理产出 assistant(tool_calls)
+/// 与 `ToolCallStart`。旧实现收到 `MessagesArchived` 就立即把它并入展示归档，
+/// 而 `messages` 要到轮末 `MessagesSynced` 才整体替换——于是卡片创建时按
+/// 「归档前缀 + 尚未缩短的实时段」算出的 `msg_index` 比真实展示序列偏大，
+/// 同步后卡片漂到后面的收尾 `<summary-start>` 总结消息下：用户看到的最后一段
+/// 总结里凭空多出一次 `search_files` 工具调用。
+///
+/// 修复：`MessagesArchived` 先暂存、轮末收口时并入（去重仍在历史里的），
+/// 并在 `MessagesSynced` 后按 `assistant.tool_calls[].id` 重新对齐卡片。
+#[test]
+fn compaction_mid_turn_does_not_move_cards_into_summary() {
+    fn call(id: &str, name: &str) -> sinocode_models::types::ToolCall {
+        sinocode_models::types::ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+        }
+    }
+
+    let mut app = app();
+    // 压缩前的历史：一条旧消息（即将被折进摘要）+ 本轮任务
+    app.messages.push(ChatMessage::user("旧轮问题"));
+    app.messages.push(ChatMessage::user("本轮任务"));
+
+    // ① 中途压缩：core 上报「真正被移除」的旧消息
+    app.handle_app_event(AppEvent::MessagesArchived(vec![ChatMessage::user(
+        "旧轮问题",
+    )]));
+
+    // ② 本轮推理产出发起 search_files 的 assistant，随后 ToolCallStart 建卡
+    app.messages.push(ChatMessage::assistant_with_tools(
+        "",
+        vec![call("c-search", "search_files")],
+    ));
+    app.handle_app_event(AppEvent::ToolCallStart {
+        call_id: "c-search".to_string(),
+        name: "search_files".to_string(),
+        args: "{}".to_string(),
+    });
+
+    // ③ 轮末权威历史整体替换：前缀被折进摘要，末尾多出收尾总结
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        ChatMessage::system("[已压缩历史摘要] 旧轮问题"),
+        ChatMessage::user("本轮任务"),
+        ChatMessage::assistant_with_tools("", vec![call("c-search", "search_files")]),
+        ChatMessage::tool_result("c-search", "命中 3 个文件"),
+        ChatMessage::assistant("<summary-start>\n## 结论\n完成\n</summary-end>"),
+    ]));
+
+    // 展示序列 = 归档「旧轮问题」+ 实时段「本轮任务 / assistant / 总结」
+    assert_eq!(
+        app.tool_calls[0].msg_index, 2,
+        "卡片必须挂在发起它的 assistant 消息下（旧实现漂到 3 = 总结）"
+    );
+    assert_eq!(app.archived_messages.len(), 1, "只归档真正被移除的旧消息");
+    assert_eq!(app.display_message_count(), 4, "展示序列不得重复计数");
+
+    let doc = super::chat_doc::build(&app, 72);
+    let texts: Vec<String> = doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect();
+    let separator = texts
+        .iter()
+        .position(|l| l.contains("══"))
+        .expect("总结标记应画分隔线");
+    let card_row = doc.card_row("c-search").expect("search_files 卡片应渲染");
+    assert!(
+        card_row < separator,
+        "卡片不得落进收尾总结块: card={card_row}, separator={separator}"
+    );
+    assert!(
+        texts[separator..]
+            .iter()
+            .all(|l| !l.contains("search_files")),
+        "总结块里不得出现工具调用卡片: {:?}",
+        &texts[separator..]
+    );
+}
+
+/// 压缩把发起消息本身裁掉时，卡片落到展示序列之外（不误挂到别的消息下）。
+#[test]
+fn card_whose_origin_message_was_compacted_away_is_not_reattached() {
+    fn call(id: &str) -> sinocode_models::types::ToolCall {
+        sinocode_models::types::ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }
+    }
+
+    let mut app = app();
+    app.messages.push(ChatMessage::user("很早的任务"));
+    app.messages
+        .push(ChatMessage::assistant_with_tools("", vec![call("c-gone")]));
+    app.handle_app_event(AppEvent::ToolCallStart {
+        call_id: "c-gone".to_string(),
+        name: "read_file".to_string(),
+        args: "{}".to_string(),
+    });
+
+    // 权威历史里已经没有这条 assistant（被摘要吞掉）
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        ChatMessage::system("[已压缩历史摘要] 很早的任务"),
+        ChatMessage::assistant("<summary-start>结论</summary-start>"),
+    ]));
+
+    assert_eq!(
+        app.tool_calls[0].msg_index,
+        app.display_message_count(),
+        "发起消息已消失的卡片必须落到展示序列之外，不能挂到总结下"
+    );
+}

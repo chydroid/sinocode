@@ -2399,6 +2399,12 @@ impl AgentLoop {
             }
         }
 
+        // 只归档本次压缩真正移除的可展示消息：保留段已留在压缩后的
+        // `self.messages` 里，整段快照重复归档会让 TUI 展示重复且下标漂移。
+        let archived = crate::agent::CompactionArchivedMsg::removed_between(
+            &messages_before_compaction,
+            &self.messages,
+        );
         let _ = self
             .event_tx
             .send(AgentStreamEvent::CompactionPerformed {
@@ -2406,9 +2412,7 @@ impl AgentLoop {
                 messages_after,
                 summary: self.context.compacted_summary.clone(),
                 source: source_msgs,
-                archived: crate::agent::CompactionArchivedMsg::from_displayable(
-                    &messages_before_compaction,
-                ),
+                archived,
             })
             .await;
 

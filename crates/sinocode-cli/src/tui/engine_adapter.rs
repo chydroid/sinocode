@@ -171,24 +171,14 @@ fn approval_fields(
 /// 计算被压缩裁掉的旧消息前缀（旧 core 兼容用）。
 ///
 /// 新 core 在 `CompactionPerformed.archived` 里直接给出完整归档；此函数只
-/// 留给没有该字段的旧事件源，避免尾部逐字比对成为生产归档的唯一依据。
-/// 手动 `/compact`（`/compact` 空闲路径）同样复用本函数计算归档前缀。
+/// 留给没有该字段的旧事件源，以及空闲 `/compact`（`ManualCompactDone`），
+/// 复用 core 的 [`sinocode_core::agent::CompactionArchivedMsg::removed_between`]
+/// 口径（保留段可能被裁剪/剥离总结块/降级工具调用，逐字尾比对会误把保留项
+/// 当归档）。
 pub(super) fn archived_prefix(before: &[ChatMessage], after: &[ChatMessage]) -> Vec<ChatMessage> {
-    let mut keep = 0usize;
-    let max = before.len().min(after.len());
-    while keep < max {
-        let b = &before[before.len() - 1 - keep];
-        let a = &after[after.len() - 1 - keep];
-        if same_message(b, a) {
-            keep += 1;
-        } else {
-            break;
-        }
-    }
-    before[..before.len() - keep]
-        .iter()
-        .filter(|m| m.role == "user" || m.role == "assistant")
-        .cloned()
+    sinocode_core::agent::CompactionArchivedMsg::removed_between(before, after)
+        .into_iter()
+        .map(|m| m.into_chat_message())
         .collect()
 }
 
@@ -999,6 +989,35 @@ mod tests {
     fn archived_prefix_is_empty_when_nothing_dropped() {
         let history = vec![user("a"), ChatMessage::assistant("b")];
         assert!(archived_prefix(&history, &history).is_empty());
+    }
+
+    /// 保留段被压缩收尾改写（剥离 `<summary-start>` / 清空 `tool_calls`）时，
+    /// 不能再把保留项当归档前缀。
+    #[test]
+    fn archived_prefix_handles_rewritten_retained_tail() {
+        let tc = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let before = vec![
+            user("旧问题"),
+            ChatMessage::assistant("<summary-start>\n旧总结\n<summary-end>\n收尾正文"),
+            ChatMessage::assistant_with_tools("工具前正文", vec![tc]),
+            user("本轮任务"),
+        ];
+        let after = vec![
+            ChatMessage::system("[已压缩历史摘要] 旧问题"),
+            ChatMessage::assistant("收尾正文"),
+            ChatMessage::assistant("工具前正文"),
+            user("本轮任务"),
+        ];
+        let dropped = archived_prefix(&before, &after);
+        assert_eq!(dropped.len(), 1, "只归档真正被移除的旧消息");
+        assert_eq!(dropped[0].content.as_text(), "旧问题");
     }
 
     #[tokio::test]

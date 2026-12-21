@@ -5,6 +5,136 @@
 // 从 part2.rs 拆出（v1.0.640）：part2 超过测试文件 8000 行上限。
 // 这里只放后台看护的纯函数口径测试，不依赖 AgentLoop 实例，故不引入 super::*。
 
+/// 压缩归档必须只包含**真正被移除**的可展示消息。
+///
+/// 旧实现把压缩前的整段历史快照当归档下发：保留段既留在压缩后的权威历史、
+/// 又重复进展示归档，TUI 展示下标随之漂移——本轮创建的卡片 `msg_index` 偏大，
+/// 轮末 `MessagesSynced` 替换后漂到后面的收尾总结消息下（实测：总结里凭空出现
+/// 一次 `search_files` 调用卡片）。
+#[test]
+fn test_compaction_archive_reports_only_removed_messages() {
+    use crate::agent::CompactionArchivedMsg;
+    use sinocode_models::types::{ChatMessage, FunctionCall, ToolCall};
+
+    let call = |id: &str, name: &str| ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: "{}".to_string(),
+        },
+    };
+    let before = vec![
+        ChatMessage::user("旧问题"),
+        ChatMessage::assistant("旧回答"),
+        ChatMessage::user("本轮任务"),
+        ChatMessage::assistant_with_tools("", vec![call("c1", "search_files")]),
+        ChatMessage::tool_result("c1", "命中 3 个文件"),
+    ];
+    // 压缩后：旧前缀进摘要，保留段原样留在权威历史
+    let after = vec![
+        ChatMessage::system("[已压缩历史摘要] 旧问题/旧回答"),
+        ChatMessage::user("本轮任务"),
+        ChatMessage::assistant_with_tools("", vec![call("c1", "search_files")]),
+        ChatMessage::tool_result("c1", "命中 3 个文件"),
+    ];
+
+    let archived = CompactionArchivedMsg::removed_between(&before, &after);
+    let texts: Vec<String> = archived.iter().map(|m| m.content.as_text()).collect();
+    assert_eq!(
+        texts,
+        vec!["旧问题".to_string(), "旧回答".to_string()],
+        "只有被折进摘要的旧消息才该归档，保留段重复归档会让卡片下标漂移"
+    );
+
+    // 压缩收尾会裁剪保留段正文（保留头尾片段 + 截断说明）：裁剪后的同一条消息
+    // 仍算「保留」，不得再归档。
+    let truncated_before = vec![
+        ChatMessage::user("旧问题"),
+        ChatMessage::user("本轮任务"),
+        ChatMessage::assistant("长回答".repeat(200)),
+    ];
+    let truncated_after = vec![
+        ChatMessage::system("[已压缩历史摘要] 旧问题"),
+        ChatMessage::user("本轮任务"),
+        ChatMessage::assistant(format!(
+            "{}\n\n[...中段已截断以控制上下文，完整内容见会话摘要...]\n\n{}",
+            "长回答".repeat(50),
+            "长回答".repeat(50)
+        )),
+    ];
+    let archived = CompactionArchivedMsg::removed_between(&truncated_before, &truncated_after);
+    let texts: Vec<String> = archived.iter().map(|m| m.content.as_text()).collect();
+    assert_eq!(
+        texts,
+        vec!["旧问题".to_string()],
+        "裁剪改写过的保留段不得重复归档，只归档真正消失的旧消息"
+    );
+
+    // 保留段为空（全量折叠）：整段可展示历史都进归档。
+    let archived = CompactionArchivedMsg::removed_between(&before, &[]);
+    assert_eq!(archived.len(), 4, "全部折叠时 user/assistant 都要归档");
+}
+
+/// 压缩收尾会改写保留段（剥离 `<summary-start>`、清空/降级 `tool_calls`），
+/// 改写后的保留项仍须被认领为「保留」，否则会再次产生重复归档与下标漂移。
+#[test]
+fn test_compaction_archive_handles_rewritten_retained_messages() {
+    use crate::agent::CompactionArchivedMsg;
+    use sinocode_models::types::{ChatMessage, FunctionCall, ToolCall};
+
+    let call = |id: &str, name: &str| ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: "{}".to_string(),
+        },
+    };
+    let before = vec![
+        ChatMessage::user("真正被移除的旧问题"),
+        ChatMessage::assistant("<summary-start>\n旧总结\n<summary-end>\n收尾正文"),
+        ChatMessage::assistant_with_tools("工具前正文", vec![call("c1", "read_file")]),
+        ChatMessage::assistant_with_tools("", vec![call("c2", "search_files")]),
+        ChatMessage::user("本轮任务"),
+    ];
+    let after = vec![
+        ChatMessage::system("[已压缩历史摘要] 真正被移除的旧问题"),
+        // enforce_context_ceiling 第 2 级剥离自产摘要块后的保留项
+        ChatMessage::assistant("收尾正文"),
+        // normalize_compact_tail_pairing 清空 tool_calls 后的保留项
+        ChatMessage::assistant("工具前正文"),
+        // enforce_context_ceiling 第 4 级降级占位后的保留项
+        ChatMessage::assistant("[早期工具调用（结果消息已保留在尾部）] "),
+        ChatMessage::user("本轮任务"),
+    ];
+    let archived = CompactionArchivedMsg::removed_between(&before, &after);
+    let texts: Vec<String> = archived.iter().map(|m| m.content.as_text()).collect();
+    assert_eq!(
+        texts,
+        vec!["真正被移除的旧问题".to_string()],
+        "被改写过的保留段不得重复归档"
+    );
+
+    // 真正被移除的空正文工具调用消息，不能借用后面保留的空 assistant 逃过归档。
+    let before2 = vec![
+        ChatMessage::assistant_with_tools("", vec![call("c-old", "read_file")]),
+        ChatMessage::assistant(""),
+    ];
+    let after2 = vec![ChatMessage::assistant("")];
+    let archived = CompactionArchivedMsg::removed_between(&before2, &after2);
+    assert_eq!(
+        archived.len(),
+        1,
+        "只保留一条空 assistant 时旧工具调用仍被移除"
+    );
+    assert_eq!(
+        archived[0].tool_calls.as_ref().unwrap()[0].id,
+        "c-old",
+        "归档的应是被移除的工具调用消息"
+    );
+}
+
 /// 后台看护静默容忍必须是 60 分钟（60 × 60s）。
 /// 发版/构建类命令常把输出重定向到文件，捕获缓冲恒为 0；10 分钟阈值
 /// 曾在 v1.0.639 发布时把健康的 publish.ps1 误判卡死并 kill。放宽到 60 分钟

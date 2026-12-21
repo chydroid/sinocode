@@ -1,3 +1,54 @@
+## [Unreleased]
+
+### 修复：TUI 工具卡片被挂进结束总结（中途压缩导致展示下标漂移）
+
+**现象**（2026-12-21 用户实测）：一轮长任务结束时，最后的总结里多出一张工具调用卡片——
+用户看到的结束段落是
+
+```
+遗留事项
+• ~/.git-credentials 里的旧 token 已失效 …
+   ✓  search_files (52ms) · {"content": "路由级中间件替换 Request 生效", "file_pattern": "test/en…"}
+    意图：定位失败用例
+ 已完成 (39m 44s · ↑7992k ↓225k · 缓存命中 88%)
+```
+
+`search_files` 卡片的 `意图：定位失败用例` 属于任务中段，本不该出现在收尾总结里。
+
+**根因**（`crates/sinocode-core/src/agent/async_tools/impl_step.rs`、`crates/sinocode-cli/src/tui.rs`）：
+
+1. 压缩事件把**压缩前的整段可展示历史快照**当归档下发（`from_displayable(&messages_before_compaction)`），
+   保留段也被重复归档——而保留段本来就还在压缩后的权威历史里。
+2. TUI 收到 `MessagesArchived` 就**立即**并入展示归档段，但 `messages` 要到轮末
+   `MessagesSynced` 才整体替换。于是压缩发生之后创建的卡片按「归档前缀 + 尚未缩短的实时段」
+   算 `msg_index`，比真实展示序列偏大。
+3. `MessagesSynced` 整体替换后**不再按 `call_id` 重新对齐卡片**（v1.0.546 起改为「展示下标天然不变」
+   的假设，该假设在「压缩收尾改写保留段」时不再成立），偏大的下标落到后面的收尾
+   `<summary-start>` 总结消息下——卡片就渲染进了总结。
+
+**修复**：
+
+- **core 只上报真正被移除的消息**：新增 `CompactionArchivedMsg::removed_between` 与
+  `display_message_related`，从尾部按角色 + `call_id` 集合 + 规范化正文认领压缩后仍保留的
+  消息，未被认领的才归档。保留段被压缩收尾改写——裁剪长正文（头部 3/4 + 截断说明 + 尾部
+  1/4）、剥离 assistant 自产 `<summary-start>` 进度块、清空/降级配对不完整的 `tool_calls`
+  （`normalize_compact_tail_pairing` / `enforce_context_ceiling` 占位前缀）——都按同一口径
+  认领为保留项，不会重复归档。手动 `/compact` 的 `archived_prefix` 也改为复用该口径，
+  不再做逐字尾比对。
+- **TUI 延迟并入归档**：`MessagesArchived` 先落 `pending_archived`，轮末 `MessagesSynced`
+  （以及空闲 `/compact` 的 `ManualCompactDone`）替换 `messages` 后同帧 `flush_pending_archived`
+  并入，并以替换后的历史按同一改写口径剔除「其实仍在历史里」的项，展示下标全程稳定。
+- **同步后按 `call_id` 重新对齐卡片**：新增 `remap_card_indices_to_display`，用权威历史里
+  `assistant.tool_calls[].id`（会话唯一键）精确对齐；发起消息已被压缩掉的卡片落到展示序列
+  之外，不误挂到别的消息下。
+
+**验证**：
+
+- `crates/sinocode-core/src/agent/tests/part4.rs` 新增 `test_compaction_archive_reports_only_removed_messages`（覆盖「只归档被移除项」「裁剪改写的保留段不重复归档」「全量折叠」）与 `test_compaction_archive_handles_rewritten_retained_messages`（剥离 `<summary-start>`、清空/降级 `tool_calls`、真正移除的空正文工具调用仍归档）。
+- `crates/sinocode-cli/src/tui/render_tests.rs` 新增 4 项：`compaction_mid_turn_does_not_move_cards_into_summary`（按真实事件顺序复现，关闭重映射即失败在 `msg_index: 3`＝总结条）、`card_whose_origin_message_was_compacted_away_is_not_reattached`、`pending_archived_drops_messages_still_in_history`、`pending_archived_drops_rewritten_retained_messages`；`engine_adapter.rs` 新增 `archived_prefix_handles_rewritten_retained_tail`（手动 `/compact` 路径）。
+- `cargo test -p sinocode-cli --bin sinocode tui::`：502 passed；`cargo test -p sinocode-core --lib agent::tests::`：710 passed。
+- `cargo clippy -p sinocode-core -p sinocode-cli --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`pwsh ./scripts/check-wiring.ps1` 均通过。
+
 ## [1.0.677] — 2026-12-21
 
 ### 修复：全面 Bug 审计（4 项确认 bug）

@@ -990,6 +990,111 @@ impl CompactionArchivedMsg {
             .collect()
     }
 
+    /// 压缩前后两条可展示消息是否指向同一条（保留段可能被改写）。
+    ///
+    /// 压缩保留段不保证逐字不变：压缩收尾会裁剪长正文（保留头尾片段，开头
+    /// 不变）、剥离 assistant 自产 `<summary-start>` 进度摘要块，还会把配对
+    /// 不完整的工具调用清除或降级成占位文本（`normalize_compact_tail_pairing`
+    /// / `enforce_context_ceiling`）。这些改写过的消息仍留在压缩后的权威历史
+    /// 里，必须被认领为「保留」——否则会被重复归档，展示序列再次出现同一
+    /// 条消息两份、卡片下标漂移。真正被移除的旧消息才应归档。
+    pub fn display_message_related(before: &ChatMessage, after: &ChatMessage) -> bool {
+        if before.role != after.role || (before.role != "user" && before.role != "assistant") {
+            return false;
+        }
+        fn call_ids(m: &ChatMessage) -> Vec<&str> {
+            m.tool_calls
+                .iter()
+                .flatten()
+                .map(|tc| tc.id.as_str())
+                .filter(|id| !id.is_empty())
+                .collect()
+        }
+        fn canonical_text(text: &str) -> String {
+            crate::context::ContextManager::strip_self_summary_blocks(text)
+                .trim()
+                .to_string()
+        }
+        fn text_related(x: &str, y: &str) -> bool {
+            let cx = canonical_text(x);
+            let cy = canonical_text(y);
+            if cx == cy {
+                return true;
+            }
+            if cx.is_empty() || cy.is_empty() {
+                return false;
+            }
+            // 截断保留头部 3/4（开头不变）、剥离摘要块只去掉中段片段：两者都保持
+            // 开头一致，按头部前缀比对即可，不用宽松的 contains（短文本会被长
+            // 文本吞掉，误认成同一条）。
+            let head = |s: &str| s.chars().take(48).collect::<String>();
+            cy.starts_with(&head(&cx)) || cx.starts_with(&head(&cy))
+        }
+        let bt = call_ids(before);
+        let at = call_ids(after);
+        // 工具调用消息的身份是 call_id 集合（正文常为空、参数会被改写）。
+        if !bt.is_empty() && bt == at {
+            return true;
+        }
+        if !at.is_empty() {
+            return false;
+        }
+        let x = before.content.as_text();
+        let y = after.content.as_text();
+        if text_related(&x, &y) {
+            return true;
+        }
+        // `enforce_context_ceiling` 第 4 级：整组放不进可删区间时，assistant 的
+        // tool_calls 被清空、正文改写成「降级前缀 + 正文前 200 字符」。角色不变，
+        // 按前缀 + stub 关系认领。
+        if before.role == "assistant" && !bt.is_empty() {
+            const DOWNGRADED_PREFIX: &str = "[早期工具调用（结果消息已保留在尾部）] ";
+            if let Some(stub) = y.strip_prefix(DOWNGRADED_PREFIX) {
+                let expected: String = x.chars().take(200).collect();
+                return stub == expected;
+            }
+        }
+        false
+    }
+
+    /// 计算压缩前后**真正被移除**的可展示消息（user/assistant）。
+    ///
+    /// `before` 是压缩前权威历史快照，`after` 是压缩后保留的历史。压缩保留的是
+    /// `before` 的一段**尾部**，且收尾阶段可能裁剪保留段正文（保留头尾片段）、
+    /// 剥离自产总结块或降级工具调用。因此从尾部按顺序认领保留项（见
+    /// [`Self::display_message_related`]），未被认领的才是被压缩掉的。若直接把
+    /// 整个 `before` 快照当归档下发，保留段既留在实时历史又重复进归档，展示下标
+    /// 随之漂移——工具卡片会落到收尾总结消息下面。
+    pub fn removed_between(before: &[ChatMessage], after: &[ChatMessage]) -> Vec<Self> {
+        fn displayable(m: &ChatMessage) -> bool {
+            m.role == "user" || m.role == "assistant"
+        }
+        let before_displayable: Vec<&ChatMessage> =
+            before.iter().filter(|m| displayable(m)).collect();
+        let after_displayable: Vec<&ChatMessage> =
+            after.iter().filter(|m| displayable(m)).collect();
+        let mut kept = vec![false; before_displayable.len()];
+        // 保留段是 before 的尾部子序列：从后往前认领，指针只左移，顺序不可乱。
+        let mut cursor = before_displayable.len();
+        for msg in after_displayable.iter().rev() {
+            let Some(idx) = (0..cursor)
+                .rev()
+                .find(|&idx| Self::display_message_related(before_displayable[idx], msg))
+            else {
+                // 压缩后新增的可展示消息（如降级成 user 的工具结果）没有对应项，跳过。
+                continue;
+            };
+            kept[idx] = true;
+            cursor = idx;
+        }
+        before_displayable
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !kept[*idx])
+            .map(|(_, msg)| Self::from_message(msg))
+            .collect()
+    }
+
     pub fn into_chat_message(self) -> ChatMessage {
         ChatMessage {
             role: self.role,

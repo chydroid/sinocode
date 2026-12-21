@@ -398,6 +398,7 @@ impl App {
     pub(super) fn reset_conversation_state(&mut self) {
         self.messages.clear();
         self.archived_messages.clear();
+        self.pending_archived.clear();
         self.tool_calls.clear();
         self.diff_content.clear();
         self.stream_tool_preview.clear();

@@ -4104,7 +4104,11 @@ impl ContextManager {
 
     /// 剥离模型在自主循环中自产的 `<summary-start>..<summary-end>` 进度摘要块。
     /// 无结束标签的残留块（截断/中断）同样从头移除到文末。
-    fn strip_self_summary_blocks(text: &str) -> String {
+    ///
+    /// 压缩收尾（`enforce_context_ceiling` 第 2 级）会就地改写保留段 assistant
+    /// 消息，归档归属判定（`CompactionArchivedMsg::removed_between`）需要同一
+    /// 口径识别「剥离前后是同一条消息」，故为 crate 内可见。
+    pub(crate) fn strip_self_summary_blocks(text: &str) -> String {
         const START: &str = "<summary-start>";
         const END_TAG: &str = "<summary-end>";
         if !text.contains(START) {

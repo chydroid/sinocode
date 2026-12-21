@@ -763,6 +763,14 @@ pub struct App {
     /// 裁掉的是 `messages` 的前缀，归档追加在展示序列之前，保留段的行号
     /// 与工具卡片下标因此完全不变（滚动位置也不会跳）。
     archived_messages: Vec<ChatMessage>,
+    /// 本轮压缩产生、待 `MessagesSynced` 收口时并入 `archived_messages` 的旧消息。
+    ///
+    /// 压缩发生在轮次中途，而权威历史要到轮末 `MessagesSynced` 才整体替换
+    /// `messages`：若收到 `MessagesArchived` 就立即追加到归档前缀，`messages`
+    /// 里同一批消息仍在，展示序列会重复计数、之后创建的卡片 `msg_index` 偏大；
+    /// 轮末替换后再漂到后面的消息（收尾总结）下。延迟到收口同帧并入，展示下标
+    /// 全程稳定。
+    pending_archived: Vec<ChatMessage>,
     /// 本地命令（`!` / `!!`）的执行记录（只增不减）
     ///
     /// 与 `messages` 分离是刻意的：模型每轮由 core 重新装配历史
@@ -1646,6 +1654,7 @@ impl App {
             cursor_position: 0,
             messages: Vec::new(),
             archived_messages: Vec::new(),
+            pending_archived: Vec::new(),
             local_commands: Vec::new(),
             local_command_inflight: false,
             compaction_notices: Vec::new(),
@@ -2940,6 +2949,11 @@ impl App {
         self.current_output.clear();
         self.current_thinking.clear();
         self.stream_tool_preview.clear();
+        // 暂存的压缩归档**不在这里丢弃**：取消路径的引擎可能不再回投
+        // `MessagesSynced`，而暂存里的消息仍留在 `messages` 里照常显示；
+        // 下一次收口时 `flush_pending_archived` 会按「是否仍在历史里」剔除，
+        // 提前丢弃会让真正被压缩掉的消息永久消失。
+
         // 中断后仍可能留着未被消费的插话（本轮已不会有迭代边界去取它）。
         // 这里只把它们并进本端回显，让用户立刻看见「这条还在」；真正落进
         // 对话历史由随后的 `MessagesSynced` 统一收口（那时才不会被整体替换冲掉）。
@@ -6222,6 +6236,7 @@ impl App {
         self.messages.clear();
         self.sig_memo.borrow_mut().valid = false;
         self.archived_messages.clear();
+        self.pending_archived.clear();
         self.compaction_notices.clear();
         self.local_commands.clear();
         // 插话回显属于本端展示，清屏后不该继续挂在新对话上
@@ -6641,10 +6656,13 @@ impl App {
                 //
                 // 卡片 `msg_index` 是**展示下标**（`display_messages()` 的
                 // enumerate 口径，只数 user/assistant）：权威历史多出的 tool 行
-                // 与压缩摘要 system 都不计数，压缩前已归档的前缀又原样排在
-                // `messages` 之前，所以保留段的下标天然不变，无需按 call_id
-                // 重新对齐。
+                // 与压缩摘要 system 都不计数。中途压缩会截掉前缀并可能改写保留段
+                // 内容，原来按创建时刻记下的下标不再保证指向发起该调用的消息，
+                // 故同步后按 `call_id` 对齐到权威历史（及本轮并入的归档）里的
+                // assistant.tool_calls，避免旧卡片漂到收尾总结消息下面。
                 self.messages = msgs;
+                self.flush_pending_archived();
+                self.remap_card_indices_to_display();
                 self.sig_memo.borrow_mut().valid = false;
                 // 压缩状态跨轮回存：引擎本轮结束已把最新快照发布到槽里，
                 // 下一轮 `submit_message` 再灌回新引擎。若不取回，下一轮
@@ -6672,10 +6690,11 @@ impl App {
             }
             AppEvent::MessagesArchived(dropped) => {
                 // 压缩裁掉的旧消息只进展示归档：它们已经不在下一轮请求里，
-                // 但用户上滚时仍应看得见。追加在 messages 之前，保留段的
-                // 展示下标与滚动位置都不动。
-                self.archived_messages.extend(dropped);
-                // 压缩把实时消息挪进归档段后展示下标整体平移，单条展开的
+                // 但用户上滚时仍应看得见。先暂存，等本轮 `MessagesSynced`
+                // 收口、`messages` 真正去掉这批前缀时再并入归档（理由见
+                // `pending_archived` 字段注释）。
+                self.pending_archived.extend(dropped);
+                // 压缩把实时消息挪进归档段后展示下标可能整体平移，单条展开的
                 // 记账随之失效；统一收回「全部折叠」，避免展开到别的消息上。
                 self.expanded_thinking.clear();
             }
@@ -6711,12 +6730,16 @@ impl App {
                 // 旧前缀进归档（上滚可见），权威历史整体替换，压缩提示落
                 // compaction_notices（不随 messages 替换丢失）。
                 self.compact_inflight = false;
-                if !archived.is_empty() {
-                    self.archived_messages.extend(archived);
-                }
                 // 展示层只要真实对话；system（含摘要信封）留在历史里供下一轮
                 // `set_messages` 回填，不进入渲染。
                 self.messages = messages;
+                // 先去重暂存（必须用**替换后**的 messages 判定仍在历史里的项），
+                // 再并入本次手动压缩的归档前缀。
+                self.flush_pending_archived();
+                if !archived.is_empty() {
+                    self.archived_messages.extend(archived);
+                }
+                self.remap_card_indices_to_display();
                 self.sig_memo.borrow_mut().valid = false;
                 self.compaction_notices
                     .push(format!("⟳ 上下文已压缩：{before} → {after} 条消息"));
@@ -6805,6 +6828,7 @@ impl App {
                 }
                 // 换会话 = 换整套展示历史：上一个会话的压缩归档/提示不能带进来
                 self.archived_messages.clear();
+                self.pending_archived.clear();
                 self.compaction_notices.clear();
                 // 单条展开按「展示消息下标」记账，换会话后下标整体失效
                 self.expanded_thinking.clear();
@@ -6860,6 +6884,7 @@ impl App {
                 self.messages = messages;
                 self.sig_memo.borrow_mut().valid = false;
                 self.archived_messages.clear();
+                self.pending_archived.clear();
                 self.compaction_notices.clear();
                 self.local_commands.clear();
                 self.interjections.clear();
@@ -6961,6 +6986,7 @@ impl App {
                 self.messages = messages;
                 self.sig_memo.borrow_mut().valid = false;
                 self.archived_messages.clear();
+                self.pending_archived.clear();
                 self.compaction_notices.clear();
                 // 回滚换了整套历史：单条思考展开按展示下标记账，整体失效
                 self.expanded_thinking.clear();
@@ -6996,6 +7022,74 @@ impl App {
                     .push(ChatMessage::assistant(format!("[错误] {}", err)));
                 self.current_output.clear();
             }
+        }
+    }
+
+    /// 把暂存的压缩归档并入展示归档段（只在权威历史就位后调用）。
+    ///
+    /// 暂存里可能混入「其实仍在权威历史里」的消息（压缩收尾改写保留段后，
+    /// core 侧的移除判定偏保守）：这类消息再进归档就会与实时段重复、把展示
+    /// 下标推大。这里以 `messages` 现值为准做最后一次去重——仍在历史里的一律
+    /// 丢弃，只把真正消失的旧消息并进归档。
+    fn flush_pending_archived(&mut self) {
+        if self.pending_archived.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_archived);
+        let kept: Vec<ChatMessage> = pending
+            .into_iter()
+            .filter(|msg| {
+                !self.messages.iter().any(|m| {
+                    sinocode_core::agent::CompactionArchivedMsg::display_message_related(msg, m)
+                })
+            })
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        self.archived_messages.extend(kept);
+        // 归档段增长 = 展示下标整体平移，单条思考展开的记账随之失效。
+        self.expanded_thinking.clear();
+    }
+
+    /// 按展示序列重新对齐工具卡片的 `msg_index`（权威历史整体替换后必调）。
+    ///
+    /// `msg_index` 是**展示下标**（`display_messages()` 的 enumerate 口径，只数
+    /// user/assistant）。卡片创建时记的是「当时最后一条展示消息」，中途压缩会
+    /// 截掉历史前缀、压缩收尾还可能改写保留段正文，创建时刻的下标就不再指向
+    /// 发起该调用的 assistant 消息——卡片会漂到后面的消息（实测：收尾
+    /// `<summary-start>` 总结下凭空出现一次 `search_files` 调用）。
+    ///
+    /// 权威历史里 `assistant.tool_calls[].id` 是会话唯一键，这里按它精确对齐；
+    /// 对不上的（提升前被中断、压缩裁掉了发起消息）落到展示序列之外，渲染层
+    /// 不画，绝不误挂到别的消息下。
+    fn remap_card_indices_to_display(&mut self) {
+        if self.tool_calls.is_empty() {
+            return;
+        }
+        let mut index_by_call: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut display_idx = 0usize;
+        for msg in self.archived_messages.iter().chain(self.messages.iter()) {
+            if msg.role != "user" && msg.role != "assistant" {
+                continue;
+            }
+            if sinocode_core::agent::is_agent_injected_user_message(msg)
+                || is_local_display_message(msg)
+            {
+                continue;
+            }
+            let idx = display_idx;
+            display_idx += 1;
+            for tc in msg.tool_calls.iter().flatten() {
+                if !tc.id.is_empty() {
+                    index_by_call.insert(tc.id.clone(), idx);
+                }
+            }
+        }
+        let outside = display_idx;
+        for card in &mut self.tool_calls {
+            card.msg_index = index_by_call.get(&card.call_id).copied().unwrap_or(outside);
         }
     }
 
