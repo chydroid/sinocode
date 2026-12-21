@@ -2594,7 +2594,12 @@ impl App {
         }
         let next = self.queue().pop_front();
         if let Some(next) = next {
+            self.clear_input_selection();
             self.input = next;
+            // cursor_position 是字节偏移：队列项长度与旧草稿不同，不同步会让
+            // insert_char 的 self.input.insert(cursor_position, c) 落在非字符边界
+            // 或越界 panic（recall_follow_up 同款口径）。
+            self.cursor_position = self.input.len();
             self.send_message(tx.clone());
         }
     }

@@ -4298,7 +4298,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           )}
       </div>
 
-      {/* 会话标签右键菜单（导出会话 + 归档 + 停止生成） */}
+      {/* 会话标签右键菜单（归档 + 停止生成 / 导出 / 关闭会话）
+          样式与标题栏「工具 / 帮助」菜单保持一致：text-xs 菜单项、w-3.5 图标、
+          px-3.5 py-2、h-px 分隔线。 */}
       {tabContextMenu && (() => {
         const target = tabContextMenu.session;
         const targetIdx = sessions.findIndex((s) => s.id === target.id);
@@ -4308,6 +4310,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         const archivableLeft = leftTabs.filter(
           (s) => !isTabRunning(s.id) && backendSessionIdOf(s)
         );
+        // 关闭会话：至少保留一个标签，且运行中的标签不能关闭（与标签上的 X 按钮同口径）
+        const canCloseTarget = sessions.length > 1 && !isTabRunning(target.id);
+        const menuItemClass =
+          "flex items-center gap-3 w-full px-3.5 py-2 text-left text-xs text-text hover:bg-surface-hover transition-colors";
+        const menuIconClass = "shrink-0 w-3.5 h-3.5";
         return (
         <>
           {/* 点击遮罩关闭菜单。遮罩 z-[59] / 菜单 z-[60]：TODO 进度条所在的
@@ -4324,72 +4331,99 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
             }}
           />
           <div
-            className="fixed z-[60] min-w-[220px] rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating py-1.5"
+            role="menu"
+            aria-label={t("chat.tab_menu.menu_label")}
+            className="fixed z-[60] min-w-[240px] max-w-[320px] rounded-xl border border-border bg-surface/95 backdrop-blur shadow-floating py-1.5"
             style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
           >
-            <div className="px-3 py-1.5 text-xs text-text-tertiary border-b border-border">
-              {t("chat.export.title").replace("{title}", target.title || "D")}
-            </div>
             {/* 停止生成选项 - 只要 agent 正在运行就显示（不限定 activeSessionId）*/}
             {agent.isRunning && (
               <button
+                role="menuitem"
                 onClick={(e) => {
                   e.stopPropagation();
                   handleStopInference();
                   setTabContextMenu(null);
                 }}
-                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-accent hover:bg-surface-hover transition-colors"
+                className={`${menuItemClass} text-accent`}
               >
-                <FiSquare className="w-4 h-4" />
+                <FiSquare className={`${menuIconClass} text-accent`} />
                 {t("chat.tab_menu.stop")}
               </button>
             )}
             {targetArchivable && (
               <button
+                role="menuitem"
                 onClick={(e) => {
                   e.stopPropagation();
                   setTabContextMenu(null);
                   void handleArchiveTabs([target]);
                 }}
-                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
+                className={menuItemClass}
               >
-                <FiArchive className="w-4 h-4 text-accent" />
+                <FiArchive className={menuIconClass} />
                 {t("chat.tab_menu.archive")}
               </button>
             )}
             {archivableLeft.length > 0 && (
               <button
+                role="menuitem"
                 onClick={(e) => {
                   e.stopPropagation();
                   setTabContextMenu(null);
                   void handleArchiveTabs(archivableLeft);
                 }}
-                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
+                className={menuItemClass}
               >
-                <FiArchive className="w-4 h-4 text-accent" />
+                <FiArchive className={menuIconClass} />
                 {t("chat.tab_menu.archive_left", { count: archivableLeft.length })}
               </button>
             )}
+            {/* 分隔线：上方归档菜单，下方导出菜单 */}
+            <div className="h-px bg-border my-1 mx-2" />
+            <div className="px-3.5 py-1 text-2xs text-text-tertiary truncate">
+              {t("chat.export.title").replace("{title}", target.title || "D")}
+            </div>
             <button
+              role="menuitem"
               onClick={(e) => {
                 e.stopPropagation();
                 handleExportTab(target, "html");
               }}
-              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
+              className={menuItemClass}
             >
-              <FiDownload className="w-4 h-4 text-accent" />
+              <FiDownload className={menuIconClass} />
               {t("chat.export.html")}
             </button>
             <button
+              role="menuitem"
               onClick={(e) => {
                 e.stopPropagation();
                 handleExportTab(target, "markdown");
               }}
-              className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-base text-text hover:bg-surface-hover transition-colors"
+              className={menuItemClass}
             >
-              <FiDownload className="w-4 h-4 text-accent" />
+              <FiDownload className={menuIconClass} />
               {t("chat.export.markdown")}
             </button>
+            {canCloseTarget && (
+              <>
+                {/* 分隔线：结束（关闭）会话固定放最下面一项 */}
+                <div className="h-px bg-border my-1 mx-2" />
+                <button
+                  role="menuitem"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTabContextMenu(null);
+                    handleCloseSession(target.id);
+                  }}
+                  className={menuItemClass}
+                >
+                  <FiX className={menuIconClass} />
+                  {t("chat.tab_menu.close")}
+                </button>
+              </>
+            )}
           </div>
         </>
         );

@@ -125,6 +125,10 @@ export default function Layout() {
     handlers: {
       "terminal.toggle": () =>
         window.dispatchEvent(new CustomEvent("sinocode:toggle-terminal")),
+      // withDefaults:false 下没有 handler 的默认动作会被 useHotkeys 直接跳过；
+      // Ctrl+T 折叠思考的硬编码监听已移除，必须在此显式接管，否则出厂默认键位失灵。
+      "chat.toggleThinking": () =>
+        window.dispatchEvent(new CustomEvent("sinocode:toggle-thinking")),
     },
   });
 

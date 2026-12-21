@@ -220,6 +220,8 @@ const zhCN = {
   "chat.tab_menu.stop_tooltip": "停止当前会话的生成任务",
   "chat.tab_menu.archive": "归档本对话",
   "chat.tab_menu.archive_left": "归档本对话左侧的全部对话（{count}）",
+  "chat.tab_menu.close": "关闭会话",
+  "chat.tab_menu.menu_label": "会话操作",
   "chat.archive.done": "已归档 {count} 个对话，可在对话历史中重新打开",
   "chat.archive.failed": "归档失败",
   "chat.archive.none": "左侧没有可归档的对话",

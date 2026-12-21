@@ -3730,3 +3730,29 @@ fn subagent_panel_sits_between_input_and_status_bar() {
     let (after, _) = render(&mut a, 80, 24);
     assert_eq!(after, before, "没有正在工作的子代理时应恢复原状");
 }
+
+/// drain_follow_up 覆盖草稿后必须把光标同步到新 input 末尾（tui.rs:2595-2604 回归）。
+///
+/// 若 send_message 因「本地命令在途」提前返回（该分支不清 input），旧代码保留的
+/// 旧草稿光标会超出新 input 的字节长度，下一次 insert_char 的
+/// self.input.insert(cursor_position, c) 会 panic。
+#[tokio::test]
+async fn drain_follow_up_syncs_cursor_after_overwriting_input() {
+    let mut app = app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.input = "这是一段尚未发送的长草稿".to_string();
+    app.cursor_position = app.input.len();
+    app.local_command_inflight = true; // send_message 提前返回，不清空 input
+    app.queue_push("短".to_string());
+    app.is_generating = false;
+
+    app.drain_follow_up(&tx);
+
+    assert_eq!(app.input, "短", "队列消息应覆盖草稿");
+    assert_eq!(
+        app.cursor_position,
+        app.input.len(),
+        "光标必须跟随新 input，否则下一次 insert_char 越界 panic"
+    );
+    app.insert_char('中'); // 证明修复后插入不 panic
+}

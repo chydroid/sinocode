@@ -409,6 +409,74 @@ describe("ChatPanel 标签归档", () => {
     expect(screen.getByLabelText("新对话")).toBeTruthy();
   });
 
+  it("右键菜单样式与标题栏菜单一致：紧凑字号/图标、归档与导出间有分隔线、关闭会话在最下面一项", async () => {
+    const { rerenderWith } = renderPanel({
+      agent: makeAgent(),
+      loadedSession: makeSessionDetail(SESSION_C, "会话C"),
+      onSessionLoaded: vi.fn(),
+    });
+    await waitTabs(["会话A", "会话B", "会话C"]);
+    rerenderWith(null);
+
+    fireEvent.contextMenu(screen.getByLabelText("会话B"));
+    const menu = screen.getByRole("menu");
+    // 与 TitleBar 的 MenuItem 一致：text-xs 菜单项、w-3.5 图标
+    const archiveItem = screen.getByText("归档本对话");
+    expect(archiveItem.className).toContain("text-xs");
+    expect(archiveItem.querySelector("svg")?.getAttribute("class") ?? "").toContain("w-3.5");
+    const exportHtml = screen.getByText("导出为 HTML");
+    expect(exportHtml.className).toContain("text-xs");
+    // 分隔线：归档与导出之间恰好一条（上方归档、下方导出）
+    const dividers = Array.from(menu.children).filter(
+      (el) => el.tagName === "DIV" && el.className.includes("h-px")
+    );
+    expect(dividers).toHaveLength(2);
+    expect(
+      archiveItem.compareDocumentPosition(dividers[0]) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      dividers[0].compareDocumentPosition(exportHtml) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    // 关闭会话固定为菜单最后一项，且位于导出菜单之下
+    const closeItem = screen.getByText("关闭会话");
+    expect(menu.lastElementChild).toBe(closeItem);
+    expect(
+      exportHtml.compareDocumentPosition(closeItem) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
+  it("关闭会话：点击最后一项后移除标签，仅剩一个标签时不显示", async () => {
+    const { rerenderWith } = renderPanel({
+      agent: makeAgent(),
+      loadedSession: makeSessionDetail(SESSION_C, "会话C"),
+      onSessionLoaded: vi.fn(),
+    });
+    await waitTabs(["会话A", "会话B", "会话C"]);
+    rerenderWith(null);
+
+    fireEvent.contextMenu(screen.getByLabelText("会话B"));
+    fireEvent.click(screen.getByText("关闭会话"));
+    await waitFor(() => {
+      expect(screen.queryByLabelText("会话B")).toBeNull();
+    });
+    expect(screen.getByLabelText("会话A")).toBeTruthy();
+    expect(screen.getByLabelText("会话C")).toBeTruthy();
+  });
+
+  it("只剩一个标签时右键菜单不显示关闭会话", async () => {
+    localStorage.setItem("sinocode:openSessions", JSON.stringify([SESSION_B]));
+    const { rerenderWith } = renderPanel({
+      agent: makeAgent(),
+      loadedSession: makeSessionDetail(SESSION_B, "会话B"),
+      onSessionLoaded: vi.fn(),
+    });
+    await waitTabs(["会话B"]);
+    rerenderWith(null);
+
+    fireEvent.contextMenu(screen.getByLabelText("会话B"));
+    expect(screen.queryByText("关闭会话")).toBeNull();
+  });
+
   it("右键菜单层级高于 TODO 进度条：菜单 z-[60] > Toast 容器根层级 z-50", async () => {
     const { rerenderWith } = renderPanel({
       agent: makeAgent(),

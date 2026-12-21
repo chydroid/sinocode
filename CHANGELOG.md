@@ -1,3 +1,23 @@
+## [1.0.677] — 2026-12-21
+
+### 修复：全面 Bug 审计（4 项确认 bug）
+
+本轮经 4 个并行子代理非重叠广扫 + 主会话按 `文件:行号` 独立复核，只修能构造可达触发场景的确凿 bug，存疑/设计取舍项仅记录不改（详见 `docs/bug-audit-2026-12-21.md`，该文件按仓库惯例 gitignore 不入库）。
+
+**修复项**：
+
+- **GUI Ctrl+T 出厂键位失灵**（`gui/src/components/Layout.tsx`）：`useHotkeys({ withDefaults: false })` 的 handlers 缺 `chat.toggleThinking`，而 `useHotkeys.ts:101` 对「无 handler + 非改绑 + withDefaults=false」直接跳过——Ctrl+T 折叠思考的硬编码监听已删，出厂键位完全失效。补 handler 派发 `sinocode:toggle-thinking`。
+- **渠道密钥被抹空**（`gui/src-tauri/src/config_store.rs`）：`commit_delta_at` 的 `delta.is_empty()` 早退分支直接返回磁盘重读后的 `after`，跳过 `hydrate_secrets`，把内存里已回填的渠道密钥抹成空串（设置页密钥框变空、渠道桥拿空 secret 不重启桥）。早退分支补齐回填。
+- **整轮记忆注入归零**（`crates/sinocode-core/src/persistent_memory.rs`）：只读检索路径 `inject_context_budgeted` 用 `increment_reference(id)?` 更新统计副产物，记忆库只读/磁盘满/SQLITE_BUSY 时把整次检索拖成 Err，调用方 `Err(e) => None` 令本轮记忆注入归零。降级为 best-effort + `debug!`。
+- **TUI 光标越界 panic**（`crates/sinocode-cli/src/tui.rs`）：`drain_follow_up` 覆盖 `input` 未同步 `cursor_position`（字节偏移）；本地命令在途等分支提前返回不清 input，旧草稿光标超出新 input 长度，下一次 `insert_char` 越界 panic。覆盖前清选区、覆盖后同步光标到末尾。
+
+**验证**：
+
+- 靶向回归测试 4 项全绿：CLI 行为测试 `drain_follow_up_syncs_cursor_after_overwriting_input`、core 契约 `inject_context_reference_count_is_best_effort`、src-tauri 契约 `noop_mutation_hydrates_secrets`、GUI `LayoutViewSwitch.test.tsx` 更新 Ctrl+T 断言。
+- `cargo clippy -p sinocode-cli -p sinocode-core --all-targets -- -D warnings`：通过。
+- `cd gui && npm run typecheck`：通过；`npm test`：98 文件 / 927 用例通过（1 skipped）。
+- preflight 门禁（CI 同参 lint + Linux cfg + 接线/体积棘轮）：12 项全绿。
+
 ## [1.0.676] — 2026-12-21
 
 ### 新增：GUI 侧 Ctrl+T 折叠/展开思考内容（与 TUI 同源）+ 鼠标点击单独展开某条思考

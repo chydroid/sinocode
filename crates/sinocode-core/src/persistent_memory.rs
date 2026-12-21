@@ -1147,9 +1147,13 @@ impl PersistentMemoryStore {
             included.push((r.entry.id.clone(), truncated));
         }
 
-        // 引用计数只统计实际注入的条目
+        // 引用计数只统计实际注入的条目。这里是只读检索路径，引用计数只是统计副产物：
+        // 记忆库只读挂载 / 磁盘满 / SQLITE_BUSY 时不能让它把整次检索拖成 Err——
+        // 否则本轮记忆注入直接归零（调用方 Err(e) => None）。降级为 best-effort。
         for (id, _) in &included {
-            self.increment_reference(id)?;
+            if let Err(e) = self.increment_reference(id) {
+                debug!("更新记忆引用计数失败（不影响本次注入）: {}", e);
+            }
         }
         Ok(parts.join("\n"))
     }
@@ -2769,6 +2773,21 @@ mod tests {
         let stats = store.sync_from_markdown().unwrap();
         assert_eq!(stats.imported, 0, "已删除的章节不应被重新导入");
         assert_eq!(store.count().unwrap(), 0);
+    }
+
+    /// 只读检索路径的引用计数更新必须是 best-effort。
+    ///
+    /// 记忆库只读挂载 / 磁盘满 / SQLITE_BUSY 时 increment_reference 会 Err；
+    /// 若用 `?` 传播，整轮记忆注入直接归零（调用方 Err(e) => None）。源码契约锁定：
+    /// 调用点必须用 `if let Err` 降级而非 `?`。needle 拼接构造防自指。
+    #[test]
+    fn inject_context_reference_count_is_best_effort() {
+        let src = include_str!("persistent_memory.rs");
+        let guarded = concat!("if let Err(e) = self.", "increment_reference(id) {");
+        assert!(
+            src.contains(guarded),
+            "引用计数更新必须用 if let Err 降级，不得用 ? 传播错误"
+        );
     }
 
     #[test]

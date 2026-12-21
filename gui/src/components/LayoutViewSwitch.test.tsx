@@ -224,13 +224,13 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
     );
   });
 
-  it("符号搜索快捷键改为 Ctrl+Shift+O（原 Ctrl+T 让位给思考折叠），Ctrl+T 不再打开符号搜索", async () => {
+  it("符号搜索快捷键改为 Ctrl+Shift+O，Ctrl+T 由 useHotkeys 接管派发思考开关", async () => {
     renderLayout();
     await act(async () => {});
 
     // Ctrl+Shift+O 打开符号搜索输入框（SymbolSearch 真实组件不被 mock 时才会出现；
     // 本测试 mock 了 SymbolSearch 为 null，改为验证事件接线：Layout 监听 keydown 后
-    // 展示状态切换无异常，且 Ctrl+T 不再被 Layout 拦截为符号搜索）
+    // 展示状态切换无异常）
     const event = new KeyboardEvent("keydown", {
       key: "o",
       code: "KeyO",
@@ -243,6 +243,12 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
     await act(async () => {});
     expect(event.defaultPrevented).toBe(true);
 
+    // 回归点：withDefaults:false 下 Ctrl+T 必须在 Layout 显式挂 handler，否则
+    // useHotkeys 第 101 行 `if (!handler && !isCustom && !withDefaults) continue`
+    // 直接跳过——出厂默认键位失灵。修复后命中 handler 会 preventDefault 并派发
+    // sinocode:toggle-thinking；Layout 的硬编码监听不再把它当符号搜索。
+    const toggleThinking = vi.fn();
+    window.addEventListener("sinocode:toggle-thinking", toggleThinking);
     const ctrlT = new KeyboardEvent("keydown", {
       key: "t",
       code: "KeyT",
@@ -252,8 +258,9 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
     });
     window.dispatchEvent(ctrlT);
     await act(async () => {});
-    // Layout 的硬编码符号搜索监听不得再拦截 Ctrl+T（由 useHotkeys 派发思考开关）
-    expect(ctrlT.defaultPrevented).toBe(false);
+    window.removeEventListener("sinocode:toggle-thinking", toggleThinking);
+    expect(ctrlT.defaultPrevented).toBe(true);
+    expect(toggleThinking).toHaveBeenCalledTimes(1);
   });
 
   it("仪表盘打开时点「插件管理」：关掉仪表盘且插件管理 Tab 打开", async () => {

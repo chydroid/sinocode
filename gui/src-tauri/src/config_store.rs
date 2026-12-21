@@ -182,7 +182,12 @@ where
         // 本次修改没有产生任何字段变化（例如重复写入同值）：不碰文件，
         // 免得无谓触发其他窗口的配置热重载。
         tracing::debug!("配置保存：本次修改无字段变化，跳过写盘");
-        return Ok(after.clone());
+        // 即便没有字段变化，after 也可能来自磁盘重读（密钥字段落盘时被剥离为空串）。
+        // 直接返回会把内存里已 hydrate 的渠道密钥抹成空串：设置页密钥框变空、
+        // 渠道桥拿空 secret 判定凭证未变而不重启桥。与普通路径一致，回填后再返回。
+        let mut unchanged = after.clone();
+        crate::secret_store::hydrate_secrets(&mut unchanged);
+        return Ok(unchanged);
     }
 
     if let Some(dir) = user_config_path.parent() {
@@ -376,6 +381,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 无字段变化的早退分支必须回填密钥。
+    ///
+    /// 无法端到端构造（依赖系统凭据库），走源码契约：确认 hydrate_secrets 位于
+    /// delta.is_empty() 早退分支内。needle 拼接构造防自指（include_str! 含本测试）。
+    #[test]
+    fn noop_mutation_hydrates_secrets() {
+        let src = include_str!("config_store.rs");
+        let hydrate = concat!("crate::secret_store::", "hydrate_secrets(&mut unchanged)");
+        let early = "if delta.is_empty() {";
+        let early_pos = src.find(early).expect("早退分支存在");
+        let hydrate_pos = src.find(hydrate).expect("早退分支内必须回填密钥");
+        assert!(
+            hydrate_pos > early_pos && hydrate_pos < early_pos + 700,
+            "hydrate_secrets 必须位于 delta.is_empty() 早退分支内"
+        );
+    }
 
     /// 每个用例独立目录：并发的 `cargo test` 与残留不会互相干扰
     fn test_dir(tag: &str) -> PathBuf {

@@ -222,6 +222,8 @@ const en: TranslationDict = {
   "chat.tab_menu.stop_tooltip": "Stop the current session's generation task",
   "chat.tab_menu.archive": "Archive This Conversation",
   "chat.tab_menu.archive_left": "Archive All Conversations to the Left ({count})",
+  "chat.tab_menu.close": "Close Conversation",
+  "chat.tab_menu.menu_label": "Conversation Actions",
   "chat.archive.done": "Archived {count} conversation(s); reopen them from History",
   "chat.archive.failed": "Archive failed",
   "chat.archive.none": "No archivable conversations on the left",
