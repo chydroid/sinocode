@@ -7686,6 +7686,38 @@ async fn ctrl_enter_interjects_while_generating() {
     sinocode_core::soft_interrupt::clear_session(&sid);
 }
 
+/// 回复流式进行中插话：core 先提交在飞回复、下一个迭代边界才注入插话，
+/// 锚点必须为这条回复留位（+1），否则气泡会画到回复之前。
+#[tokio::test]
+async fn interject_anchor_reserves_slot_for_inflight_reply() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let sid = interject_session("inflight-anchor");
+    sinocode_core::soft_interrupt::clear_session(&sid);
+    app.session_id = Some(sid.clone());
+    app.messages.push(ChatMessage::user("原始需求"));
+    app.is_generating = true;
+    // 推理开始：回复在飞、尚未落进 messages
+    app.handle_app_event(AppEvent::InferenceStarted);
+    assert!(app.reply_in_flight, "InferenceStarted 应标记回复在飞");
+    app.input = "插一句：先别动公开 API".to_string();
+    app.cursor_position = app.input.len();
+
+    app.handle_key_event(ctrl(KeyCode::Enter), &tx);
+    let echo = app.interjections.last().expect("应回显插话");
+    assert_eq!(
+        echo.anchor, 2,
+        "锚点要为在飞回复留位（1 条已展示 + 1 条在飞）"
+    );
+
+    // 回复定稿：标记复位，展示下标随之推进
+    app.current_output.push_str("第一条回复");
+    app.handle_app_event(AppEvent::StreamDone);
+    assert!(!app.reply_in_flight, "StreamDone 落定回复后应复位");
+    assert_eq!(app.display_message_count(), 2);
+    sinocode_core::soft_interrupt::clear_session(&sid);
+}
+
 // ── 排队指令「升级」为插话（空输入按 Ctrl+Enter / Ctrl+X → Ctrl+S）─────────
 // 输入框标题承诺「排队 N 条…按 Ctrl+Enter 立即以插话形式发送」，而按 Enter
 // 排队后输入框已清空。此前 interject_message 只读输入框并提前 return，用户
@@ -7725,7 +7757,7 @@ async fn ctrl_enter_interjects_oldest_queued_message_when_input_empty() {
     assert!(
         app.interjections
             .iter()
-            .any(|s| s == "先插话：改用 TypeScript"),
+            .any(|e| e.text == "先插话：改用 TypeScript"),
         "本端必须回显排队来源的插话原话"
     );
     assert!(app.is_generating, "插话不得打断当前任务");
@@ -7749,7 +7781,7 @@ async fn interject_chord_interjects_oldest_queued_message_when_input_empty() {
     assert!(app
         .interjections
         .iter()
-        .any(|s| s == "先插话：改用 TypeScript"));
+        .any(|e| e.text == "先插话：改用 TypeScript"));
     sinocode_core::soft_interrupt::clear_session(&sid);
 }
 
@@ -8138,7 +8170,7 @@ async fn stop_generation_preserves_unconsumed_interjections() {
     );
     // 停止当下先保住本端回显（此刻权威历史还没到，写 messages 会被覆盖）
     assert!(
-        app.interjections.iter().any(|s| s == "别忘了跑测试"),
+        app.interjections.iter().any(|e| e.text == "别忘了跑测试"),
         "停止后插话必须仍可见，不能静默消失"
     );
 
@@ -8151,7 +8183,7 @@ async fn stop_generation_preserves_unconsumed_interjections() {
         "权威历史到达后，未及注入的插话要落进对话历史"
     );
     assert!(
-        !app.interjections.iter().any(|s| s == "别忘了跑测试"),
+        !app.interjections.iter().any(|e| e.text == "别忘了跑测试"),
         "已落进历史后，尾部临时回显应撤掉（避免重复）"
     );
     sinocode_core::soft_interrupt::clear_session(&sid);
@@ -8205,7 +8237,16 @@ async fn finalize_interjections_appends_only_unconsumed_ones() {
     // 两条插话：一条会被 core 消费（历史里有包装消息），一条残留队列
     let consumed = "已注入的插话";
     let leftover = "最后时刻才到、没人消费的插话";
-    app.interjections = vec![consumed.to_string(), leftover.to_string()];
+    app.interjections = vec![
+        InterjectionEcho {
+            text: consumed.to_string(),
+            anchor: 1,
+        },
+        InterjectionEcho {
+            text: leftover.to_string(),
+            anchor: 1,
+        },
+    ];
 
     let wrapped = sinocode_core::soft_interrupt::format_injected_message(&[
         sinocode_core::soft_interrupt::SoftInterrupt {

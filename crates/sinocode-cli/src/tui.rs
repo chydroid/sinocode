@@ -100,6 +100,11 @@ pub(crate) enum AppEvent {
         name: Option<String>,
         arguments: Option<String>,
     },
+    /// 推理开始（core 每次推理迭代发 `InferenceStart`）
+    ///
+    /// 只服务插话锚点：这次回复还在流、尚未落进 `messages`，此时插话的注入点
+    /// 在这条回复之后（见 `App::interject_message` 与 `build_live_tail`）。
+    InferenceStarted,
     /// 流式输出结束
     StreamDone,
     /// 流式输出错误
@@ -369,6 +374,19 @@ struct PendingApproval {
     respond: Option<tokio::sync::oneshot::Sender<TuiApproval>>,
 }
 
+/// 一条待落位的插话回显：用户原话 + 插入时的展示下标锚点。
+///
+/// `anchor` = 插话发生时已展示的消息条数（[`App::display_message_count`] 口径）：
+/// 历史段在渲染下标 `anchor` 的那条展示消息之前画出气泡，气泡停在用户说话的
+/// 那一刻，后续输出在它下面继续长（自然上移），不再钉在对话区最底部
+/// （2026-12-21 用户反馈）。锚点还没到位的（`anchor` 在实时段末尾之后）由
+/// 流式尾部兜底，等新消息落进历史即自动归位。
+#[derive(Debug, Clone)]
+struct InterjectionEcho {
+    text: String,
+    anchor: usize,
+}
+
 // =============================================================================
 // 应用状态
 // =============================================================================
@@ -470,8 +488,9 @@ struct ChatCacheKey {
     )>,
     /// 排队 follow-up 摘要：(条数, 总长)——排队消息在对话区可见，变动要触发重建
     queued: (usize, usize),
-    /// 本端插话回显摘要：(条数, 总长)——插话气泡在对话区可见，变动要触发重建
-    interjections: (usize, usize),
+    /// 本端插话回显摘要：(条数, 总字节, 锚点之和)——插话气泡在对话区可见，
+    /// 变动要触发重建
+    interjections: (usize, usize, usize),
     /// 本地命令记录摘要：(条数, 命令+输出总长)。`!` / `!!` 的记录渲染在对话区，
     /// 但内容变化不经 `messages`（`!!` 永不进请求），漏列会导致 `!!` 结果变
     /// 了而缓存键不变、对话区画的是上一轮的旧输出。
@@ -512,6 +531,9 @@ struct LiveHistoryKey {
     width: u16,
     /// 实时段首条展示消息的下标（= 归档段条数）：卡片挂靠位置由它换算
     msg_index_base: usize,
+    /// 本端插话回显摘要：(条数, 总字节, 锚点之和)——回显气泡按锚点画在历史段
+    /// 里，漏列会让新插话不落位、清掉回显后历史段仍挂着旧气泡
+    interjections: (usize, usize, usize),
 }
 
 /// 对话区内容缓存：签名 + 上次构建的文档
@@ -771,6 +793,10 @@ pub struct App {
     current_thinking: String,
     /// 是否正在推理中
     is_generating: bool,
+    /// 是否有一次推理回复在飞（`InferenceStarted` 已到、回复还没落进 `messages`）
+    ///
+    /// 插话锚点据此 +1：core 先在历史里提交这条回复，下一个迭代边界才注入插话。
+    reply_in_flight: bool,
     /// 后台推理任务句柄（用于检测 panic 避免"幽灵 panic"）
     inference_task: Option<tokio::task::JoinHandle<()>>,
     /// 等待用户回答的审批请求（同一时刻至多一个，后台循环会挂起等待）
@@ -795,7 +821,7 @@ pub struct App {
     /// 指令 + 兜底），展示层按注入标记跳过、不能原样渲染。这里只存用户原话，
     /// 按普通用户气泡画出来——插话者必须看得见自己说了什么，否则会怀疑
     /// 「是不是没发出去」。与 `local_commands` 同属本端展示，换会话/清屏清空。
-    interjections: Vec<String>,
+    interjections: Vec<InterjectionEcho>,
     /// 剪切环：`Ctrl+K` / `Ctrl+U` / `Ctrl+W` 剪掉的片段，`Ctrl+Y` 取回最近一条
     kill_ring: tui_edit::KillRing,
     /// 上一次 Ctrl+Y 插入的片段范围与剪切环下标（Alt+Y 轮换粘贴用）。
@@ -1630,6 +1656,7 @@ impl App {
             current_output: String::new(),
             current_thinking: String::new(),
             is_generating: false,
+            reply_in_flight: false,
             inference_task: None,
             pending_approval: None,
             follow_ups: Arc::new(Mutex::new(VecDeque::new())),
@@ -1750,7 +1777,7 @@ impl App {
                     status: AppStatus::Idle,
                     turn_summary: None,
                     queued: (0, 0),
-                    interjections: (0, 0),
+                    interjections: (0, 0, 0),
                     local_commands: (0, 0),
                     theme_light: false,
                     // 与 App 自身的初始态同源（上方字段初始化处）：并发会话
@@ -2306,8 +2333,16 @@ impl App {
             false,
             sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
         );
-        // 本端回显：插话者的原话必须看得见（权威历史里只是给模型的包装协议文本）
-        self.interjections.push(text);
+        // 本端回显：插话者的原话必须看得见（权威历史里只是给模型的包装协议文本）。
+        // 锚点记下插入时已展示的消息条数：气泡画在那个位置，后续输出在它下面
+        // 继续长、自然上移，而不是一直钉在对话区最底。
+        let mut anchor = self.display_message_count();
+        if self.reply_in_flight {
+            // 当前回复还在流（尚未落进 messages）：core 先提交它、下一个迭代
+            // 边界才注入插话，气泡应排在这条回复之后。
+            anchor += 1;
+        }
+        self.interjections.push(InterjectionEcho { text, anchor });
         self.status_flash = Some(if from_queue {
             "已将排队指令插话：将在下一个安全点注入当前任务".to_string()
         } else {
@@ -2432,6 +2467,7 @@ impl App {
         }
         self.messages.push(ChatMessage::user(&user_message));
         self.is_generating = true;
+        self.reply_in_flight = false;
         self.status = AppStatus::Generating;
         self.turn_started_at = Some(std::time::Instant::now());
         self.turn_prompt_tokens = 0;
@@ -2598,14 +2634,16 @@ impl App {
         (q.len(), q.iter().map(|s| s.len()).sum())
     }
 
-    /// 插话回显的缓存签名：(条数, 总字节)
+    /// 插话回显的缓存签名：(条数, 总字节, 锚点之和)
     ///
     /// 与 [`Self::queue_signature`] 同形——插话气泡是对话区可见内容，
-    /// 新增一条必须让缓存失效，否则界面停在上一帧。
-    fn interjection_signature(&self) -> (usize, usize) {
+    /// 新增一条必须让缓存失效，否则界面停在上一帧。锚点入签名：同一个
+    /// 条数/正文长度下锚点不同，落位就不同（历史段 vs 流式尾部）。
+    fn interjection_signature(&self) -> (usize, usize, usize) {
         (
             self.interjections.len(),
-            self.interjections.iter().map(|s| s.len()).sum(),
+            self.interjections.iter().map(|e| e.text.len()).sum(),
+            self.interjections.iter().map(|e| e.anchor).sum(),
         )
     }
 
@@ -2714,6 +2752,7 @@ impl App {
         // 本轮已结束：子代理不可能还在工作（批次随轮收口）。清空是兜底——
         // 即便某个完成事件在收尾竞态里丢了，面板也不会永久留一行幽灵。
         self.subagents.clear();
+        self.reply_in_flight = false;
         let Some(started) = self.turn_started_at.take() else {
             return;
         };
@@ -2887,6 +2926,7 @@ impl App {
         self.finish_turn("已停止", false);
         self.abort_inference_task();
         self.is_generating = false;
+        self.reply_in_flight = false;
         self.status = AppStatus::Idle;
         // 取消后引擎不会再回投任何异步结果，在飞清单必须一并清空，否则下一轮
         // InferenceComplete 仍按「在飞」挂起，界面再次卡在 WaitingAsync。
@@ -2903,9 +2943,13 @@ impl App {
                 &sid,
                 sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
             );
+            let anchor = self.display_message_count();
             for it in &leftover {
-                if !self.interjections.contains(&it.content) {
-                    self.interjections.push(it.content.clone());
+                if !self.interjections.iter().any(|e| e.text == it.content) {
+                    self.interjections.push(InterjectionEcho {
+                        text: it.content.clone(),
+                        anchor,
+                    });
                 }
             }
             // 已接管为插话缓冲（随后随 MessagesSynced 落进历史），必须从 in-flight
@@ -2940,8 +2984,11 @@ impl App {
                 sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
             );
             for it in &leftover {
-                if !self.interjections.contains(&it.content) {
-                    self.interjections.push(it.content.clone());
+                if !self.interjections.iter().any(|e| e.text == it.content) {
+                    self.interjections.push(InterjectionEcho {
+                        text: it.content.clone(),
+                        anchor: self.display_message_count(),
+                    });
                 }
             }
             // 同上：内容已由本端接管并写入历史，in-flight 不结算会在重启后重复注入。
@@ -2966,7 +3013,8 @@ impl App {
 
         let pending = std::mem::take(&mut self.interjections);
         let mut appended = 0usize;
-        for text in pending {
+        for echo in pending {
+            let text = echo.text;
             let already = in_history.contains(&text)
                 || self
                     .messages
@@ -4405,6 +4453,7 @@ impl App {
             expanded_thinking: self.expanded_thinking_sig(),
             width,
             msg_index_base,
+            interjections: self.interjection_signature(),
         }
     }
 
@@ -6172,6 +6221,7 @@ impl App {
         self.local_commands.clear();
         // 插话回显属于本端展示，清屏后不该继续挂在新对话上
         self.interjections.clear();
+        self.reply_in_flight = false;
         self.current_output.clear();
         self.tool_calls.clear();
         self.focused_card = None;
@@ -6204,6 +6254,9 @@ impl App {
         // 底部，停着就恢复跟随；用户上滚过则保持原位，不被新输出拖走。
         self.adopt_bottom_if_at_bottom();
         match event {
+            AppEvent::InferenceStarted => {
+                self.reply_in_flight = true;
+            }
             AppEvent::StreamToken(token) => {
                 // 正文 token 不再清空思考区：思考要留到 StreamDone 时随
                 // assistant 消息落进历史，中途清掉就永远丢了（用户实测：
@@ -6305,6 +6358,7 @@ impl App {
                         assistant_msg.reasoning_content = Some(reasoning);
                     }
                     self.messages.push(assistant_msg);
+                    self.reply_in_flight = false;
 
                     // 如果有工具调用，需要执行工具并继续推理
                     // 但由于流式完成时工具调用参数可能不完整，
@@ -6486,6 +6540,7 @@ impl App {
                     self.messages.push(assistant_msg);
                 }
                 self.current_output.clear();
+                self.reply_in_flight = false;
                 if was_inflight {
                     // 挂起态：在飞任务未回填完，保持 WaitingAsync，本轮不收尾；
                     // is_generating 保持 true（后台批还在跑，用户不应发新消息）
@@ -6553,6 +6608,7 @@ impl App {
                 self.status = AppStatus::AwaitingApproval;
             }
             AppEvent::MessagesSynced(mut msgs) => {
+                self.reply_in_flight = false;
                 // 权威历史就位＝本轮引擎已收口（`MessagesSynced` 只在 run_turn
                 // 返回后发一次，异步收尾/放弃都发生在这之前）。若在飞清单仍有
                 // 条目，只能是完成事件丢失或 call_id 失配：这里强制清空并收尾，
@@ -6751,6 +6807,7 @@ impl App {
                 self.local_commands.clear();
                 // 插话回显同理：跨会话残留会让用户在新会话里看到自己没说过的话
                 self.interjections.clear();
+                self.reply_in_flight = false;
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
                 self.task_steps.clear();
                 self.task_current = 0;
@@ -6801,6 +6858,7 @@ impl App {
                 self.compaction_notices.clear();
                 self.local_commands.clear();
                 self.interjections.clear();
+                self.reply_in_flight = false;
                 self.task_steps.clear();
                 self.task_current = 0;
                 self.rebuild_tool_cards_from_messages();
@@ -6903,6 +6961,7 @@ impl App {
                 self.expanded_thinking.clear();
                 self.local_commands.clear();
                 self.interjections.clear();
+                self.reply_in_flight = false;
                 self.task_steps.clear();
                 self.task_current = 0;
                 self.rebuild_tool_cards_from_messages();
@@ -6927,6 +6986,7 @@ impl App {
                 self.current_thinking.clear();
                 self.status = AppStatus::Error;
                 self.is_generating = false;
+                self.reply_in_flight = false;
                 self.messages
                     .push(ChatMessage::assistant(format!("[错误] {}", err)));
                 self.current_output.clear();

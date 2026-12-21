@@ -409,6 +409,7 @@ impl App {
         // 跨会话残留会让新会话里看到自己没执行过的命令/没说过的话。
         self.local_commands.clear();
         self.interjections.clear();
+        self.reply_in_flight = false;
         // /clear 与 /new 重置会话：上一份任务清单快照不再属于当前上下文
         self.task_steps.clear();
         self.task_current = 0;

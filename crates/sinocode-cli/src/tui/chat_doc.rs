@@ -194,6 +194,12 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
     let mut thinking_rows: Vec<(usize, usize)> = Vec::new();
 
     let mut display_idx = 0usize;
+    // 本端插话回显按锚点落位：`anchor` = 插话发生时已展示的消息条数，气泡画在
+    // 下标 `anchor` 的那条展示消息之前（= 上一条消息之后）。之后的输出在气泡
+    // 下面继续长、气泡随之上移；钉在流式尾部会一直停在对话区最底（2026-12-21
+    // 用户反馈）。锚点非降序（展示条数只增），按前缀消费、每条只画一次；锚点
+    // 还没到位的留给 `build_live_tail` 兜底。
+    let mut echoes = app.interjections.iter().peekable();
     for msg in &app.messages {
         if msg.role != "user" && msg.role != "assistant" {
             continue;
@@ -230,9 +236,18 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
             );
             continue;
         }
+        // 锚点落在这条消息之前的插话：画在它上面（= 上一条消息之后）
+        let g = msg_index_base + display_idx;
+        while let Some(echo) = echoes.peek() {
+            if echo.anchor > g {
+                break;
+            }
+            push_interject_rows(&echo.text, width, &app.theme, &mut lines);
+            echoes.next();
+        }
         push_message_rows(
             app,
-            msg_index_base + display_idx,
+            g,
             msg,
             width,
             &mut lines,
@@ -254,6 +269,10 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
 pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     let t = app.theme;
     let mut lines: Vec<CachedRow> = Vec::new();
+    // 下一条展示消息的下标（= 历史段已展示的条数）：尾部回显按它分前后两组落位。
+    let lane_base = display_message_count_in(&app.archived_messages);
+    let live_count = display_message_count_in(&app.messages);
+    let next_idx = lane_base + live_count;
 
     // 本地命令（`!` / `!!`）执行记录：只做本端展示，`!!` 永不进模型上下文。
     // 放在流式尾部最前——时间线上它们先于后续推理产出；`!` 的注入消息
@@ -288,6 +307,21 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
             ));
         }
         lines.push(CachedRow::empty());
+    }
+
+    // 本端插话回显（历史段之后、流式内容之前的那组）：锚点落在下一条展示消息
+    // 之前（`anchor < next_idx` 且被历史段画出，或 `anchor == next_idx`（历史
+    // 段为空时更早的锚点））——插话发生在即将/正在流式的回复之前，画在流式
+    // 内容之上，新 token 在气泡下面继续长、气泡随之自然上移。
+    // 锚点更靠后（`> next_idx`）的属于「回复进行中插话」：core 先提交该回复
+    // 再注入插话，由尾部下方那组画在流式内容之下。
+    if !app.interjections.is_empty() {
+        for echo in &app.interjections {
+            let in_history = live_count > 0 && echo.anchor < next_idx;
+            if !in_history && echo.anchor <= next_idx {
+                push_interject_rows(&echo.text, width, &t, &mut lines);
+            }
+        }
     }
 
     // 流式增量阶段的工具调用预览：参数还在拼装，正式卡片要等 StreamDone
@@ -345,23 +379,16 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
         }
     }
 
-    // 本端插话回显：用户按 Ctrl+X→Ctrl+S 注入运行中任务的原话。
-    // 权威历史里对应的是一条 `user_injected` 包装消息（`[用户补充信息]` + 指令），
-    // 展示层按注入标记跳过它，于是「我到底说了什么」只能靠这里画——否则插话
-    // 成功后对话区一片空白，用户会以为没发出去而重复发送。
-    for text in &app.interjections {
-        lines.push(CachedRow::styled(
-            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-            "  ⇢ 插话（已注入当前任务）".to_string(),
-        ));
-        for line in textutil::strip_ansi(text).lines() {
-            lines.extend(user_body_rows(
-                line,
-                width.saturating_sub(1),
-                Style::default().fg(t.user),
-            ));
+    // 本端插话回显里「锚点排在当前流式回复之后」的那组：用户是在这条回复
+    // 生成中途插的话，core 会先把它提交进历史、下一个迭代边界才注入插话，
+    // 所以气泡画在流式内容之下（回复定稿后锚点自动落进历史段/上一组）。
+    // 权威历史里对应的是 `user_injected` 包装消息（展示层跳过、不能原样渲染），
+    // 于是「我到底说了什么」只能靠这里画——否则插话成功后对话区一片空白，
+    // 用户会以为没发出去而重复发送。
+    for echo in &app.interjections {
+        if echo.anchor > next_idx {
+            push_interject_rows(&echo.text, width, &t, &mut lines);
         }
-        lines.push(CachedRow::empty());
     }
 
     // 排队中的 follow-up 消息（可见，Pi QueuedMessages 同款）：让用户看得见

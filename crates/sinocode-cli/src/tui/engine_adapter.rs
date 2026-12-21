@@ -272,6 +272,11 @@ async fn handle_event(
     pending_calls: &mut Vec<(String, String)>,
 ) -> bool {
     match ev {
+        // 推理边界：TUI 据此知道「有一次回复在飞、还没落进 messages」，
+        // 插话锚点要为它 +1，气泡排在该回复之后（见 App::interject_message）。
+        AgentStreamEvent::InferenceStart { .. } => {
+            let _ = tx.send(AppEvent::InferenceStarted);
+        }
         AgentStreamEvent::Token(t) => {
             *streamed_any = true;
             let _ = tx.send(AppEvent::StreamToken(t));
@@ -554,7 +559,7 @@ async fn handle_event(
             let _ = tx.send(AppEvent::InferenceError(msg));
         }
         AgentStreamEvent::Done { .. } => {}
-        // 其余事件（User / StateChanged / InferenceStart / IterationProgress /
+        // 其余事件（User / StateChanged / IterationProgress /
         // SessionStats / 计划审查 / 心跳 …）在 TUI 既有 AppEvent
         // 里没有对应展示项，静默忽略。TaskSteps / Subagent* 已单独回灌（见上）。
         _ => {}
@@ -1245,6 +1250,36 @@ mod tests {
                 panic!("期望 ApprovalRequired")
             }
         }
+    }
+
+    /// 推理边界要透出给 TUI：插话锚点靠它知道「回复在飞、还没落进 messages」。
+    #[tokio::test]
+    async fn inference_start_is_forwarded_for_interjection_anchor() {
+        let cancel = CancellationToken::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
+        let mut streamed = false;
+        let mut history = Vec::new();
+        let mut pending = None;
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        handle_event(
+            AgentStreamEvent::InferenceStart {
+                model_name: None,
+                iteration: 1,
+                created_at: None,
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(AppEvent::InferenceStarted)),
+            "InferenceStart 必须映射成 AppEvent::InferenceStarted"
+        );
     }
 
     /// 工具轮（has_tool_calls=true）只发 StreamDone，不发 InferenceComplete：

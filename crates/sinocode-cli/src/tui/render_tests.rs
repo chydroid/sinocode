@@ -3409,7 +3409,10 @@ fn interjection_is_visible_in_chat_area() {
     let mut a = app();
     a.messages.push(ChatMessage::user("原始需求"));
     a.is_generating = true;
-    a.interjections.push("方向不对，改用 Rust".to_string());
+    a.interjections.push(InterjectionEcho {
+        text: "方向不对，改用 Rust".to_string(),
+        anchor: 1,
+    });
     let (lines, _) = render(&mut a, 60, 24);
 
     // `squeezed` 去掉所有空白，故断言同样按去空白口径比对
@@ -3471,6 +3474,129 @@ fn injected_interjection_history_shows_original_text_only() {
             .count(),
         1,
         "同一句插话不得重复渲染: {lines:?}"
+    );
+}
+
+/// 锚定回显：插话后的输出继续增长时，气泡停在插入位置，不随尾部下移
+#[test]
+fn interjection_echo_anchors_to_insert_point_as_output_grows() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("原始需求"));
+    a.interjections.push(InterjectionEcho {
+        text: "先补约束：别动公开 API".to_string(),
+        anchor: 1,
+    });
+    a.is_generating = true;
+
+    // 还没有新消息落进历史：实时段兜底可见
+    let (lines, _) = render(&mut a, 70, 30);
+    assert!(
+        lines.iter().any(|l| squeezed(l).contains("⇢插话")),
+        "插话发出后立刻可见: {lines:?}"
+    );
+
+    // 模型回复落进历史：气泡画在原始需求之后、回复之前
+    a.messages.push(ChatMessage::assistant("收到，先看调用点"));
+    a.is_generating = false;
+    let (lines, _) = render(&mut a, 70, 30);
+    let bubble = lines
+        .iter()
+        .position(|l| squeezed(l).contains("⇢插话"))
+        .expect("气泡可见");
+    assert!(
+        lines
+            .iter()
+            .any(|l| squeezed(l).contains(&squeezed("先补约束：别动公开 API"))),
+        "插话原话必须可见: {lines:?}"
+    );
+    let user_row = lines
+        .iter()
+        .position(|l| squeezed(l) == "原始需求")
+        .expect("原始需求可见");
+    let reply_row = lines
+        .iter()
+        .position(|l| squeezed(l).contains(&squeezed("收到，先看调用点")))
+        .expect("回复可见");
+    assert!(
+        user_row < bubble && bubble < reply_row,
+        "气泡应落在插入点（原始需求之后、回复之前）: {lines:?}"
+    );
+
+    // 后续输出继续落进历史：气泡文档行号不动（在视口里随输出上滚）
+    a.messages
+        .push(ChatMessage::assistant("再补一段更长的输出"));
+    let (lines, _) = render(&mut a, 70, 30);
+    let bubble_after = lines
+        .iter()
+        .position(|l| squeezed(l).contains("⇢插话"))
+        .expect("气泡可见");
+    assert_eq!(
+        bubble, bubble_after,
+        "后续输出在气泡下方生长，气泡不得被顶到尾部: {lines:?}"
+    );
+}
+
+/// 回复流式进行中插话：core 先提交正在生成的回复、下一个迭代边界才注入插话，
+/// 气泡应排在这条回复之后；之后的流式输出在气泡下方增长，气泡不被顶回底部。
+#[test]
+fn interjection_echo_during_streaming_lands_after_inflight_reply() {
+    let mut a = app();
+    a.messages.push(ChatMessage::user("原始需求"));
+    a.is_generating = true;
+    // 回复在飞（InferenceStarted 已到、回复还没落进 messages）：锚点让位给该回复
+    a.reply_in_flight = true;
+    a.current_output.push_str("正在生成的第一条回复");
+    let anchor = a.display_message_count() + usize::from(a.reply_in_flight);
+    a.interjections.push(InterjectionEcho {
+        text: "等下再补一个要求".to_string(),
+        anchor,
+    });
+
+    // 流式期间：气泡画在流式回复之下
+    let (lines, _) = render(&mut a, 70, 30);
+    let bubble = lines
+        .iter()
+        .position(|l| squeezed(l).contains("⇢插话"))
+        .expect("气泡可见");
+    let streaming = lines
+        .iter()
+        .position(|l| squeezed(l).contains(&squeezed("正在生成的第一条回复")))
+        .expect("流式输出可见");
+    assert!(
+        streaming < bubble,
+        "回复进行中插话的气泡应排在流式回复之后: {lines:?}"
+    );
+
+    // 回复定稿落进历史：气泡紧跟这条回复
+    a.current_output.clear();
+    a.reply_in_flight = false;
+    a.messages
+        .push(ChatMessage::assistant("正在生成的第一条回复"));
+    let (lines, _) = render(&mut a, 70, 30);
+    let bubble = lines
+        .iter()
+        .position(|l| squeezed(l).contains("⇢插话"))
+        .expect("气泡可见");
+    let reply = lines
+        .iter()
+        .position(|l| squeezed(l) == squeezed("正在生成的第一条回复"))
+        .expect("回复可见");
+    assert!(reply < bubble, "气泡应排在该回复之后: {lines:?}");
+
+    // 下一条回复开始流式：气泡在新流式输出之上，新 token 在它下面长
+    a.current_output.push_str("第二条回复正在生成");
+    let (lines, _) = render(&mut a, 70, 30);
+    let bubble = lines
+        .iter()
+        .position(|l| squeezed(l).contains("⇢插话"))
+        .expect("气泡可见");
+    let streaming = lines
+        .iter()
+        .position(|l| squeezed(l).contains(&squeezed("第二条回复正在生成")))
+        .expect("下一条流式输出可见");
+    assert!(
+        bubble < streaming,
+        "气泡停在插入点、新输出在下方增长: {lines:?}"
     );
 }
 
