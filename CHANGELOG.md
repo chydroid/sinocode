@@ -1,5 +1,48 @@
 ## [Unreleased]
 
+### 修复：HTTP 文件接口补接 SandboxGuard 路径策略与审计
+
+**根因**（`crates/sinocode-server/src/handlers/files.rs`）：GUI 的 HTTP 文件读写接口
+（`get_file_tree` / `get_file_tree_post` / `read_file` / `write_file` / `edit_file`）
+只做 `validate_path_within_root` 的工作区包含检查，完全绕过工具执行路径的
+`SandboxGuard` 拒绝清单与审计——同一台机器上，模型经工具调用被拒绝的敏感路径，
+前端请求仍能读写。
+
+**修复**：新增 `absolute_sandbox_target` + `enforce_sandbox`，五个入口统一过
+`SandboxGuard` 路径判定，命中拒绝规则返回 403 并落审计记录。
+
+**回归测试**：`test_files_http_allowed_paths_pass_through_sandbox_guard`、
+`test_files_http_sandbox_denied_returns_forbidden_with_audit`。
+
+### 修复：空闲会话事件总线只增不减（session_router 映射与回放缓冲泄漏）
+
+**根因**（`crates/sinocode-server/src/session_router.rs`）：每个会话 id 的
+`SessionBus` 一经插入就永不回收——会话结束后其消息回放缓冲与订阅映射随长驻
+进程持续累积。
+
+**修复**：总线记录最后活跃时间（`touch` / `is_idle`），`bus_for` 插入新总线时
+按 TTL 清理空闲项（`prune_idle`），附件全部 `detach` 后立即回收；新增只读
+`bus_count` 供测试与观测。
+
+**回归测试**：`test_idle_buses_pruned_after_attachments_detach`、
+`test_bus_for_insert_prunes_idle_buses`。
+
+### 改进：编辑工具的 NFKC 模糊匹配改为流式实现（内存 O(needle)）
+
+**根因**（`crates/sinocode-tools/src/executor/write_edit.rs`）：`find_fuzzy_spans`
+先把整个文件归一化进 `expanded` / `text` / `origin` / `orig_byte` 四张表
+（1MB ASCII 实测峰值额外分配约 25MB），再在归一化文本上做子串查找，内存随
+文件大小线性放大。属性能取舍而非确定性 bug，但 10 万行文件上放大量已到不可
+接受。
+
+**修复**：改为流式归一化 + KMP 在线匹配 + 环形缓冲只保留最近 `needle.len()`
+个归一化字符的原文起止字节；连续纯空白以原文区间延迟重扫（O(1)）；行号随
+命中起点单调推进。归一化规则、行尾空白丢弃、NFKC 源区间映射、非重叠命中
+语义与旧实现逐字节等价。
+
+**回归测试**：`write_edit::fuzzy_stream_tests` 4 项（边缘用例 + 2000 组随机
+输入与旧参考实现逐字节比对 + 10 万行全角 1MB + 百万空白 run）。
+
 ### 修复：TUI 工具卡片被挂进结束总结（中途压缩导致展示下标漂移）
 
 **现象**（2026-12-21 用户实测）：一轮长任务结束时，最后的总结里多出一张工具调用卡片——

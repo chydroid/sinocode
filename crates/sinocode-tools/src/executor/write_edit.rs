@@ -1684,91 +1684,219 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
     prev[m]
 }
 
-/// NFKC 归一化后的文本及「归一化字符 → 原文字符」映射
-struct FuzzyText {
-    text: String,
-    /// `text` 中第 i 个字符来自原文第 `origin[i]` 个字符；末位是原文总字符数哨兵
-    origin: Vec<usize>,
-}
-
 /// NFKC 模糊匹配（P2）：全角字符、智能引号/破折号、特殊空格归一化，
 /// 统一换行为 LF 并剥离行尾空白。
 ///
 /// 归一化只用于**定位**；命中区间映射回原文坐标后直接拼接替换，
 /// 区间之外的字节（缩进、CRLF、BOM 等）完全不动——这是模糊匹配不误伤文件的底线。
+///
+/// # 流式实现（内存 O(needle)，不再随文件大小放大）
+///
+/// 旧实现先把整个文件归一化进 `expanded: Vec<(char, usize)>` + `text` +
+/// `origin` + `orig_byte` 四张表（1MB ASCII 实测峰值额外分配 25MB），再在
+/// 归一化文本上做子串查找。这里改为：
+/// - 按原文字符流式产生归一化字符（延迟行尾空白用「原文区间重扫」表示，O(1)）；
+/// - KMP 在线匹配，只保留最近 `needle.len()` 个归一化字符的原文起止字节
+///   （环形缓冲，O(needle)）；
+/// - 行号随命中起点单调推进，避免每命中一次重扫全文。
+///
+/// 命中结果与旧的「整文件归一化 + `str::find` 非重叠循环」逐字节等价：
+/// 归一化规则、行尾空白丢弃、NFKC 展开的源区间映射、非重叠匹配全部保持一致。
 fn find_fuzzy_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
-    let needle = fuzzy_normalize(old_str).text;
-    if needle.is_empty() {
+    let mut needle: Vec<char> = Vec::new();
+    stream_fuzzy_normalized(old_str, |ch, _, _| needle.push(ch));
+    let m = needle.len();
+    if m == 0 {
         return Vec::new();
     }
-    let haystack = fuzzy_normalize(content);
-    let orig_byte = char_byte_offsets(content);
-    let text = &haystack.text;
+
+    // KMP 前缀函数
+    let mut prefix = vec![0usize; m];
+    for i in 1..m {
+        let mut j = prefix[i - 1];
+        while j > 0 && needle[i] != needle[j] {
+            j = prefix[j - 1];
+        }
+        if needle[i] == needle[j] {
+            j += 1;
+        }
+        prefix[i] = j;
+    }
 
     let mut spans = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = text[from..].find(&needle) {
-        let start_byte = from + rel;
-        let end_byte = start_byte + needle.len();
-        let start_char = text[..start_byte].chars().count();
-        let end_char = text[..end_byte].chars().count();
-        let orig_start = haystack.origin[start_char];
-        let orig_end = haystack.origin[end_char - 1] + 1;
-        let start = orig_byte[orig_start];
-        let end = orig_byte[orig_end];
-        if end > start {
-            spans.push(EditSpan {
-                start,
-                end,
-                line: content[..start].matches('\n').count() + 1,
-            });
+    // 环形缓冲：最近 m 个归一化字符对应的原文 (start_byte, end_byte)
+    let mut ring: Vec<(usize, usize)> = vec![(0, 0); m];
+    let mut emitted = 0usize;
+    let mut matched = 0usize;
+    let mut line_scan_pos = 0usize;
+    let mut line_no = 1usize;
+
+    stream_fuzzy_normalized(content, |ch, src_start, src_end| {
+        let idx = emitted;
+        emitted += 1;
+        ring[idx % m] = (src_start, src_end);
+
+        while matched > 0 && needle[matched] != ch {
+            matched = prefix[matched - 1];
         }
-        from = end_byte;
-    }
+        if needle[matched] == ch {
+            matched += 1;
+        }
+        if matched == m {
+            let first = ring[(idx + 1) % m];
+            let last = ring[idx % m];
+            let start = first.0;
+            let end = last.1;
+            if end > start {
+                if start >= line_scan_pos {
+                    line_no += content[line_scan_pos..start].matches('\n').count();
+                    line_scan_pos = start;
+                } else {
+                    line_no = content[..start].matches('\n').count() + 1;
+                    line_scan_pos = start;
+                }
+                spans.push(EditSpan {
+                    start,
+                    end,
+                    line: line_no,
+                });
+            }
+            // 与旧 `from = end_byte` 一致：命中后从下一个归一化字符重新开始（非重叠）
+            matched = 0;
+        }
+    });
     spans
 }
 
-/// 逐字符 NFKC + 智能标点/特殊空格映射，并统一换行、剥离行尾空白。
-fn fuzzy_normalize(s: &str) -> FuzzyText {
+/// 对一个原文字符按旧 `fuzzy_normalize` 的单字符规则映射：
+/// `\r` 丢弃；ASCII 的 NFKC 与 [`map_fuzzy_char`] 均为恒等映射（快速路径）；
+/// 其它字符逐字符 NFKC 后再经 [`map_fuzzy_char`]。
+fn for_each_mapped<F: FnMut(char)>(c: char, mut f: F) {
     use unicode_normalization::UnicodeNormalization;
 
-    let mut expanded: Vec<(char, usize)> = Vec::with_capacity(s.len());
-    for (orig_idx, c) in s.chars().enumerate() {
-        // 与 Pi 一致：先归一到 LF。\r 直接丢弃（替换时由 EOL 适配重新写回）。
-        if c == '\r' {
-            continue;
+    if c == '\r' {
+        return;
+    }
+    if c.is_ascii() {
+        f(c);
+    } else {
+        for n in c.nfkc() {
+            f(map_fuzzy_char(n));
         }
-        // 逐字符 NFKC：兼容字符（全角、连字、带圈数字）可能展开成多个字符，
-        // 每个输出字符都回指同一个原字符。
-        for n in c.to_string().nfkc() {
-            expanded.push((map_fuzzy_char(n), orig_idx));
+    }
+}
+
+/// 流式归一化器：逐字符产出与旧 `fuzzy_normalize` 完全相同的字符序列，
+/// 并附带每个归一化字符对应的原文起止字节（用于命中区间回射）。
+struct FuzzyStream<'a, F: FnMut(char, usize, usize)> {
+    source: &'a str,
+    emit: F,
+    /// 当前原文字符的 NFKC 展开缓冲（复用，大小仅与单字符展开长度相关）
+    buf: Vec<char>,
+    /// 当前原文字符内尚未提交的空白字符（仅当该字符同时产出非空白/换行时使用）
+    local_ws: Vec<char>,
+    /// 上一个混合展开字符尾部的空白（不能整字符重扫，单独保存）
+    prefix: Vec<(char, usize, usize)>,
+    /// 连续「整个原字符只映射为空白」的原文区间，flush 时重扫
+    full: Option<(usize, usize)>,
+}
+
+impl<'a, F: FnMut(char, usize, usize)> FuzzyStream<'a, F> {
+    fn new(source: &'a str, emit: F) -> Self {
+        Self {
+            source,
+            emit,
+            buf: Vec::with_capacity(8),
+            local_ws: Vec::new(),
+            prefix: Vec::new(),
+            full: None,
         }
     }
 
-    // 行尾空白容忍：逐行剥掉行尾空格/制表符，换行本身保留。
-    let mut text = String::with_capacity(expanded.len());
-    let mut origin = Vec::with_capacity(expanded.len() + 1);
-    let mut pending: Vec<(char, usize)> = Vec::new();
-    for (c, orig_idx) in expanded {
-        match c {
-            ' ' | '\t' => pending.push((c, orig_idx)),
-            '\n' => {
-                pending.clear();
-                text.push('\n');
-                origin.push(orig_idx);
-            }
-            _ => {
-                for (pc, pidx) in pending.drain(..) {
-                    text.push(pc);
-                    origin.push(pidx);
-                }
-                text.push(c);
-                origin.push(orig_idx);
+    fn clear_pending(&mut self) {
+        self.prefix.clear();
+        self.full = None;
+    }
+
+    fn flush_pending(&mut self) {
+        for (ch, start, end) in self.prefix.drain(..) {
+            (self.emit)(ch, start, end);
+        }
+        if let Some((start, end)) = self.full.take() {
+            let source = self.source;
+            let emit = &mut self.emit;
+            for (rel, c) in source[start..end].char_indices() {
+                let abs = start + rel;
+                let cend = abs + c.len_utf8();
+                for_each_mapped(c, |m| emit(m, abs, cend));
             }
         }
     }
-    origin.push(s.chars().count());
-    FuzzyText { text, origin }
+
+    fn process_char(&mut self, c: char, byte: usize, end: usize) {
+        self.buf.clear();
+        for_each_mapped(c, |m| self.buf.push(m));
+        if self.buf.is_empty() {
+            return;
+        }
+
+        let mut had_non_ws = false;
+        let mut had_newline = false;
+        self.local_ws.clear();
+        for i in 0..self.buf.len() {
+            let ch = self.buf[i];
+            match ch {
+                ' ' | '\t' => self.local_ws.push(ch),
+                '\n' => {
+                    // 行尾空白随换行丢弃，换行本身保留
+                    self.clear_pending();
+                    self.local_ws.clear();
+                    (self.emit)('\n', byte, end);
+                    had_newline = true;
+                }
+                _ => {
+                    self.flush_pending();
+                    for wc in self.local_ws.drain(..) {
+                        (self.emit)(wc, byte, end);
+                    }
+                    (self.emit)(ch, byte, end);
+                    had_non_ws = true;
+                }
+            }
+        }
+
+        if self.local_ws.is_empty() {
+            return;
+        }
+        if had_non_ws || had_newline {
+            // 该原字符同时产生了非空白/换行输出：尾部空白不能整字符重扫
+            self.prefix.clear();
+            for wc in self.local_ws.drain(..) {
+                self.prefix.push((wc, byte, end));
+            }
+        } else {
+            // 整个字符只映射为空白：并入原文区间，flush 时按原文重扫
+            self.local_ws.clear();
+            let start = match self.full {
+                Some((s0, _)) => s0,
+                None => byte,
+            };
+            self.full = Some((start, end));
+        }
+    }
+}
+
+/// 流式产生与旧 `fuzzy_normalize(s).text` 完全相同的归一化字符序列；
+/// 每个字符附带其来源原文字符的 `[start_byte, end_byte)`。
+/// 文本结束时未提交的行尾空白直接丢弃（与旧实现一致）。
+fn stream_fuzzy_normalized<F>(s: &str, emit: F)
+where
+    F: FnMut(char, usize, usize),
+{
+    let mut stream = FuzzyStream::new(s, emit);
+    for (byte, c) in s.char_indices() {
+        stream.process_char(c, byte, byte + c.len_utf8());
+    }
 }
 
 /// 智能标点/特殊空格 → ASCII 等价物（NFKC 不覆盖这些码位）
@@ -1781,16 +1909,6 @@ fn map_fuzzy_char(c: char) -> char {
         '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
         other => other,
     }
-}
-
-/// 原文的「字符下标 → 字节偏移」表；末位是文本长度哨兵
-fn char_byte_offsets(s: &str) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(s.len().min(4096) + 1);
-    for (byte, _) in s.char_indices() {
-        offsets.push(byte);
-    }
-    offsets.push(s.len());
-    offsets
 }
 
 /// 整行空白容忍命中后的替换文本：逐行套用命中块各行的原缩进（替换行多于
@@ -2185,5 +2303,232 @@ mod scratch_note_tests {
                 "{p} 不应触发临时脚本提示"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fuzzy_stream_tests {
+    use super::*;
+    use unicode_normalization::UnicodeNormalization;
+
+    /// 旧实现的逐字复刻（仅测试用），作为流式实现的语义基准。
+    struct RefFuzzy {
+        text: String,
+        origin: Vec<usize>,
+    }
+
+    fn ref_fuzzy_normalize(s: &str) -> RefFuzzy {
+        let mut expanded: Vec<(char, usize)> = Vec::with_capacity(s.len());
+        for (orig_idx, c) in s.chars().enumerate() {
+            if c == '\r' {
+                continue;
+            }
+            for n in c.to_string().nfkc() {
+                expanded.push((map_fuzzy_char(n), orig_idx));
+            }
+        }
+        let mut text = String::with_capacity(expanded.len());
+        let mut origin = Vec::with_capacity(expanded.len() + 1);
+        let mut pending: Vec<(char, usize)> = Vec::new();
+        for (c, orig_idx) in expanded {
+            match c {
+                ' ' | '\t' => pending.push((c, orig_idx)),
+                '\n' => {
+                    pending.clear();
+                    text.push('\n');
+                    origin.push(orig_idx);
+                }
+                _ => {
+                    for (pc, pidx) in pending.drain(..) {
+                        text.push(pc);
+                        origin.push(pidx);
+                    }
+                    text.push(c);
+                    origin.push(orig_idx);
+                }
+            }
+        }
+        origin.push(s.chars().count());
+        RefFuzzy { text, origin }
+    }
+
+    fn ref_find_fuzzy_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
+        let needle = ref_fuzzy_normalize(old_str).text;
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let haystack = ref_fuzzy_normalize(content);
+        let mut orig_byte = Vec::with_capacity(content.len().min(4096) + 1);
+        for (byte, _) in content.char_indices() {
+            orig_byte.push(byte);
+        }
+        orig_byte.push(content.len());
+        let text = &haystack.text;
+        let mut spans = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = text[from..].find(&needle) {
+            let start_byte = from + rel;
+            let end_byte = start_byte + needle.len();
+            let start_char = text[..start_byte].chars().count();
+            let end_char = text[..end_byte].chars().count();
+            let orig_start = haystack.origin[start_char];
+            let orig_end = haystack.origin[end_char - 1] + 1;
+            let start = orig_byte[orig_start];
+            let end = orig_byte[orig_end];
+            if end > start {
+                spans.push(EditSpan {
+                    start,
+                    end,
+                    line: content[..start].matches('\n').count() + 1,
+                });
+            }
+            from = end_byte;
+        }
+        spans
+    }
+
+    fn span_tuples(spans: &[EditSpan]) -> Vec<(usize, usize, usize)> {
+        spans.iter().map(|s| (s.start, s.end, s.line)).collect()
+    }
+
+    fn assert_same(content: &str, old_str: &str) {
+        let got = find_fuzzy_spans(content, old_str);
+        let want = ref_find_fuzzy_spans(content, old_str);
+        assert_eq!(
+            span_tuples(&got),
+            span_tuples(&want),
+            "content={content:?} old={old_str:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_matches_reference_on_edge_cases() {
+        let cases = [
+            ("", ""),
+            ("abc", ""),
+            ("", "abc"),
+            ("   \t \r\n", " "),
+            ("abc   \t\nxyz", "abc"),
+            ("abc   \t\nxyz", "abc   "),
+            ("abc   \t\nxyz", "xyz"),
+            ("line1\r\nline2\r\n", "line1\nline2"),
+            ("line1\rline2\rline3", "line1line2line3"),
+            ("a  \r b", "a  b"),
+            ("a  \r b", "a b"),
+            ("\u{FF41}\u{FF42}\u{FF43} and abc", "abc"),
+            ("\u{201C}hi\u{201D} \u{2014} ok", "\"hi\" - ok"),
+            ("\u{FB03}x\u{FB03}", "ffi"),
+            ("\u{FB03}", "f"),
+            ("\u{FB03}\u{FB03}", "ffi"),
+            ("x\u{00A8}y", "x \u{0308}y"),
+            ("a\tb  \n c\t\n", "a\tb\n c"),
+            ("\u{3000}a\u{00A0}b", "a b"),
+            ("abc", "abc"),
+            ("aaaa", "aa"),
+            ("aabaaab", "aab"),
+            ("a\nb\nc\n", "b\nc"),
+            ("a\nb\nc", "c\n"),
+            ("trailing spaces only     ", "     "),
+            ("x     ", "x"),
+            ("x     y", "x     y"),
+            ("line with\u{2028}separator", "line with separator"),
+            (" \r ", " "),
+            ("x \r y", "x  y"),
+        ];
+        for (content, old) in cases {
+            assert_same(content, old);
+        }
+    }
+
+    #[test]
+    fn streaming_matches_reference_on_generated_inputs() {
+        let tokens = [
+            "a", "b", "c", " ", "\t", "\n", "\r\n", "\r", "\u{FF41}", "\u{FB03}", "\u{201C}",
+            "\u{201D}", "\u{3000}", "\u{00A8}", "中", "文", "1", "x  ", " \t",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let n = (next() % 40) as usize;
+            let mut content = String::new();
+            for _ in 0..n {
+                content.push_str(tokens[(next() as usize) % tokens.len()]);
+            }
+            let old = match next() % 3 {
+                0 => {
+                    let chars: Vec<char> = content.chars().collect();
+                    if chars.is_empty() {
+                        String::new()
+                    } else {
+                        let a = (next() as usize) % chars.len();
+                        let len = 1 + (next() as usize) % (chars.len() - a);
+                        chars[a..a + len].iter().collect()
+                    }
+                }
+                1 => {
+                    let m = (next() % 20) as usize;
+                    let mut s = String::new();
+                    for _ in 0..m {
+                        s.push_str(tokens[(next() as usize) % tokens.len()]);
+                    }
+                    s
+                }
+                _ => {
+                    let chars: Vec<char> = content.chars().collect();
+                    if chars.is_empty() {
+                        String::new()
+                    } else {
+                        let a = (next() as usize) % chars.len();
+                        let len = 1 + (next() as usize) % (chars.len() - a).min(12);
+                        chars[a..a + len]
+                            .iter()
+                            .map(|c| if *c == 'a' { 'b' } else { *c })
+                            .collect()
+                    }
+                }
+            };
+            assert_same(&content, &old);
+        }
+    }
+
+    #[test]
+    fn fuzzy_stream_handles_100k_line_fullwidth_input() {
+        // 10 万行全角文本（1MB）：ASCII old_str 只能走 NFKC 模糊层，每行都命中。
+        // 验证流式匹配在大量命中下区间/行号正确，且不因整文件归一化表或逐命中重扫退化。
+        let mut content = String::with_capacity(1_000_000);
+        for _ in 0..100_000 {
+            content.push_str("\u{FF41}\u{FF42}\u{FF43}\n"); // ａｂｃ\n
+        }
+        assert_eq!(content.len(), 1_000_000);
+        let t = std::time::Instant::now();
+        let spans = find_fuzzy_spans(&content, "abc");
+        let elapsed = t.elapsed();
+        assert_eq!(spans.len(), 100_000);
+        assert_eq!((spans[0].start, spans[0].end, spans[0].line), (0, 9, 1));
+        let last = spans.last().unwrap();
+        assert_eq!(last.line, 100_000);
+        assert_eq!(last.end, content.len() - 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "流式模糊匹配耗时异常: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn fuzzy_stream_defers_large_whitespace_runs_without_pending_growth() {
+        let spaces_only = " ".repeat(1_000_000);
+        assert!(find_fuzzy_spans(&spaces_only, "x").is_empty());
+
+        let mut content = " ".repeat(100_000);
+        content.push('x');
+        let spans = find_fuzzy_spans(&content, "x");
+        assert_eq!(span_tuples(&spans), vec![(100_000, 100_001, 1)]);
+        let spans = find_fuzzy_spans(&content, "   x");
+        assert_eq!(span_tuples(&spans), vec![(99_997, 100_001, 1)]);
     }
 }
