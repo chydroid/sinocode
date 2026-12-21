@@ -17,10 +17,12 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 /// 简单文本旋转动画帧
 const TEXT_SPINNER: &[&str] = &["|", "/", "-", "\\"];
 
-/// 思考进度指示器
+/// 进度指示器
 ///
 /// 在后台任务中运行，显示旋转动画，直到被停止。
-/// 显示格式: `🤖 思考中... ⠋`
+/// 显示格式: `<message> ⠋`（例如 `🤖 思考中... ⠋` / `命令执行中 ⠋`）
+/// 每次重绘前清整行，避免文案长度变化（如「执行工具 read_file 中」→「思考中」）
+/// 留下上一帧的尾字符。
 pub struct Spinner {
     /// 停止标志
     stopped: Arc<AtomicBool>,
@@ -50,7 +52,7 @@ impl Spinner {
             let mut frame_idx = 0;
             while !stopped_clone.load(Ordering::Relaxed) {
                 let frame = frames[frame_idx % frames.len()];
-                print!("\r\x1b[2m{}\x1b[0m {} ", msg, frame);
+                print!("\r\x1b[2K\x1b[2m{}\x1b[0m {} ", msg, frame);
                 let _ = std::io::stdout().flush();
                 frame_idx += 1;
 

@@ -13,6 +13,8 @@ const zhCN = {
   "chat.reasoning.expandedItem": "已展开思考（点击标题收起，或 Ctrl+T）",
   "chat.reasoning.streaming": "实时的思考过程中，仅显示最新 {len} 字",
   "chat.thinking": "思考中...",
+  "chat.tool.running_command": "正在执行命令...",
+  "chat.tool.running_tool": "正在执行工具：{name}...",
   "chat.review.running": "正在自动审查：{dimension}（第 {index} 项），完成后自动结束…",
   "chat.new_session": "新对话",
   "chat.new_session_short": "新建会话",

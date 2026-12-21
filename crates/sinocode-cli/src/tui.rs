@@ -1024,7 +1024,10 @@ pub struct App {
     // ── 瞬时状态反馈 ──
     /// 一次性提示（如「已复制 N 字符」）：显示在快捷栏，下次输入即清除。
     /// **不进对话历史**——复制/选区这类 UI 反馈不该污染发给模型的上下文。
+    /// 定时到期（[`Self::STATUS_FLASH_TTL`]）后自动隐去，状态栏恢复常驻文字。
     status_flash: Option<String>,
+    /// `status_flash` 的到期时刻（None = 非定时提示，或当前无提示）。
+    status_flash_expires_at: Option<std::time::Instant>,
 
     // ── 版本检查 ──
     /// 启动期后台检查发现的最新版本号：底栏最右端常驻提示「重启升级」。
@@ -1741,6 +1744,7 @@ impl App {
             search_overlay: None,
             history_search: None,
             status_flash: None,
+            status_flash_expires_at: None,
             update_notice: None,
             update_installed: None,
             task_steps: Vec::new(),
@@ -1839,6 +1843,45 @@ impl App {
             engine_cancel: None,
             quit_requested: false,
         }
+    }
+
+    /// 底栏瞬时提示的最长展示时长：到期自动隐去，恢复原状态栏文字。
+    const STATUS_FLASH_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// 设置底栏瞬时提示，并记录 10 秒到期时刻。
+    fn set_status_flash(&mut self, text: impl Into<String>) {
+        self.status_flash = Some(text.into());
+        self.status_flash_expires_at = Some(std::time::Instant::now() + Self::STATUS_FLASH_TTL);
+    }
+
+    /// 立即清除底栏瞬时提示（如任意按键打断）
+    fn clear_status_flash(&mut self) {
+        self.status_flash = None;
+        self.status_flash_expires_at = None;
+    }
+
+    /// 到期清除底栏瞬时提示；返回是否发生变化（主循环据此置脏重绘）。
+    fn expire_status_flash(&mut self, now: std::time::Instant) -> bool {
+        if self.status_flash.is_none() {
+            self.status_flash_expires_at = None;
+            return false;
+        }
+        let Some(deadline) = self.status_flash_expires_at else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.status_flash = None;
+        self.status_flash_expires_at = None;
+        true
+    }
+
+    /// 距离底栏瞬时提示到期还剩多久（主循环用它压缩 poll 超时，保证准时恢复状态栏）。
+    fn status_flash_timeout(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.status_flash.as_ref()?;
+        self.status_flash_expires_at
+            .map(|deadline| deadline.saturating_duration_since(now))
     }
 
     /// 向对话区插入一条本地系统通知
@@ -2198,7 +2241,7 @@ impl App {
         }
         self.follow_to_bottom();
         self.status = AppStatus::Idle;
-        self.status_flash = Some(if record.success {
+        self.set_status_flash(if record.success {
             format!("本地命令完成（{} ms）", record.duration_ms)
         } else {
             "本地命令失败，详见输出".to_string()
@@ -2290,8 +2333,7 @@ impl App {
                 || local_command::parse_local_command(&head).is_some()
                 || sinocode_plugins::parse_dsh_command(&head).is_some()
             {
-                self.status_flash =
-                    Some("排队的第一条是命令，不能插话；仍在本轮结束后执行".to_string());
+                self.set_status_flash("排队的第一条是命令，不能插话；仍在本轮结束后执行");
                 return;
             }
             head
@@ -2312,7 +2354,7 @@ impl App {
 
         // 空闲 + 有输入：没有可注入的任务，按普通发送处理
         if !self.is_generating {
-            self.status_flash = Some("当前无运行中的任务，已按普通消息发送".to_string());
+            self.set_status_flash("当前无运行中的任务，已按普通消息发送");
             self.send_message(tx);
             return;
         }
@@ -2326,7 +2368,7 @@ impl App {
             if !from_queue {
                 self.queue_push(text);
             }
-            self.status_flash = Some("插话已排队（当前无会话标识，本轮结束后发送）".to_string());
+            self.set_status_flash("插话已排队（当前无会话标识，本轮结束后发送）");
             return;
         };
 
@@ -2352,10 +2394,10 @@ impl App {
             anchor += 1;
         }
         self.interjections.push(InterjectionEcho { text, anchor });
-        self.status_flash = Some(if from_queue {
-            "已将排队指令插话：将在下一个安全点注入当前任务".to_string()
+        self.set_status_flash(if from_queue {
+            "已将排队指令插话：将在下一个安全点注入当前任务"
         } else {
-            "已插话：将在下一个安全点注入当前任务".to_string()
+            "已插话：将在下一个安全点注入当前任务"
         });
         self.follow_to_bottom();
     }
@@ -2422,7 +2464,7 @@ impl App {
         {
             if let Some((session_id, _)) = self.continuation_candidate.take() {
                 self.pending_continuation = Some((user_message.clone(), record));
-                self.status_flash = Some("正在载入上一会话…".to_string());
+                self.set_status_flash("正在载入上一会话…");
 
                 let task_tx = tx.clone();
                 tokio::spawn(async move {
@@ -3049,7 +3091,7 @@ impl App {
         }
         if appended > 0 {
             self.sig_memo.borrow_mut().valid = false;
-            self.status_flash = Some("未及注入的插话已保留在对话中".to_string());
+            self.set_status_flash("未及注入的插话已保留在对话中");
         }
         self.follow_to_bottom();
     }
@@ -3306,10 +3348,10 @@ impl App {
             return false;
         };
         if self.expanded_thinking.remove(&msg_index) {
-            self.status_flash = Some("已折叠这条思考".to_string());
+            self.set_status_flash("已折叠这条思考");
         } else {
             self.expanded_thinking.insert(msg_index);
-            self.status_flash = Some("已展开这条思考（再次点击标题收起）".to_string());
+            self.set_status_flash("已展开这条思考（再次点击标题收起）");
         }
         true
     }
@@ -3324,11 +3366,11 @@ impl App {
         };
         let text = selection::extract(&self.chat_cache.doc.rows, &sel, self.theme.user);
         if text.trim().is_empty() {
-            self.status_flash = Some("选区为空".to_string());
+            self.set_status_flash("选区为空");
             return;
         }
         let n = text.chars().count();
-        self.status_flash = Some(match copy_to_clipboard(&text) {
+        self.set_status_flash(match copy_to_clipboard(&text) {
             Ok(()) => format!("已复制 {n} 字符到剪贴板"),
             Err(e) => format!("复制失败：{e}"),
         });
@@ -3385,11 +3427,11 @@ impl App {
         };
         let text = self.selected_input_text(&range);
         if text.trim().is_empty() {
-            self.status_flash = Some("选区为空".to_string());
+            self.set_status_flash("选区为空");
             return true;
         }
         let n = text.chars().count();
-        self.status_flash = Some(match copy_to_clipboard(&text) {
+        self.set_status_flash(match copy_to_clipboard(&text) {
             Ok(()) => format!("已复制 {n} 字符到剪贴板"),
             Err(e) => format!("复制失败：{e}"),
         });
@@ -3411,7 +3453,7 @@ impl App {
         }
         let n = text.chars().count();
         self.kill_ring.push(text.clone());
-        self.status_flash = Some(match copy_to_clipboard(&text) {
+        self.set_status_flash(match copy_to_clipboard(&text) {
             Ok(()) => format!("已剪切 {n} 字符"),
             Err(e) => format!("已剪切 {n} 字符（写入剪贴板失败：{e}）"),
         });
@@ -3431,8 +3473,8 @@ impl App {
     fn paste_from_clipboard(&mut self) {
         match read_clipboard() {
             Ok(text) if !text.is_empty() => self.handle_paste(text),
-            Ok(_) => self.status_flash = Some("剪贴板为空".to_string()),
-            Err(e) => self.status_flash = Some(format!("读取剪贴板失败：{e}")),
+            Ok(_) => self.set_status_flash("剪贴板为空"),
+            Err(e) => self.set_status_flash(format!("读取剪贴板失败：{e}")),
         }
     }
 
@@ -3735,7 +3777,7 @@ impl App {
             self.draft_flushed_at = std::time::Instant::now();
         }
 
-        self.status_flash = Some(format!("工作目录已切换到 {}", self.project_dir.display()));
+        self.set_status_flash(format!("工作目录已切换到 {}", self.project_dir.display()));
         true
     }
 
@@ -4114,7 +4156,7 @@ impl App {
         // 徽标空闲计时：任意有效按键重置「3 分钟无输入」基准。
         self.splash.note_input(std::time::Instant::now());
         // 任意按键清除瞬时反馈（如「已复制」），提示栏回到快捷键
-        self.status_flash = None;
+        self.clear_status_flash();
 
         // 任务清单弹窗（/tasks、/todolist）：最高优先级的只读浮层。
         // 所有按键都消费掉，绝不下沉到输入框——弹窗打开期间打出的字符
@@ -4627,7 +4669,7 @@ impl App {
         // 命中计数走瞬时反馈（Pi 的搜索 overlay 有 i/N 指示，这里用快捷栏
         // 承载同一信息；任意按键清除，n/N 跳转时刷新）
         let n = self.search_matches.len();
-        self.status_flash = Some(format!("找到 {n} 处「{query}」 · n/N 跳转"));
+        self.set_status_flash(format!("找到 {n} 处「{query}」 · n/N 跳转"));
     }
 
     /// 清除搜索高亮与状态
@@ -4760,7 +4802,7 @@ impl App {
                 self.input_mode = InputMode::Normal;
                 let n = self.search_matches.len();
                 if n > 0 {
-                    self.status_flash = Some(format!(
+                    self.set_status_flash(format!(
                         "找到 {n} 处「{}」 · n/N 跳转",
                         self.search_query.as_deref().unwrap_or("")
                     ));
@@ -4842,7 +4884,7 @@ impl App {
         let row = self.search_matches[next];
         self.follow_bottom = false;
         self.scroll_offset = row;
-        self.status_flash = Some(format!("第 {} / {} 处", next + 1, n));
+        self.set_status_flash(format!("第 {} / {} 处", next + 1, n));
     }
 
     /// 全屏会话树浏览器（/tree）的按键处理：
@@ -5263,7 +5305,7 @@ impl App {
     /// 打开 `Ctrl+R` 历史搜索浮层（编辑态）
     fn open_history_search(&mut self) {
         if self.history.is_empty() {
-            self.status_flash = Some("暂无输入历史".to_string());
+            self.set_status_flash("暂无输入历史");
             return;
         }
         let matches = history_matches(&self.history, "");
@@ -5295,7 +5337,7 @@ impl App {
             KeyCode::Esc => {
                 self.input = hs.saved_input;
                 self.cursor_position = hs.saved_cursor;
-                self.status_flash = Some("已取消历史搜索".to_string());
+                self.set_status_flash("已取消历史搜索");
                 return true;
             }
             KeyCode::Char('c') | KeyCode::Char('g')
@@ -5303,7 +5345,7 @@ impl App {
             {
                 self.input = hs.saved_input;
                 self.cursor_position = hs.saved_cursor;
-                self.status_flash = Some("已取消历史搜索".to_string());
+                self.set_status_flash("已取消历史搜索");
                 return true;
             }
             KeyCode::Enter => {
@@ -5315,7 +5357,7 @@ impl App {
                     self.cursor_position = self.input.len();
                     self.history_index = None;
                     self.history_draft.clear();
-                    self.status_flash = Some("已填入历史记录".to_string());
+                    self.set_status_flash("已填入历史记录");
                 }
                 return true;
             }
@@ -5604,8 +5646,7 @@ impl App {
             // 没有选区时才进入前缀态，等下一个 Ctrl+S。
             if self.input_selection_range().is_none() {
                 self.interject_armed = true;
-                self.status_flash =
-                    Some("插话：再按 Ctrl+S 立即注入当前任务（其它键取消）".to_string());
+                self.set_status_flash("插话：再按 Ctrl+S 立即注入当前任务（其它键取消）");
                 return true;
             }
             self.interject_armed = false;
@@ -5946,7 +5987,7 @@ impl App {
     /// 已经继续编辑过就当作普通按键，不误删无关文本。
     fn yank_pop(&mut self) {
         let Some((range, idx)) = self.last_yank.clone() else {
-            self.status_flash = Some("先 Ctrl+Y 粘贴，再用 Alt+Y 轮换".to_string());
+            self.set_status_flash("先 Ctrl+Y 粘贴，再用 Alt+Y 轮换");
             return;
         };
         // 两个端点都必须落在字符边界上：`yank` 记下的是插入前的字节区间，
@@ -5958,18 +5999,18 @@ impl App {
             || !self.input.is_char_boundary(range.end)
         {
             self.last_yank = None;
-            self.status_flash = Some("已编辑过，Alt+Y 轮换不可用".to_string());
+            self.set_status_flash("已编辑过，Alt+Y 轮换不可用");
             return;
         }
         let current = self.kill_ring.get(idx).unwrap_or_default().to_string();
         if self.input[range.clone()] != current {
             self.last_yank = None;
-            self.status_flash = Some("已编辑过，Alt+Y 轮换不可用".to_string());
+            self.set_status_flash("已编辑过，Alt+Y 轮换不可用");
             return;
         }
         let total = self.kill_ring.len();
         if total <= 1 {
-            self.status_flash = Some("剪切环里没有更早的片段".to_string());
+            self.set_status_flash("剪切环里没有更早的片段");
             return;
         }
         let next = (idx + 1) % total;
@@ -6207,10 +6248,10 @@ impl App {
     /// 「diff 被折叠」这一件事，不影响非写文件类卡片。
     fn toggle_diff_full(&mut self) {
         self.diff_full = !self.diff_full;
-        self.status_flash = Some(if self.diff_full {
-            "Diff 已切换为全量视图（再按一次回到截断）".to_string()
+        self.set_status_flash(if self.diff_full {
+            "Diff 已切换为全量视图（再按一次回到截断）"
         } else {
-            "Diff 已回到截断视图".to_string()
+            "Diff 已回到截断视图"
         });
     }
 
@@ -6224,10 +6265,10 @@ impl App {
         // 全局展开后单条展开状态无意义（都看得见）；全局折叠时从「全部收起」
         // 重新开始，避免上一轮的展开集合让新折叠看起来没生效。
         self.expanded_thinking.clear();
-        self.status_flash = Some(if self.hide_thinking {
-            "已折叠思考块（Ctrl+T 或 /thoughts 展开）".to_string()
+        self.set_status_flash(if self.hide_thinking {
+            "已折叠思考块（Ctrl+T 或 /thoughts 展开）"
         } else {
-            "已展开思考块".to_string()
+            "已展开思考块"
         });
     }
 
@@ -8234,7 +8275,7 @@ pub async fn run_tui(
     // 只在本项目、且输入框仍为空时恢复；必须有可见提示，否则用户会以为
     // 自己误触了什么（`status_flash` 走底栏，不占对话区）。
     if app.restore_input_draft() {
-        app.status_flash = Some("已恢复上次未发送的输入草稿".to_string());
+        app.set_status_flash("已恢复上次未发送的输入草稿");
     }
 
     // 任务图消费端（规划 M5「对外暴露」→ TUI 接入）。
@@ -8386,6 +8427,11 @@ pub async fn run_tui(
     // Windows 终端粘贴的换行会作为 Enter 到达；见 `PasteBurst`。
     let mut paste_burst = PasteBurst::default();
     loop {
+        // 底栏瞬时提示到期：清掉并重绘，让状态栏恢复常驻文字（如 Ctrl+Enter
+        // 插话后的「已插话…」最多停留 10 秒）。
+        if app.expire_status_flash(std::time::Instant::now()) {
+            dirty = true;
+        }
         if dirty {
             // 终端程序状态：只在状态映射变化时写 OSC（draw 之外，避免与
             // ratatui 差分缓冲竞争）。Generating↔ToolCalling 同为 working，
@@ -8418,8 +8464,14 @@ pub async fn run_tui(
         }
 
         // 处理事件（键盘 + 粘贴 + 鼠标 + resize + 应用事件）
-        // 使用 poll 避免阻塞，以便同时处理 channel 消息
-        if event::poll(std::time::Duration::from_millis(50))? {
+        // 使用 poll 避免阻塞，以便同时处理 channel 消息；poll 超时取 50ms
+        // 与「瞬时提示到期剩余时间」的较小值，避免提示超时后再多等一轮周期。
+        let poll_timeout = app
+            .status_flash_timeout(std::time::Instant::now())
+            .map_or(std::time::Duration::from_millis(50), |remaining| {
+                remaining.min(std::time::Duration::from_millis(50))
+            });
+        if event::poll(poll_timeout)? {
             dirty = true;
             match event::read()? {
                 Event::Key(key) => {

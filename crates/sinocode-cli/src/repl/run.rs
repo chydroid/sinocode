@@ -4,6 +4,22 @@
 
 use super::*;
 
+/// 停止并清除当前 REPL spinner（若在显示）。
+fn stop_repl_spinner(spinner: &mut Option<spinner::Spinner>) {
+    if let Some(s) = spinner.take() {
+        s.stop();
+    }
+}
+
+/// 工具执行阶段的 spinner 文案：run_command 明确写「命令执行中」，其它工具带上工具名。
+fn repl_tool_activity_label(tool_name: &str) -> String {
+    if tool_name == "run_command" {
+        "命令执行中".to_string()
+    } else {
+        format!("执行工具 {tool_name} 中")
+    }
+}
+
 /// 一轮事件流的产出：正文是否已实时输出 + 本轮做了什么 / 是否出错。
 ///
 /// 2026-11-16 用户反馈「完成任务的总结不到位、不全面」：REPL 原来只在
@@ -642,10 +658,17 @@ impl ReplSession {
     ) -> TurnEvents {
         use std::io::Write;
 
-        // 推理进度指示器：在 token 流式输出间隙显示 spinner
+        // 推理进度指示器：在 token 流式输出间隙显示 spinner。
+        // `activity` 记录当前真实阶段（思考中/命令执行中/执行工具 X 中/…），
+        // 避免长时间等待命令或工具执行时仍误显示「思考中」。
         let mut spinner: Option<spinner::Spinner> = None;
+        let mut activity = String::from("思考中");
         let mut last_token_time = std::time::Instant::now();
         const SPINNER_IDLE_MS: u64 = 2000; // 2秒无输出时显示 spinner
+                                           // 独立节拍：长时间无事件（例如静默执行 run_command）时也能在 2 秒后
+                                           // 亮出带真实阶段的 spinner，而不是只有收到下一个事件才检查。
+        let mut spinner_tick = tokio::time::interval(std::time::Duration::from_millis(200));
+        spinner_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut events = TurnEvents::default(); // 本轮产出（正文/失败数/是否出错）
         let mut md = MarkdownFormatter::new(); // 流式 markdown 渲染器（按行缓冲）
 
@@ -656,6 +679,13 @@ impl ReplSession {
                         self.drain_events(&mut rx, &mut spinner, &mut events, &mut md).await;
                         break 'content_loop;
                     }
+                    _ = spinner_tick.tick() => {
+                        if spinner.is_none()
+                            && last_token_time.elapsed().as_millis() as u64 > SPINNER_IDLE_MS
+                        {
+                            spinner = Some(spinner::Spinner::start(&activity, true));
+                        }
+                    }
                     event = rx.recv() => {
                 // 收到事件：
                 let event = match event {
@@ -664,9 +694,7 @@ impl ReplSession {
                 };
                 // 检查中断标志
                 if !self.agent_running.load(Ordering::Relaxed) {
-                    if let Some(s) = spinner.take() {
-                        s.stop();
-                    }
+                    stop_repl_spinner(&mut spinner);
                     events.interrupted = true;
                     println!("\n[中断] 推理已取消");
                     break 'content_loop;
@@ -678,9 +706,8 @@ impl ReplSession {
                     }
                     AgentStreamEvent::Token(text) => {
                         // 收到 token 时停止 spinner
-                        if let Some(s) = spinner.take() {
-                            s.stop();
-                        }
+                        stop_repl_spinner(&mut spinner);
+                        activity = "生成回答中".to_string();
                         // 流式文本输出（经 markdown 渲染）
                         let rendered = md.feed(&text);
                         if !rendered.is_empty() {
@@ -692,9 +719,8 @@ impl ReplSession {
                     }
                     AgentStreamEvent::Thinking { content } => {
                         // 收到 thinking 时停止 spinner
-                        if let Some(s) = spinner.take() {
-                            s.stop();
-                        }
+                        stop_repl_spinner(&mut spinner);
+                        activity = "思考中".to_string();
                         // 灰色 ANSI 显示思考过程
                         // verbose 模式下显示完整思考内容，否则只显示前 200 字符
                         let display = if self.verbose {
@@ -714,11 +740,16 @@ impl ReplSession {
                     AgentStreamEvent::StateChanged { from, to } => {
                         // 状态变更（仅 verbose 模式显示）
                         if self.verbose {
+                            stop_repl_spinner(&mut spinner);
+                            last_token_time = std::time::Instant::now();
                             println!("\x1b[2m[AgentLoop] 状态变更: {} -> {}\x1b[0m", from, to);
                         }
                         tracing::debug!("[AgentLoop] 状态变更: {} -> {}", from, to);
                     }
                     AgentStreamEvent::InferenceComplete { content, has_tool_calls, prompt_tokens, completion_tokens, .. } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                         // 如果没有通过 Token 事件输出过内容，且 content 不为空，则显示内容
                         if !events.content_streamed && !content.is_empty() {
                             let mut rendered = md.feed(&content);
@@ -736,6 +767,11 @@ impl ReplSession {
                         }
                     }
                     AgentStreamEvent::ToolCallStarted { call_id, tool_name, arguments } => {
+                        stop_repl_spinner(&mut spinner);
+                        // 工具执行阶段：spinner 若在 2 秒后重新出现，应显示真实阶段
+                        // 而不是「思考中」。命令会打印工具调用横幅，这里先重置空闲计时。
+                        activity = repl_tool_activity_label(&tool_name);
+                        last_token_time = std::time::Instant::now();
                         events.files.on_call_started(&call_id, &tool_name, &arguments);
                         // 横幅下紧跟一行调用目的（与 TUI 卡片同口径）：参数再长也不用猜
                         let args_display = truncate_str(&arguments, 100);
@@ -746,6 +782,9 @@ impl ReplSession {
                         }
                     }
                     AgentStreamEvent::ToolCallFinished { call_id: _, tool_name, success, duration_ms, error_message, .. } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                         if success {
                             println!("[工具结果] {} 成功 (耗时: {:.1}s)", tool_name, duration_ms as f64 / 1000.0);
                         } else {
@@ -767,6 +806,9 @@ impl ReplSession {
                         events.files.on_call_finished(&call_id, "", success, &content);
                     }
                     AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                         println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
                         if let Some(s) = summary {
                             // 仅打印摘要头（首行），避免刷屏；摘要全文已持久化
@@ -776,11 +818,14 @@ impl ReplSession {
                     }
                     AgentStreamEvent::IterationProgress { current, max } => {
                         if self.verbose {
+                            stop_repl_spinner(&mut spinner);
+                            last_token_time = std::time::Instant::now();
                             println!("\x1b[2m[AgentLoop] 迭代进度: {}/{}\x1b[0m", current, max);
                         }
                         tracing::debug!("[AgentLoop] 迭代进度: {}/{}", current, max);
                     }
                     AgentStreamEvent::ApprovalRequired { tools } => {
+                        stop_repl_spinner(&mut spinner);
                         println!("\n━━━ 操作审批 ━━━");
                         for (name, risk, args) in &tools {
                             println!("工具: {}", name);
@@ -878,8 +923,14 @@ impl ReplSession {
                             // 没有审批 channel，自动拒绝
                             println!("[审批] 无审批通道，自动拒绝");
                         }
+                        // 用户在提示符期间可能停留很久：批准结果提交后再重置空闲计时，
+                        // 免得刚回到事件循环就立刻冒出「等待确认」spinner。
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                     }
                     AgentStreamEvent::Done { output } => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         // 终态是 Error 时完成总结必须显示「本轮结束（有错误）」
                         if matches!(output, AgentOutput::Error(_)) {
                             events.had_error = true;
@@ -916,17 +967,24 @@ impl ReplSession {
                         println!();
                     }
                     AgentStreamEvent::Error(msg) => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         events.had_error = true;
                         println!("\n[AgentLoop] 错误: {}", msg);
                     }
                     AgentStreamEvent::Warning(msg) => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         println!("\n[AgentLoop] 警告: {}", msg);
                     }
                     AgentStreamEvent::System(msg) => {
                         // R-FIX-2026-10-12：斜杠系统命令（/clear /save /export 等）的执行回执
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         println!("\n[系统] {}", msg);
                     }
                     AgentStreamEvent::PermissionRequired { tools, grants } => {
+                        stop_repl_spinner(&mut spinner);
                         println!("\n━━━ 权限请求 ━━━");
                         for (i, (name, reason, args)) in tools.iter().enumerate() {
                             println!("工具: {}", name);
@@ -1001,33 +1059,59 @@ impl ReplSession {
                             // 没有审批通道，拒绝本次但保持循环，避免 Agent 永久阻塞
                             println!("[权限] 无审批通道，自动拒绝本次");
                         }
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                     }
                     AgentStreamEvent::PlanGenerated { plan_path, content } => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         println!("\n📋 计划已生成: {}", plan_path);
                         println!("{}", truncate_str(&content, 500));
                     }
                     AgentStreamEvent::PlanApproved { steps } => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         println!("\n✅ 计划已批准，共 {} 个步骤", steps);
                     }
                     AgentStreamEvent::PlanRejected => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         println!("\n❌ 计划已拒绝");
                     }
                     AgentStreamEvent::ReviewStarted { dimension } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = format!("正在自动审查：{dimension}");
+                        last_token_time = std::time::Instant::now();
                         println!("📋 审查维度: {} ...", dimension);
                     }
                     AgentStreamEvent::ReviewCompleted { dimension, score, issue_count } => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         println!("📋 审查完成: {} (评分: {}/10, 问题: {} 个)", dimension, score, issue_count);
                     }
                     AgentStreamEvent::ReviewSummary { markdown } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                         println!("\n{}\n", markdown);
                     }
                     AgentStreamEvent::SimplifyStarted { file_path } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "正在简化分析".to_string();
+                        last_token_time = std::time::Instant::now();
                         println!("🔧 简化分析: {} ...", file_path);
                     }
                     AgentStreamEvent::SimplifyCompleted { file_path, suggestion_count, lines_savable } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                         println!("🔧 简化完成: {} ({} 个建议, 可节省 {} 行)", file_path, suggestion_count, lines_savable);
                     }
                     AgentStreamEvent::CommandOutput { stream_type, line } => {
+                        // 命令输出到达时先停掉 spinner（否则会与输出行互相覆盖），
+                        // 静止 2 秒后以「命令执行中」重新出现。
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         // 流式命令输出：stdout 正常显示，stderr 用黄色提示
                         if stream_type == "stderr" {
                             println!("\x1b[33m{}\x1b[0m", line);
@@ -1037,12 +1121,16 @@ impl ReplSession {
                         let _ = std::io::stdout().flush();
                     }
                     AgentStreamEvent::RuleTriggered { rule_name, matched_text, reminder, trigger_count } => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         println!("\x1b[33m⚠ 流式规则 '{}' 触发（第{}次）\x1b[0m", rule_name, trigger_count);
                         println!("\x1b[33m  匹配: {}\x1b[0m", matched_text);
                         println!("\x1b[36m  提醒: {}\x1b[0m", reminder);
                         println!("\x1b[33m  正在注入规则并重试...\x1b[0m");
                     }
                     AgentStreamEvent::SessionStats { total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count, per_tool_token_stats: _, iteration_count: _, elapsed_duration_ms: _ } => {
+                        stop_repl_spinner(&mut spinner);
+                        last_token_time = std::time::Instant::now();
                         // 会话**累计**口径（token / 费用 / 工具数跨轮累计）。每轮
                         // 「做了什么」的完成总结由轮次收尾的 `print_turn_summary`
                         // 单独打印——原来把本轮的 iteration/耗时混进这行累计值里，
@@ -1051,6 +1139,9 @@ impl ReplSession {
                             total_input_tokens, total_output_tokens, total_cost_usd, tool_call_count);
                     }
                     AgentStreamEvent::InferenceStart { model_name, iteration, .. } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "思考中".to_string();
+                        last_token_time = std::time::Instant::now();
                         if let Some(m) = model_name {
                             println!("\x1b[2m🤖 推理开始: {} (第 {} 轮)\x1b[0m", m, iteration + 1);
                         } else {
@@ -1063,6 +1154,8 @@ impl ReplSession {
                             Some((current.min(steps.len()) as u32, steps.len() as u32));
                         // 任务进度步骤（verbose 模式下显示）
                         if self.verbose {
+                            stop_repl_spinner(&mut spinner);
+                            last_token_time = std::time::Instant::now();
                             println!("\x1b[2m📋 任务进度: {}/{} 步\x1b[0m", current, steps.len());
                             for (i, step) in steps.iter().enumerate() {
                                 let marker = if i < current { "✅" } else { "⬜" };
@@ -1076,6 +1169,9 @@ impl ReplSession {
                     // v1.0.433：并行子代理（run_subagents_parallel）整批结束前不发 ToolCallFinished，
                     // 否则 CLI 上会出现长时间只有一行「工具调用」的空白。这里把运行期进度也打出来。
                     AgentStreamEvent::SubagentProgress { name, completed, total, success, detail } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "等待子代理".to_string();
+                        last_token_time = std::time::Instant::now();
                         let mark = if success { "✅" } else { "❌" };
                         let tail = if detail.is_empty() {
                             String::new()
@@ -1085,6 +1181,9 @@ impl ReplSession {
                         println!("\x1b[2m{} 子代理 {} 完成 {}/{}{}\x1b[0m", mark, name, completed, total, tail);
                     }
                     AgentStreamEvent::SubagentStep { name, completed, total, action } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = "等待子代理".to_string();
+                        last_token_time = std::time::Instant::now();
                         // 步骤事件频率较高（每子代理每轮一次），仅在 verbose 下展示
                         if self.verbose {
                             println!(
@@ -1100,6 +1199,13 @@ impl ReplSession {
                         async_pending,
                         ..
                     } => {
+                        stop_repl_spinner(&mut spinner);
+                        activity = if async_pending {
+                            "等待后台任务".to_string()
+                        } else {
+                            "思考中".to_string()
+                        };
+                        last_token_time = std::time::Instant::now();
                         // v1.0.384：run_single 路径现在同时发 ToolCallFinished，
                         // 失败原因统一由 Finished 分支打印一次，此处错误时不再重复输出。
                         //
@@ -1157,11 +1263,6 @@ impl ReplSession {
                     // 引擎归一 B0：ToolCallDelta / MessagesSynced 是给 TUI/Server
                     // adapter 用的实时展示/回灌事件，REPL 默认收不到；收到也不输出。
                     _ => {}
-                }
-
-                // 检查是否需要在无输出时显示 spinner
-                if spinner.is_none() && last_token_time.elapsed().as_millis() as u64 > SPINNER_IDLE_MS {
-                    spinner = Some(spinner::Spinner::start("思考中", true));
                 }
                     } // 结束 select 的 rx.recv() 分支
             } // 结束 tokio::select!
@@ -1734,6 +1835,16 @@ mod turn_summary_tests {
         };
         let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(8));
         assert_eq!(line, "⏹ 本轮已停止: 8s");
+    }
+
+    /// 工具执行阶段的 spinner 文案必须区分命令与普通工具，不能套用「思考中」。
+    #[test]
+    fn spinner_activity_label_distinguishes_command_and_tool() {
+        assert_eq!(repl_tool_activity_label("run_command"), "命令执行中");
+        assert_eq!(
+            repl_tool_activity_label("read_file"),
+            "执行工具 read_file 中"
+        );
     }
 
     /// 无文件改动/无清单时不画「改动 0 个文件」「待办 0/0」空段。

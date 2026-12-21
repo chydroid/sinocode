@@ -1212,6 +1212,19 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
     collapseCompletedProcessEnabled,
   ]);
 
+  // 正在执行中的工具（排除参数仍在流式生成的预览卡）：底部等待提示据此显示
+  // 「正在执行命令/工具...」，避免等待命令执行时误显示「思考中...」。
+  const activeRunningTool = useMemo(() => {
+    const items = activeSession.displayItems;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.type === "tool_call" && it.status === "running" && !it.streamingArgs) {
+        return it;
+      }
+    }
+    return null;
+  }, [activeSession.displayItems]);
+
   // v1.0.454：Ctrl+. 一键切换所有 process_collapse 的折叠/展开状态。
   // 当前可见的 process_collapse 容器 key 列表（内容派生，跨渲染稳定）。
   const currentProcessKeys = useMemo(
@@ -4755,12 +4768,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                 // 明确提示"正在自动审查：{dimension}"，避免用户误以为任务卡死
                 // 在"思考中"（每维度一次 LLM 调用，期间不流出任何 token）。
                 const review = agent.activeReview;
+                const toolStatusText = activeRunningTool
+                  ? activeRunningTool.tool_name === "run_command"
+                    ? t("chat.tool.running_command")
+                    : t("chat.tool.running_tool", { name: activeRunningTool.tool_name })
+                  : null;
                 const statusText = review
                   ? t("chat.review.running", {
                       dimension: review.dimension || "…",
                       index: review.index,
                     })
-                  : t("chat.thinking");
+                  : toolStatusText || t("chat.thinking");
                 return (
                   <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={statusText}>
                     {/* 思考状态不再包一层背景框，让「思考中 + 提示」保持沉浸感；
@@ -4768,8 +4786,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                     <div className={`min-w-0 text-base flex items-center gap-2 ${review ? "rounded-lg bg-accent/10 px-3 py-2 text-accent" : "text-text-secondary"}`}>
                       <span className={`w-4 h-4 border-2 rounded-full animate-spin ${review ? "border-accent/30 border-t-accent" : "border-text-tertiary/30 border-t-text-secondary"}`} />
                       <span className="shrink-0">{statusText}</span>
-                      {/* 思考中右侧轮换提示：每 3.5 秒一条，可在设置→外观关闭、自定义内容与字号字体 */}
-                      {!review && <ThinkingTip />}
+                      {/* 思考中右侧轮换提示：每 3.5 秒一条，可在设置→外观关闭、自定义内容与字号字体；工具/命令执行阶段不展示 */}
+                      {!review && !toolStatusText && <ThinkingTip />}
                     </div>
                   </div>
                 );

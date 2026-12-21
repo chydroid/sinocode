@@ -427,6 +427,36 @@ pub(super) fn build_live(app: &App, width: usize, msg_index_base: usize) -> Chat
     doc
 }
 
+/// 正在执行的工具名（最近一条未完成卡片）；没有时返回 None。
+fn active_tool_name(app: &App) -> Option<&str> {
+    app.tool_calls
+        .iter()
+        .rev()
+        .find(|tc| !tc.completed)
+        .map(|tc| tc.name.as_str())
+}
+
+/// 实时状态行的左侧徽标：按当前阶段区分「思考中」与工具/命令执行、等待确认、
+/// 等待子代理、生成回答，避免命令执行期间仍显示「思考中」误导用户。
+fn live_status_badge(app: &App) -> &'static str {
+    if !app.async_inflight.is_empty() {
+        return " ⏳ 等待子代理 ";
+    }
+    match app.status {
+        AppStatus::AwaitingApproval => " ⏳ 等待审批 ",
+        AppStatus::WaitingAsync => " ⏳ 等待子代理 ",
+        AppStatus::ToolCalling => {
+            if active_tool_name(app) == Some("run_command") {
+                " 🔧 命令执行中 "
+            } else {
+                " 🔧 工具执行中 "
+            }
+        }
+        AppStatus::Generating if !app.current_output.is_empty() => " ✍ 生成回答中 ",
+        _ => " 🧠 思考中 ",
+    }
+}
+
 /// 生成中的实时状态行：` 🧠 思考中  ⠋ (1m 05s · ↑12.3k ↓856 · 深度思考中) `
 ///
 /// 括号段的形态借鉴 Claude Code 的运行态行
@@ -440,7 +470,7 @@ fn live_status_row(app: &App) -> CachedRow {
             .fg(Color::Black)
             .bg(t.muted)
             .add_modifier(Modifier::BOLD),
-        " 🧠 思考中 ".to_string(),
+        live_status_badge(app).to_string(),
     )];
     if app.is_generating {
         // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
@@ -486,7 +516,13 @@ fn live_status_meta(app: &App) -> Option<String> {
         } else {
             match app.status {
                 AppStatus::AwaitingApproval => "等待确认",
-                AppStatus::ToolCalling => "执行工具中",
+                AppStatus::ToolCalling => {
+                    if active_tool_name(app) == Some("run_command") {
+                        "执行命令中"
+                    } else {
+                        "执行工具中"
+                    }
+                }
                 AppStatus::Generating if !app.current_output.is_empty() => "生成回答中",
                 AppStatus::Generating if !app.current_thinking.is_empty() => "深度思考中",
                 _ => "推理中",

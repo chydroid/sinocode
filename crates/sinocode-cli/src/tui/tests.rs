@@ -7683,6 +7683,18 @@ async fn ctrl_enter_interjects_while_generating() {
     assert_eq!(taken[0].content, "别用 bash，用 PowerShell");
     assert!(app.is_generating, "插话不得打断当前任务");
     assert!(!app.interjections.is_empty(), "本端应回显插话原话");
+    assert!(
+        app.status_flash
+            .as_deref()
+            .is_some_and(|s| s.contains("已插话")),
+        "Ctrl+Enter 插话应显示底栏提示: {:?}",
+        app.status_flash
+    );
+    assert!(
+        app.status_flash_timeout(std::time::Instant::now())
+            .is_some_and(|d| d <= std::time::Duration::from_secs(10)),
+        "插话底栏提示最长存在 10 秒（到期由 expire_status_flash 清除）"
+    );
     sinocode_core::soft_interrupt::clear_session(&sid);
 }
 

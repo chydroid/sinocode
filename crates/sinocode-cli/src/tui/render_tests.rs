@@ -542,8 +542,8 @@ fn pulse_marker_only_shown_while_generating() {
         .map(|s| s.text.as_ref())
         .collect();
     assert!(
-        first.starts_with(" 🧠 思考中  ⠋ ("),
-        "生成中首行是思考动画（animation_frame=0 → 帧 ⠋）加括号段，实际: {first:?}"
+        first.starts_with(" ✍ 生成回答中  ⠋ ("),
+        "生成回答中首行徽标应改为「生成回答中」（不再误报思考中），实际: {first:?}"
     );
     assert!(
         first.ends_with("· 生成回答中)"),
@@ -607,6 +607,56 @@ fn live_status_meta_shows_elapsed_tokens_and_phase() {
         .map(|s| s.text.as_ref())
         .collect();
     assert_eq!(first, " 🧠 思考中  ⠋ (2m 05s · 推理中)");
+}
+
+/// 工具/命令执行与等待确认、等待子代理时，实时状态行徽标必须如实反映阶段，
+/// 不得继续显示「思考中」（用户反馈：等待命令执行时显示思考中有误导）。
+#[test]
+fn live_status_badge_reflects_tool_and_waiting_phases() {
+    let row_for = |status: AppStatus, tool_name: Option<&str>, inflight: bool| -> String {
+        let mut a = app();
+        let width = render::chat_area_width(80, a.side_panel);
+        a.is_generating = true;
+        a.status = status;
+        a.turn_started_at = Some(std::time::Instant::now());
+        if let Some(name) = tool_name {
+            let mut tc = card("c-tool", 0);
+            tc.name = name.to_string();
+            a.tool_calls.push(tc);
+        }
+        if inflight {
+            a.async_inflight.push("c-tool".to_string());
+        }
+        a.sync_chat_cache(width);
+        a.chat_cache.doc.rows[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_ref())
+            .collect()
+    };
+
+    // 普通工具执行
+    let row = row_for(AppStatus::ToolCalling, Some("read_file"), false);
+    assert!(row.contains("工具执行中"), "工具执行徽标: {row:?}");
+    assert!(row.contains("执行工具中"), "括号段阶段: {row:?}");
+    assert!(!row.contains("思考中"), "工具执行不得显示思考中: {row:?}");
+
+    // run_command 命令执行：徽标与括号段都点名命令
+    let row = row_for(AppStatus::ToolCalling, Some("run_command"), false);
+    assert!(row.contains("命令执行中"), "命令执行徽标: {row:?}");
+    assert!(row.contains("执行命令中"), "括号段命令阶段: {row:?}");
+    assert!(!row.contains("思考中"), "命令执行不得显示思考中: {row:?}");
+
+    // 等待审批
+    let row = row_for(AppStatus::AwaitingApproval, Some("run_command"), false);
+    assert!(row.contains("等待审批"), "等待审批徽标: {row:?}");
+    assert!(row.contains("等待确认"), "等待审批阶段: {row:?}");
+    assert!(!row.contains("思考中"), "等待审批不得显示思考中: {row:?}");
+
+    // 等待子代理返回
+    let row = row_for(AppStatus::WaitingAsync, Some("run_command"), true);
+    assert!(row.contains("等待子代理"), "等待子代理徽标: {row:?}");
+    assert!(!row.contains("思考中"), "等待子代理不得显示思考中: {row:?}");
 }
 
 /// 输入缓存命中率：实时状态行与结束摘要行同口径（缓存读 / 计费输入）；
@@ -1368,6 +1418,35 @@ fn status_cell_is_rightmost_and_survives_narrow_width() {
         waiting.ends_with("等待审批..."),
         "等待审批时状态段必须可见: {waiting}"
     );
+}
+
+/// 底栏瞬时提示到期清除后，渲染结果必须逐字回到原状态栏文字。
+#[test]
+fn status_bar_flash_restores_after_expiry() {
+    let mut a = app();
+    a.status = AppStatus::Idle;
+    let baseline = status_bar_drawn(&a, 160);
+
+    a.set_status_flash("已插话：将在下一个安全点注入当前任务");
+    let flashing = status_bar_drawn(&a, 160);
+    assert!(
+        flashing.contains("已插话"),
+        "提示应整行替换底栏: {flashing}"
+    );
+    assert_ne!(flashing, baseline);
+
+    let deadline = a.status_flash_expires_at.expect("定时提示必须记录到期时刻");
+    assert!(
+        deadline - std::time::Instant::now() <= std::time::Duration::from_secs(10),
+        "定时提示最长存在 10 秒"
+    );
+    // 未到期前不清除，状态栏仍显示提示
+    assert!(!a.expire_status_flash(deadline - std::time::Duration::from_millis(1)));
+    assert_eq!(status_bar_drawn(&a, 160), flashing);
+    // 到期即清除，渲染结果逐字恢复原状态栏文字
+    assert!(a.expire_status_flash(deadline));
+    let restored = status_bar_drawn(&a, 160);
+    assert_eq!(restored, baseline, "到期后底栏应恢复原状态栏文字");
 }
 
 /// 用户要求（2026-12-01）：新版本安装提醒的显示优先级高于品牌显示。

@@ -15,6 +15,8 @@ const en: TranslationDict = {
   "chat.reasoning.expandedItem": "Reasoning expanded (click header to collapse, or Ctrl+T)",
   "chat.reasoning.streaming": "Reasoning in progress, showing latest {len} chars",
   "chat.thinking": "Thinking...",
+  "chat.tool.running_command": "Running command...",
+  "chat.tool.running_tool": "Running tool: {name}...",
   "chat.review.running": "Auto-reviewing: {dimension} ({index}). Finishing soon...",
   "chat.new_session": "New Chat",
   "chat.new_session_short": "New Session",
