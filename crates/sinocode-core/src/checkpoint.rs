@@ -224,6 +224,11 @@ const SESSION_CHANGES_FILE: &str = "session_changes.json";
 /// 必须持久化：基线检查点会被超限 GC，git HEAD 在内容已提交时也无法反映改动，
 /// 仅靠内存会让 App 重启后的行数统计退化为 0。
 const SESSION_BASELINES_FILE: &str = "session_baselines.json";
+/// 轮次号高水位持久化文件（与检查点索引同目录），内容为「下一个可用轮次号」。
+/// 轮次检查点与写检查点共用 max_checkpoints 预算，可能被超限 GC 全部清掉；
+/// 仅按「存活 round_index 最大值 +1」发号会让下一轮回到 0 重号。
+/// 高水位只进不退，保证同一存储目录内轮次号不重复。
+const ROUND_NEXT_INDEX_FILE: &str = "round_next_index.txt";
 
 // =============================================================================
 // 检查点管理器
@@ -2129,15 +2134,25 @@ impl CheckpointCallbackWrapper {
         // GUI 路径下每条用户消息都会新建一个 CheckpointCallbackWrapper（见
         // chat.rs::send_message_impl），其内存注册表初始为空；若继续用 reg.len()
         // 作轮次号，则每轮都会得到 0，前端点第 N 轮回退时 find_round_checkpoint(N)
-        // 必然落空。改以持久化检查点的 round_index 最大值 +1 作为下一轮次号，
-        // 保证跨消息、跨 wrapper 单调递增（清理旧检查点后也不会重号）。
-        let round_index = self
+        // 必然落空。改以持久化检查点的 round_index 最大值 +1 作为下一轮次号。
+        // 但轮次检查点与写检查点共用 max_checkpoints 预算：一轮内写检查点超过
+        // 预算时 GC 会把所有轮次检查点清掉，「最大值 +1」随之回到 0，与本会话
+        // 已用过的轮次号重复（前端按「第 N 条用户消息」编号，点早期轮次回退会
+        // 命中最新一轮的检查点，静默回退到错误状态）。故再与持久化高水位取 max，
+        // 保证轮次号只进不退、GC 后不重号。
+        let storage_next = self
             .inner
             .list_checkpoints()
             .iter()
             .filter_map(|meta| meta.round_index)
             .max()
             .map_or(0, |max| max + 1);
+        let persisted_next =
+            std::fs::read_to_string(self.inner.storage_dir().join(ROUND_NEXT_INDEX_FILE))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+        let round_index = storage_next.max(persisted_next);
 
         {
             let mut reg = self
@@ -2162,6 +2177,16 @@ impl CheckpointCallbackWrapper {
                 // 以持久化结果为准全量重建注册表：新建 wrapper 的内存表
                 // 初始只有当前一轮，不重建会导致历史轮次 find_round_checkpoint 落空。
                 self.rebuild_round_checkpoints_from_storage();
+                // 持久化轮次号高水位：即使本轮检查点日后被 GC，后续轮次也不会
+                // 复用其轮次号。失败仅告警（退化为「存活最大值 +1」，不阻断主流程）。
+                if let Err(e) = atomic_write_json(
+                    &self.inner.storage_dir().join(ROUND_NEXT_INDEX_FILE),
+                    &(round_index + 1).to_string(),
+                )
+                .await
+                {
+                    warn!("持久化轮次号高水位失败: {}", e);
+                }
                 info!("已创建轮次检查点 D{}: {}", round_index + 1, checkpoint_id);
                 Some(round_index)
             }
@@ -2407,6 +2432,76 @@ mod tests {
         let r2 = rewind_side.find_round_checkpoint(2).expect("round 2");
         assert_ne!(r0.checkpoint_id, r1.checkpoint_id);
         assert_ne!(r1.checkpoint_id, r2.checkpoint_id);
+    }
+
+    /// 回归：GC 把轮次检查点全部清掉后，轮次号不得重号。
+    ///
+    /// 轮次检查点与每次写操作的自动检查点共用同一 `max_checkpoints` 预算；
+    /// 一轮内写检查点超过预算时，`cleanup` 按最旧前缀删除，会把**所有**轮次
+    /// 检查点清掉。若仍按「存活检查点 round_index 最大值 +1」发号，下一轮会
+    /// 回到 0，与本会话第一轮已用过的轮次号重复：前端按「第 N 条用户消息」
+    /// 编号（ChatPanel.tsx roundIndexByRenderIndex），点第一轮「回退」会命中
+    /// 最新一轮的检查点，静默回退到错误状态。本测试锁死：轮次检查点全部被
+    /// GC 后，新轮次号继续递增，且 find_round_checkpoint(0) 不得解析到新轮次。
+    #[tokio::test]
+    async fn test_round_checkpoint_index_not_reused_after_gc() {
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = TempDir::new().unwrap();
+        let mk_manager = || {
+            CheckpointManager::new(
+                project_dir.path().to_path_buf(),
+                storage_dir.path().to_path_buf(),
+                3, // 小预算：3 个写检查点即可把轮次检查点挤出索引
+            )
+            .unwrap()
+        };
+        let conversation = vec![serde_json::json!({"role": "user", "content": "q"})];
+
+        let first = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            first.create_round_checkpoint("q1", &conversation).await,
+            Some(0)
+        );
+
+        // 写检查点涌入：GC 删最旧前缀，轮次 0 的检查点被清掉
+        let manager = mk_manager();
+        for i in 0..3 {
+            manager
+                .create_checkpoint(
+                    CheckpointTrigger::FileModified,
+                    format!("write {i}"),
+                    vec![],
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            manager
+                .list_checkpoints()
+                .iter()
+                .all(|m| m.round_index.is_none()),
+            "前提：轮次检查点应已全部被 GC"
+        );
+
+        // 下一轮（新建 wrapper，GUI 真实行为）：不得重新使用轮次号 0
+        let second = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            second.create_round_checkpoint("q2", &conversation).await,
+            Some(1),
+            "GC 后轮次号必须继续递增，不得回到 0 重号"
+        );
+        assert!(
+            second.find_round_checkpoint(0).is_none(),
+            "轮次 0 的检查点已被 GC，不得解析到新轮次的检查点（错误回退目标）"
+        );
+
+        // 重启（新 manager 加载同一存储）后轮次号仍不回退
+        let third = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            third.create_round_checkpoint("q3", &conversation).await,
+            Some(2)
+        );
     }
 
     /// 测试检查点管理器初始化

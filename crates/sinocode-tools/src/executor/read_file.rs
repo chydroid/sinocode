@@ -313,11 +313,15 @@ pub(super) async fn execute_read_file(
             ),
         });
     }
-    // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）。
+    // 多编码解码（UTF-8/GBK/Shift_JIS/Big5），见下方 BOM 口径说明。
     // 【H1 修复】保留完整解码内容 full_content：行切片与元信息基于完整内容计算，
     // 截断只作用于实际输出。旧实现先截断再切片，offset 续读永远只能拿到同一截
     // 前缀，第二次读取返回空并误报为"(空文件)"，模型可能据此覆盖写入损坏文件。
-    let full_content = crate::decode_output(&raw_bytes);
+    // 【BOM 口径修复】改用 decode_with_encoding（多编码探测顺序与 decode_output
+    // 一致，但剥离 UTF-8 BOM）：与 edit_file 的 read_file_for_edit 同口径。
+    // 旧实现用 decode_output 保留 U+FEFF，模型复制首行做 old_str 必失配，
+    // 且此处登记的指纹含 BOM、编辑侧内容无 BOM，is_file_content_stale 误报过期。
+    let full_content = crate::decode_with_encoding(&raw_bytes).0;
 
     // 注：offset 越界（超出总行数）时走下方正常切片路径，切片为空后由
     // 空结果提示分支返回"(请求的行范围 ... 未产生输出，文件共 N 行)"，
@@ -988,7 +992,9 @@ pub(super) async fn read_file_page_streaming(
         has_more = n > 0;
     }
 
-    let text = crate::decode_output(&slab);
+    // 与全量路径同口径：剥离 UTF-8 BOM（BOM 只可能出现在文件头，即 skipped=0
+    // 的首个窗口；其余窗口不含 BOM，此调用无副作用）。
+    let text = crate::decode_with_encoding(&slab).0;
     let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
 
     Ok(ReadPage {

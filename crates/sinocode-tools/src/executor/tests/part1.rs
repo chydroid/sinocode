@@ -1440,6 +1440,112 @@ async fn test_read_file_basic() {
     assert!(content.contains("2"));
 }
 
+/// 回归：read_file 与 edit_file 的 BOM 口径必须一致。
+///
+/// `read_file_for_edit`（write_edit.rs）经 `decode_with_encoding` 剥离 UTF-8 BOM，
+/// 其注释明确目的是「避免模型从 read_file 复制首行文本做 old_str 时因隐含 BOM
+/// 匹配失败」；但 read_file 全量路径曾用 `decode_output`（不剥 BOM）——模型看到
+/// 的首行带不可见 U+FEFF，复制做 old_str 必然失配；且 read_file 登记的指纹含
+/// BOM、编辑侧拿到的内容无 BOM，`is_file_content_stale` 会误报「文件已被修改」。
+/// 本测试锁死：① read_file 输出不含 U+FEFF；② 复制首行做 old_str 能成功编辑；
+/// ③ read_file 后按编辑侧口径（剥 BOM 全文）不判过期；④ 编辑写回仍保留原 BOM。
+#[tokio::test]
+async fn read_file_strips_bom_consistent_with_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("bom.txt");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(b"first line\nsecond line\n");
+    std::fs::write(&p, &bytes).unwrap();
+
+    let ctx = test_context(dir.path());
+    let fingerprints = ctx.file_fingerprints.clone();
+    let ex = ToolExecutor::new(std::sync::Arc::new(ToolRegistry::default()), ctx);
+
+    let result = ex
+        .execute("read_file", &serde_json::json!({"file_path": "bom.txt"}))
+        .await
+        .unwrap();
+    assert!(result.success);
+    let content = result.content.unwrap();
+    assert!(
+        !content.contains('\u{FEFF}'),
+        "read_file 输出不得含不可见 BOM（否则模型复制首行做 old_str 必失配）"
+    );
+
+    // 指纹口径一致：read_file 登记后，编辑侧（剥 BOM 全文）不得被误判为过期
+    let probe_ctx = ToolContext {
+        file_fingerprints: fingerprints,
+        ..test_context(dir.path())
+    };
+    assert!(
+        !is_file_content_stale(&probe_ctx, &p, "first line\nsecond line\n"),
+        "文件未改动时，编辑侧口径不得因 BOM 差异被误判为过期"
+    );
+
+    // 模拟模型工作流：从 read_file 输出复制首行文本做 old_str
+    let first_line = content
+        .lines()
+        .find(|l| l.contains("first line"))
+        .expect("输出应含首行");
+    let copied = first_line.split_once('\t').unwrap().1;
+    let edit = ex
+        .execute(
+            "edit_file",
+            &serde_json::json!({
+                "file_path": "bom.txt",
+                "old_str": copied,
+                "new_str": "FIRST LINE"
+            }),
+        )
+        .await;
+    assert!(
+        edit.is_ok(),
+        "复制 read_file 首行做 old_str 应能命中编辑，实际: {:?}",
+        edit.err()
+    );
+
+    // 编辑写回必须保留原 BOM（保真写回不受本次修复影响）
+    let after = std::fs::read(&p).unwrap();
+    assert!(
+        after.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "编辑写回后原 UTF-8 BOM 必须保留"
+    );
+}
+
+/// 回归：大文件流式路径与全量路径的 BOM 口径一致（offset=0 首行不得含 U+FEFF）。
+#[tokio::test]
+async fn read_file_streaming_strips_bom() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("big_bom.txt");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(b"first line\n");
+    // 超过 8MB 流式阈值（READ_STREAM_THRESHOLD_BYTES）
+    let filler = format!("{}\n", "y".repeat(63));
+    for _ in 0..150_000 {
+        bytes.extend_from_slice(filler.as_bytes());
+    }
+    std::fs::write(&p, &bytes).unwrap();
+
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let result = ex
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path": "big_bom.txt", "offset": 0, "limit": 3}),
+        )
+        .await
+        .unwrap();
+    assert!(result.success);
+    let content = result.content.unwrap();
+    assert!(
+        !content.contains('\u{FEFF}'),
+        "流式路径首行同样不得含不可见 BOM"
+    );
+    assert!(content.contains("first line"));
+}
+
 /// v1.0.442 回归：`read_file` 传入**目录**时不得报「权限不足」。
 ///
 /// 【实测事故】模型调用 `read_file` 传了 `E:/develop/novel_reader/lib`（是目录）。

@@ -1,3 +1,66 @@
+## [1.0.679] — 2026-12-21
+
+### 修复：轮次检查点号在超限 GC 后重号
+
+**根因**（`crates/sinocode-core/src/checkpoint.rs`）：轮次号取「存活检查点 round_index 最大值 +1」，
+轮次检查点与写检查点共用 `max_checkpoints` 预算，超限 GC 清空后下一轮会回到 0 重号，
+`find_round_checkpoint(N)` 落空或命中错轮。
+
+**修复**：新增高水位持久化文件 `round_next_index.txt`（`ROUND_NEXT_INDEX_FILE`），只进不退，
+保证同一存储目录内轮次号不重复。
+
+**回归测试**：`test_round_checkpoint_index_not_reused_after_gc`。
+
+### 修复：会话保存 `.bak` 备份非原子，并发保存时可能损坏
+
+**根因**（`crates/sinocode-core/src/session_store/mod.rs`）：`tokio::fs::copy` 先把主文件拷贝到 `.bak` 是字节级非原子操作，
+跨进程并发保存同一会话时两份拷贝可能写入不同版本、按各自偏移混血成无法解析的 `.bak`，
+主文件损坏时兜底也失败。
+
+**修复**：改为「拷贝到唯一临时文件（含 pid + unique）+ 原子 rename」，任何时刻 `.bak` 都是完整版本。
+
+**回归测试**：`test_concurrent_atomic_write_keeps_bak_intact`。
+
+### 修复：`read_file` 保留 UTF-8 BOM，与 `edit_file` 口径不一致
+
+**根因**（`crates/sinocode-tools/src/executor/read_file.rs`）：全量与流式分页两条路径都用 `decode_output`
+（保留 U+FEFF），而 `edit_file` 侧读取会剥离 BOM——模型复制首行做 `old_str` 必失配，
+且 `read_file` 登记的指纹含 BOM、编辑侧内容无 BOM，`is_file_content_stale` 误报过期。
+
+**修复**：两条路径统一改用 `decode_with_encoding(...).0`（多编码探测顺序不变，剥离 UTF-8 BOM）。
+
+**回归测试**：`read_file_strips_bom_consistent_with_edit`、`read_file_streaming_strips_bom`。
+
+### 改进：CLI REPL / TUI 等待状态显示真实阶段
+
+**现象**：命令执行、工具调用、等待子代理期间 spinner 仍显示「思考中」，误导用户以为卡死。
+
+**修复**（`crates/sinocode-cli/src/repl/run.rs`、`crates/sinocode-cli/src/tui.rs`、`crates/sinocode-cli/src/tui/chat_doc.rs`）：
+- REPL 以独立 200ms 节拍驱动 spinner，记录 `activity` 随事件切换为「思考中 / 命令执行中 / 执行工具 X 中 / 等待子代理 / 等待后台任务 / 生成回答中」等真实阶段；
+- TUI 实时状态行徽标按当前阶段区分「思考中 / 命令执行中 / 工具执行中 / 等待审批 / 等待子代理 / 生成回答中」。
+
+**回归测试**：`spinner_activity_label_distinguishes_command_and_tool`、`live_status_badge_reflects_tool_and_waiting_phases`。
+
+### 修复：TUI 底栏瞬时提示长期驻留
+
+**根因**：`status_flash` 只在下次输入或新提示时清除，未定时隐去。
+
+**修复**（`crates/sinocode-cli/src/tui.rs`）：所有写入改走 `set_status_flash`，记录到期时刻，10 秒后（`STATUS_FLASH_TTL`）自动隐去恢复常驻文字。
+
+**回归测试**：`status_bar_flash_restores_after_expiry`、`ctrl_enter_interject_flash_expires_after_ten_seconds`。
+
+### 改进：GUI 等待指示器区分「正在执行命令 / 正在执行工具」
+
+**修复**（`gui/src/components/ChatPanel.tsx`、`gui/src/i18n/locales/*.ts`）：根据正在执行中的工具（排除参数流式预览卡）显示
+`chat.tool.running_command` / `chat.tool.running_tool` 文案，避免等待命令执行时显示「思考中...」。
+
+**回归测试**：`gui/src/components/ChatPanel.waitingStatus.test.tsx`。
+
+### 改进：体积棘轮不再限制测试文件（维护者规则 2026-12-21）
+
+**变更**（`scripts/check-file-sizes.ps1`、`scripts/file-size-baseline.json`）：测试文件体量随覆盖需求增长，
+不再受 9000 行上限与预警约束，跳过检查、不进棘轮；移除 `test_max_lines` 字段。
+
 ## [1.0.678] — 2026-12-21
 
 ### 修复：HTTP 文件接口补接 SandboxGuard 路径策略与审计

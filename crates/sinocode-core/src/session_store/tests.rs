@@ -869,6 +869,87 @@ async fn test_bak_backup_created_on_save() {
     assert!(bak_content.contains("v1"), ".bak 应保留上一版内容");
 }
 
+/// 回归：并发保存不得产出「混血」.bak（坏备份）。
+///
+/// `atomic_write` 旧实现直接 `copy(主文件 → .bak)`：拷贝是字节级非原子操作。
+/// 跨进程/跨实例并发保存同一会话（R13-SS-001 已承认 GUI 与 CLI 同时保存的真实
+/// 场景）时，两份拷贝可能读到**不同版本**的主文件、又各自按自己的偏移写同一个
+/// .bak —— 备份成为两个版本的字节混合，无法解析；主文件一旦损坏，load 的
+/// .bak 兜底（见 mod.rs 恢复分支）也失败，两份全丢。
+/// 修复后 .bak 走「唯一临时文件 + 原子 rename」，任何时刻都是完整版本。
+///
+/// 本测试用多个并发写者写入互不相同的大 payload（放大拷贝交错窗口），
+/// 逐轮断言：主文件与 .bak 都必须与某个已知版本**逐字节一致**。
+/// 注：旧代码在 Windows 上可能因 CopyFileEx 的目标独占共享模式而侥幸通过，
+/// 在 POSIX 上两份拷贝必然可交错；本测试在两个平台都锁死修复后的不变量。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_atomic_write_keeps_bak_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let path = dir.path().join("race.json");
+
+    // 已知版本集合：v0 + 每个写者一个互不相同的 ~1MB payload
+    let make_payload = |i: usize| -> Vec<u8> {
+        format!(r#"{{"v":{},"pad":"{}"}}"#, i, "x".repeat(1024 * 1024)).into_bytes()
+    };
+    let mut versions: Vec<Vec<u8>> = vec![make_payload(0)];
+    for i in 1..=12 {
+        versions.push(make_payload(i));
+    }
+
+    // 初始版本落盘（此时无 .bak）
+    store.atomic_write(&path, &versions[0]).await.unwrap();
+
+    for round in 0..6 {
+        let mut handles = Vec::new();
+        for payload in versions.iter().skip(1) {
+            let store = Arc::clone(&store);
+            let path = path.clone();
+            let payload = payload.clone();
+            handles.push(tokio::spawn(async move {
+                store.atomic_write(&path, &payload).await
+            }));
+        }
+        for h in handles {
+            h.await
+                .expect("写入任务不应 panic")
+                .expect("原子写不应失败");
+        }
+
+        // 主文件：必须是某次写入的完整结果（rename 原子性保证）
+        let main = tokio::fs::read(&path).await.unwrap();
+        assert!(
+            versions.contains(&main),
+            "第 {round} 轮：主文件必须是某个已知版本的完整内容（长度 {}）",
+            main.len()
+        );
+
+        // .bak：必须也是某个已知版本的完整内容，不得是字节混合
+        let bak_path = path.with_extension("bak");
+        if bak_path.exists() {
+            let bak = tokio::fs::read(&bak_path).await.unwrap();
+            assert!(
+                versions.contains(&bak),
+                "第 {round} 轮：.bak 必须是某个已知版本的完整内容，不得是混血（长度 {}）",
+                bak.len()
+            );
+        }
+
+        // 不得残留临时文件（主 tmp 与 bak tmp 都应清理或落位）
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "第 {round} 轮：不应残留临时文件: {:?}",
+            leftovers
+        );
+    }
+}
+
 /// 测试 prune_old_backups 清理过期 .bak 文件
 ///
 /// 超过 max_age_days 的 .bak 应被清理

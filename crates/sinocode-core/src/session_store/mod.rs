@@ -1275,11 +1275,24 @@ impl SessionStore {
         let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), unique));
 
         // 若目标文件已存在，先备份为 .bak（best-effort，失败不影响主流程）
-        // 保留上一版以便回滚
+        // 保留上一版以便回滚。
+        // 备份也必须原子：直接 copy(主文件 → .bak) 是字节级非原子操作，跨进程/
+        // 跨实例并发保存（见 R13-SS-001：GUI 与 CLI 同时保存同一会话）时，两份
+        // 拷贝可能读到不同版本的主文件、又各自按自己的偏移写同一个 .bak，备份
+        // 成为两个版本的字节混合而无法解析——主文件一旦损坏，load 的 .bak 兜底
+        // 也失败，两份全丢（Linux 实测 10 轮并发 6 轮混血）。改为「拷贝到唯一
+        // 临时文件 + 原子 rename」：任何时刻 .bak 都是某个完整版本。
         if path.exists() {
             let bak_path = path.with_extension("bak");
-            if let Err(e) = tokio::fs::copy(path, &bak_path).await {
-                debug!("创建 .bak 备份失败（不影响保存）: {}", e);
+            let bak_tmp = path.with_extension(format!("bak.tmp.{}.{}", std::process::id(), unique));
+            match tokio::fs::copy(path, &bak_tmp).await {
+                Ok(_) => {
+                    if let Err(e) = tokio::fs::rename(&bak_tmp, &bak_path).await {
+                        debug!("创建 .bak 备份失败（不影响保存）: {}", e);
+                        let _ = tokio::fs::remove_file(&bak_tmp).await;
+                    }
+                }
+                Err(e) => debug!("创建 .bak 备份失败（不影响保存）: {}", e),
             }
         }
 
