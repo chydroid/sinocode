@@ -29,8 +29,9 @@ pub struct AppState {
     pub session_store: Arc<SessionStore>,
     /// 模型路由器
     pub router: Arc<RwLock<ModelRouter>>,
-    /// 工具执行器
-    pub executor: Arc<ToolExecutor>,
+    /// 工具执行器（锁内可替换：配置热重载改了 project_root 时
+    /// 需要重建 working_dir，同时共享其余内部状态，审计 #6）
+    pub executor: Arc<RwLock<Arc<ToolExecutor>>>,
     /// 插件运行时
     pub plugin_runtime: Arc<RwLock<PluginRuntime>>,
     /// 沙箱守卫

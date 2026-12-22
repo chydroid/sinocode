@@ -120,6 +120,132 @@ async fn auth_middleware(
     Ok(next.run(request).await)
 }
 
+/// 将热重载后的配置应用到全部派生组件。
+///
+/// 抽成独立函数以便回归测试直接驱动（审计 #6）：refresh 顺序为
+/// config → router → sandbox_guard → executor → plugin_runtime。
+/// `startup_project_root` 仅在 `new_config.general.project_root` 未配置或为空白时兜底。
+async fn apply_hot_reload_config(
+    app_state: &AppState,
+    new_config: &SinoCodeConfig,
+    startup_project_root: &str,
+) {
+    tracing::info!("收到配置热重载通知，开始重建派生组件...");
+
+    // 审计 #6：热重载可能改了 general.project_root；旧实现所有派生组件
+    // （沙箱白名单/持久化规则、executor working_dir、plugin runtime）
+    // 都沿用启动时捕获的 project_root，改了根等于没生效。
+    let reload_project_root = new_config
+        .general
+        .project_root
+        .clone()
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| startup_project_root.to_string());
+
+    // 1. 更新 config
+    {
+        let mut cfg = app_state.config.write().await;
+        *cfg = new_config.clone();
+    }
+
+    // 2. 重建 router
+    let default_model = new_config.general.default_model.clone();
+    match new_config.create_router(&default_model, false) {
+        Ok(new_router) => {
+            let mut router = app_state.router.write().await;
+            *router = new_router;
+            tracing::info!("配置热重载：router 已重建");
+        }
+        Err(e) => {
+            tracing::warn!("配置热重载：重建 router 失败: {}，保留旧 router", e);
+        }
+    }
+
+    // 3. 重建 sandbox_guard
+    let mut new_sandbox_config = SandboxConfig {
+        network_enabled: new_config.sandbox.network_enabled,
+        strict_mode: new_config.sandbox.strict_mode,
+        approval_policy: new_config.sandbox.approval_policy,
+        ..Default::default()
+    };
+    new_sandbox_config.allowed_paths = vec![std::path::PathBuf::from(
+        if reload_project_root.is_empty() || reload_project_root == "." {
+            "."
+        } else {
+            &reload_project_root
+        },
+    )];
+    {
+        let mut guard = app_state.sandbox_guard.write().await;
+        // 审计日志：替换守卫会连同旧 logger 的待写队列一起丢弃，先落盘。
+        if let Err(e) = guard.flush_audit().await {
+            tracing::warn!("配置热重载：旧沙箱审计日志落盘失败: {}", e);
+        }
+        *guard = SandboxGuard::new(new_sandbox_config);
+        // 热重载后重新加载持久化审批规则
+        guard
+            .permissions_mut()
+            .load_persistent_rules(&reload_project_root);
+        tracing::info!("配置热重载：sandbox_guard 已重建");
+    }
+
+    // R13-F16: 4. 同步 executor 的 permission_mode（与 GUI 修复一致）
+    let current_executor = app_state.executor.read().await.clone();
+    {
+        let mut pm = current_executor
+            .context()
+            .permission_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *pm = new_config.agent.permission_mode.clone();
+        tracing::info!(
+            "配置热重载：permission_mode 已同步为 '{}'",
+            new_config.agent.permission_mode
+        );
+    }
+
+    // 4b. 审批阈值开关与 permission_mode 同源同步：脚本内嵌套调用
+    // 按两者共同决定的阈值判定（S1），只同步一个会让口径分裂。
+    {
+        let mut auto = current_executor
+            .context()
+            .auto_approve_low_risk
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *auto = new_config.agent.auto_approve_low_risk;
+    }
+
+    // 4c. 审计 #6：working_dir 是启动时的快照值，热重载改了 project_root
+    // 后用 with_working_dir 共享克隆重建（保留其余 Arc 状态），否则工具
+    // 仍以旧根为 cwd、路径解析/沙箱判定分裂。
+    if current_executor.context().working_dir != reload_project_root {
+        let new_executor = current_executor.with_working_dir(reload_project_root.clone());
+        *app_state.executor.write().await = Arc::new(new_executor);
+        tracing::info!(
+            "配置热重载：executor working_dir 已同步为 '{}'",
+            reload_project_root
+        );
+    }
+
+    // R13-F16: 5. 重建 plugin_runtime（hooks/skills/commands 改动需热重载生效）
+    // R13-DEEP-011: 在锁外构建新的 PluginRuntime，避免写锁持有跨
+    // reload().await 阻塞所有 plugin_runtime 读请求（如 chat hook 执行）。
+    // reload() 内部执行文件系统扫描（load_all）和 settings.json 解析，
+    // 可能持续数秒。改为锁外 new + 锁内 swap。
+    // 审计 #6：使用热重载后的新根重建，不再沿用旧实例的 project_root。
+    let trusted = sinocode_core::is_workspace_trusted(std::path::Path::new(&reload_project_root));
+    match PluginRuntime::new(std::path::PathBuf::from(&reload_project_root), trusted).await {
+        Ok(new_pr) => {
+            let mut pr = app_state.plugin_runtime.write().await;
+            *pr = new_pr;
+            tracing::info!("配置热重载：plugin_runtime 已重建");
+        }
+        Err(e) => {
+            tracing::warn!("配置热重载：plugin_runtime 重建失败: {}，保留旧实例", e);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // ── 初始化日志 ──
@@ -316,7 +442,7 @@ async fn main() -> anyhow::Result<()> {
         config: Arc::new(RwLock::new(config)),
         session_store,
         router: Arc::new(RwLock::new(router)),
-        executor,
+        executor: Arc::new(RwLock::new(executor)),
         plugin_runtime,
         sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
         server_api_key: server_api_key.clone(),
@@ -355,103 +481,8 @@ async fn main() -> anyhow::Result<()> {
                 tracing::debug!("配置热重载任务已启动，监听: {:?}", config_paths);
                 while rx.changed().await.is_ok() {
                     let new_config = rx.borrow().clone();
-                    tracing::info!("收到配置热重载通知，开始重建派生组件...");
-
-                    // 1. 更新 config
-                    {
-                        let mut cfg = app_state_for_reload.config.write().await;
-                        *cfg = new_config.clone();
-                    }
-
-                    // 2. 重建 router
-                    let default_model = new_config.general.default_model.clone();
-                    match new_config.create_router(&default_model, false) {
-                        Ok(new_router) => {
-                            let mut router = app_state_for_reload.router.write().await;
-                            *router = new_router;
-                            tracing::info!("配置热重载：router 已重建");
-                        }
-                        Err(e) => {
-                            tracing::warn!("配置热重载：重建 router 失败: {}，保留旧 router", e);
-                        }
-                    }
-
-                    // 3. 重建 sandbox_guard
-                    let mut new_sandbox_config = SandboxConfig {
-                        network_enabled: new_config.sandbox.network_enabled,
-                        strict_mode: new_config.sandbox.strict_mode,
-                        approval_policy: new_config.sandbox.approval_policy,
-                        ..Default::default()
-                    };
-                    new_sandbox_config.allowed_paths = vec![std::path::PathBuf::from(
-                        if project_root.is_empty() || project_root == "." {
-                            "."
-                        } else {
-                            &project_root
-                        },
-                    )];
-                    {
-                        let mut guard = app_state_for_reload.sandbox_guard.write().await;
-                        // 审计日志：替换守卫会连同旧 logger 的待写队列一起丢弃，先落盘。
-                        if let Err(e) = guard.flush_audit().await {
-                            tracing::warn!("配置热重载：旧沙箱审计日志落盘失败: {}", e);
-                        }
-                        *guard = SandboxGuard::new(new_sandbox_config);
-                        // 热重载后重新加载持久化审批规则
-                        guard.permissions_mut().load_persistent_rules(&project_root);
-                        tracing::info!("配置热重载：sandbox_guard 已重建");
-                    }
-
-                    // R13-F16: 4. 同步 executor 的 permission_mode（与 GUI 修复一致）
-                    {
-                        let mut pm = app_state_for_reload
-                            .executor
-                            .context()
-                            .permission_mode
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *pm = new_config.agent.permission_mode.clone();
-                        tracing::info!(
-                            "配置热重载：permission_mode 已同步为 '{}'",
-                            new_config.agent.permission_mode
-                        );
-                    }
-
-                    // 4b. 审批阈值开关与 permission_mode 同源同步：脚本内嵌套调用
-                    // 按两者共同决定的阈值判定（S1），只同步一个会让口径分裂。
-                    {
-                        let mut auto = app_state_for_reload
-                            .executor
-                            .context()
-                            .auto_approve_low_risk
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *auto = new_config.agent.auto_approve_low_risk;
-                    }
-
-                    // R13-F16: 5. 重建 plugin_runtime（hooks/skills/commands 改动需热重载生效）
-                    // R13-DEEP-011: 在锁外构建新的 PluginRuntime，避免写锁持有跨
-                    // reload().await 阻塞所有 plugin_runtime 读请求（如 chat hook 执行）。
-                    // reload() 内部执行文件系统扫描（load_all）和 settings.json 解析，
-                    // 可能持续数秒。改为锁外 new + 锁内 swap。
-                    let project_root = {
-                        let pr = app_state_for_reload.plugin_runtime.read().await;
-                        pr.project_root().to_path_buf()
-                    };
-                    let trusted = sinocode_core::is_workspace_trusted(&project_root);
-                    match PluginRuntime::new(project_root, trusted).await {
-                        Ok(new_pr) => {
-                            let mut pr = app_state_for_reload.plugin_runtime.write().await;
-                            *pr = new_pr;
-                            tracing::info!("配置热重载：plugin_runtime 已重建");
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "配置热重载：plugin_runtime 重建失败: {}，保留旧实例",
-                                e
-                            );
-                        }
-                    }
+                    apply_hot_reload_config(&app_state_for_reload, &new_config, &project_root)
+                        .await;
                 }
                 tracing::debug!("配置热重载任务退出");
             }))
@@ -721,7 +752,7 @@ mod tests {
             config: std::sync::Arc::new(tokio::sync::RwLock::new(config)),
             session_store: std::sync::Arc::new(session_store),
             router: std::sync::Arc::new(tokio::sync::RwLock::new(router)),
-            executor,
+            executor: std::sync::Arc::new(tokio::sync::RwLock::new(executor)),
             plugin_runtime: std::sync::Arc::new(tokio::sync::RwLock::new(plugin_runtime)),
             sandbox_guard: std::sync::Arc::new(tokio::sync::RwLock::new(sandbox_guard)),
             server_api_key: None,
@@ -1284,5 +1315,85 @@ mod tests {
             e.operation,
             sinocode_sandbox::permission::OperationType::FileWrite
         )));
+    }
+
+    /// 回归（2026-12-22 审计 #4）：HTTP 工具执行必须走共享沙箱判定。
+    /// 旧实现只按 `risk_level > Low` 拒绝，低风险 `read_file` 绕过沙箱直接读 `.env`。
+    #[tokio::test]
+    async fn test_tools_http_execute_goes_through_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join("hello.txt"), "ok\n").unwrap();
+        let state = make_files_test_state(root).await;
+        let app = create_app(state);
+
+        // 受保护文件：低风险工具也必须被沙箱拒绝
+        let req = json_request(
+            "/api/tools/read_file/execute",
+            r#"{"arguments":{"path":".env"}}"#,
+            &[],
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = read_json(resp).await;
+        assert_eq!(body["code"], "FORBIDDEN");
+        let msg = body["message"].as_str().unwrap();
+        assert!(
+            msg.contains("沙箱策略拒绝执行工具"),
+            "拒绝原因应来自共享沙箱判定: {msg}"
+        );
+
+        // 白名单内文件：判定通过，正常执行
+        let allow_body = serde_json::json!({
+            "arguments": { "path": root.join("hello.txt").to_string_lossy() }
+        })
+        .to_string();
+        let req = json_request("/api/tools/read_file/execute", &allow_body, &[]);
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["success"], true, "允许路径应正常执行: {body}");
+    }
+
+    /// 回归（2026-12-22 审计 #6）：配置热重载修改 general.project_root 后，
+    /// 派生组件（executor working_dir / sandbox 白名单 / plugin_runtime）
+    /// 必须同步到新根；旧实现全部沿用启动时捕获的 project_root。
+    #[tokio::test]
+    async fn test_hot_reload_project_root_syncs_derived_components() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_root = tmp.path().join("new-project");
+        std::fs::create_dir_all(&new_root).unwrap();
+
+        let state = make_test_state();
+        let mut new_config = state.config.read().await.clone();
+        new_config.general.project_root = Some(new_root.to_string_lossy().into_owned());
+
+        apply_hot_reload_config(&state, &new_config, ".").await;
+
+        assert_eq!(
+            state.config.read().await.general.project_root.as_deref(),
+            Some(new_root.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            state.executor.read().await.context().working_dir,
+            new_root.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            state.plugin_runtime.read().await.project_root(),
+            new_root.as_path()
+        );
+        let allowed = state
+            .sandbox_guard
+            .read()
+            .await
+            .config()
+            .allowed_paths
+            .clone();
+        assert!(
+            allowed.contains(&new_root),
+            "热重载后沙箱白名单应指向新根，实际: {:?}",
+            allowed
+        );
     }
 }

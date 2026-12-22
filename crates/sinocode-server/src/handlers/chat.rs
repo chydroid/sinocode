@@ -123,7 +123,7 @@ pub async fn chat(
 
     // 在后台启动推理任务
     let router = state.router.clone();
-    let executor = state.executor.clone();
+    let executor = state.executor.read().await.clone();
     let sandbox_guard = state.sandbox_guard.clone();
     let plugin_runtime = state.plugin_runtime.clone();
     let session_store = state.session_store.clone();

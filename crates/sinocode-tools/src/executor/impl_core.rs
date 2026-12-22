@@ -172,6 +172,17 @@ impl ToolExecutor {
         }
     }
 
+    /// 共享克隆但替换工作目录（审计 #6 配置热重载用）。
+    ///
+    /// 与 `clone()` 一样共享全部内部 `Arc` 状态（注册表、MCP 客户端、撤销栈、
+    /// 后台进程表、权限规则、cancellation_token 等），只把 `working_dir`
+    /// 换成新值——项目根热重载后工具解析相对路径必须基于新根。
+    pub fn with_working_dir(&self, working_dir: String) -> Self {
+        let mut cloned = self.clone();
+        cloned.context.working_dir = working_dir;
+        cloned
+    }
+
     /// 检测 Doom Loop（相同工具+参数重复调用）
     ///
     /// 返回 `Some(重复次数)` 表示检测到 Doom Loop，应拒绝执行。

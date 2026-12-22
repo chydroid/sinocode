@@ -60,16 +60,28 @@ pub struct SessionBus {
 }
 
 impl SessionBus {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_next_seq(1)
+    }
+
+    /// 以指定的下一个 seq 创建总线（空闲回收后重建时续号，见路由器）。
+    fn new_with_next_seq(start_seq: u64) -> Self {
         Self {
             inner: Mutex::new(BusInner {
                 ring: VecDeque::with_capacity(RING_BUFFER_CAPACITY),
-                next_seq: 1,
+                next_seq: start_seq.max(1),
                 attachments: HashMap::new(),
                 dropped_attachments: 0,
                 last_activity: Instant::now(),
             }),
         }
+    }
+
+    /// 下一个将要分配的 seq（回收总线时保存，重建时续号）。
+    fn next_seq(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.next_seq
     }
 
     /// 发布一个事件：分配 seq、写环形缓冲、fan-out 给全部 attachment。
@@ -128,24 +140,47 @@ impl SessionBus {
     ///
     /// 返回 (接收端, 是否需要先发 ReplayUnavailable 及其最旧 seq)。
     /// 补发事件会在实时事件之前进入同一通道，顺序天然有保证。
+    #[cfg(test)]
     fn attach(
         &self,
         attachment_id: &str,
         replay_after: u64,
     ) -> (Receiver<RoutedEvent>, Option<u64>) {
+        let (_id, rx, unavailable) = self.attach_unique(attachment_id.to_string(), replay_after);
+        (rx, unavailable)
+    }
+
+    /// [`Self::attach`] 的原子查重版本（审计 #8）。
+    ///
+    /// 旧路由器在锁外查重、随后在 `attach` 里再次加锁插入，两步之间可以插入
+    /// 另一个同 ID 的 attach：两者都通过查重，后者 `HashMap::insert` 覆盖前者
+    /// 的 sender，前一个客户端被静默断流。这里把「查重 → 补发 → 插入」放进
+    /// 同一个 `inner` 临界区，并返回最终使用的 attachment_id。
+    fn attach_unique(
+        &self,
+        desired_id: String,
+        replay_after: u64,
+    ) -> (String, Receiver<RoutedEvent>, Option<u64>) {
         let (tx, rx) = mpsc::channel(ATTACHMENT_CHANNEL_CAPACITY);
-        let replay_unavailable = {
+        let (attachment_id, replay_unavailable) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.last_activity = Instant::now();
+            let attachment_id = if inner.attachments.contains_key(&desired_id) {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                desired_id
+            };
 
             let oldest = inner.ring.front().map(|(seq, _)| *seq);
             // 缺口判定：客户端要 from+1，而缓冲最旧已大于它 → 中间事件永久丢失。
+            // 缓冲为空时（含空闲回收后依赖 next_seq 续号重建）若 next_seq > after+1，
+            // 说明 after 之后发布过的事件都已被丢弃，同样是缺口。
             // `after + 1` 在 after == u64::MAX 时会溢出（debug 构建 panic，
             // release 回绕成 0 把「无缺口」误判为有缺口），改用 saturating_add。
             let gap = match (replay_after, oldest) {
                 (0, _) => false,
                 (after, Some(oldest)) => oldest > after.saturating_add(1),
-                (_, None) => false,
+                (after, None) => inner.next_seq > after.saturating_add(1),
             };
             // 即使无缺口，待补发数量超过通道容量也无法安全交付，按不可补全处理。
             // 补发与实时事件共用同一通道：补发恰好占满容量时通道零余量，
@@ -178,10 +213,15 @@ impl SessionBus {
                     }
                 }
             }
-            inner.attachments.insert(attachment_id.to_string(), tx);
-            unavailable.then_some(oldest.unwrap_or(0)).or(None)
+            let oldest_available = oldest.unwrap_or(inner.next_seq);
+            // 查重与插入同一临界区：并发同 ID 不会互相覆盖（#8）
+            inner.attachments.insert(attachment_id.clone(), tx);
+            (
+                attachment_id,
+                unavailable.then_some(oldest_available).or(None),
+            )
         };
-        (rx, replay_unavailable)
+        (attachment_id, rx, replay_unavailable)
     }
 
     /// 摘除一个 attachment，返回它是否存在（幂等：不存在返回 false）
@@ -229,6 +269,27 @@ impl SessionBus {
 #[derive(Default)]
 pub struct SessionEventRouter {
     buses: Mutex<HashMap<String, Arc<SessionBus>>>,
+    /// 已回收空闲总线的下一个 seq：空闲 TTL 回收后重建的总线从这里续号，
+    /// 否则 Last-Event-ID 断线重连会看到 seq 归零（#8）。
+    retired_next_seq: Mutex<HashMap<String, u64>>,
+}
+
+/// 从总线映射里摘除空闲总线，返回 (session_id, 下一个 seq) 供续号表保存。
+fn retire_idle(
+    buses: &mut HashMap<String, Arc<SessionBus>>,
+    now: Instant,
+    ttl: Duration,
+) -> Vec<(String, u64)> {
+    let mut retired = Vec::new();
+    buses.retain(|id, bus| {
+        if bus.is_idle(now, ttl) {
+            retired.push((id.clone(), bus.next_seq()));
+            false
+        } else {
+            true
+        }
+    });
+    retired
 }
 
 impl SessionEventRouter {
@@ -253,7 +314,18 @@ impl SessionEventRouter {
             return Arc::clone(bus);
         }
         buses.retain(|_, bus| !bus.is_idle(now, IDLE_BUS_TTL));
-        let bus = Arc::new(SessionBus::new());
+        let retired = retire_idle(&mut buses, now, IDLE_BUS_TTL);
+        let start_seq = {
+            let mut seq_map = self
+                .retired_next_seq
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (id, next) in retired {
+                seq_map.insert(id, next);
+            }
+            seq_map.get(session_id).copied().unwrap_or(1)
+        };
+        let bus = Arc::new(SessionBus::new_with_next_seq(start_seq));
         buses.insert(session_id.to_string(), Arc::clone(&bus));
         bus
     }
@@ -263,8 +335,18 @@ impl SessionEventRouter {
     fn prune_idle(&self, now: Instant, ttl: Duration) -> usize {
         let mut buses = self.buses.lock().unwrap_or_else(|p| p.into_inner());
         let before = buses.len();
-        buses.retain(|_, bus| !bus.is_idle(now, ttl));
-        before - buses.len()
+        let retired = retire_idle(&mut buses, now, ttl);
+        let removed = before - buses.len();
+        if !retired.is_empty() {
+            let mut seq_map = self
+                .retired_next_seq
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (id, next) in retired {
+                seq_map.insert(id, next);
+            }
+        }
+        removed
     }
 
     /// 当前持有总线条目数（测试/诊断用）
@@ -304,17 +386,8 @@ impl SessionEventRouter {
     ) -> (String, Receiver<RoutedEvent>, Option<u64>) {
         let bus = self.bus_for(session_id);
         let id = attachment_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        // 防御：同 ID 已在线则换一个新 ID，避免互相挤掉
-        let id = {
-            let inner = bus.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if inner.attachments.contains_key(&id) {
-                uuid::Uuid::new_v4().to_string()
-            } else {
-                id
-            }
-        };
-        let (rx, unavailable) = bus.attach(&id, replay_after);
-        (id, rx, unavailable)
+        // 查重与插入由 SessionBus::attach_unique 在同一临界区原子完成（#8）
+        bus.attach_unique(id, replay_after)
     }
 
     /// 摘除指定 attachment（幂等）
@@ -328,8 +401,14 @@ impl SessionEventRouter {
 
     /// 会话删除时整体移除总线（释放环形缓冲）
     pub fn remove_session(&self, session_id: &str) {
-        let mut buses = self.buses.lock().unwrap_or_else(|p| p.into_inner());
-        buses.remove(session_id);
+        {
+            let mut buses = self.buses.lock().unwrap_or_else(|p| p.into_inner());
+            buses.remove(session_id);
+        }
+        self.retired_next_seq
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
     }
 
     /// 会话在线 attachment 数（测试/诊断用，总线不存在返回 0）
@@ -548,12 +627,88 @@ mod tests {
         assert_eq!(router.bus_count(), 1);
         assert_eq!(router.attachment_count("live"), 1);
 
-        // 回收后重新 attach 仍可用（惰性重建，seq 从 1 开始）
+        // 回收后重新 attach 仍可用（惰性重建，seq 续号不归零）
         assert!(router.detach("live", &live_id));
         let (_id, mut rx, unavailable) = router.attach("s-0", None, 0);
         assert!(unavailable.is_none());
-        assert_eq!(router.publish("s-0", token("x")), 1);
-        assert_eq!(recv_seq(&mut rx).await.unwrap(), (1, "x".to_string()));
+        assert_eq!(router.publish("s-0", token("x")), 2);
+        assert_eq!(recv_seq(&mut rx).await.unwrap(), (2, "x".to_string()));
+    }
+
+    /// 回归（2026-12-22 审计 #8）：同 ID 并发 attach 时查重与插入必须原子。
+    /// 旧实现锁外查重、锁内插入，并发下会拿到同一个 attachment_id 并互相覆盖。
+    #[tokio::test]
+    async fn test_duplicate_attachment_ids_are_atomic_under_concurrency() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 16;
+        for _round in 0..20 {
+            let router = Arc::new(SessionEventRouter::new());
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let router = router.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        router.attach("s", Some("dup-id".to_string()), 0).0
+                    })
+                })
+                .collect();
+            let mut ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(
+                ids.len(),
+                THREADS,
+                "并发 attach 必须各自拿到唯一 attachment_id"
+            );
+            assert_eq!(
+                router.attachment_count("s"),
+                THREADS,
+                "同 ID 并发 attach 不得互相覆盖导致通道丢失"
+            );
+            assert!(
+                ids.iter().filter(|id| id.as_str() == "dup-id").count() <= 1,
+                "显式 ID 只能被一个客户端保留"
+            );
+        }
+    }
+
+    /// 回归（2026-12-22 审计 #8）：空闲回收后 seq 必须续号，Last-Event-ID 语义不归零。
+    #[tokio::test]
+    async fn test_seq_continues_after_idle_prune() {
+        let router = SessionEventRouter::new();
+        let (id, _rx, _) = router.attach("s9", None, 0);
+        assert_eq!(router.publish("s9", token("e1")), 1);
+        assert_eq!(router.publish("s9", token("e2")), 2);
+        assert!(router.detach("s9", &id));
+
+        let later = Instant::now() + IDLE_BUS_TTL + Duration::from_secs(1);
+        assert_eq!(router.prune_idle(later, IDLE_BUS_TTL), 1);
+
+        // 回收后用 Last-Event-ID=2 重连：seq 必须续号（旧实现归零成 1）
+        let (_id, mut rx, unavailable) = router.attach("s9", None, 2);
+        assert!(
+            unavailable.is_none(),
+            "客户端已拿到最新 seq，不应报回放缺口"
+        );
+        assert_eq!(router.publish("s9", token("e3")), 3);
+        assert_eq!(recv_seq(&mut rx).await.unwrap(), (3, "e3".to_string()));
+
+        // 回收期间丢失事件（Last-Event-ID 落后且缓冲为空）应报缺口
+        let (id2, _rx2, _) = router.attach("s9b", None, 0);
+        assert_eq!(router.publish("s9b", token("a")), 1);
+        assert_eq!(router.publish("s9b", token("b")), 2);
+        assert!(router.detach("s9b", &id2));
+        let later2 = Instant::now() + IDLE_BUS_TTL + Duration::from_secs(1);
+        assert_eq!(router.prune_idle(later2, IDLE_BUS_TTL), 1);
+        let (_id, _rx, unavailable) = router.attach("s9b", None, 1);
+        assert_eq!(
+            unavailable,
+            Some(3),
+            "丢失的 seq=2 已不在缓冲中，应报缺口并给出下一 seq"
+        );
     }
 
     /// 生产路径：插入新会话总线时顺带回收已过 TTL 的空闲总线

@@ -197,9 +197,10 @@ async fn enforce_sandbox(
     path: &Path,
     display_path: &str,
 ) -> Result<(), ApiError> {
+    let executor = state.executor.read().await.clone();
     let args = serde_json::json!({ "path": absolute_sandbox_target(path) });
     match AgentLoop::check_sandbox_for_tool(
-        state.executor.as_ref(),
+        executor.as_ref(),
         &state.sandbox_guard,
         tool_name,
         &args,

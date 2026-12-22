@@ -10,13 +10,15 @@ use crate::state::AppState;
 use crate::types::{ExecuteToolRequest, ExecuteToolResponse, ToolInfo};
 use axum::extract::{Path, State};
 use axum::Json;
+use sinocode_core::agent::{AgentLoop, SandboxVerdict};
 use sinocode_tools::types::RiskLevel;
 
 /// 列出可用工具
 ///
 /// GET /api/tools
 pub async fn list_tools(State(state): State<AppState>) -> Result<Json<Vec<ToolInfo>>, ApiError> {
-    let tools = state.executor.registry().all();
+    let executor = state.executor.read().await.clone();
+    let tools = executor.registry().all();
 
     let tool_infos: Vec<ToolInfo> = tools
         .iter()
@@ -41,9 +43,9 @@ pub async fn execute_tool(
     Path(tool_name): Path<String>,
     NegotiatedJson(req): NegotiatedJson<ExecuteToolRequest>,
 ) -> Result<Json<ExecuteToolResponse>, ApiError> {
-    // 检查工具是否存在
-    let tool = state
-        .executor
+    // 检查工具是否存在（先 clone Arc 再取表，不持读锁做后续异步执行）
+    let executor = state.executor.read().await.clone();
+    let tool = executor
         .registry()
         .get(&tool_name)
         .ok_or_else(|| ApiError::tool_not_found(&tool_name))?;
@@ -63,9 +65,29 @@ pub async fn execute_tool(
         )));
     }
 
+    // 安全（审计 #4）：低风险不等于可绕过沙箱。HTTP 端点必须走与
+    // CLI/TUI/GUI 及 /api/files/* 同一份共享判定：受保护文件（.env 等）、
+    // 严格模式下的越界路径、危险命令等都在此处被拦。HTTP 无交互审批通道，
+    // Ask 与 Hard 一律按拒绝处理。
+    match AgentLoop::check_sandbox_for_tool(
+        executor.as_ref(),
+        &state.sandbox_guard,
+        &tool_name,
+        &req.arguments,
+    )
+    .await
+    {
+        SandboxVerdict::Allow => {}
+        SandboxVerdict::Ask(reason) | SandboxVerdict::Hard(reason) => {
+            return Err(ApiError::forbidden(format!(
+                "沙箱策略拒绝执行工具 '{}': {}",
+                tool_name, reason
+            )));
+        }
+    }
+
     // 执行工具
-    let result = state
-        .executor
+    let result = executor
         .execute(&tool_name, &req.arguments)
         .await
         .map_err(|e| ApiError::tool_execution_failed(e.to_string()))?;
