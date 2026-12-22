@@ -229,6 +229,48 @@ const SESSION_BASELINES_FILE: &str = "session_baselines.json";
 /// 仅按「存活 round_index 最大值 +1」发号会让下一轮回到 0 重号。
 /// 高水位只进不退，保证同一存储目录内轮次号不重复。
 const ROUND_NEXT_INDEX_FILE: &str = "round_next_index.txt";
+/// 轮次号发号跨进程锁文件名（与高水位文件同目录）。
+/// 发号是「读高水位 → 写回高水位」的 read-modify-write，同项目多窗口/多进程
+/// 并发开轮必须串行；锁用 OS 文件锁挂在句柄上，进程崩溃由内核释放。
+const ROUND_NEXT_LOCK_FILE: &str = "round_next_index.lock";
+
+/// 轮次号发号锁持有者（drop 即释放文件锁）
+struct RoundIndexLock {
+    _file: std::fs::File,
+}
+
+/// 获取轮次号发号锁（异步轮询 `File::try_lock`，不阻塞运行时线程）。
+/// 等待超时返回 Err，由调用方降级为无锁发号并告警。
+async fn acquire_round_index_lock(storage_dir: &Path) -> CoreResult<RoundIndexLock> {
+    use std::time::{Duration, Instant};
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+    const RETRY: Duration = Duration::from_millis(5);
+    let path = storage_dir.join(ROUND_NEXT_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| CoreError::Internal(format!("打开轮次号锁文件失败 {:?}: {}", path, e)))?;
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(RoundIndexLock { _file: file }),
+            Err(e) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(CoreError::Internal(format!(
+                        "等待轮次号发号锁超时（{} 秒）: {}",
+                        WAIT_TIMEOUT.as_secs(),
+                        e
+                    )));
+                }
+                tokio::time::sleep(RETRY.min(deadline - now)).await;
+            }
+        }
+    }
+}
 
 // =============================================================================
 // 检查点管理器
@@ -2131,6 +2173,19 @@ impl CheckpointCallbackWrapper {
         user_message: &str,
         conversation: &[serde_json::Value],
     ) -> Option<usize> {
+        // 发号是 read-modify-write（读高水位 → 创建检查点 → 写回高水位），
+        // 同项目多窗口/多进程并发开轮时必须串行，否则会拿到同一个轮次号（#3）。
+        // 锁覆盖整个发号过程；拿锁失败时降级为无锁发号并告警，不阻断主流程。
+        let _round_lock = match acquire_round_index_lock(self.inner.storage_dir()).await {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                warn!(
+                    "获取轮次号发号锁失败，降级为无锁发号（并发下可能重号）: {}",
+                    e
+                );
+                None
+            }
+        };
         // GUI 路径下每条用户消息都会新建一个 CheckpointCallbackWrapper（见
         // chat.rs::send_message_impl），其内存注册表初始为空；若继续用 reg.len()
         // 作轮次号，则每轮都会得到 0，前端点第 N 轮回退时 find_round_checkpoint(N)
@@ -2147,11 +2202,30 @@ impl CheckpointCallbackWrapper {
             .filter_map(|meta| meta.round_index)
             .max()
             .map_or(0, |max| max + 1);
-        let persisted_next =
-            std::fs::read_to_string(self.inner.storage_dir().join(ROUND_NEXT_INDEX_FILE))
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(0);
+        let high_water_path = self.inner.storage_dir().join(ROUND_NEXT_INDEX_FILE);
+        let persisted_next = match std::fs::read_to_string(&high_water_path) {
+            Ok(s) => match s.trim().parse::<usize>() {
+                Ok(n) => n,
+                Err(e) => {
+                    // 高水位损坏/为空时降级为 0，GC 后会重号：必须留可观测痕迹（#2）。
+                    warn!(
+                        "轮次号高水位文件损坏，已降级为 0（GC 后可能重号，建议修复或删除该文件后重建）: {}: {}",
+                        high_water_path.display(),
+                        e
+                    );
+                    0
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => {
+                warn!(
+                    "读取轮次号高水位文件失败，已降级为 0（GC 后可能重号）: {}: {}",
+                    high_water_path.display(),
+                    e
+                );
+                0
+            }
+        };
         let round_index = storage_next.max(persisted_next);
 
         {
@@ -2179,11 +2253,8 @@ impl CheckpointCallbackWrapper {
                 self.rebuild_round_checkpoints_from_storage();
                 // 持久化轮次号高水位：即使本轮检查点日后被 GC，后续轮次也不会
                 // 复用其轮次号。失败仅告警（退化为「存活最大值 +1」，不阻断主流程）。
-                if let Err(e) = atomic_write_json(
-                    &self.inner.storage_dir().join(ROUND_NEXT_INDEX_FILE),
-                    &(round_index + 1).to_string(),
-                )
-                .await
+                if let Err(e) =
+                    atomic_write_json(&high_water_path, &(round_index + 1).to_string()).await
                 {
                     warn!("持久化轮次号高水位失败: {}", e);
                 }
@@ -2501,6 +2572,138 @@ mod tests {
         assert_eq!(
             third.create_round_checkpoint("q3", &conversation).await,
             Some(2)
+        );
+    }
+
+    /// 回归（2026-12-22 审计 #2）：高水位文件损坏时不得静默降级。
+    ///
+    /// 旧实现 `.ok().and_then(|s| s.parse().ok()).unwrap_or(0)` 把「文件损坏」
+    /// 与「首次运行（文件不存在）」合并处理，损坏后只能从存活检查点重算，
+    /// GC 过一轮就重号，且没有任何日志痕迹。本测试锁死：损坏时必须发出 WARN。
+    #[tokio::test]
+    async fn test_round_checkpoint_high_water_corrupt_emits_warn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone)]
+        struct WarnCapture(Arc<AtomicUsize>);
+        impl tracing::Subscriber for WarnCapture {
+            fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = TempDir::new().unwrap();
+        let mk_manager = || {
+            CheckpointManager::new(
+                project_dir.path().to_path_buf(),
+                storage_dir.path().to_path_buf(),
+                3,
+            )
+            .unwrap()
+        };
+        let conversation = vec![serde_json::json!({"role": "user", "content": "q"})];
+
+        // 先正常发一轮（高水位=1），再用 3 个写检查点把轮次检查点挤出 GC
+        let first = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            first.create_round_checkpoint("q1", &conversation).await,
+            Some(0)
+        );
+        let manager = mk_manager();
+        for i in 0..3 {
+            manager
+                .create_checkpoint(
+                    CheckpointTrigger::FileModified,
+                    format!("write {i}"),
+                    vec![],
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            manager
+                .list_checkpoints()
+                .iter()
+                .all(|m| m.round_index.is_none()),
+            "前提：轮次检查点应已全部被 GC"
+        );
+
+        // 写坏高水位文件，逼迫发号只能走降级分支
+        let high_water_path = storage_dir.path().join(super::ROUND_NEXT_INDEX_FILE);
+        assert!(high_water_path.exists(), "前提：高水位文件已生成");
+        std::fs::write(&high_water_path, "not-a-number").unwrap();
+
+        let warn_count = Arc::new(AtomicUsize::new(0));
+        let second = super::CheckpointCallbackWrapper::new(mk_manager());
+        let round_index = second
+            .create_round_checkpoint("q2", &conversation)
+            .with_subscriber(WarnCapture(warn_count.clone()))
+            .await;
+        assert_eq!(round_index, Some(0), "损坏时仍应降级发号，不阻断主流程");
+        assert!(
+            warn_count.load(Ordering::SeqCst) >= 1,
+            "高水位文件损坏必须发出 warn，旧实现静默降级无法观测"
+        );
+    }
+
+    /// 回归（2026-12-22 审计 #3）：同项目多实例并发开轮时必须串行发号，不得重号。
+    ///
+    /// 旧实现读取高水位→创建检查点→写回高水位全程无锁；并发任务会在
+    /// 第一次写回前都读到 0，全部拿到同一轮次号。新实现用跨进程文件锁串行化。
+    #[tokio::test]
+    async fn test_round_checkpoint_concurrent_wrappers_get_unique_indices() {
+        const N: usize = 8;
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = TempDir::new().unwrap();
+        let conversation =
+            std::sync::Arc::new(vec![serde_json::json!({"role": "user", "content": "q"})]);
+
+        let tasks: Vec<_> = (0..N)
+            .map(|i| {
+                let project = project_dir.path().to_path_buf();
+                let storage = storage_dir.path().to_path_buf();
+                let conversation = conversation.clone();
+                tokio::spawn(async move {
+                    let manager = CheckpointManager::new(project, storage, 100).unwrap();
+                    let wrapper = super::CheckpointCallbackWrapper::new(manager);
+                    wrapper
+                        .create_round_checkpoint(&format!("q{i}"), &conversation)
+                        .await
+                })
+            })
+            .collect();
+
+        let mut indices = Vec::new();
+        for task in tasks {
+            indices.push(task.await.unwrap().expect("轮次检查点创建失败"));
+        }
+        indices.sort_unstable();
+        assert_eq!(
+            indices,
+            (0..N).collect::<Vec<_>>(),
+            "并发发号必须唯一且连续，实际: {}",
+            indices
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
 
