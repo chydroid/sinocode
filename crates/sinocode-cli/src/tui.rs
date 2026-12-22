@@ -6317,6 +6317,13 @@ impl App {
         match event {
             AppEvent::InferenceStarted => {
                 self.reply_in_flight = true;
+                // 一轮内出现工具调用后，status 会停在 ToolCalling；下一次推理
+                // 开始（模型继续生成 token）时必须复位回 Generating，否则实时
+                // 状态行与底栏会一直误报「工具执行中」。子代理批次仍在飞时
+                // 保持 WaitingAsync，等结果回填后的下一轮再复位。
+                if self.async_inflight.is_empty() {
+                    self.status = AppStatus::Generating;
+                }
             }
             AppEvent::StreamToken(token) => {
                 // 正文 token 不再清空思考区：思考要留到 StreamDone 时随

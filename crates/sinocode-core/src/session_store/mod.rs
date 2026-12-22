@@ -1292,7 +1292,12 @@ impl SessionStore {
                         let _ = tokio::fs::remove_file(&bak_tmp).await;
                     }
                 }
-                Err(e) => debug!("创建 .bak 备份失败（不影响保存）: {}", e),
+                Err(e) => {
+                    debug!("创建 .bak 备份失败（不影响保存）: {}", e);
+                    // copy 中途失败会留下半截 bak.tmp.*；其扩展名不是 .bak/.json，
+                    // prune_old_backups 与 list_from_json 都不会清理，必须在此删除。
+                    let _ = tokio::fs::remove_file(&bak_tmp).await;
+                }
             }
         }
 

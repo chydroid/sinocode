@@ -1745,6 +1745,60 @@ async fn offset_beyond_eof_does_not_lie() {
         "read_range 不得用传入的越界 offset（会首尾倒置），实际: {}",
         head
     );
+    // 区间不得首尾倒置：offset 远超 EOF 时首行号大于末行号（如 read_range=3-2）
+    let meta = &c[..c.find('\n').unwrap_or(c.len())];
+    if let Some(idx) = meta.find("read_range=") {
+        let range = &meta[idx + "read_range=".len()..];
+        let range = range
+            .split(|ch: char| !ch.is_ascii_digit() && ch != '-')
+            .next()
+            .unwrap_or("");
+        let mut parts = range.splitn(2, '-');
+        let start: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let end: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        assert!(
+            start <= end,
+            "read_range 首尾不得倒置，实际: read_range={}-{}",
+            start,
+            end
+        );
+    }
+}
+
+/// 回归：offset 超出 EOF 的小文件也必须给出合法的行区间
+///
+/// `offset_beyond_eof_does_not_lie` 用 9MB 大文件覆盖流式路径，但小文件走全量路径，
+/// 两条路径都要保证 `read_range` 不首尾倒置（`first_line + shown_lines - 1`
+/// 在 shown_lines=0 时会退化成 first_line-1）。
+#[tokio::test]
+async fn offset_beyond_eof_small_file_reports_valid_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("small.txt");
+    std::fs::write(&p, "l1\nl2\n").unwrap();
+
+    let ex = ToolExecutor::new(
+        std::sync::Arc::new(ToolRegistry::default()),
+        test_context(dir.path()),
+    );
+    let r = ex
+        .execute(
+            "read_file",
+            &serde_json::json!({"file_path":"small.txt", "offset": 200000}),
+        )
+        .await
+        .unwrap();
+    let c = r.content.unwrap_or_default();
+    let head = &c[..c.len().min(200)];
+    assert!(
+        !head.contains("read_range=3-2"),
+        "read_range 不得首尾倒置（3-2），实际: {}",
+        head
+    );
+    assert!(
+        head.contains("read_range=3-3"),
+        "空窗口的 read_range 应收敛到单行 3-3，实际: {}",
+        head
+    );
 }
 
 // =========================================================================

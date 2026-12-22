@@ -366,7 +366,11 @@ pub async fn chat(
         // /chat 流直接复用同一份文本，与 /events 附件流共享序列化结果。
         let event_type = shared.event_type();
         // 递增事件 ID 并设置到 SSE 事件的 id 字段
-        let event_id = event_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        // wrapping_add：Last-Event-ID 由客户端提供，取 u64::MAX 时 fetch_add
+        // 返回 u64::MAX，再 +1 会在 debug 构建溢出 panic（持 SSE 流任务被杀）。
+        let event_id = event_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         Ok(Event::default()
             .event(event_type)
             // payload 在 Arc 里与附件流共享，不能移出；克隆一份 String 只为交给

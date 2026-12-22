@@ -659,6 +659,20 @@ fn live_status_badge_reflects_tool_and_waiting_phases() {
     assert!(!row.contains("思考中"), "等待子代理不得显示思考中: {row:?}");
 }
 
+/// 回归：一轮内工具调用后 status 停在 ToolCalling，下一次推理开始必须复位为 Generating，
+/// 否则实时状态行/底栏会一直误报「工具执行中」，直到本轮结束才恢复。
+#[test]
+fn inference_started_resets_stale_tool_calling_status() {
+    let mut a = app();
+    a.status = AppStatus::ToolCalling;
+    a.handle_app_event(AppEvent::InferenceStarted);
+    assert_eq!(
+        a.status,
+        AppStatus::Generating,
+        "工具调用后再次推理应复位为 Generating，不得停留在 ToolCalling"
+    );
+}
+
 /// 输入缓存命中率：实时状态行与结束摘要行同口径（缓存读 / 计费输入）；
 /// provider 未上报缓存时整段省略，不画 0% 误导用户。
 #[test]

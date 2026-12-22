@@ -139,19 +139,27 @@ impl SessionBus {
             inner.last_activity = Instant::now();
 
             let oldest = inner.ring.front().map(|(seq, _)| *seq);
-            // 缺口判定：客户端要 from+1，而缓冲最旧已大于它 → 中间事件永久丢失
+            // 缺口判定：客户端要 from+1，而缓冲最旧已大于它 → 中间事件永久丢失。
+            // `after + 1` 在 after == u64::MAX 时会溢出（debug 构建 panic，
+            // release 回绕成 0 把「无缺口」误判为有缺口），改用 saturating_add。
             let gap = match (replay_after, oldest) {
                 (0, _) => false,
-                (after, Some(oldest)) => oldest > after + 1,
+                (after, Some(oldest)) => oldest > after.saturating_add(1),
                 (_, None) => false,
             };
-            // 即使无缺口，待补发数量超过通道容量也无法安全交付，按不可补全处理
+            // 即使无缺口，待补发数量超过通道容量也无法安全交付，按不可补全处理。
+            // 补发与实时事件共用同一通道：补发恰好占满容量时通道零余量，
+            // 紧接着的实时事件 try_send 立即 Full → attachment 被当场摘除，
+            // 补发完即断流、后续实时事件全丢。故留出实时事件余量。
             let replay_count = inner
                 .ring
                 .iter()
                 .filter(|(seq, _)| *seq > replay_after)
                 .count();
-            let unavailable = gap || replay_count > ATTACHMENT_CHANNEL_CAPACITY;
+            // 只在真正需要补发时（replay_after>0）检查容量：全新连接不补发，
+            // 通道本就空着，不应因 ring 里历史事件多而误报 ReplayUnavailable。
+            let unavailable =
+                gap || (replay_after > 0 && replay_count >= ATTACHMENT_CHANNEL_CAPACITY);
 
             if !unavailable && replay_after > 0 {
                 for (seq, event) in inner.ring.iter() {
@@ -449,6 +457,44 @@ mod tests {
             received_after_drop += 1;
         }
         assert!(received_after_drop <= ATTACHMENT_CHANNEL_CAPACITY);
+    }
+
+    /// 回归：补发恰好占满 attachment 通道容量时，必须按不可补全处理，
+    /// 否则通道零余量，紧接着的实时事件 try_send 会 Full 并把该 attachment 摘除。
+    #[tokio::test]
+    async fn test_replay_filling_channel_reserves_room_for_live_events() {
+        let bus = SessionBus::new();
+        for i in 1..=ATTACHMENT_CHANNEL_CAPACITY as u64 {
+            bus.publish(token(&format!("e{i}")));
+        }
+        // replay_after=1 → 待补发 127 条，留 1 个实时事件余量，可安全补发
+        let (_rx, unavailable) = bus.attach("almost-full", 1);
+        assert!(unavailable.is_none());
+
+        // 再发一条使 replay_after=1 的待补发数达到 128 = 通道容量
+        bus.publish(token("extra")); // seq=129
+        let (_rx3, unavailable3) = bus.attach("fill-cap", 1);
+        assert!(
+            unavailable3.is_some(),
+            "待补发数量等于通道容量时必须判不可补全，留出实时事件余量"
+        );
+
+        // 全新连接（replay_after=0）即使 ring 已满也不应误报不可用，且后续实时事件可达
+        let (mut rx2, unavailable2) = bus.attach("fresh", 0);
+        assert!(unavailable2.is_none(), "全新连接不补发，不应误报不可补全");
+        bus.publish(token("live")); // seq=130
+        assert_eq!(recv_seq(&mut rx2).await.unwrap(), (130, "live".to_string()));
+    }
+
+    /// 回归：Last-Event-ID = u64::MAX 时缺口判定不得溢出 panic，且报警不可补全
+    #[tokio::test]
+    async fn test_replay_after_max_u64_does_not_overflow() {
+        let bus = SessionBus::new();
+        bus.publish(token("e1"));
+        let (mut rx, _) = bus.attach("max-id", u64::MAX);
+        // 无缺口（最旧 seq=1 不大于 u64::MAX），不补发；下一条实时事件正常送达
+        bus.publish(token("live"));
+        assert_eq!(recv_seq(&mut rx).await.unwrap(), (2, "live".to_string()));
     }
 
     /// detach 幂等；remove_session 后总线消失

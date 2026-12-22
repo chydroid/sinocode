@@ -1,3 +1,19 @@
+## [1.0.680] — 2026-12-22
+
+### 全面 Bug 审计（第 N 轮）：确认并修复 6 项
+
+方法：4 个并行只读子代理非重叠广扫（tools 执行器 / core 会话与检查点 / server 路由与沙箱 / CLI TUI+REPL 与 GUI）+ 主会话按 `文件:行号` 逐条独立复核，只修构造出可达触发场景的确信 bug。详细记录见 `docs/bug-audit-2026-12-22.md`（含 6 项已修 + 10 项确认但未修的独立立项项 + 排除项）。
+
+**已修复（6 项）**：
+
+- **TUI 一轮内工具调用后状态永久停留「工具执行中」**（`crates/sinocode-cli/src/tui.rs:6318`）：`InferenceStarted` 只设 `reply_in_flight` 不复位 `status`，工具返回后模型继续生成 token 时实时状态行/底栏一直误报「工具执行中」。改为在 `async_inflight` 为空时复位 `AppStatus::Generating`（子代理批次在飞时保留 `WaitingAsync`）。回归：`inference_started_resets_stale_tool_calling_status`。
+- **`read_file` offset 超 EOF 时元信息谎报**（`crates/sinocode-tools/src/executor/read_file.rs:707,732`）：空结果提示多算一行、且 `read_range=3-2` 首尾倒置（v1.0.429 注释声称已消除但实际只钳了 offset 数值）。两处统一改用 `saturating_sub`。回归：`offset_beyond_eof_small_file_reports_valid_range` + 强化 `offset_beyond_eof_does_not_lie`。
+- **`.bak` 备份失败时临时文件永久残留**（`crates/sinocode-core/src/session_store/mod.rs:1295`）：`copy` 失败分支只 `debug!`，不删 `bak.tmp.*`，其扩展名不被任何清理逻辑识别。补 `remove_file`。
+- **SSE 重连补发占满通道即丢后续实时事件 + `Last-Event-ID: u64::MAX` debug panic**（`crates/sinocode-server/src/session_router.rs:145,159`）：缺口判定 `after + 1` 改 `saturating_add`；补发与实时共用通道，边界 `> CAPACITY` 允许补发恰好塞满通道、下一实时事件 Full 即摘除 attachment，改为留余量且仅 `replay_after>0` 时检查。回归：`test_replay_filling_channel_reserves_room_for_live_events`、`test_replay_after_max_u64_does_not_overflow`。
+- **SSE 事件 ID 在 `u64::MAX` 时 debug panic**（`crates/sinocode-server/src/handlers/chat.rs:369`）：`+1` 改 `wrapping_add(1)`。
+
+**验证**：靶向测试（server 10 + tools 2 + TUI 1 + core 1）全绿；`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --exclude sinocode-gui -- -D warnings` 通过（CI 口径）；`cargo test --workspace` 全通过；`cargo metadata --locked` 通过；`check-wiring.ps1` 通过（200 条契约、零新增零引用）。
+
 ## [1.0.679] — 2026-12-21
 
 ### 修复：轮次检查点号在超限 GC 后重号

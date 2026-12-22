@@ -707,7 +707,7 @@ pub(super) fn finish_read_file(
             format!(
                 "(请求的行范围 {}-{} 未产生输出，文件共 {} 行)",
                 first_line,
-                first_line + shown_lines,
+                first_line + shown_lines.saturating_sub(1),
                 total_lines
             )
         }
@@ -729,7 +729,9 @@ pub(super) fn finish_read_file(
     } else {
         format!("{}+", total_lines)
     };
-    let read_end_line = (first_line + shown_lines).saturating_sub(1);
+    // 空窗口（shown_lines=0，如 offset 远超 EOF）时 first_line-1 会首尾倒置
+    // 报出 `read_range=3-2`；与上面的空结果提示同口径，改用 saturating_sub。
+    let read_end_line = first_line + shown_lines.saturating_sub(1);
     let status = if !has_more && !byte_truncated {
         "COMPLETE"
     } else if byte_truncated {
