@@ -4,7 +4,6 @@ import ChatPanel from "./ChatPanel";
 import { I18nProvider } from "../i18n";
 import { mockInvoke } from "../test/setup";
 import type { AgentApi } from "../hooks/useAgent";
-import type { SessionDetail } from "../types";
 
 // jsdom 下 Virtuoso 无法测量视口高度，用最小实现保证 ChatPanel 正常挂载。
 // 同时渲染 components.Footer，等待指示器（角色 status）就挂在 Footer 里。
@@ -29,20 +28,6 @@ vi.mock("react-virtuoso", () => ({
     );
   },
 }));
-
-const SESSION_A = "sess-waiting-status";
-
-function makeSessionDetail(): SessionDetail {
-  return {
-    id: SESSION_A,
-    title: "等待状态测试",
-    createdAt: "2026-12-21T10:00:00Z",
-    updatedAt: "2026-12-21T10:00:00Z",
-    status: "completed",
-    messages: [],
-    events: [],
-  };
-}
 
 function makeAgent(overrides: Partial<AgentApi> = {}): AgentApi {
   return {
@@ -82,7 +67,8 @@ function makeAgent(overrides: Partial<AgentApi> = {}): AgentApi {
 function toolStarted(toolName: string, callId: string) {
   return {
     type: "tool_call_started",
-    session_id: SESSION_A,
+    // 本用例不恢复历史会话，活动标签就是启动时的默认标签
+    session_id: "default",
     call_id: callId,
     tool_name: toolName,
     tool_args: toolName === "run_command" ? '{"command":"npm test"}' : '{"file_path":"a.ts"}',
@@ -92,7 +78,8 @@ function toolStarted(toolName: string, callId: string) {
 function toolFinished(toolName: string, callId: string) {
   return {
     type: "tool_call_finished",
-    session_id: SESSION_A,
+    // 本用例不恢复历史会话，活动标签就是启动时的默认标签
+    session_id: "default",
     call_id: callId,
     tool_name: toolName,
     success: true,
@@ -107,17 +94,20 @@ async function startRunningTool(toolName: string) {
       <ChatPanel agent={idleAgent} loadedSession={null} onSessionLoaded={vi.fn()} />
     </I18nProvider>
   );
-  // 等启动期标签页恢复完成（会话标签渲染出来 + 模型列表就位）再发送，
-  // 否则恢复流程的异步收尾会把运行中状态/事件计数复位。
+  // 本用例只验证等待指示器，发送只是进入「运行中」状态的前置步骤。
+  // 用「模型选择器从 disabled 变可用」作为就绪信号（与 inputAutoHeight 用例同口径）：
+  // 模型列表未就位时发送会走 handleSend 的「无可用模型」分支直接 return，
+  // sendMessage 调用数为 0 —— CI 慢机器上曾因此失败。
   await waitFor(() => {
-    expect(screen.getByLabelText("等待状态测试")).toBeTruthy();
-    expect(container.querySelector('button[title="openai/gpt-4o"]')).not.toBeNull();
+    expect((screen.getByLabelText("选择模型") as HTMLButtonElement).disabled).toBe(false);
   });
 
   const textarea = container.querySelector("textarea");
   if (!textarea) throw new Error("未找到输入框");
   fireEvent.change(textarea, { target: { value: "跑一下测试" } });
-  fireEvent.keyDown(textarea, { key: "Enter" });
+  // 发送按钮的 aria-label 会随 input 状态在「请输入消息内容」/「发送消息」间切换，
+  // 等它变成「发送消息」即证明输入已提交到最新渲染，此时点击拿到的才是最新 handleSend。
+  fireEvent.click(await screen.findByRole("button", { name: "发送消息" }));
   await waitFor(() => {
     expect(idleAgent.sendMessage).toHaveBeenCalledWith("跑一下测试", "openai/gpt-4o", []);
   });
@@ -138,7 +128,8 @@ describe("ChatPanel 等待指示器：按真实阶段显示，不把工具/命�
     localStorage.clear();
     Element.prototype.scrollIntoView = vi.fn();
     Element.prototype.scrollTo = vi.fn();
-    localStorage.setItem("sinocode:openSessions", JSON.stringify([SESSION_A]));
+    // 与 get_config 的 project_root 保持一致：否则挂载期的「项目根变更」effect
+    // 会异步重置会话列表，可能把发送后置上的 isLoading 冲掉（指示器随之消失）。
     localStorage.setItem("sinocode:lastProjectRoot", "D:/develop/sinocode");
     mockInvoke((cmd: string) => {
       switch (cmd) {
@@ -164,8 +155,6 @@ describe("ChatPanel 等待指示器：按真实阶段显示，不把工具/命�
           };
         case "list_sessions":
           return [];
-        case "get_session":
-          return makeSessionDetail();
         case "slash_commands_list":
           return Promise.resolve([]);
         case "switch_session":

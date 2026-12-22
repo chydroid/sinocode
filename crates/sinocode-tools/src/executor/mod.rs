@@ -162,7 +162,7 @@ use crate::types::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -363,6 +363,57 @@ fn command_no_window(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Co
 /// 由 spawn 时的读取任务写入，由 check/list 读取。
 type OutputBuffer = Arc<Mutex<String>>;
 
+/// 后台进程管道读取任务计数器。
+///
+/// stdout/stderr 各由一个 `tokio::spawn` 的读取任务写入缓冲区。子进程退出
+/// （`try_wait` 返回 `Some`）**不代表**读取任务已把管道里的剩余字节写完：
+/// 两者是独立调度的，慢机器上「先看到进程结束、再读缓冲区」会读到空输出。
+/// CI 上 `run_command` 的 `timeout_to_background` 完成路径就因此返回过空内容。
+/// 计数器归零表示所有读取任务已收尾，此时缓冲区内容才完整。
+#[derive(Clone, Default)]
+struct OutputDrain {
+    pending: Arc<AtomicUsize>,
+}
+
+impl OutputDrain {
+    fn reader_started(&self) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn reader_finished(&self) {
+        self.pending.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn is_drained(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) == 0
+    }
+
+    /// 有界等待读取任务收尾。超时返回 `false`：宁可少等，也不能阻塞查询路径
+    /// （例如子进程留下了继承管道的孙进程时，管道 EOF 可能永远不来）。
+    async fn wait_drained(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_drained() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::cmp::min(Duration::from_millis(5), deadline - now)).await;
+        }
+    }
+}
+
+/// 读取任务收尾时递减计数；用 Drop 保证提前 break / panic 也不会漏减。
+struct OutputDrainGuard(OutputDrain);
+
+impl Drop for OutputDrainGuard {
+    fn drop(&mut self) {
+        self.0.reader_finished();
+    }
+}
+
 /// 后台进程快照（持锁期间采集，释放锁后用于构造 info）
 ///
 /// 避免在持有 `background_processes` 锁时 await 获取 stdout/stderr 锁导致死锁。
@@ -376,6 +427,11 @@ struct BackgroundProcessSnapshot {
     exit_code: Option<i32>,
     stdout: OutputBuffer,
     stderr: OutputBuffer,
+    /// 管道读取任务计数器（进程已结束时用于等输出写完）
+    drain: OutputDrain,
+    /// 进程是否「刚刚结束」：只有刚结束才值得等读取任务收尾。
+    /// 结束已久仍等不到 EOF，说明是孙进程长期占用管道，再等只会拖慢查询。
+    drain_grace: bool,
 }
 
 /// 后台进程句柄
@@ -415,6 +471,8 @@ struct BackgroundProcessHandle {
     stdout: OutputBuffer,
     /// stderr 输出缓冲区（由后台读取任务写入）
     stderr: OutputBuffer,
+    /// 管道读取任务计数器（进程结束后等输出写完再返回）
+    drain: OutputDrain,
     /// 是否已完成
     finished: bool,
     /// 完成时间（用于按「完成时刻」而非「启动时刻」计算保留期，

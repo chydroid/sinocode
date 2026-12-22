@@ -326,11 +326,16 @@ impl ToolExecutor {
         // 取出管道句柄，启动后台读取任务
         let stdout_buf = Arc::new(Mutex::new(String::new()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
+        // 读取任务计数器：进程退出后仍要等读取任务收尾，输出才完整（见 OutputDrain）
+        let drain = OutputDrain::default();
 
         if let Some(stdout) = child.stdout() {
             let buf = stdout_buf.clone();
             let log = log_file.clone();
+            drain.reader_started();
+            let drain_guard = OutputDrainGuard(drain.clone());
             tokio::spawn(async move {
+                let _drain_guard = drain_guard;
                 let mut reader = tokio::io::BufReader::new(stdout);
                 let mut raw = Vec::new();
                 loop {
@@ -390,7 +395,10 @@ impl ToolExecutor {
         if let Some(stderr) = child.stderr() {
             let buf = stderr_buf.clone();
             let log = log_file.clone();
+            drain.reader_started();
+            let drain_guard = OutputDrainGuard(drain.clone());
             tokio::spawn(async move {
+                let _drain_guard = drain_guard;
                 let mut reader = tokio::io::BufReader::new(stderr);
                 let mut raw = Vec::new();
                 loop {
@@ -444,6 +452,7 @@ impl ToolExecutor {
             started_at: Instant::now(),
             stdout: stdout_buf,
             stderr: stderr_buf,
+            drain,
             finished: false,
             finished_at: None,
             exit_code: None,
@@ -549,13 +558,18 @@ impl ToolExecutor {
 
         let stdout_buf: OutputBuffer = Arc::new(Mutex::new(stdout_content));
         let stderr_buf: OutputBuffer = Arc::new(Mutex::new(stderr_content));
+        // 读取任务计数器：进程退出后仍要等读取任务收尾，输出才完整（见 OutputDrain）
+        let drain = OutputDrain::default();
 
         // 继续把 stdout/stderr 的剩余输出读进已移交的缓冲区（保留 BufReader 已缓冲字节），
         // 同时追加到日志文件，保证 read_file 看到的是持续增长的真实输出。
         {
             let out = stdout_buf.clone();
             let log = log_file.clone();
+            drain.reader_started();
+            let drain_guard = OutputDrainGuard(drain.clone());
             tokio::spawn(async move {
+                let _drain_guard = drain_guard;
                 let mut buf = Vec::new();
                 let mut reader = stdout_reader;
                 loop {
@@ -587,7 +601,10 @@ impl ToolExecutor {
         {
             let out = stderr_buf.clone();
             let log = log_file.clone();
+            drain.reader_started();
+            let drain_guard = OutputDrainGuard(drain.clone());
             tokio::spawn(async move {
+                let _drain_guard = drain_guard;
                 let mut buf = Vec::new();
                 let mut reader = stderr_reader;
                 loop {
@@ -625,6 +642,7 @@ impl ToolExecutor {
             started_at: Instant::now(),
             stdout: stdout_buf,
             stderr: stderr_buf,
+            drain,
             finished: false,
             finished_at: None,
             exit_code: None,
@@ -687,6 +705,10 @@ impl ToolExecutor {
                         exit_code: handle.exit_code,
                         stdout: handle.stdout.clone(),
                         stderr: handle.stderr.clone(),
+                        drain: handle.drain.clone(),
+                        drain_grace: handle
+                            .finished_at
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5)),
                     })
                 }
             }
@@ -720,6 +742,15 @@ impl ToolExecutor {
                 )));
             }
         };
+        // 进程刚退出时，读取任务可能还在把管道剩余字节写进缓冲区；
+        // 直接读会得到不完整（甚至空）的输出，因此有界等它收尾。
+        // 结束已久仍等不到 EOF 的是孙进程长期占用管道（如 `start app.exe`），
+        // 再等也等不到，直接返回已收集内容。
+        if !snap.running && snap.drain_grace {
+            snap.drain
+                .wait_drained(std::time::Duration::from_secs(1))
+                .await;
+        }
         let stdout_content = snap.stdout.lock().await.clone();
         let stderr_content = snap.stderr.lock().await.clone();
 
@@ -793,6 +824,10 @@ impl ToolExecutor {
                                 exit_code: handle.exit_code,
                                 stdout: handle.stdout.clone(),
                                 stderr: handle.stderr.clone(),
+                                drain: handle.drain.clone(),
+                                drain_grace: handle.finished_at.is_some_and(|t| {
+                                    t.elapsed() < std::time::Duration::from_secs(5)
+                                }),
                             },
                         ));
                     }
@@ -809,6 +844,14 @@ impl ToolExecutor {
         // 阶段二：已释放 processes 锁，安全 await 获取 buffer 内容
         let mut result = Vec::with_capacity(snapshots.len());
         for (id, snap) in snapshots {
+            // 同 check_background_process：进程刚退出时先等读取任务收尾再取输出。
+            // 这里只等很短：list 也被「启动新后台命令前回收旧句柄」复用，
+            // 不能拖慢启动。
+            if !snap.running && snap.drain_grace {
+                snap.drain
+                    .wait_drained(std::time::Duration::from_millis(200))
+                    .await;
+            }
             let stdout_content = snap.stdout.lock().await.clone();
             let stderr_content = snap.stderr.lock().await.clone();
             result.push(BackgroundProcessInfo {

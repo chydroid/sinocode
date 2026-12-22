@@ -3183,3 +3183,35 @@ async fn test_kill_background_retains_handle_and_output() {
         .expect("终止后应仍能读取输出");
     assert!(out.success, "终止后 job_output 应成功: {:?}", out.content);
 }
+
+/// 回归（CI 2026-12-22）：子进程退出 ≠ 管道读取任务已把输出写完。
+///
+/// `check_background_process` 在进程结束时先等 `OutputDrain` 归零再读缓冲区；
+/// 此前两者赛跑，慢机器上会读到空 stdout —— `run_command` 的
+/// `timeout_to_background` 完成路径在 CI 上就返回过空内容（
+/// `test_run_command_timeout_to_background_completes` 失败）。
+#[tokio::test]
+async fn test_output_drain_waits_for_reader_tasks() {
+    let drain = super::super::OutputDrain::default();
+    assert!(drain.is_drained(), "没有读取任务时应视为已收尾");
+
+    // 读取任务未收尾：必须等到超时上限并如实返回 false，不能提前放行
+    drain.reader_started();
+    let started = std::time::Instant::now();
+    let drained = drain
+        .wait_drained(std::time::Duration::from_millis(80))
+        .await;
+    assert!(!drained, "读取任务未结束不得判定已收尾");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(80),
+        "应等满超时上限，实际仅 {:?}",
+        started.elapsed()
+    );
+
+    // 读取任务收尾后：立即返回 true，缓冲区内容才算完整
+    drain.reader_finished();
+    let drained = drain
+        .wait_drained(std::time::Duration::from_millis(500))
+        .await;
+    assert!(drained, "读取任务收尾后应立即返回 true");
+}
