@@ -1755,11 +1755,20 @@ fn find_fuzzy_spans(content: &str, old_str: &str) -> Vec<EditSpan> {
                     line_no = content[..start].matches('\n').count() + 1;
                     line_scan_pos = start;
                 }
-                spans.push(EditSpan {
-                    start,
-                    end,
-                    line: line_no,
-                });
+                // NFKC 单字符多展开（ﬀ→ffi）时，同一原文字符会产出多个归一化字符，
+                // 它们共享同一个原文 (start, end)；旧实现会为同一区间重复 push
+                // （如 content=“ﬀ”、old_str=“f” 得到两个相同的 span），
+                // 导致报「匹配 3 处」且 replace_all 自报「区间重叠」。按区间去重。
+                let duplicate = spans
+                    .last()
+                    .is_some_and(|s: &EditSpan| s.start == start && s.end == end);
+                if !duplicate {
+                    spans.push(EditSpan {
+                        start,
+                        end,
+                        line: line_no,
+                    });
+                }
             }
             // 与旧 `from = end_byte` 一致：命中后从下一个归一化字符重新开始（非重叠）
             matched = 0;
@@ -2375,7 +2384,10 @@ mod fuzzy_stream_tests {
             let orig_end = haystack.origin[end_char - 1] + 1;
             let start = orig_byte[orig_start];
             let end = orig_byte[orig_end];
-            if end > start {
+            let duplicate = spans
+                .last()
+                .is_some_and(|s: &EditSpan| s.start == start && s.end == end);
+            if end > start && !duplicate {
                 spans.push(EditSpan {
                     start,
                     end,
@@ -2517,6 +2529,25 @@ mod fuzzy_stream_tests {
             elapsed < std::time::Duration::from_secs(5),
             "流式模糊匹配耗时异常: {elapsed:?}"
         );
+    }
+
+    /// 回归（2026-12-22 审计 #7）：NFKC 单字符多展开不得产生重复 span。
+    /// `ﬀ`(U+FB00) 归一化为 `ffi`，匹配短串 `f` 时旧实现会为同一原文区间
+    /// (0,3) push 两次，进而报「匹配 N 处」且 replace_all 自相矛盾地报区间重叠。
+    #[test]
+    fn fuzzy_nfkc_expansion_does_not_emit_duplicate_span() {
+        let content = "\u{FB00}";
+        let spans = find_fuzzy_spans(content, "f");
+        assert_eq!(
+            span_tuples(&spans),
+            vec![(0, 3, 1)],
+            "同一原文区间只能出现一个 span，实际: {:?}",
+            span_tuples(&spans)
+        );
+        // 与参考实现保持一致，并验证 replace_all 不再自报重叠
+        assert_same(content, "f");
+        let selected = select_spans_for_request(&spans, None, true).unwrap();
+        assert_eq!(selected.len(), 1);
     }
 
     #[test]
