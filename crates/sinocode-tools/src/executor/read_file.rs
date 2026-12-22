@@ -898,6 +898,148 @@ pub(super) struct ReadPage {
     pub(super) hit_byte_cap: bool,
 }
 
+/// 流式路径的整文件编码判定结果（口径与 [`crate::decode_with_encoding`] 一致）
+struct StreamEncoding {
+    encoding: crate::FileEncoding,
+    /// 所有候选编码都失败，回退 `String::from_utf8_lossy`
+    lossy_fallback: bool,
+    /// 文件以 UTF-8 BOM 开头
+    has_bom: bool,
+}
+
+/// 把一段字节喂给流式解码器，返回是否出现解码错误（replacement）
+fn feed_encoding_detector(
+    decoder: &mut encoding_rs::Decoder,
+    sink: &mut String,
+    bytes: &[u8],
+    last: bool,
+) -> bool {
+    let mut had_errors = false;
+    let mut offset = 0usize;
+    loop {
+        sink.clear();
+        let need = bytes.len().saturating_sub(offset).saturating_mul(3) + 16;
+        if sink.capacity() < need {
+            sink.reserve(need - sink.capacity());
+        }
+        let (result, read, replaced) = decoder.decode_to_string(&bytes[offset..], sink, last);
+        had_errors |= replaced;
+        offset += read;
+        match result {
+            encoding_rs::CoderResult::InputEmpty => break,
+            encoding_rs::CoderResult::OutputFull => {
+                if read == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    had_errors
+}
+
+/// 流式扫描整文件判定编码：候选顺序与 `decode_with_encoding` 相同
+/// （严格 UTF-8 → GBK → Shift_JIS → Big5 → UTF-8 lossy 回退），O(1) 内存。
+async fn detect_stream_encoding(path: &std::path::Path) -> ToolResult<StreamEncoding> {
+    use encoding_rs::{BIG5, GBK, SHIFT_JIS, UTF_8};
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| file_io_error("read_file", "打开文件", &path.to_string_lossy(), &e))?;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    // 先读满 3 字节判 UTF-8 BOM（文件可能不足 3 字节）
+    let mut head: Vec<u8> = Vec::with_capacity(3);
+    while head.len() < 3 {
+        let n = file.read(&mut buf[..3 - head.len()]).await.map_err(|e| {
+            ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!("读取 文件 失败: {}", io_error_reason(&e)),
+            }
+        })?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    let has_bom = head == [0xEF, 0xBB, 0xBF];
+    let initial: Vec<u8> = if has_bom { Vec::new() } else { head };
+
+    let mut utf8 = UTF_8.new_decoder_without_bom_handling();
+    let mut gbk = GBK.new_decoder_without_bom_handling();
+    let mut shift_jis = SHIFT_JIS.new_decoder_without_bom_handling();
+    let mut big5 = BIG5.new_decoder_without_bom_handling();
+    let mut utf8_err = false;
+    let mut gbk_err = false;
+    let mut shift_jis_err = false;
+    let mut big5_err = false;
+    let mut sink = String::new();
+
+    let mut feed = |bytes: &[u8]| {
+        utf8_err |= feed_encoding_detector(&mut utf8, &mut sink, bytes, false);
+        gbk_err |= feed_encoding_detector(&mut gbk, &mut sink, bytes, false);
+        shift_jis_err |= feed_encoding_detector(&mut shift_jis, &mut sink, bytes, false);
+        big5_err |= feed_encoding_detector(&mut big5, &mut sink, bytes, false);
+    };
+    if !initial.is_empty() {
+        feed(&initial);
+    }
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                tool: "read_file".to_string(),
+                message: format!("读取 文件 失败: {}", io_error_reason(&e)),
+            })?;
+        if n == 0 {
+            break;
+        }
+        feed(&buf[..n]);
+    }
+    // 收尾：空输入 + last=true，捕获尾部截断的多字节序列
+    utf8_err |= feed_encoding_detector(&mut utf8, &mut sink, &[], true);
+    gbk_err |= feed_encoding_detector(&mut gbk, &mut sink, &[], true);
+    shift_jis_err |= feed_encoding_detector(&mut shift_jis, &mut sink, &[], true);
+    big5_err |= feed_encoding_detector(&mut big5, &mut sink, &[], true);
+
+    let (encoding, lossy_fallback) = if !utf8_err {
+        (crate::FileEncoding::Utf8, false)
+    } else if !gbk_err {
+        (crate::FileEncoding::Legacy(GBK), false)
+    } else if !shift_jis_err {
+        (crate::FileEncoding::Legacy(SHIFT_JIS), false)
+    } else if !big5_err {
+        (crate::FileEncoding::Legacy(BIG5), false)
+    } else {
+        (crate::FileEncoding::Utf8, true)
+    };
+    Ok(StreamEncoding {
+        encoding,
+        lossy_fallback,
+        has_bom,
+    })
+}
+
+/// 用整文件判定出的编码解码窗口字节（与全量路径同口径）
+fn decode_streaming_slab(slab: &[u8], detected: &StreamEncoding, at_file_start: bool) -> String {
+    let payload = if at_file_start && detected.has_bom && slab.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &slab[3..]
+    } else {
+        slab
+    };
+    if detected.lossy_fallback {
+        return String::from_utf8_lossy(payload).into_owned();
+    }
+    match detected.encoding {
+        crate::FileEncoding::Utf8 => match std::str::from_utf8(payload) {
+            Ok(s) => s.to_string(),
+            Err(_) => String::from_utf8_lossy(payload).into_owned(),
+        },
+        crate::FileEncoding::Legacy(enc) => enc.decode_without_bom_handling(payload).0.into_owned(),
+    }
+}
+
 /// 流式分页读取：**不把整个文件读进内存**
 ///
 /// # 为什么按 `\n` 切行来跳过是安全的
@@ -909,7 +1051,8 @@ pub(super) struct ReadPage {
 /// - Big5 第二字节 0x40..0x7E / 0xA1..0xFE
 ///
 /// 故按 0x0A 切分永远不会把字符切坏，切片末尾一定是完整的字符边界。
-/// 这也保证了「按窗口解码」与「按整个文件解码」结果一致。
+/// 编码本身在 [`detect_stream_encoding`] 中按整文件判定，窗口切片只按该编码
+/// 解码，因此与「按整个文件解码」结果一致。
 ///
 /// # 三阶段
 ///
@@ -1001,9 +1144,12 @@ pub(super) async fn read_file_page_streaming(
         hit_byte_cap = false;
     }
 
-    // 与全量路径同口径：剥离 UTF-8 BOM（BOM 只可能出现在文件头，即 skipped=0
-    // 的首个窗口；其余窗口不含 BOM，此调用无副作用）。
-    let text = crate::decode_with_encoding(&slab).0;
+    // 编码判定必须基于**整文件**（与全量路径 decode_with_encoding 同口径），
+    // 不能只对窗口字节子集独立探测：窗口里恰好合法的字节可能是另一种编码的
+    // 合法序列（如 Shift_JIS 的 U+3000 `81 40` 也是合法 GBK「丂」），按窗口
+    // 独立探测会让同一文件的不同页解成不同字符。BOM 只剥离文件头（首窗口）。
+    let detected = detect_stream_encoding(path).await?;
+    let text = decode_streaming_slab(&slab, &detected, skipped == 0);
     let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
 
     Ok(ReadPage {

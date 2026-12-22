@@ -828,7 +828,11 @@ impl AgentLoop {
             // 避免两条路径恢复出的历史不一致。
             let conversation_json = Self::conversation_snapshot_json(&self.messages);
             callback
-                .create_round_checkpoint(&user_message, &conversation_json)
+                .create_round_checkpoint(
+                    &user_message,
+                    self.session_id.as_deref(),
+                    &conversation_json,
+                )
                 .await;
         }
 

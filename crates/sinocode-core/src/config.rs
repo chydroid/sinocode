@@ -1248,6 +1248,19 @@ impl SinoCodeConfig {
         Self::from_merged_value(merged)
     }
 
+    /// 读取**单个**配置文件自身（不合并其他作用域，**不应用**环境变量覆盖）
+    ///
+    /// 供 GUI 配置写回使用：写盘基线必须只含用户级文件自身内容，「用户级→项目级→
+    /// 环境变量」的合并结果不得被固化进用户配置（否则退出项目/环境后值不还原）。
+    /// 文件不存在时从 `SinoCodeConfig::default()` 起步。
+    pub fn load_scope_file_without_env(path: &Path) -> Self {
+        let mut merged = default_config_value();
+        if path.exists() {
+            merge_file_into(&mut merged, path);
+        }
+        Self::from_merged_value_inner(merged, false)
+    }
+
     /// 当前生效的配置文件列表（按优先级从低到高：用户级 → 项目级）
     ///
     /// 仅返回存在的文件；未信任工作区的项目配置不会出现在列表中。
@@ -1421,6 +1434,12 @@ impl SinoCodeConfig {
     /// 合并后的统一后处理：反序列化、环境变量覆盖、api_keys 规范化、
     /// 迁移清洗与参数校验。
     fn from_merged_value(value: toml::Value) -> Self {
+        Self::from_merged_value_inner(value, true)
+    }
+
+    /// `from_merged_value` 的统一后处理；`apply_env=false` 时跳过环境变量覆盖
+    /// （单作用域写盘基线专用）。
+    fn from_merged_value_inner(value: toml::Value, apply_env: bool) -> Self {
         let mut config: SinoCodeConfig = match value.clone().try_into() {
             Ok(config) => config,
             Err(e) => {
@@ -1429,8 +1448,10 @@ impl SinoCodeConfig {
             }
         };
 
-        // 应用环境变量覆盖
-        config.apply_env_overrides();
+        // 应用环境变量覆盖（仅合并读路径；单作用域写盘基线不应用，避免固化 env 值）
+        if apply_env {
+            config.apply_env_overrides();
+        }
 
         // 规范化 api_keys 为小写键名
         config.api_keys = config

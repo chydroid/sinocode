@@ -97,6 +97,11 @@ pub struct CheckpointMeta {
     /// 用作"回退到本轮聊天之前的状态"的目标检查点。
     #[serde(default)]
     pub round_index: Option<usize>,
+    /// 会话 ID（轮次号按会话隔离）。旧检查点 JSON 无此字段 → 反序列化为 `None`，
+    /// 归为 legacy：只在使用旧版无会话上下文入口（显式传 `None`）时可见，
+    /// 不参与新会话的轮次匹配，避免跨会话回滚到别人的文件状态。
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// 检查点触发原因
@@ -233,6 +238,32 @@ const ROUND_NEXT_INDEX_FILE: &str = "round_next_index.txt";
 /// 发号是「读高水位 → 写回高水位」的 read-modify-write，同项目多窗口/多进程
 /// 并发开轮必须串行；锁用 OS 文件锁挂在句柄上，进程崩溃由内核释放。
 const ROUND_NEXT_LOCK_FILE: &str = "round_next_index.lock";
+
+/// 轮次号高水位文件名：按会话隔离。
+///
+/// - `session_id=None`（legacy 调用点）沿用旧的全局文件 `round_next_index.txt`；
+/// - 新会话使用 `round_next_index.<session>.txt`，同一项目多个会话互不串号。
+///
+/// 会话 id 中的非文件名字符统一替换为 `_`（会话 id 实际为 `session_<时间戳>` 或 UUID，
+/// 替换后仍唯一）；不删除旧的全局高水位文件，legacy 调用点仍可读。
+fn round_high_water_file_name(session_id: Option<&str>) -> String {
+    match session_id {
+        None => ROUND_NEXT_INDEX_FILE.to_string(),
+        Some(sid) => {
+            let safe: String = sid
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!("round_next_index.{}.txt", safe)
+        }
+    }
+}
 
 /// 轮次号发号锁持有者（drop 即释放文件锁）
 struct RoundIndexLock {
@@ -372,8 +403,15 @@ impl CheckpointManager {
         affected_files: Vec<String>,
         conversation: &[serde_json::Value],
     ) -> CoreResult<String> {
-        self.create_checkpoint_inner(trigger, description, affected_files, conversation, None)
-            .await
+        self.create_checkpoint_inner(
+            trigger,
+            description,
+            affected_files,
+            conversation,
+            None,
+            None,
+        )
+        .await
     }
 
     /// 创建"轮次检查点"（本轮用户消息对应的回退目标）
@@ -383,6 +421,7 @@ impl CheckpointManager {
     pub async fn create_round_checkpoint(
         &self,
         round_index: usize,
+        session_id: Option<String>,
         description: String,
         affected_files: Vec<String>,
         conversation: &[serde_json::Value],
@@ -393,6 +432,7 @@ impl CheckpointManager {
             affected_files,
             conversation,
             Some(round_index),
+            session_id,
         )
         .await
     }
@@ -405,6 +445,7 @@ impl CheckpointManager {
         affected_files: Vec<String>,
         conversation: &[serde_json::Value],
         round_index: Option<usize>,
+        session_id: Option<String>,
     ) -> CoreResult<String> {
         let checkpoint_id = Uuid::new_v4().to_string();
         let created_at = Utc::now();
@@ -476,6 +517,7 @@ impl CheckpointManager {
             message_count: conversation.len(),
             subagent_id: None,
             round_index,
+            session_id,
         };
 
         let checkpoint = Checkpoint {
@@ -1182,6 +1224,7 @@ impl CheckpointManager {
             message_count: conversation.len(),
             subagent_id: None,
             round_index: None,
+            session_id: None,
         };
         let checkpoint_id_for_log = checkpoint_id.clone();
 
@@ -2171,6 +2214,7 @@ impl CheckpointCallbackWrapper {
     pub async fn create_round_checkpoint(
         &self,
         user_message: &str,
+        session_id: Option<&str>,
         conversation: &[serde_json::Value],
     ) -> Option<usize> {
         // 发号是 read-modify-write（读高水位 → 创建检查点 → 写回高水位），
@@ -2199,10 +2243,14 @@ impl CheckpointCallbackWrapper {
             .inner
             .list_checkpoints()
             .iter()
+            .filter(|meta| meta.session_id.as_deref() == session_id)
             .filter_map(|meta| meta.round_index)
             .max()
             .map_or(0, |max| max + 1);
-        let high_water_path = self.inner.storage_dir().join(ROUND_NEXT_INDEX_FILE);
+        let high_water_path = self
+            .inner
+            .storage_dir()
+            .join(round_high_water_file_name(session_id));
         let persisted_next = match std::fs::read_to_string(&high_water_path) {
             Ok(s) => match s.trim().parse::<usize>() {
                 Ok(n) => n,
@@ -2244,13 +2292,19 @@ impl CheckpointCallbackWrapper {
         let desc = format!("本轮聊天开始（D{}）", round_index + 1);
         match self
             .inner
-            .create_round_checkpoint(round_index, desc, vec![], conversation)
+            .create_round_checkpoint(
+                round_index,
+                session_id.map(str::to_string),
+                desc,
+                vec![],
+                conversation,
+            )
             .await
         {
             Ok(checkpoint_id) => {
                 // 以持久化结果为准全量重建注册表：新建 wrapper 的内存表
                 // 初始只有当前一轮，不重建会导致历史轮次 find_round_checkpoint 落空。
-                self.rebuild_round_checkpoints_from_storage();
+                self.rebuild_round_checkpoints_from_storage(session_id);
                 // 持久化轮次号高水位：即使本轮检查点日后被 GC，后续轮次也不会
                 // 复用其轮次号。失败仅告警（退化为「存活最大值 +1」，不阻断主流程）。
                 if let Err(e) =
@@ -2306,16 +2360,19 @@ impl CheckpointCallbackWrapper {
     /// 导致用户点"回退到本轮"时 `find_round_checkpoint` 返回 None。
     /// 解决：从磁盘上持久化的 `CheckpointMeta`（含 round_index 字段）
     /// 重建内存注册表，使重载会话后回退功能仍可用。
-    pub fn rebuild_round_checkpoints_from_storage(&self) {
+    pub fn rebuild_round_checkpoints_from_storage(&self, session_id: Option<&str>) {
         let mut reg = self
             .round_checkpoints
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // 不再因 reg 非空而跳过：create_round_checkpoint 在新建 wrapper 上
         // 只压入了当前一轮的占位项，必须全量重建才能覆盖历史轮次。
+        // 按会话过滤：同一项目多个会话共享检查点目录，只收录当前会话的轮次
+        // 检查点（legacy 检查点 session_id=None，只对 None 会话可见）。
         let checkpoints = self.inner.list_checkpoints();
         let mut rebuilt: Vec<RoundCheckpointInfo> = checkpoints
             .into_iter()
+            .filter(|meta| meta.session_id.as_deref() == session_id)
             .filter_map(|meta| {
                 meta.round_index.map(|idx| RoundCheckpointInfo {
                     round_index: idx,
@@ -2479,30 +2536,178 @@ mod tests {
         // 必须在上一次 checkpoint 持久化之后再建 manager，使其 new() 加载到最新索引。
         let first = super::CheckpointCallbackWrapper::new(mk_manager());
         assert_eq!(
-            first.create_round_checkpoint("q1", &conversation).await,
+            first
+                .create_round_checkpoint("q1", None, &conversation)
+                .await,
             Some(0)
         );
 
         let second = super::CheckpointCallbackWrapper::new(mk_manager());
         assert_eq!(
-            second.create_round_checkpoint("q2", &conversation).await,
+            second
+                .create_round_checkpoint("q2", None, &conversation)
+                .await,
             Some(1)
         );
 
         let third = super::CheckpointCallbackWrapper::new(mk_manager());
         assert_eq!(
-            third.create_round_checkpoint("q3", &conversation).await,
+            third
+                .create_round_checkpoint("q3", None, &conversation)
+                .await,
             Some(2)
         );
 
         // 回退侧拿到的是最新 wrapper，重建后必须能按 0/1/2 找到各自检查点
         let rewind_side = super::CheckpointCallbackWrapper::new(mk_manager());
-        rewind_side.rebuild_round_checkpoints_from_storage();
+        rewind_side.rebuild_round_checkpoints_from_storage(None);
         let r0 = rewind_side.find_round_checkpoint(0).expect("round 0");
         let r1 = rewind_side.find_round_checkpoint(1).expect("round 1");
         let r2 = rewind_side.find_round_checkpoint(2).expect("round 2");
         assert_ne!(r0.checkpoint_id, r1.checkpoint_id);
         assert_ne!(r1.checkpoint_id, r2.checkpoint_id);
+    }
+
+    /// 回归（2026-12-22 审计 #1）：同一项目下多个会话共享检查点目录，
+    /// 轮次号必须按会话隔离。会话 B 点「第 1 轮」不得命中会话 A 残留的检查点。
+    ///
+    /// 旧实现：`rebuild_round_checkpoints_from_storage` 灌入全部磁盘检查点，
+    /// `find_round_checkpoint(0)` 取列表里第一个 round_index==0 —— 也就是先创建的
+    /// 会话 A 的检查点；会话 B 回退会还原成 A 的文件状态并截断 B 的消息。
+    #[tokio::test]
+    async fn test_round_checkpoint_isolated_per_session() {
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = TempDir::new().unwrap();
+        let mk_manager = || {
+            CheckpointManager::new(
+                project_dir.path().to_path_buf(),
+                storage_dir.path().to_path_buf(),
+                100,
+            )
+            .unwrap()
+        };
+        let conversation = vec![serde_json::json!({"role": "user", "content": "q"})];
+
+        // 会话 A 先产生两轮
+        let a = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            a.create_round_checkpoint("a1", Some("sess-a"), &conversation)
+                .await,
+            Some(0)
+        );
+        assert_eq!(
+            a.create_round_checkpoint("a2", Some("sess-a"), &conversation)
+                .await,
+            Some(1)
+        );
+        a.rebuild_round_checkpoints_from_storage(Some("sess-a"));
+        let a0 = a.find_round_checkpoint(0).expect("A round 0").checkpoint_id;
+        let a1 = a.find_round_checkpoint(1).expect("A round 1").checkpoint_id;
+
+        // 会话 B 在共享同一存储目录的同一项目中从 0 开始编号
+        let b = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            b.create_round_checkpoint("b1", Some("sess-b"), &conversation)
+                .await,
+            Some(0),
+            "会话 B 首轮必须是 0（前端会话内 0 基编号），不得沿用会话 A 的高水位"
+        );
+        assert_eq!(
+            b.create_round_checkpoint("b2", Some("sess-b"), &conversation)
+                .await,
+            Some(1)
+        );
+        b.rebuild_round_checkpoints_from_storage(Some("sess-b"));
+        let b0 = b.find_round_checkpoint(0).expect("B round 0").checkpoint_id;
+        let b1 = b.find_round_checkpoint(1).expect("B round 1").checkpoint_id;
+
+        assert_ne!(b0, a0, "会话 B 第 1 轮不得命中会话 A 的检查点");
+        assert_ne!(b1, a1, "会话 B 第 2 轮不得命中会话 A 的检查点");
+        assert_eq!(
+            b.find_round_checkpoint(0).unwrap().checkpoint_id,
+            b0,
+            "会话 B 第 1 轮必须稳定解析到自己的检查点"
+        );
+
+        // 旧行为复现：不过滤 session_id 时 round_index==0 的首个匹配就是会话 A 的检查点
+        let manager = mk_manager();
+        let old_hit = manager
+            .list_checkpoints()
+            .into_iter()
+            .find(|m| m.round_index == Some(0))
+            .expect("存在 round 0 检查点");
+        assert_eq!(old_hit.id, a0, "旧逻辑（无会话过滤）必然命中会话 A");
+        assert_ne!(old_hit.id, b0);
+
+        // 持久化元数据确实带上了会话归属
+        let meta_b = manager
+            .list_checkpoints()
+            .into_iter()
+            .find(|m| m.id == b0)
+            .expect("B 的检查点在索引中");
+        assert_eq!(meta_b.session_id.as_deref(), Some("sess-b"));
+    }
+
+    /// 兼容回归：旧检查点（session_id=None）归为 legacy，不参与新会话匹配；
+    /// 旧全局高水位 `round_next_index.txt` 也不得把新会话的轮次号抬高。
+    #[tokio::test]
+    async fn test_legacy_round_checkpoint_not_matched_by_new_session() {
+        let project_dir = TempDir::new().unwrap();
+        let storage_dir = TempDir::new().unwrap();
+        let mk_manager = || {
+            CheckpointManager::new(
+                project_dir.path().to_path_buf(),
+                storage_dir.path().to_path_buf(),
+                100,
+            )
+            .unwrap()
+        };
+        let conversation = vec![serde_json::json!({"role": "user", "content": "q"})];
+
+        // 旧入口（无会话上下文）产生一轮：走旧的全局高水位文件
+        let legacy = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            legacy
+                .create_round_checkpoint("old", None, &conversation)
+                .await,
+            Some(0)
+        );
+        legacy.rebuild_round_checkpoints_from_storage(None);
+        let legacy_id = legacy.find_round_checkpoint(0).unwrap().checkpoint_id;
+        let legacy_high_water = storage_dir.path().join(super::ROUND_NEXT_INDEX_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&legacy_high_water).unwrap(),
+            "1",
+            "前提：旧全局高水位已被 legacy 轮次写过"
+        );
+
+        // 新会话（带 session_id）：从 0 重新开始，不受 legacy 全局高水位影响
+        let new_session = super::CheckpointCallbackWrapper::new(mk_manager());
+        assert_eq!(
+            new_session
+                .create_round_checkpoint("new", Some("sess-new"), &conversation)
+                .await,
+            Some(0),
+            "新会话首轮必须从 0 起，不得被旧全局高水位抬高"
+        );
+        new_session.rebuild_round_checkpoints_from_storage(Some("sess-new"));
+        let new_id = new_session.find_round_checkpoint(0).unwrap().checkpoint_id;
+        assert_ne!(
+            new_id, legacy_id,
+            "新会话第 1 轮不得命中 legacy 检查点（session_id=None）"
+        );
+
+        // legacy 入口仍能看到旧检查点（向后兼容，不删除任何磁盘检查点）
+        let legacy_view = super::CheckpointCallbackWrapper::new(mk_manager());
+        legacy_view.rebuild_round_checkpoints_from_storage(None);
+        assert_eq!(
+            legacy_view.find_round_checkpoint(0).unwrap().checkpoint_id,
+            legacy_id
+        );
+        assert!(
+            legacy_view.find_round_checkpoint(1).is_none(),
+            "新会话的轮次不得混入 legacy 视图"
+        );
     }
 
     /// 回归：GC 把轮次检查点全部清掉后，轮次号不得重号。
@@ -2530,7 +2735,9 @@ mod tests {
 
         let first = super::CheckpointCallbackWrapper::new(mk_manager());
         assert_eq!(
-            first.create_round_checkpoint("q1", &conversation).await,
+            first
+                .create_round_checkpoint("q1", None, &conversation)
+                .await,
             Some(0)
         );
 
@@ -2558,7 +2765,9 @@ mod tests {
         // 下一轮（新建 wrapper，GUI 真实行为）：不得重新使用轮次号 0
         let second = super::CheckpointCallbackWrapper::new(mk_manager());
         assert_eq!(
-            second.create_round_checkpoint("q2", &conversation).await,
+            second
+                .create_round_checkpoint("q2", None, &conversation)
+                .await,
             Some(1),
             "GC 后轮次号必须继续递增，不得回到 0 重号"
         );
@@ -2570,7 +2779,9 @@ mod tests {
         // 重启（新 manager 加载同一存储）后轮次号仍不回退
         let third = super::CheckpointCallbackWrapper::new(mk_manager());
         assert_eq!(
-            third.create_round_checkpoint("q3", &conversation).await,
+            third
+                .create_round_checkpoint("q3", None, &conversation)
+                .await,
             Some(2)
         );
     }
@@ -2622,7 +2833,9 @@ mod tests {
         // 先正常发一轮（高水位=1），再用 3 个写检查点把轮次检查点挤出 GC
         let first = super::CheckpointCallbackWrapper::new(mk_manager());
         assert_eq!(
-            first.create_round_checkpoint("q1", &conversation).await,
+            first
+                .create_round_checkpoint("q1", None, &conversation)
+                .await,
             Some(0)
         );
         let manager = mk_manager();
@@ -2653,7 +2866,7 @@ mod tests {
         let warn_count = Arc::new(AtomicUsize::new(0));
         let second = super::CheckpointCallbackWrapper::new(mk_manager());
         let round_index = second
-            .create_round_checkpoint("q2", &conversation)
+            .create_round_checkpoint("q2", None, &conversation)
             .with_subscriber(WarnCapture(warn_count.clone()))
             .await;
         assert_eq!(round_index, Some(0), "损坏时仍应降级发号，不阻断主流程");
@@ -2684,7 +2897,7 @@ mod tests {
                     let manager = CheckpointManager::new(project, storage, 100).unwrap();
                     let wrapper = super::CheckpointCallbackWrapper::new(manager);
                     wrapper
-                        .create_round_checkpoint(&format!("q{i}"), &conversation)
+                        .create_round_checkpoint(&format!("q{i}"), None, &conversation)
                         .await
                 })
             })
@@ -3571,6 +3784,7 @@ mod tests {
             message_count: 5,
             subagent_id: Some("sub-1".to_string()),
             round_index: Some(3),
+            session_id: Some("sess-1".to_string()),
         };
 
         let json = serde_json::to_string(&meta).unwrap();
@@ -3582,6 +3796,16 @@ mod tests {
         assert_eq!(deserialized.message_count, 5);
         assert_eq!(deserialized.subagent_id, Some("sub-1".to_string()));
         assert_eq!(deserialized.round_index, Some(3));
+        assert_eq!(deserialized.session_id.as_deref(), Some("sess-1"));
+    }
+
+    /// 兼容：旧检查点 JSON 无 `session_id` 字段时必须仍可反序列化，并归为 legacy（None）。
+    #[test]
+    fn test_meta_legacy_json_without_session_id_deserializes() {
+        let json = r#"{"id":"old-cp","created_at":"2026-01-01T00:00:00Z","trigger":"manual","description":"d","affected_files":[],"message_count":1,"subagent_id":null,"round_index":2}"#;
+        let meta: CheckpointMeta = serde_json::from_str(json).expect("旧检查点 JSON 必须可读");
+        assert_eq!(meta.session_id, None, "无 session_id 的旧检查点归为 legacy");
+        assert_eq!(meta.round_index, Some(2));
     }
 
     /// 测试回滚结果序列化

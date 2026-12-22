@@ -132,7 +132,19 @@ pub(crate) fn commit_delta(
 ) -> Result<SinoCodeConfig, String> {
     let user_path = SinoCodeConfig::user_config_path_pub()
         .ok_or_else(|| "无法确定用户主目录，配置无法保存".to_string())?;
-    commit_delta_at(&user_path, || load_latest(after), before, after)
+    // 写盘基线只读用户级文件自身（不经 try_load_merged_from_paths）：项目级与环境变量
+    // 的覆盖值不得被固化进用户配置，退出项目/环境后读到的仍是用户自己的值。
+    commit_delta_at(
+        &user_path,
+        || SinoCodeConfig::load_scope_file_without_env(&user_path),
+        before,
+        after,
+    )?;
+    // 读路径保持不变：内存交给 UI/运行时的仍是「用户级→项目级→环境变量」的合并视图，
+    // 并回填凭据库中的敏感字段（磁盘上是空串）。
+    let mut merged = load_latest(after);
+    crate::secret_store::hydrate_secrets(&mut merged);
+    Ok(merged)
 }
 
 /// 启动迁移用：把配置去明文后原子写回用户级配置文件（仅当发生明文迁移时调用）。
@@ -198,8 +210,8 @@ where
     // ── 临界区开始：跨进程排他 ──
     let _lock = FileLock::acquire(&lock_path_for(user_config_path))?;
 
-    // 锁内重读 + 三方合并：别的窗口在「算差异」之后写下的内容在这里被吸收，
-    // 我们只用自己的差异覆盖自己改到的叶子，其余原样保留。
+    // 锁内重读用户级文件自身 + 三方合并：别的窗口在「算差异」之后写下的内容在这里被吸收，
+    // 我们只用自己的差异覆盖自己改到的叶子，其余原样保留。项目级与环境变量覆盖值不在此列。
     let latest = reload();
     let mut merged_value = config_to_value(&latest)?;
     apply_delta(&mut merged_value, &delta);
@@ -371,7 +383,7 @@ where
     let out = mutate(&mut after)?;
     let merged = commit_delta_at(
         user_config_path,
-        || SinoCodeConfig::load_scope_file(user_config_path),
+        || SinoCodeConfig::load_scope_file_without_env(user_config_path),
         &before,
         &after,
     )?;
@@ -563,7 +575,7 @@ mod tests {
         // 提交时锁内重读磁盘，A 的字段不在 B 的差异里，必须原样保留
         commit_delta_at(
             &path,
-            || SinoCodeConfig::load_scope_file(&path),
+            || SinoCodeConfig::load_scope_file_without_env(&path),
             &stale_baseline,
             &b_target,
         )
@@ -646,6 +658,107 @@ mod tests {
             .and_then(|m| m.modified())
             .expect("mtime");
         assert_eq!(mtime_before, mtime_after, "无变更时不应重写文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 环境变量覆盖是进程级全局状态，相关用例串行执行，避免互相读到对方的覆盖值。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 测试结束时还原环境变量（panic 也还原）。
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// #5 回归：写盘基线只读用户级文件自身，项目级与环境变量的覆盖值不得被固化。
+    ///
+    /// 场景：用户级文件不存在；项目级覆盖 `default_provider`、环境变量覆盖
+    /// `SINOCODE_MODEL`。UI 拿到的是合并视图，只改一个无关字段后保存。若仍以合并
+    /// 结果（`load_latest`）为写盘基线，两个覆盖值会写死进用户级配置，移出项目 /
+    /// 清除环境变量后也还原不回来。
+    #[test]
+    fn commit_does_not_persist_project_or_env_overrides_into_user_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir("no_freeze");
+        let user_path = config_path(&dir);
+        let project_path = dir.join("project.toml");
+        fs::write(
+            &project_path,
+            "[general]\ndefault_provider = \"project-provider\"\n",
+        )
+        .expect("写项目级配置");
+
+        let _env = EnvGuard::set("SINOCODE_MODEL", "env-override-model");
+
+        // 合并视图（用户级→项目级→环境变量）是 UI/运行时看到的 before / after 基线
+        let before =
+            SinoCodeConfig::try_load_merged_from_paths(&[user_path.clone(), project_path.clone()])
+                .expect("合并加载");
+        assert_eq!(before.general.default_model, "env-override-model");
+        assert_eq!(before.general.default_provider, "project-provider");
+
+        let mut after = before.clone();
+        after.agent.max_iterations = 77;
+        commit_delta_at(
+            &user_path,
+            || SinoCodeConfig::load_scope_file_without_env(&user_path),
+            &before,
+            &after,
+        )
+        .expect("保存");
+
+        let raw = fs::read_to_string(&user_path).expect("用户级文件应已写出");
+        assert!(
+            !raw.contains("env-override-model"),
+            "环境变量覆盖值被固化进用户级配置"
+        );
+        assert!(
+            !raw.contains("project-provider"),
+            "项目级覆盖值被固化进用户级配置"
+        );
+
+        // 用户级文件原本不存在 → 未改动的字段应保持默认值；本次 delta 必须落地
+        let defaults = SinoCodeConfig::default();
+        let user_only = SinoCodeConfig::load_scope_file_without_env(&user_path);
+        assert_eq!(
+            user_only.general.default_model, defaults.general.default_model,
+            "未修改的字段应从用户默认值（而非 env 覆盖值）起步"
+        );
+        assert_eq!(
+            user_only.general.default_provider, defaults.general.default_provider,
+            "未修改的字段应从用户默认值（而非项目级覆盖值）起步"
+        );
+        assert_eq!(user_only.agent.max_iterations, 77, "本次修改必须落地");
+
+        // 移出环境变量与项目级作用域后，读取值应还原
+        drop(_env);
+        let restored = SinoCodeConfig::try_load_merged_from_paths(&[user_path.clone()])
+            .expect("移出作用域后读取用户级");
+        assert_eq!(
+            restored.general.default_model,
+            defaults.general.default_model
+        );
+        assert_eq!(
+            restored.general.default_provider,
+            defaults.general.default_provider
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

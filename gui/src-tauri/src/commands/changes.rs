@@ -240,7 +240,7 @@ pub(crate) async fn rewind_to_round(
     // 查找该轮的回退目标检查点
     // R41-FIX: round_checkpoints 是内存 Vec，切换会话时被清空。
     // 先尝试从持久化检查点重建注册表再查找。
-    callback.rebuild_round_checkpoints_from_storage();
+    callback.rebuild_round_checkpoints_from_storage(Some(&session_id));
     let round_info = callback
         .find_round_checkpoint(round_index)
         .ok_or_else(|| format!("未找到第 {} 轮的回退检查点", round_index + 1))?;

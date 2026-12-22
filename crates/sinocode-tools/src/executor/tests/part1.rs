@@ -4052,3 +4052,43 @@ async fn streaming_read_at_exact_byte_cap_eof_is_not_truncated() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 回归（2026-12-22 审计 #9b）：流式窗口解码必须使用整文件编码判定，
+/// 不能按窗口字节子集独立探测。
+///
+/// 夹具：Shift_JIS 文件首行为 U+3000（字节 `81 40`，恰好也是合法 GBK「丂」），
+/// 次行为半角片假名 `ｶ` + 换行（`B6 0A`，GBK 解码报错）。全量路径因此判定为
+/// Shift_JIS；旧流式实现只看首行窗口会误判为 GBK，把 U+3000 解成「丂」。
+#[tokio::test]
+async fn streaming_window_uses_full_file_encoding_detection() {
+    use crate::executor::read_file::read_file_page_streaming;
+
+    let dir = std::env::temp_dir().join(format!(
+        "sinocode_rf_enc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sjis.txt");
+
+    // Shift_JIS: 首行 U+3000 (81 40)，次行半角片假名 ｶ (B6)
+    let bytes: Vec<u8> = vec![0x81, 0x40, 0x0A, 0xB6, 0x0A];
+    std::fs::write(&path, &bytes).unwrap();
+
+    let full = crate::decode_with_encoding(&bytes).0;
+    let expected: Vec<String> = full.lines().map(|l| l.to_string()).collect();
+    assert_eq!(expected, vec!["\u{3000}".to_string(), "ｶ".to_string()]);
+
+    // 窗口只取首行：旧实现按该子集独立探测会命中 GBK，得到「丂」
+    let page = read_file_page_streaming(&path, 0, 1, 1024).await.unwrap();
+    assert_eq!(
+        page.lines,
+        vec![expected[0].clone()],
+        "流式窗口必须与全量路径同编码解码"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
