@@ -18,7 +18,7 @@ sinocode/
 ├── gui/
 │   ├── src/                # React 前端
 │   └── src-tauri/          # Tauri Rust 后端
-├── scripts/                # 辅助脚本（构建、发布 Gitee 等）
+├── scripts/                # 辅助脚本（发布、版本同步、门禁等）
 ├── tests/                  # 场景测试
 ├── skills/                 # 内建 Skills 技能包
 ├── CHANGELOG.md
@@ -50,49 +50,39 @@ SinoCode 对代码质量有严格要求，任何提交合入前都应满足以�
 ### 发布规范
 
 - 版本号遵循 SemVer。**唯一版本源是根 `Cargo.toml` 的 `[workspace.package].version`**，其余（各 crate、`tauri.conf.json`、`package.json`、README）一律由 `scripts/sync-version.ps1` 同步，不要手改
-- 每次发布默认构建 EXE 安装包（`SinoCode_<version>_x64-setup.exe`），并创建 git tag 与 Gitee Release
+- 2026-12-22 起：**发行包统一只发布到 GitHub Releases**，由 `.github/workflows/release.yml` 在 tag 推送后构建（Linux / macOS amd64+arm64 / Windows CLI + Windows NSIS 安装包 + SHA256SUMS.txt）。**Gitee 仅同步源码与 tag，不再上传任何 release 安装包**
+- 发布动作走 `scripts/publish.ps1`：版本同步 + 质量门 + commit/tag/push 到 Gitee（`origin`），tag 经 Gitee 单向同步到 GitHub 触发 release CI；脚本只做 GitHub release 只读回读，不上传本机产物
 
 #### 构建命令
 
 | 命令 | 用途 | 耗时 |
 |------|------|------|
-| `pwsh .sinocode\cli_gnu_build.ps1` | 日常本地构建 CLI（GNU 工具链，产物 `target-gnu-cli`） | 视增量 |
+| `pwsh .sinocode\cli_gnu_build.ps1` | 本地日常构建 CLI（GNU 工具链，产物 `target-gnu-cli`） | 视增量 |
 | `pwsh .sinocode\nsis_build.ps1` | 本地构建 GUI + NSIS 安装包（GNU 工具链，产物 `target-gnu-gui`） | +13~16m |
-| `pwsh scripts\publish.ps1 -Version X.Y.Z` | 发版全流程：构建 + 提交 + Gitee Release + 附件（见下方发版顺序） | 约 1~3m（复用已构建产物时） |
+| `pwsh scripts\publish.ps1 -Version X.Y.Z` | 发版全流程：质量门 + 版本同步 + 提交/tag/push + GitHub 回读（不本地构建、不传 Gitee Release） | 约 1~3m（依赖质量门测试耗时） |
 
-> NSIS 必须在 `gui\` 目录下构建。脚本已处理，手工执行时注意：
-> 在仓库根跑 tauri 会 panic `Couldn't recognize the current folder as a Tauri project`。
-
-#### 两条内置防线（v1.0.435 起）
-
-`publish.ps1` 已内建版本同步与产物校验，**不要手工跳过**——它们针对的是两类「静默产出错误产物」的故障：
-
-1. **构建前同步 + 回读校验**：`tauri.conf.json` 版本落后于 `Cargo.toml` 时，Tauri **不会报错**，照常编译新代码，却让 makensis 按旧版本号命名产物，并静默覆盖同名旧包（实测：编译 1.0.435 的代码，产出 `SinoCode_1.0.434_x64-setup.exe`）。脚本会先同步、再回读 `tauri.conf.json` 确认一致，不一致直接中止。
-2. **打包后校验产物名**：比对 `SinoCode_<Cargo.toml版本>_x64-setup.exe` 是否存在，不一致即失败并列出实际产出。
-
-> 换句话说：只要走 `publish.ps1`，发版产物命名与版本同步都会被脚本显式校验，避免发出名实不符的包。
+> 本地 `.sinocode\*_build.ps1` 仅用于开发自测；发布产物以 GitHub Actions 为准（MSVC 工具链，覆盖全平台）。NSIS 本地构建必须在 `gui\` 目录下，手工执行时注意：在仓库根跑 tauri 会 panic `Couldn't recognize the current folder as a Tauri project`。
 
 #### 发版顺序
 1. 改代码，并在根 `CHANGELOG.md` 顶部写新版本段（版本号 = 当前 tag +1）
-2. 干跑确认计划：`pwsh scripts\publish.ps1 -Version X.Y.Z -WhatIf`——打印版本 bump / 构建 / git / Gitee release / 历史清理计划，重点核对「待提交改动」清单是否等于本次实际改动的文件
-3. 真发布：`pwsh scripts\publish.ps1 -Version X.Y.Z`（去掉 -WhatIf）——脚本自动完成：Cargo.toml bump + sync-version 同步、GNU 增量重编 CLI + NSIS（版本变更时强制）、生成 CLI zip、提交 + tag + push、创建 Gitee Release + 上传双附件（历史 release 默认全部保留，见下方硬约束）
-4. 核对：`git status --porcelain` 应为空；`git describe --tags --exact-match HEAD` 应等于新 tag
+2. 干跑确认计划：`pwsh scripts\publish.ps1 -Version X.Y.Z -WhatIf`——打印版本 bump / git / 回读计划，重点核对「待提交改动」清单是否等于本次实际改动的文件
+3. 真发布：`pwsh scripts\publish.ps1 -Version X.Y.Z`（去掉 -WhatIf）——脚本自动完成：Cargo.toml bump + sync-version 同步 + Cargo.lock 刷新、精确暂存 + commit + tag + push 到 Gitee；Gitee → GitHub 同步 tag 后 `release.yml` 自动构建并发布 GitHub Release（6 个资产 + `SHA256SUMS.txt`）
+4. 核对：`git status --porcelain` 应为空；`git describe --tags --exact-match HEAD` 应等于新 tag；GitHub `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z` 返回 200 且 `assets == 6`（CI 异步，刚推送可能 404 / 附件未齐全，稍后复查；构建 job 失败则该 tag 没有 release）
 
-> `build.ps1` 已退役：日常本地编译走 `.sinocode\cli_gnu_build.ps1` / `.sinocode\nsis_build.ps1`，发版全流程走 `publish.ps1`，不再需要手动提交、手动创建 Gitee Release、手动推 tag。
+> `build.ps1` 已退役：日常本地编译走 `.sinocode\cli_gnu_build.ps1` / `.sinocode\nsis_build.ps1`，发版全流程走 `publish.ps1`，不再需要手动提交、手动创建 Gitee Release、手动推 tag，也不再在本地打包上传。
 >
-> 可选参数：`-KeepHistory`（本次保留全部历史 release；**默认不保留**——脚本自 2026-11-28 起默认只保留最新 release，见 AGENTS.md §3）、`-NoPrune`（兼容旧参数，等价 `-KeepHistory`）、`-Note "说明"`（附到 commit 与 release 正文）、`-Build`（强制全量重编）。
+> 可选参数：`-SkipChecks`（跳过质量门，仅紧急发布）、`-SkipGitHubCheck`（跳过发布后的 GitHub release 回读）、`-Note "说明"`（附到 commit）、`-OnlyPaths a,b`（多 Agent 共享工作树时只提交白名单）。旧参数 `-Build` / `-KeepHistory` / `-NoPrune` / `-LimitRateKB` / `-MaxRepoSizeGB` 仅为兼容保留，已忽略。
 >
-> 幂等：重跑同一命令不会重复创建 release/tag/附件；上传中断直接重跑即可续传。
+> 幂等：重跑同一命令不会重复创建 tag（已指向 HEAD 则跳过，缺 tag 自动补建）。
 
 - MSI 版本仅在明确需要时构建
 
 #### 释放配额 / 清理时的硬约束（用户约定）
 
 **任何以释放配额、腾磁盘/仓库空间、清理为目的的操作，都不得删除本地历史 release 目录中的文件。** 各版本发布产物（NSIS 安装包、CLI zip）属发布归档、不可再生，一律保留。
-唯一例外（2026-11-28 维护者确认）：发版脚本默认清理 **Gitee 上的其它版本 release 及其附件**，目的是让发布页只呈现当前版本；本地归档与 git tag 不受影响。
-
-- 发布流程（2026-11-28 变更）：默认**只保留最新 release**，发版后删除 Gitee 上其它 release 及其附件（幂等，可重跑续删）；`git tag` 不删，本地 `release/<版本>/` 产物与 `CHANGELOG` 历史段仍一律保留。需要保留全部时加 `-KeepHistory`。
-- 仍然禁止：以「腾 Gitee 附件配额 / 清仓库空间」为**目的**去删除 release 归档；本条只放开「发布页只呈现当前版本」这一策略，不等于允许为省空间而清理归档。
+2026-11-28 起曾默认清理 **Gitee 上的其它版本 release 及其附件**；**2026-12-22 起 Gitee Release 已整体停用并清空**（仅保留源码与 tag 同步），该策略随之退役。GitHub Release 由 `release.yml` 统一构建发布，不得在本地手工上传/改写。
+- `git tag` 不删，本地 `release/<版本>/` 产物与 `CHANGELOG` 历史段仍一律保留。
+- 仍禁止：以「腾附件配额 / 清仓库空间」为**目的**去删除本地 release 归档或 CHANGELOG 历史段。
 - 本地清理：`clean-build-cache.ps1` 已保护 `release/bundle/`（NSIS 包）与 release 根下 `*.exe`；`-Aggressive`（清空整个 target 根）和 `Invoke-ReleaseClean` 会触及 release 目录，执行前必须排除历史 release 产物，不得删其中文件。
 - 清空回收站 / 手动清理：若含历史 release 产物，须先恢复，不得一并永久删除。
 

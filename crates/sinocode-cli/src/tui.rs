@@ -6830,7 +6830,7 @@ impl App {
                 if version.trim_start_matches('v') != env!("CARGO_PKG_VERSION") {
                     self.update_notice = Some(version.clone());
                     self.push_notice(&format!(
-                        "SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://gitee.com/chydroid/sinocode/releases"
+                        "SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://github.com/chydroid/sinocode/releases"
                     ));
                 }
             }

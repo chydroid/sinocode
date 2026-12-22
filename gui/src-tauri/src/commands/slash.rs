@@ -2728,7 +2728,7 @@ fn gui_guidance_text(name: &str, args: &str) -> String {
         "batch" => "⚙️ /batch 需要 git worktree 隔离与并行子进程，只有 CLI/REPL 有：直接运行 sinocode（不带 --tui），在提示符里 /batch 任务1 | 任务2 | 任务3。\nGUI 里的等效做法：一条消息列出多个任务（生成期收到的消息进入队列按序跑），或用 /ultra 提高子代理并发。".to_string(),
         "login" => "🔑 提供商与 API Key 在设置页「模型」里配（新增/编辑提供商、密钥与环境变量都在那一页）。\n命令行方式（与 GUI 共用 ~/.sinocode/config.toml）：\n  sinocode provider list\n  sinocode provider add --name <名称> --base-url <地址> --model <模型> --api-key-env <环境变量名>\n  sinocode provider test <名称>".to_string(),
         "logout" => "🚪 移除提供商或换密钥请在设置页「模型」里改（提供商条目与密钥池）。\n命令行：\n  sinocode provider remove <名称> --yes\n  sinocode provider list".to_string(),
-        "upgrade" => "⬆️ 检查与安装新版在设置页「更新」里做（下载、安装、重启都在 GUI 流程内）。\n命令行：\n  sinocode --check-update      只检查\n  sinocode --auto-update       检查并下载安装当前平台包\n发布页：https://gitee.com/chydroid/sinocode/releases".to_string(),
+        "upgrade" => "⬆️ 检查与安装新版在设置页「更新」里做（下载、安装、重启都在 GUI 流程内）。\n命令行：\n  sinocode --check-update      只检查\n  sinocode --auto-update       检查并下载安装当前平台包\n发布页：https://github.com/chydroid/sinocode/releases".to_string(),
         "feedback" => "📮 反馈渠道：https://gitee.com/chydroid/sinocode/issues\n请附上 /doctor 的输出、/changelog 里的版本号与复现步骤。".to_string(),
         "ide" => "🧩 SinoCode 没有 IDE 扩展，也没有 `--ide` 参数（这个标志不存在，照抄会报错）。\n你现在用的 GUI 就自带文件树、编辑器、内置终端与 Diff 面板；要终端形态就跑 `sinocode --tui`。".to_string(),
         "vim" => "⌨️ GUI 编辑器没有 vim 键位模式：界面快捷键写在前端，/hotkeys 看当前生效的那份清单（已打开命令面板，可搜索动作）。\n终端侧的 Normal/Editing 两态在 TUI 里用 Esc 切换，键位可用 ~/.sinocode/keybindings.json 覆盖。".to_string(),

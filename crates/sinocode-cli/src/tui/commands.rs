@@ -3568,7 +3568,7 @@ fn guidance_text(name: &str, args: &str) -> String {
             "移除 provider 或轮换密钥请用 CLI：\n  sinocode provider remove {} --yes\n  sinocode provider list\n",
             if args.is_empty() { "<名称>" } else { args }
         ),
-        "upgrade" => "升级方式：\n  sinocode --check-update      （只检查）\n  sinocode --auto-update       （检查并自动下载安装当前平台包）\n  或手动下载：https://gitee.com/chydroid/sinocode/releases\n  源码重装：cargo install --path crates/sinocode-cli --force".to_string(),
+        "upgrade" => "升级方式：\n  sinocode --check-update      （只检查）\n  sinocode --auto-update       （检查并自动下载安装当前平台包）\n  或手动下载：https://github.com/chydroid/sinocode/releases\n  源码重装：cargo install --path crates/sinocode-cli --force".to_string(),
         "feedback" => "反馈渠道：\n  https://gitee.com/chydroid/sinocode/issues\n请附上 /doctor 的输出与复现步骤。".to_string(),
         "report" => {
             let mut s = String::from("报告问题：\n  https://gitee.com/chydroid/sinocode/issues\n请附上 /doctor 输出、/changelog 版本与复现步骤。\n");

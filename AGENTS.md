@@ -56,48 +56,46 @@ cd gui && npx playwright install chromium && npm run test:e2e
 ## 3. 版本、发布与变更记录
 
 - 版本号**唯一源**是根 `Cargo.toml` 的 `[workspace.package].version`；其余由 `scripts/sync-version.ps1` 同步，禁止手改 `tauri.conf.json` / `package.json` / README。
-- 发版只走 `pwsh scripts/publish.ps1 -Version X.Y.Z`；先 `-WhatIf` 核对「待提交改动」清单。脚本内建版本回读与产物名校验，不要跳过。
+- 发版只走 `pwsh scripts/publish.ps1 -Version X.Y.Z`；先 `-WhatIf` 核对「待提交改动」清单。脚本内建版本回读与 GitHub release 回读，不要跳过。
 - 每个发布版本在 `CHANGELOG.md` **顶部**新开 `## [X.Y.Z] — 日期` 段，写根因/证据/验证结果。
-- **发布策略（2026-11-28 起由维护者确认变更）**：默认**只保留最新 release**。`publish.ps1` 无需额外参数即会在发布后删除 Gitee 上其它版本的 release 及其附件（幂等，失败可重跑续删）。
-  - 范围限定：仅清理 **Gitee release**（含附件）。**git tag 不删**，`git ls-remote --tags` 仍可追溯每个版本；`release/<历史版本>/` 构建产物目录与 `CHANGELOG.md` 历史段一律保留，不受本条影响。
-  - 例外仍保留旧约束：不以「释放磁盘配额 / 腾空间」为由删除**本地**历史产物目录或 CHANGELOG 历史段——本条只放开 Gitee release 这一处。
-  - 变更原因：维护者要求发布页只呈现当前版本，避免用户在历史条目中下载到旧构建。
-- **GitHub 侧 release（2026-12-12 起）**：代码含 tag 由 Gitee 单向同步到 GitHub（`chydroid/sinocode`），
+- **发行源迁移（2026-12-22 起由维护者决定）**：**GitHub 是唯一发行源**，Gitee **只同步源码与 tag，不再上传 release 安装包**。
+  - Gitee 网关对大附件持续 RST/重置连接（2026-10-30~12-22 多次实测；v1.0.681 只传上安装包、缺 CLI zip 与 `SHA256SUMS.txt`），已停用 Gitee Release；`publish.ps1` 不再调用 Gitee Release API、不再本地构建/打包、默认只提交 + 打 tag + push 到 Gitee（`origin = gitee`，**不要为 GitHub 单独加 push 远端**，代码/tag 由 Gitee 单向同步）。本地 GNU CLI / NSIS 构建脚本仅保留给开发自测，不再是发版步骤。
+  - 历史 Gitee releases 已清空；`git tag` 不删，`release/<历史版本>/` 构建产物目录与 `CHANGELOG.md` 历史段保留。旧参数 `-Build` / `-KeepHistory` / `-NoPrune` / `-LimitRateKB` / `-MaxRepoSizeGB` 仅兼容保留，已忽略。
+  - 国内主页/下载源由维护者后续另行增加，届时再扩展更新源配置；不要擅自把第三方域名写死进客户端。
+- **GitHub 侧 release**：代码含 tag 由 Gitee 单向同步到 GitHub（`chydroid/sinocode`），
   发布动作**全部交给 `.github/workflows/release.yml`**——它在 tag 推送时构建 Linux / macOS(amd64+arm64) /
   Windows(MSVC) CLI 与 NSIS 安装包，并直接发布（`draft: false` + `make_latest: true`），正文取
-  `CHANGELOG.md` 对应版本段，与 Gitee 同源。
+  `CHANGELOG.md` 对应版本段。
   - **禁止把 `draft` 改回 `true`**：2026-12-12 排查发现 v1.0.631..v1.0.650 的 12 个 release 全停在草稿
     （`GET /releases/tags/vX.Y.Z` 一律 404、`download_count` 全为 0、约 1GB 资产白占），GitHub 发布页对外
     等于不存在——这就是「release 没同步到 GitHub」的真实原因，不是同步缺失。
-  - **不要在 `publish.ps1` 里再手工上传本机产物到 GitHub**：同 tag 会与 CI 创建的 release 抢资产名，
-    且本机只产 Windows/GNU 包（无 MSVC、无 Linux/macOS），两侧产物集本就该不同；GitHub 侧一律以 CI 产物为准。
+  - **不要在 `publish.ps1` 或本机手工上传产物到 GitHub**：同 tag 会与 CI 创建的 release 抢资产名，
+    且本机只产 Windows/GNU 包（无 MSVC、无 Linux/macOS）；GitHub 侧一律以 CI 产物为准。
   - 构建 job 失败 ⇒ 该 tag 完全没有 release（v1.0.640 / 642 / 645 即如此，release 列表缺号）。发布后核对：
     `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z` 返回 200 且 `assets == 6`（Linux/macOS amd64+arm64/
     Windows 四个 CLI 包 + NSIS 安装包 + `SHA256SUMS.txt`；token 优先环境变量 `GITHUB_PAT`，兼容
     `GITHUB_TOKEN`；注意本机 `curl` 被网络栈拦截返回 000，改用 .NET / `Invoke-WebRequest`）。
-  - **GitHub 侧 `SHA256SUMS.txt` 由 release.yml 生成（2026-12-12 起）**：两源合并后 GitHub release
-    可能因版本更高而胜出，没有校验和文件就会退回「跳过校验并告警」，不要在 CI 里删掉该步骤。
-  - 本机仍只有 `origin = gitee` 一个远端，**不要为 GitHub 单独加 push 远端**（代码走同步，避免双向冲突）。
-  - **发布后回读核对已内置**：`publish.ps1` 完成 Gitee 发布后会只读查 GitHub
+  - **GitHub 侧 `SHA256SUMS.txt` 由 release.yml 生成（2026-12-12 起）**：缺少校验和文件时客户端会退回
+    「跳过校验并告警」，不要在 CI 里删掉该步骤。
+  - **发布后回读核对已内置**：`publish.ps1` 推送 Gitee 源码/tag 后会只读查 GitHub
     `GET /repos/chydroid/sinocode/releases/tags/vX.Y.Z`，核对 `draft=false`、附件数 6
     且含 `SHA256SUMS.txt`（不符时会打印实际资产名，便于定位哪个 build job 挂了）。
     镜像/CI 异步常有延迟，404 或附件不符只 Warn 不判发布失败；确认不需要时可
     `-SkipGitHubCheck` 跳过。-WhatIf 下不核对。
-  - **发布新版本时提交工作树全部改动，不论作者**（2026-12-13 起，维护者确认，取代
-    2026-12-12 的「必须带 `-OnlyPaths`」默认）：`publish.ps1` 的待提交清单来自
+  - **发布新版本时提交工作树全部改动，不论作者**（2026-12-13 起，维护者确认）：`publish.ps1` 的待提交清单来自
     `Get-ChangedPaths`（全量 `git status --porcelain`），**默认不带 `-OnlyPaths`**，
     把所有人未提交的改动一起 commit 并打上 tag；发版前用 `-WhatIf` 核对完整清单即可。
     `-OnlyPaths a,b` 仍保留为可选收窄手段（只提交白名单 + 版本同步确定性产物
     `Cargo.toml` / `Cargo.lock` / `gui/package.json` / `gui/package-lock.json` /
     `gui/src-tauri/tauri.conf.json` / `README*.md`），但**不再是默认要求**；
     用了它时 `CHANGELOG.md` 不在自动名单内，须显式列入。
-- **检查更新双源（2026-12-12 起）**：CLI `crates/sinocode-cli/src/updater.rs::check_for_updates`
-  与 GUI `gui/src-tauri/src/update.rs::check_update` 先查 Gitee（现有逻辑，含匿名限流时的
-  `tags.atom` 兜底），再查 GitHub `api.github.com/repos/chydroid/sinocode/releases`。
-  两源 release JSON 同构，合并后由同一套平台过滤取**版本号最高**者；两源都有更新时
-  只下载/安装更高版本，任一源失败不影响另一源。GitHub 源可选 `GITHUB_TOKEN`（或本机约定的
-  `GITHUB_PAT`，两者取前者优先，仅提升限流额度，客户端全程只读）；
-  未设置时匿名只读（60 次/小时，25 分钟一次检查远够）。
+- **检查更新单源（2026-12-22 起）**：CLI `crates/sinocode-cli/src/updater.rs::check_for_updates`
+  与 GUI `gui/src-tauri/src/update.rs::check_update` 直接查 GitHub
+  `api.github.com/repos/chydroid/sinocode/releases`（过滤 `draft=true`）；不再访问 Gitee release API，
+  也不再保留 `tags.atom`/`GITEE_TOKEN` 匿名兜底。按同一套平台/架构/形态过滤取**版本号最高**者；
+  GitHub 可选 `GITHUB_TOKEN`（或本机约定的 `GITHUB_PAT`，两者取前者优先，仅提升限流额度，客户端全程只读）；
+  未设置时匿名只读（60 次/小时，25 分钟一次检查远够）。CLI/GUI 更新失败提示中的手动下载链接、
+  `/upgrade` 指引统一指向 `https://github.com/chydroid/sinocode/releases`。
 
 ## 4. Git 与文件安全
 

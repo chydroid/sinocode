@@ -301,7 +301,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     Ok(Some(AutoInstallOutcome::InstallFailed { version, reason })) => {
                         if let Ok(mut v) = notes.lock() {
                             v.push(format!(
-                                "⚠ SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://gitee.com/chydroid/sinocode/releases"
+                                "⚠ SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://github.com/chydroid/sinocode/releases"
                             ));
                         }
                         // 安装失败下个周期（25 分钟）自动重试

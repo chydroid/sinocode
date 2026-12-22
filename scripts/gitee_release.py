@@ -1,4 +1,8 @@
-"""Gitee Release 创建 + 附件上传（等价于 skill 的 Step 6/7）。
+"""Gitee Release 创建 + 附件上传（历史手动工具；2026-12-22 起正式发布已停用）。
+
+注意：发行包现已统一由 GitHub Actions `.github/workflows/release.yml` 构建发布，
+Gitee 仅同步源码与 tag，不再上传 release 安装包；正式发版走 `scripts/publish.ps1`
+（不调用本脚本）。本文件仅作为历史/应急参考保留，不要接入发布流程。
 
 # 为什么不用 skill 指定的 System.Net.Http
 

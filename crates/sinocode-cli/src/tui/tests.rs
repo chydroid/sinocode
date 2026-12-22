@@ -4158,11 +4158,15 @@ fn guidance_text_only_cites_cli_surface_that_exists() {
         );
     }
 
-    // 升级指引必须落到真实存在的参数
+    // 升级指引必须落到真实存在的参数，发布页指向 GitHub Releases（GitHub 唯一发行源）
     assert!(app.handle_tui_slash("/upgrade", &tx));
     let text = app.messages.last().unwrap().content.as_text().to_string();
     assert!(text.contains("--check-update"), "应给出真实参数: {text}");
     assert!(text.contains("--auto-update"), "应给出真实参数: {text}");
+    assert!(
+        text.contains("https://github.com/chydroid/sinocode/releases"),
+        "升级指引应指向 GitHub Releases: {text}"
+    );
 
     // /schedule 与 /loop 已在 TUI 接线为本地命令（catalog 标 Local）：登记进用户级
     // 持久化任务表，由常驻 watcher 到点触发。test_app 未装配调度器（scheduler=None），

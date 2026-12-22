@@ -1,3 +1,17 @@
+## [Unreleased] — 2026-12-22
+
+### 变更：发行版迁移到 GitHub，Gitee 仅同步源码
+
+**背景**：Gitee 网关持续重置大附件上传（2026-10-30~12-22 多次实测；v1.0.681 发布时 NSIS 安装包传上去了，但 CLI zip 与 `SHA256SUMS.txt` 经 Python/OpenSSL 直连+代理 5 次与 .NET 3 次重试仍全部失败，Gitee release 缺附件，而 GitHub Actions 产物 6 个资产完整）。维护者决定不再以 Gitee release 作为发行渠道，迁移到 GitHub。
+
+- **发布脚本 `scripts/publish.ps1`**：移除 Gitee Release 创建/附件上传/历史清理与本地 GNU CLI/NSIS 打包（及体积闸门），保留质量门 + 版本同步 + 精确 commit/tag/push 到 Gitee + GitHub release 只读回读；版本 bump 后新增 `cargo metadata --offline` 刷新 `Cargo.lock`；旧参数 `-Build` / `-KeepHistory` / `-NoPrune` / `-LimitRateKB` / `-MaxRepoSizeGB` 兼容保留但忽略。发行包统一由 tag 经 Gitee → GitHub 同步触发 `.github/workflows/release.yml` 构建发布。
+- **检查更新（CLI `crates/sinocode-cli/src/updater.rs` / GUI `gui/src-tauri/src/update.rs`）**：改为只查询 GitHub release API（分页 + 过滤 `draft=true`），移除 Gitee release 查询、`tags.atom` / `GITEE_TOKEN` 匿名兜底与 `ReleaseInfo` 匿名兜底通道；平台/架构/GUI 安装器过滤与版本选择逻辑保持不变。更新失败与 `/upgrade` 指引中的手动下载链接统一指向 GitHub Releases。
+- **CI / 文档 / 契约**：`.github/workflows/release.yml` 发布说明不再宣称 Gitee mirror release；README 中英文安装包段改为仅 GitHub Releases 并说明 Gitee 仅源码/tag；AGENTS.md §3 与 DEVELOPMENT.md 发布规范同步；`scripts/check-wiring.ps1` 接线契约改为守 GitHub 更新源与 release.yml 的 `sinocode.exe sino.exe` 打包（本地 publish 不再产包）。
+- **Gitee 侧**：历史 Gitee releases（v1.0.680 / v1.0.681）已通过 API 清空，仅保留源码与 tag 同步；本地 `release/` 归档与 git tag 保留。国内主页/下载源待后续另行增加。
+- `scripts/gitee_release.py` / `scripts/verify_release.py` 标注为历史手动工具，正式流程不再调用。
+
+验证：`cargo test -p sinocode-cli updater`（53 passed）；`cargo test -p sinocode-cli guidance_text_only_cites_cli_surface_that_exists`（1 passed，含 `/upgrade` 指向 GitHub Releases 断言）；`cargo test -p sinocode-gui --lib update`（21 passed）；`scripts/check-wiring.ps1`（接线契约 200 条 + 发布链契约 6 条全过，零引用 28=基线）；`scripts/check-docs.ps1` / `scripts/check-workflows.ps1` 通过；`scripts/publish.ps1 -WhatIf` 演练通过；Gitee API 回读 releases=0、`git ls-remote --tags` 确认 v1.0.680 / v1.0.681 tag 仍在；GitHub `v1.0.681` release `draft=false`、6 资产含 `SHA256SUMS.txt`。
+
 ## [1.0.681] — 2026-12-22
 
 ### 第二轮 Bug 审计遗留 3 项：确认并修复

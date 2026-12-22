@@ -115,8 +115,9 @@ jobs:
   # 本仓库代码是 Gitee → GitHub 单向同步，没人会去 GitHub 手动点「发布草稿」，
   # 于是 v1.0.631..v1.0.650 每次构建成功的 5 个跨平台资产全留在草稿箱
   # （12 个草稿 / ~1GB / download_count 全为 0，且 /releases/tags/<tag> 返回 404）。
-  # 现在直接发布；正文改为取 CHANGELOG 对应版本段，与 Gitee release 同源
-  # （不用 generate_release_notes：它按 PR 列表生成，与国内用户看到的文案不一致）。
+  # 现在直接发布；正文改为取 CHANGELOG 对应版本段
+  # （不用 generate_release_notes：它按 PR 列表生成，与 CHANGELOG 文案不一致）。
+  # 2026-12-22 起发行包只发布到 GitHub；Gitee 仅同步源码与 tag，不再上传安装包。
   release:
     name: Publish Release
     needs: [build-cli, build-gui]
@@ -149,7 +150,7 @@ jobs:
             printf '## SinoCode %s — %s\n\n' "${GITHUB_REF_NAME}" "$(date -u +%F)"
             awk -v ver="$tag" 'index($0, "## [" ver "]") == 1 {g=1; next} g && /^## \[/ {exit} g {print}' CHANGELOG.md
             printf '\n> 本包由 GitHub Actions 构建（Linux / macOS amd64+arm64 / Windows + NSIS 安装包）。\n'
-            printf '> 国内下载可用 Gitee 镜像 release（同版本号，Windows 本机 GNU 构建）。\n'
+            printf '> Gitee 仓库仅同步源码与 tag，不再提供发行包；发行包统一由 GitHub Release 提供。\n'
           } > release-notes.md
           cat release-notes.md
       - name: 创建 GitHub Release

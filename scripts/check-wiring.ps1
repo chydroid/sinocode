@@ -441,15 +441,15 @@ $contracts = @(
         note = 'GUI 侧 check_update 必须按当前 OS 的 GUI 安装器过滤版本；否则设置页会提示没有 dmg/setup 的新版本'
     },
     @{
-        # Gitee API 匿名限流（2026-11-18 实测 403）时，两条检测路径都必须有匿名兜底：
-        # tags.atom（版本）+ 各 release 的 SHA256SUMS.txt（附件清单）。缺任一侧，
-        # 没有 GITEE_TOKEN 的用户就回到「永远提示已是最新」。
-        id = 'update-cli-anon-fallback'; needle = 'check_for_updates_via_atom(&client, current_version)'; minFiles = 1
-        note = 'CLI/TUI check_for_updates 在 API 失败时必须落到 tags.atom 匿名兜底；删掉它 = 无 token 用户永远收不到更新'
+        # 2026-12-22 起发行版统一只发布到 GitHub（Gitee 仅同步源码与 tag）。
+        # 更新检查必须真实调用 GitHub release 源；退回查询 Gitee release 或
+        # 删掉调用 = 用户永远看不到新版本 / 命中已停更的旧附件。
+        id = 'update-cli-github-source'; needle = 'fetch_github_releases(&client)'; minFiles = 1
+        note = 'CLI/TUI check_for_updates 必须查询 GitHub release 源；删掉调用 = 自动更新静默失效'
     },
     @{
-        id = 'update-gui-anon-fallback'; needle = 'fetch_releases_via_atom(&client)'; minFiles = 1
-        note = 'GUI check_update 在 API 失败时必须落到 tags.atom 匿名兜底；删掉它 = GUI 自动更新静默失效'
+        id = 'update-gui-github-source'; needle = 'fetch_github_releases(&client)'; minFiles = 1
+        note = 'GUI check_update 必须查询 GitHub release 源；删掉调用 = GUI 自动更新静默失效'
     },
     @{
         # 结构化输出：三家 provider 的两个入口（chat / chat_stream）都必须在发送前
@@ -474,6 +474,13 @@ $contracts = @(
         # v1.0.639：输出重定向命令的捕获缓冲恒为 0，看护必须读重定向目标文件
         id = 'background-watchdog-redirect'; needle = 'redirected_output_path(&info.command)'; minFiles = 1
         note = 'goal_gate.rs 看护循环必须把重定向文件字节数计入进展；删掉它 = 发版类命令再次被误判卡死 kill'
+    },
+    @{
+        # 2026-12-22 用户截图：Vite/cargo 即使 stdout 是管道也输出 SGR 颜色码，
+        # 捕获链路不剥离则 GUI system 消息（后台完成回执的「[输出尾部]」）出现
+        # `[39m[1m[2m` 乱码。四条捕获路径都必须过 strip_ansi_escapes。
+        id = 'process-output-ansi-strip'; needle = 'strip_ansi_escapes('; minFiles = 4
+        note = 'run_command（非流式/流式/OS 沙箱）、impl_background（spawn/转后台续读）、impl_mcp_undo（自定义工具）的输出捕获都必须在 decode_output 后剥 ANSI；删掉任一路径该类输出会再次以 [39m 乱码进入 GUI/模型上下文'
     },
     @{
         # v1.0.587：run_single 无 WaitingApproval 分支，沙箱 Ask 项必须就地终结补
@@ -1053,8 +1060,10 @@ $fileContracts = @(
         note = 'Cargo 必须保留 sino bin 目标'
     },
     @{
-        id = 'cli-sino-publish-zip'; path = 'scripts/publish.ps1'; needle = 'Copy-Item $sinoExe'
-        note = '发布 zip 必须拷入 sino.exe'
+        # 2026-12-22 起本地 publish.ps1 不再打包，发行包由 release.yml 的 Windows
+        # job 打 zip；`sino` 短命令别名必须随包分发，改打包链时不得丢掉。
+        id = 'cli-sino-release-zip'; path = '.github/workflows/release.yml'; needle = 'sinocode.exe sino.exe'
+        note = 'GitHub release.yml 的 Windows CLI zip 必须同时打入 sinocode.exe 与 sino.exe（本地 publish 不再产包）'
     },
     @{
         id = 'cli-sino-pack-zip'; path = 'scripts/pack_cli_zip.py'; needle = 'find_artifact("sino.exe")'

@@ -153,7 +153,7 @@ export default function TitleBar({
   const handleCheckUpdate = useCallback(async () => {
     closeMenus();
     try {
-      await open("https://gitee.com/chydroid/sinocode/releases");
+      await open("https://github.com/chydroid/sinocode/releases");
     } catch { /* ignore */ }
   }, [closeMenus]);
 
