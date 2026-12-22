@@ -1,3 +1,15 @@
+## [1.0.681] — 2026-12-22
+
+### 第二轮 Bug 审计遗留 3 项：确认并修复
+
+承接 v1.0.680 的全面审计与第二轮复核（`docs/bug-audit-2026-12-22-fix.md`），本轮处理遗留的 #1 / #5 / #9b 三项，逐项构造触发场景确认后修复。详细记录见 `docs/bug-audit-2026-12-22-fix2.md`。
+
+- **#1 轮次号项目级全局计数 vs 前端会话内 0 基编号**（`crates/sinocode-core/src/checkpoint.rs:104,249,2214,2363`）：`CheckpointMeta` 无 `session_id`，高水位文件 `round_next_index.txt` 项目级共享，`rebuild_round_checkpoints_from_storage` 灌入全部磁盘检查点——同一项目多会话时轮次号串号，「回退到本轮」可能命中**其他会话**的检查点并回滚错文件状态。修复：meta 新增 `#[serde(default)] session_id`（旧 JSON 反序列化为 `None` 归 legacy）；高水位按会话分文件 `round_next_index.<session>.txt`（legacy 调用点沿用旧全局文件，不删不迁移）；发号 `storage_next` 与磁盘重建均按 `session_id` 过滤。生产接线：`agent/run_loop.rs:831` 传 `self.session_id`，GUI `commands/changes.rs:243` 的 `rewind_to_round` 传当前会话 id。兼容取舍：旧版无会话标记的轮次检查点不再被新会话匹配（宁可不可回退，也不跨会话回滚）。回归：`test_round_checkpoint_isolated_per_session`、`test_legacy_round_checkpoint_not_matched_by_new_session`、`test_meta_legacy_json_without_session_id_deserializes`。
+- **#5 GUI 配置保存把项目级/环境变量覆盖值固化进用户级配置**（`gui/src-tauri/src/config_store.rs:129`、`crates/sinocode-core/src/config.rs:1256,1442`）：`commit_delta` 以 `load_latest`（用户级→项目级→env 合并视图）为写盘基线，保存任意无关字段都会把项目级 `default_provider`、`SINOCODE_MODEL` 等覆盖值整份写进用户配置，退出项目/环境后值不还原。修复：新增 `SinoCodeConfig::load_scope_file_without_env`（只读用户级文件自身 + 默认值补齐，不应用 env），写盘基线改用它 + 本次 delta 三方合并；读路径与返回的内存合并视图不变，密钥仍走凭据库剥离/回填。不自动清洗既有用户文件。回归：`commit_does_not_persist_project_or_env_overrides_into_user_file`。
+- **#9b 流式读文件窗口编码判定与全量路径不一致**（`crates/sinocode-tools/src/executor/read_file.rs:902-1046,1151`）：`read_file_page_streaming` 原对窗口字节子集独立跑 `decode_with_encoding`，子集可能恰好构成另一编码的合法序列。实证夹具：Shift_JIS 文件 `81 40 0A B6 0A`（U+3000 + 半角片假名 ｶ）全量判 SHIFT_JIS，旧流式首行窗口 `81 40 0A` 被 GBK 无错解码、U+3000 错成「丂」。修复：新增 `detect_stream_encoding` 以 O(1) 内存流式扫描**整文件**，候选顺序与全量 `decode_with_encoding` 完全一致（严格 UTF-8 → GBK → Shift_JIS → Big5 → lossy 回退，含 BOM 识别与 flush），窗口按整文件判定结果解码。回归：`streaming_window_uses_full_file_encoding_detection`。
+
+验证：靶向单测全绿（checkpoint 49 / config 94 / config_store 12 / streaming 11）；`cargo fmt --all -- --check`、`cargo clippy -p sinocode-core -p sinocode-tools --all-targets -- -D warnings`、`check-wiring.ps1`（契约 200 条 0 失败，零引用 28=基线）通过；`preflight.ps1` 12 项全绿（含 WSL Linux cfg clippy/check）。
+
 ## [1.0.680] — 2026-12-22
 
 ### 全面 Bug 审计：确认并修复 6 项
