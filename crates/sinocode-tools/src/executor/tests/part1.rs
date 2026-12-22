@@ -4014,3 +4014,41 @@ fn test_strip_undeclared_descriptive_args() {
     });
     assert!(strip_undeclared_descriptive_args(&args, &schema_with_intent).is_none());
 }
+
+/// 回归（2026-12-22 审计 #9）：流式分页的字节上限恰好落在文件末尾时，
+/// 不得误报 `hit_byte_cap`（进而让 finish_read_file 报 PARTIAL_TRUNCATED）。
+/// 旧实现在循环顶部先判 `slab.len() >= max_bytes` 置位 hit_byte_cap，
+/// 即使已到 EOF 也不再清除。
+#[tokio::test]
+async fn streaming_read_at_exact_byte_cap_eof_is_not_truncated() {
+    use crate::executor::read_file::read_file_page_streaming;
+
+    let dir = std::env::temp_dir().join(format!(
+        "sinocode_rf_eof_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("exact.txt");
+
+    // 文件恰为 5 字节，max_bytes=5：读完第一行后 slab.len() == max_bytes 且已到 EOF
+    std::fs::write(&path, "abcd\n").unwrap();
+    let page = read_file_page_streaming(&path, 0, 100, 5).await.unwrap();
+    assert_eq!(page.lines, vec!["abcd".to_string()]);
+    assert!(!page.has_more, "文件已读完，不应报还有后续");
+    assert!(
+        !page.hit_byte_cap,
+        "字节上限恰落文件末尾不得标 hit_byte_cap，否则会被误报为 PARTIAL_TRUNCATED"
+    );
+
+    // 对照：确实还有后续行时，字节上限仍要标截断
+    std::fs::write(&path, "abcd\nefgh\n").unwrap();
+    let page2 = read_file_page_streaming(&path, 0, 100, 5).await.unwrap();
+    assert!(page2.has_more);
+    assert!(page2.hit_byte_cap, "还有后续行时应保留截断标记");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

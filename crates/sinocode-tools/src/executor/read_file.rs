@@ -878,9 +878,9 @@ pub const SCRIPT_SCAN_MAX_LINES: usize = 2_000_000;
 /// 流式分页读取的窗口结果
 pub(super) struct ReadPage {
     /// 窗口内的行（已解码，不含换行符）
-    lines: Vec<String>,
+    pub(super) lines: Vec<String>,
     /// 窗口之后文件中**是否还有**更多行
-    has_more: bool,
+    pub(super) has_more: bool,
     /// 阶段 1 实际跳过的行数
     ///
     /// 【v1.0.429 新增】`requested_offset` 可能**超出文件末尾**（脚本翻页
@@ -895,7 +895,7 @@ pub(super) struct ReadPage {
     /// 一个 9MB 的文件在 offset 越界时，窗口同样为空。
     hit_eof_during_skip: bool,
     /// 是否因触到字节上限而停止（区别于行数上限/EOF）
-    hit_byte_cap: bool,
+    pub(super) hit_byte_cap: bool,
 }
 
 /// 流式分页读取：**不把整个文件读进内存**
@@ -992,6 +992,13 @@ pub(super) async fn read_file_page_streaming(
         line_buf.clear();
         let n = reader.read_until(b'\n', &mut line_buf).await.unwrap_or(0);
         has_more = n > 0;
+    }
+
+    // 审计 #9：字节上限只在「确认还有后续内容」时才算截断。若上限恰好落在
+    // 文件末尾（探测不到后续行），本页已包含全部剩余内容，必须清掉 hit_byte_cap，
+    // 否则 finish_read_file 会把完整页误报为 PARTIAL_TRUNCATED。
+    if !has_more {
+        hit_byte_cap = false;
     }
 
     // 与全量路径同口径：剥离 UTF-8 BOM（BOM 只可能出现在文件头，即 skipped=0
