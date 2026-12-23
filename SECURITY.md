@@ -53,8 +53,10 @@
 
 截至本仓库当前锁文件：vulnerabilities = 0，warning = 13。能通过兼容升级消除的问题一律
 升级（该版本：rusqlite 0.32→0.43 修 SQLite CVE、tract 0.21→0.22 修整数溢出、
-锁定 h2 0.4.21）；上游固定旧依赖且无修复版本的，用 `third_party/` 本地补丁并在
-根 `Cargo.toml` `[patch.crates-io]` 写明摘除条件（如
+锁定 h2 0.4.21；serde/serde_core/serde_derive 1.0.229→1.0.230 消除 3 条 yanked
+warning，即 v1.0.681 CI「16 warnings」与本文档基线 13 的差值）；上游固定旧依赖且
+无修复版本的，用 `third_party/` 本地补丁并在根 `Cargo.toml` `[patch.crates-io]`
+写明摘除条件（如
 `wecom-aibot-rust-sdk` 的 reqwest 0.11→0.12，消除无修复版本的 h2 0.3）。
 
 剩余 13 条 warning 来自直接/间接依赖，暂不阻塞发布：
