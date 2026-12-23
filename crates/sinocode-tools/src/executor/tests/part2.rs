@@ -3215,3 +3215,120 @@ async fn test_output_drain_waits_for_reader_tasks() {
         .await;
     assert!(drained, "读取任务收尾后应立即返回 true");
 }
+
+// ══════════════════════════════════════════════════════════════════
+// ANSI 乱码回归（2026-12-22 用户截图）：Vite/cargo 等工具即使 stdout 是
+// 管道也输出 SGR 颜色码，捕获链路若不剥离，GUI system 消息（后台命令完成
+// 回执的「[输出尾部]」）会把 `\x1b[39m` 渲染成 `[39m` 乱码。
+// 以下用例逐条锁死各捕获点：结果文本与流式回调都必须是纯可见文本。
+// ══════════════════════════════════════════════════════════════════
+
+/// 非流式路径（无 output_callback，子代理/后台调用走这里）：
+/// run_command 结果不得含 ESC 或残留的 SGR 尾巴。
+#[tokio::test]
+async fn run_command_non_streaming_strips_ansi() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+
+    let res = ex
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": ansi_emit_command()}),
+        )
+        .await
+        .expect("命令应执行");
+    assert!(res.success, "命令应成功: {:?}", res.error);
+    let content = res.content.unwrap_or_default();
+    assert!(content.contains("green-ok"), "应保留可见文本: {content:?}");
+    assert!(
+        content.contains("red-err"),
+        "stderr 可见文本应保留: {content:?}"
+    );
+    assert!(!content.contains('\x1b'), "结果不得含 ESC: {content:?}");
+    assert!(
+        !content.contains("[32m") && !content.contains("[0m") && !content.contains("[31m"),
+        "结果不得残留 SGR 尾巴: {content:?}"
+    );
+    assert!(
+        !content.contains("title"),
+        "OSC 标题应被整体剥离: {content:?}"
+    );
+}
+
+/// 流式路径（有 output_callback）：逐行回调与最终结果都必须是纯文本。
+#[tokio::test]
+async fn run_command_streaming_callback_strips_ansi() {
+    let temp = TempDir::new().unwrap();
+    let mut context = test_context(temp.path());
+    let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    context.output_callback = Arc::new(std::sync::RwLock::new(Some(Arc::new(
+        move |_stream: &str, text: &str| {
+            sink.lock().unwrap().push(text.to_string());
+        },
+    ))));
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), context);
+
+    let res = ex
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": ansi_emit_command()}),
+        )
+        .await
+        .expect("命令应执行");
+    assert!(res.success, "命令应成功: {:?}", res.error);
+    let content = res.content.unwrap_or_default();
+    assert!(content.contains("green-ok"), "应保留可见文本: {content:?}");
+    assert!(!content.contains('\x1b'), "结果不得含 ESC: {content:?}");
+
+    let lines = captured.lock().unwrap();
+    assert!(
+        lines.iter().any(|l| l.contains("green-ok")),
+        "流式回调应收到 stdout 行: {:?}",
+        lines
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("red-err")),
+        "流式回调应收到 stderr 行: {:?}",
+        lines
+    );
+    for line in lines.iter() {
+        assert!(!line.contains('\x1b'), "回调行不得含 ESC: {line:?}");
+        assert!(
+            !line.contains("[32m") && !line.contains("[31m") && !line.contains("[0m"),
+            "回调行不得残留 SGR 尾巴: {line:?}"
+        );
+    }
+}
+
+/// OS 沙箱路径：沙箱层输出（from_utf8_lossy）不剥 ANSI，run_command 的
+/// 沙箱分支必须补剥；Windows 走 Job Object 进程限制路径，非严格模式在
+/// Linux/macOS 沙箱工具缺失时降级直接执行，三条平台分支共用同一断言。
+#[tokio::test]
+async fn run_command_os_sandbox_strips_ansi() {
+    let temp = TempDir::new().unwrap();
+    let mut context = test_context(temp.path());
+    context.os_sandbox_config = Some(sinocode_sandbox::OsSandboxConfig {
+        enabled: true,
+        writable_dirs: vec![temp.path().to_string_lossy().to_string()],
+        wall_clock_timeout_secs: Some(30),
+        ..Default::default()
+    });
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), context);
+
+    let res = ex
+        .execute(
+            "run_command",
+            &serde_json::json!({"command": ansi_emit_command()}),
+        )
+        .await
+        .expect("沙箱命令应执行");
+    assert!(res.success, "命令应成功: {:?}", res.error);
+    let content = res.content.unwrap_or_default();
+    assert!(content.contains("green-ok"), "应保留可见文本: {content:?}");
+    assert!(!content.contains('\x1b'), "沙箱结果不得含 ESC: {content:?}");
+    assert!(
+        !content.contains("[32m") && !content.contains("[0m"),
+        "沙箱结果不得残留 SGR 尾巴: {content:?}"
+    );
+}

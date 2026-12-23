@@ -12,6 +12,23 @@ import {
 } from "./summary";
 import { isFileEditingTool, toolRunningTimeoutMs } from "./toolRegistry";
 
+/// 剥离 ANSI/VT 转义序列（CSI 颜色/光标、OSC 标题/超链接、两字节转义），
+/// 返回纯可见文本。后端捕获链路已在源头剥离（sinocode-tools strip_ansi_escapes），
+/// 这里兜底两类残余：①旧会话持久化的 system/warning 消息仍含转义字节；
+/// ②第三方扩展/插件直接发来的 system 事件未经捕获链路。
+/// 2026-12-22 用户截图：后台命令完成回执的「[输出尾部]」出现 `[39m[1m[2m` 乱码。
+export function stripAnsiEscapes(text: string): string {
+  if (!text || !text.includes("\u001b")) return text;
+  return text.replace(
+    // CSI：ESC [ 参数字节(0x30-0x3f)* 中间字节(0x20-0x2f)* 终止字节(0x40-0x7e)
+    // OSC：ESC ] … BEL 或 ST(ESC \)
+    // Fp 单字节转义 ESC 0-~（ESC 7/8 保存恢复光标等）
+    // 中间字符(0x20-0x2f)+ 终止字符(0x30-0x7e)（ESC ( B 字符集等）
+    /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[0-~]|[\u0020-\u002f]+[0-~])/g,
+    ""
+  );
+}
+
 /// v1.0.280：将耗时毫秒格式化为 `，耗时：MM分SS秒`（秒零填充两位，便于读秒）。
 /// 无耗时或为 0 时返回空串，不追加任何后缀。
 export function formatElapsedSuffix(ms?: number): string {
@@ -516,7 +533,7 @@ export function displayItemsFromMessages(
       const messageId = m.id ?? undefined;
       if (m.role === "user") return { type: "user", content: m.content, timestamp: m.timestamp, messageId };
       if (m.role === "assistant") return { type: "assistant", content: m.content, timestamp: m.timestamp, messageId };
-      return { type: "system", content: m.content };
+      return { type: "system", content: stripAnsiEscapes(m.content) };
     });
   // v1.0.197：为「工具调用之后流出」的最后一条助手消息补 <summary-start> 标志。
   // 会话重载（无事件流、仅消息列表）时，历史消息里的总结标志可能已被早期版本
@@ -1068,7 +1085,7 @@ export function rebuildDisplayItemsFromEvents(
         // 若照原样重放（尤其是进程在压缩中途被杀、没有 compaction 事件收尾的会话），
         // 会在历史末尾留下一条永远「进行中」的假状态，故不入显示项。
         if (!(event.content || "").startsWith(COMPACTION_PROGRESS_PREFIX)) {
-          items.push({ type: "warning", content: event.content || "" });
+          items.push({ type: "warning", content: stripAnsiEscapes(event.content || "") });
         }
         break;
       // R-FIX-2026-10-12：斜杠系统命令的执行结果回执（灰色信息框）。
@@ -1077,7 +1094,7 @@ export function rebuildDisplayItemsFromEvents(
       case "system":
         flushAssistant();
         if ((event.content || "").trim()) {
-          items.push({ type: "system", content: event.content || "" });
+          items.push({ type: "system", content: stripAnsiEscapes(event.content || "") });
         }
         break;
       case "session_stats":
@@ -1686,7 +1703,7 @@ export function appendEvents(
         break;
       case "warning":
         flushStreaming();
-        const warningContent = event.content || "";
+        const warningContent = stripAnsiEscapes(event.content || "");
         if (warningContent.trim().length >= 2) {
           // 压缩进度是单实例状态行：重复的「正在压缩上下文...」先去重再追加，
           // 避免连续压缩在列表里堆出多行同样的提示。
@@ -1699,7 +1716,7 @@ export function appendEvents(
       // R-FIX-2026-10-12：重放路径与实时路径一致——system 事件产生灰色信息框
       case "system":
         flushStreaming();
-        const systemContent = event.content || "";
+        const systemContent = stripAnsiEscapes(event.content || "");
         if (systemContent.trim().length >= 2) {
           newItems.push({ type: "system", content: systemContent });
         }

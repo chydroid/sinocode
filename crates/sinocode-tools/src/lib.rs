@@ -105,6 +105,67 @@ pub fn decode_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 剥离进程输出里的 ANSI/VT 转义序列，返回纯可见文本。
+///
+/// Vite/rollup/cargo 等工具即使 stdout 是管道也会输出 SGR 颜色码；这些字节
+/// 进入 GUI system 消息（后台命令完成回执的「[输出尾部]」）后按纯文本渲染，
+/// ESC 不可见、剩下的 `[39m[1m[2m` 呈现为乱码。所有进程输出捕获点
+/// （run_command 流式/非流式/OS 沙箱、后台读取、转后台移交、自定义工具）
+/// 必须在 `decode_output` 之后调用本函数，保证模型与 GUI 拿到的都是纯文本。
+///
+/// 覆盖面与 CLI TUI 的 `strip_ansi` 同口径（够用 + 不误伤）：
+/// - CSI 序列 `ESC [ 参数… 终止字母`（颜色、光标、清屏、SGR…）；
+/// - OSC 序列 `ESC ] … BEL/ST`（标题、超链接、OSC52）；
+/// - 字符集指定等多字节转义（`ESC ( B` 等）与其它单字节转义。
+///
+///   只剥离、不解析 SGR 重新着色（渲染层有自己的配色）。
+pub fn strip_ansi_escapes(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(n) = chars.next() {
+                    if n == '\x07' {
+                        break;
+                    }
+                    if n == '\x1b' {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            Some('(') | Some(')') | Some('#') | Some('%') => {
+                chars.next();
+                chars.next();
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 /// 文件编码类型：用于编辑链路"读-改-写"往返一致。
 /// - `Utf8`：UTF-8（或 lossy 回退，回退场景写回按 UTF-8 处理）
 /// - `Legacy(&'static Encoding)`：检测到的传统编码（GBK/Shift_JIS/Big5）
@@ -422,5 +483,56 @@ mod atomic_write_tests {
         // 写完后不应残留只读属性（保证后续可再覆盖）
         let after = unsafe { GetFileAttributesW(ptr) };
         assert_eq!(after & FILE_ATTRIBUTE_READONLY.0, 0, "写入后应清除只读属性");
+    }
+}
+
+#[cfg(test)]
+mod strip_ansi_tests {
+    use super::strip_ansi_escapes;
+
+    #[test]
+    fn plain_text_is_untouched() {
+        assert_eq!(strip_ansi_escapes("普通文本 build ok"), "普通文本 build ok");
+    }
+
+    #[test]
+    fn sgr_color_codes_are_stripped() {
+        assert_eq!(strip_ansi_escapes("\x1b[31m失败\x1b[0m"), "失败");
+        assert_eq!(strip_ansi_escapes("\x1b[1;32m绿\x1b[m"), "绿");
+        // 截图实况：Vite/rollup 输出尾部的 [39m[1m[2m 乱码来源
+        assert_eq!(
+            strip_ansi_escapes("\x1b[39m\x1b[1m\x1b[2m✓ built in 3.2s\x1b[22m"),
+            "✓ built in 3.2s"
+        );
+    }
+
+    #[test]
+    fn cursor_and_clear_sequences_are_stripped() {
+        assert_eq!(strip_ansi_escapes("\x1b[2J\x1b[H正文"), "正文");
+        assert_eq!(strip_ansi_escapes("前\x1b[10;20H后"), "前后");
+    }
+
+    #[test]
+    fn osc_title_and_hyperlink_are_stripped() {
+        assert_eq!(strip_ansi_escapes("\x1b]0;标题\x07正文"), "正文");
+        assert_eq!(
+            strip_ansi_escapes("\x1b]8;;http://x\x1b\\链接\x1b]8;;\x1b\\"),
+            "链接"
+        );
+    }
+
+    #[test]
+    fn charset_and_lone_escape_are_stripped() {
+        assert_eq!(strip_ansi_escapes("\x1b(Babc"), "abc");
+        assert_eq!(strip_ansi_escapes("abc\x1b"), "abc");
+        assert_eq!(strip_ansi_escapes("\x1b7保存\x1b8"), "保存");
+    }
+
+    #[test]
+    fn multibyte_text_and_newlines_are_preserved() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[32m编译完成\x1b[0m\n下一行"),
+            "编译完成\n下一行"
+        );
     }
 }

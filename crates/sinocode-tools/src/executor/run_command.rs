@@ -380,6 +380,14 @@ pub(super) async fn execute_run_command(
                 message: format!("OS 沙箱执行失败: {}", e),
             })?;
 
+            // 沙箱层只负责隔离与解码，不剥 ANSI；颜色码在此统一剥离，
+            // 与常规/流式/后台路径同口径（否则 GUI system 消息出现 [39m 乱码）。
+            let output = sinocode_sandbox::os_sandbox::SandboxOutput {
+                stdout: crate::strip_ansi_escapes(&output.stdout),
+                stderr: crate::strip_ansi_escapes(&output.stderr),
+                ..output
+            };
+
             let result_content = if output.exit_code == Some(0) {
                 if output.stderr.is_empty() {
                     output.stdout
@@ -499,8 +507,8 @@ pub(super) async fn execute_run_command(
     })?;
 
     // 先尝试诊断行提取，不够再回退到 smart truncate
-    let decoded_stdout = crate::decode_output(&output.stdout);
-    let decoded_stderr = crate::decode_output(&output.stderr);
+    let decoded_stdout = crate::strip_ansi_escapes(&crate::decode_output(&output.stdout));
+    let decoded_stderr = crate::strip_ansi_escapes(&crate::decode_output(&output.stderr));
     let diagnostic = extract_diagnostic_lines(&decoded_stdout, 50_000);
     let stdout = if diagnostic.len() > 50_000 {
         truncate_output_smart(&diagnostic, 50_000)
@@ -791,7 +799,7 @@ pub(super) async fn execute_run_command_streaming(
                             } else {
                                 &stdout_buf[..]
                             };
-                            let text = crate::decode_output(line_bytes);
+                            let text = crate::strip_ansi_escapes(&crate::decode_output(line_bytes));
                             // 有界内存累积；超过阈值即逐行全量落盘（见 output_spool）
                             stdout_spool.push_line(&text);
                             // 通过回调发送流式输出
@@ -817,7 +825,7 @@ pub(super) async fn execute_run_command_streaming(
                             } else {
                                 &stderr_buf[..]
                             };
-                            let text = crate::decode_output(line_bytes);
+                            let text = crate::strip_ansi_escapes(&crate::decode_output(line_bytes));
                             // 有界内存累积；超过阈值即逐行全量落盘（见 output_spool）
                             stderr_spool.push_line(&text);
                             // 通过回调发送流式输出

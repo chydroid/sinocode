@@ -345,7 +345,7 @@ impl ToolExecutor {
                     match reader.read_until(b'\n', &mut raw).await {
                         Ok(0) => break, // EOF
                         Ok(_) => {
-                            let text = crate::decode_output(&raw);
+                            let text = crate::strip_ansi_escapes(&crate::decode_output(&raw));
                             // v1.0.439：同步落盘（忽略失败，落盘只是增强手段）
                             if let Some(lf) = &log {
                                 use std::io::Write;
@@ -406,7 +406,7 @@ impl ToolExecutor {
                     match reader.read_until(b'\n', &mut raw).await {
                         Ok(0) => break,
                         Ok(_) => {
-                            let text = crate::decode_output(&raw);
+                            let text = crate::strip_ansi_escapes(&crate::decode_output(&raw));
                             // v1.0.439：同步落盘
                             if let Some(lf) = &log {
                                 use std::io::Write;
@@ -582,7 +582,7 @@ impl ToolExecutor {
                             } else {
                                 &buf[..]
                             };
-                            let text = crate::decode_output(line_bytes);
+                            let text = crate::strip_ansi_escapes(&crate::decode_output(line_bytes));
                             if let Some(lf) = &log {
                                 use std::io::Write;
                                 let mut f = lf.lock().await;
@@ -617,7 +617,7 @@ impl ToolExecutor {
                             } else {
                                 &buf[..]
                             };
-                            let text = crate::decode_output(line_bytes);
+                            let text = crate::strip_ansi_escapes(&crate::decode_output(line_bytes));
                             if let Some(lf) = &log {
                                 use std::io::Write;
                                 let mut f = lf.lock().await;

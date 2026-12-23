@@ -20,6 +20,7 @@ import {
   stampStableIds,
   mergePendingQuestions,
   toolIntentText,
+  stripAnsiEscapes,
 } from "./chatTransformers";
 import { splitSummaryContent, stripSummaryMarkers } from "./summary";
 import type { AgentStreamEvent } from "../hooks/useAgent";
@@ -1988,6 +1989,69 @@ describe("appendEvents", () => {
 // ============================================================================
 // cleanToolErrorReason：工具调用失败原因清洗
 // ============================================================================
+
+// ============================================================================
+// stripAnsiEscapes：system/warning 显示项的 ANSI 兜底剥离
+// 2026-12-22 用户截图：后台命令完成回执的「[输出尾部]」出现 `[39m[1m[2m` 乱码。
+// ============================================================================
+
+describe("stripAnsiEscapes", () => {
+  it("纯文本原样返回（含中文与换行）", () => {
+    expect(stripAnsiEscapes("普通文本\n第二行")).toBe("普通文本\n第二行");
+    expect(stripAnsiEscapes("")).toBe("");
+  });
+
+  it("剥离 SGR 颜色码（截图实况 [39m[1m[2m）", () => {
+    expect(stripAnsiEscapes("\u001b[39m\u001b[1m\u001b[2m✓ built in 3.2s\u001b[22m")).toBe(
+      "✓ built in 3.2s"
+    );
+    expect(stripAnsiEscapes("\u001b[31m失败\u001b[0m")).toBe("失败");
+    expect(stripAnsiEscapes("\u001b[1;32m绿\u001b[m")).toBe("绿");
+  });
+
+  it("剥离光标/清屏 CSI、OSC 标题与超链接、字符集转义", () => {
+    expect(stripAnsiEscapes("\u001b[2J\u001b[H正文")).toBe("正文");
+    expect(stripAnsiEscapes("\u001b]0;标题\u0007正文")).toBe("正文");
+    expect(stripAnsiEscapes("\u001b]8;;http://x\u001b\\链接\u001b]8;;\u001b\\")).toBe("链接");
+    expect(stripAnsiEscapes("\u001b(Babc")).toBe("abc");
+    expect(stripAnsiEscapes("\u001b7保存\u001b8")).toBe("保存");
+  });
+
+  it("system 事件重放路径剥离 ANSI（旧会话持久化的脏字节）", () => {
+    const items = rebuildDisplayItemsFromEvents([
+      makeEvent({
+        type: "system",
+        content: "后台命令\"npm run build\"已执行完成（退出码 0）。\n[输出尾部]\n\u001b[39m\u001b[1mdone\u001b[0m",
+      }),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual(
+      expect.objectContaining({
+        type: "system",
+        content: "后台命令\"npm run build\"已执行完成（退出码 0）。\n[输出尾部]\ndone",
+      })
+    );
+  });
+
+  it("system/warning 事件实时路径剥离 ANSI", () => {
+    const r = appendEvents([], null, new Map(), [
+      makeEvent({ type: "system", content: "\u001b[32mok\u001b[0m 完成" }),
+      makeEvent({ type: "warning", content: "\u001b[33m警告\u001b[0m：磁盘空间不足" }),
+    ]);
+    const sys = r.items.find((i) => i.type === "system");
+    const warn = r.items.find((i) => i.type === "warning");
+    expect(sys && sys.type === "system" && sys.content).toBe("ok 完成");
+    expect(warn && warn.type === "warning" && warn.content).toBe("警告：磁盘空间不足");
+  });
+
+  it("会话消息重放路径（displayItemsFromMessages）剥离 system 消息 ANSI", () => {
+    const items = displayItemsFromMessages([
+      { ...makeUserMsg("继续"), role: "system", content: "\u001b[2m已保存会话\u001b[22m" } as SessionMessage,
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual(expect.objectContaining({ type: "system", content: "已保存会话" }));
+  });
+});
 
 describe("cleanToolErrorReason", () => {
   it("去掉「工具 <tool> 执行失败」冗余前缀（避免与卡片工具名重复）", () => {

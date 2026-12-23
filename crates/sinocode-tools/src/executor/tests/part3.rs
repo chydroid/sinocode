@@ -3903,3 +3903,160 @@ async fn concurrent_pool_attributes_panic_to_its_own_slot() {
         results[2]
     );
 }
+
+// ══════════════════════════════════════════════════════════════════
+// ANSI 乱码回归（2026-12-22 用户截图）：后台/转后台/自定义工具的输出
+// 捕获点同样必须剥离 ANSI。goal_gate 的「[输出尾部]」直接取这里的
+// stdout/stderr 缓冲，脏字节会原样进 GUI system 消息。
+// ══════════════════════════════════════════════════════════════════
+
+/// spawn_background_process 的读取任务：stdout/stderr 缓冲必须是纯文本。
+#[tokio::test]
+async fn background_spawn_output_strips_ansi() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+
+    let launch = ex
+        .spawn_background_process(ansi_emit_command(), temp.path())
+        .await
+        .expect("启动后台命令应成功");
+    let info = wait_background_finished(&ex, launch.id).await;
+    assert_eq!(info.exit_code, Some(0), "命令应正常退出");
+    assert!(
+        info.stdout.contains("green-ok"),
+        "stdout 应保留可见文本: {:?}",
+        info.stdout
+    );
+    assert!(
+        info.stderr.contains("red-err"),
+        "stderr 应保留可见文本: {:?}",
+        info.stderr
+    );
+    assert!(
+        !info.stdout.contains('\x1b'),
+        "stdout 不得含 ESC: {:?}",
+        info.stdout
+    );
+    assert!(
+        !info.stderr.contains('\x1b'),
+        "stderr 不得含 ESC: {:?}",
+        info.stderr
+    );
+    assert!(
+        !info.stdout.contains("[32m")
+            && !info.stdout.contains("[0m")
+            && !info.stdout.contains("title"),
+        "stdout 不得残留 SGR/OSC: {:?}",
+        info.stdout
+    );
+    assert!(
+        !info.stderr.contains("[31m") && !info.stderr.contains("[0m"),
+        "stderr 不得残留 SGR: {:?}",
+        info.stderr
+    );
+}
+
+/// register_converted_to_background 的续读任务：前台超时移交后台后，
+/// 移交前后的输出都必须是纯文本（含已捕获种子与移交后新到的行）。
+#[tokio::test]
+async fn background_converted_output_strips_ansi() {
+    let temp = TempDir::new().unwrap();
+    let ex = ToolExecutor::new(Arc::new(ToolRegistry::default()), test_context(temp.path()));
+
+    // 用与 run_command 相同的启动方案 spawn 一个「先输出带色行、再静默存活」
+    // 的进程，模拟前台超时移交现场；stdout/stderr 管道交给续读任务。
+    let command = format!(
+        "{}; {}",
+        ansi_emit_command(),
+        if cfg!(windows) {
+            "ping -n 4 127.0.0.1 > /dev/null"
+        } else {
+            "sleep 3"
+        }
+    );
+    let invocation = command_invocation(ex.context(), &command);
+    let mut cmd = invocation.to_tokio_command();
+    cmd.current_dir(temp.path());
+    let mut child = spawn_with_process_tree(&mut cmd).expect("spawn 应成功");
+    let stdout_reader = tokio::io::BufReader::new(child.stdout().expect("stdout 管道"));
+    let stderr_reader = tokio::io::BufReader::new(child.stderr().expect("stderr 管道"));
+
+    // 种子输出带 ANSI（模拟移交前已捕获的脏文本由调用方清洗前的历史形态——
+    // 现行流式路径已剥好，这里直接给干净种子，重点验证续读任务剥新增行）。
+    let launch = ex
+        .register_converted_to_background(
+            child,
+            command,
+            temp.path().to_string_lossy().to_string(),
+            stdout_reader,
+            stderr_reader,
+            String::new(),
+            String::new(),
+        )
+        .await;
+    let info = wait_background_finished(&ex, launch.id).await;
+    assert_eq!(info.exit_code, Some(0), "命令应正常退出");
+    assert!(
+        info.stdout.contains("green-ok"),
+        "stdout 应保留可见文本: {:?}",
+        info.stdout
+    );
+    assert!(
+        info.stderr.contains("red-err"),
+        "stderr 应保留可见文本: {:?}",
+        info.stderr
+    );
+    assert!(
+        !info.stdout.contains('\x1b'),
+        "stdout 不得含 ESC: {:?}",
+        info.stdout
+    );
+    assert!(
+        !info.stderr.contains('\x1b'),
+        "stderr 不得含 ESC: {:?}",
+        info.stderr
+    );
+}
+
+/// 自定义工具命令输出：与 run_command 同口径剥离 ANSI。
+#[tokio::test]
+async fn custom_tool_output_strips_ansi() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    // 用与 run_command 相同的 shell 程序执行带色命令。Windows 不能写死
+    // "bash"：PATH 首位可能是 System32 的 WSL 启动器，须走 Git Bash 探测。
+    let shell = if cfg!(windows) {
+        windows_git_bash_program()
+    } else {
+        "sh".to_string()
+    };
+    registry
+        .register_custom_tools(&[crate::types::CustomToolConfig {
+            name: "ansi_probe".to_string(),
+            description: "输出 ANSI 颜色码的探针".to_string(),
+            command: shell,
+            args: vec!["-c".to_string(), ansi_emit_command().to_string()],
+            risk_level: "low".to_string(),
+            timeout_secs: 30,
+            ..Default::default()
+        }])
+        .expect("注册自定义工具应成功");
+    let ex = ToolExecutor::new(registry, test_context(temp.path()));
+
+    let res = ex
+        .execute("ansi_probe", &serde_json::json!({}))
+        .await
+        .expect("自定义工具应执行");
+    assert!(res.success, "自定义工具应成功: {:?}", res.error);
+    let content = res.content.unwrap_or_default();
+    assert!(content.contains("green-ok"), "应保留可见文本: {content:?}");
+    assert!(
+        content.contains("red-err"),
+        "stderr 可见文本应保留: {content:?}"
+    );
+    assert!(!content.contains('\x1b'), "结果不得含 ESC: {content:?}");
+    assert!(
+        !content.contains("[32m") && !content.contains("[31m") && !content.contains("[0m"),
+        "结果不得残留 SGR 尾巴: {content:?}"
+    );
+}

@@ -539,7 +539,7 @@ impl ToolExecutor {
 
         // #3 使用 Pi 式双维度截断（行数 2000 + 字节 50KB）
         // 先尝试诊断行提取，不够再回退到 v2 smart truncate
-        let decoded_stdout = crate::decode_output(&output.stdout);
+        let decoded_stdout = crate::strip_ansi_escapes(&crate::decode_output(&output.stdout));
         let diagnostic = extract_diagnostic_lines(&decoded_stdout, TRUNCATE_DEFAULT_MAX_BYTES);
         let stdout = if diagnostic.len() > TRUNCATE_DEFAULT_MAX_BYTES {
             truncate_output_smart_v2(
@@ -551,7 +551,10 @@ impl ToolExecutor {
         } else {
             diagnostic
         };
-        let stderr = truncate_output_smart(&crate::decode_output(&output.stderr), 10000);
+        let stderr = truncate_output_smart(
+            &crate::strip_ansi_escapes(&crate::decode_output(&output.stderr)),
+            10000,
+        );
         let exit_code = output.status.code().unwrap_or(-1);
 
         let result_content = if output.status.success() {
