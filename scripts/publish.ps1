@@ -336,6 +336,20 @@ if ($WhatIf) {
   Ok "版本六处一致（$Version）：Cargo.toml / tauri.conf.json / package.json / package-lock.json / README.md / README.zh-CN.md"
 }
 
+# CHANGELOG 版本段守卫：release.yml 用 awk 从 CHANGELOG.md 取 `## [<版本>]` 段
+# 作为 GitHub Release 正文；若顶部仍是 `## [Unreleased]` 或漏写版本段，发布出的
+# release 正文只剩头尾（v1.0.683 实测：段名写成 [Unreleased]，正文缺 changelog）。
+# 必须在提交/tag 前拦截，否则 tag 冻结后再改 CHANGELOG 也无法重生成正文。
+$changelogPath = Join-Path $repoRoot "CHANGELOG.md"
+$changelogText = [System.IO.File]::ReadAllText($changelogPath, [System.Text.Encoding]::UTF8)
+if ($changelogText -notmatch ("(?m)^## \[" + [regex]::Escape($Version) + "\]")) {
+  if ($WhatIf) {
+    Warn "WhatIf：CHANGELOG.md 缺少 ## [$Version] 版本段（真发布将中止；GitHub Release 正文取该段）"
+  } else {
+    Die "CHANGELOG.md 缺少 ## [$Version] 版本段：release.yml 的 GitHub Release 正文按该段生成，缺段会得到空正文。请把 CHANGELOG.md 顶部改为 `## [$Version] — 日期` 后重试"
+  }
+}
+
 # 改动文件清单（这些就是本次要提交的源文件；版本 bump 之后的清单才是准的）
 $changed = @(Get-ChangedPaths | Where-Object { Test-OwnPath $_ })
 if ($OnlyPaths.Count -gt 0) {

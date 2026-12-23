@@ -1,4 +1,4 @@
-## [Unreleased] — 2026-12-23
+## [1.0.683] — 2026-12-23
 
 ### 修复：`run_command_os_sandbox_strips_ansi` 在 Linux CI 误判失败（导致 v1.0.682 CI 红）
 
