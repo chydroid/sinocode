@@ -165,14 +165,18 @@ describe("ChatPanel 等待指示器：按真实阶段显示，不把工具/命�
     });
   });
 
-  it("run_command 等待期间显示「正在执行命令...」，不再是「思考中...」", async () => {
+  it("run_command 等待期间显示「执行命令中...」，不再是「思考中...」，且轮换提示仍显示", async () => {
     const { rerender, runningAgent, started } = await startRunningTool("run_command");
 
     await waitFor(() => {
-      expect(screen.getByRole("status").getAttribute("aria-label")).toBe("正在执行命令...");
+      expect(screen.getByRole("status").getAttribute("aria-label")).toBe("执行命令中...");
     });
-    expect(screen.getByRole("status").textContent).toContain("正在执行命令...");
+    expect(screen.getByRole("status").textContent).toContain("执行命令中...");
     expect(screen.getByRole("status").textContent).not.toContain("思考中...");
+    // 状态文案切换为执行命令后，右侧轮换提示不能消失
+    await waitFor(() => {
+      expect(screen.getByTestId("thinking-tip").textContent?.length ?? 0).toBeGreaterThan(0);
+    });
 
     // 工具结束、回到下一轮推理前，等待指示器恢复「思考中...」
     const finished = toolFinished("run_command", "call-1");
@@ -190,13 +194,16 @@ describe("ChatPanel 等待指示器：按真实阶段显示，不把工具/命�
     });
   });
 
-  it("普通工具执行显示「正在执行工具：{name}...」", async () => {
+  it("普通工具执行显示「执行工具中：{name}...」，且轮换提示仍显示", async () => {
     await startRunningTool("read_file");
     await waitFor(() => {
       expect(screen.getByRole("status").getAttribute("aria-label")).toBe(
-        "正在执行工具：read_file..."
+        "执行工具中：read_file..."
       );
     });
     expect(screen.getByRole("status").textContent).not.toContain("思考中...");
+    await waitFor(() => {
+      expect(screen.getByTestId("thinking-tip").textContent?.length ?? 0).toBeGreaterThan(0);
+    });
   });
 });

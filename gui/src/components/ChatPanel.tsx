@@ -1213,7 +1213,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   ]);
 
   // 正在执行中的工具（排除参数仍在流式生成的预览卡）：底部等待提示据此显示
-  // 「正在执行命令/工具...」，避免等待命令执行时误显示「思考中...」。
+  // 「执行命令中... / 执行工具中：...」，避免等待命令执行时误显示「思考中...」。
   const activeRunningTool = useMemo(() => {
     const items = activeSession.displayItems;
     for (let i = items.length - 1; i >= 0; i--) {
@@ -4765,7 +4765,7 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   !activeSession.streamingAssistant?.reasoning;
                 if (!showWaitingIndicator) return null;
                 // 最终结论已输出、后端正在做无输出流的多维度自动审查时，
-                // 明确提示"正在自动审查：{dimension}"，避免用户误以为任务卡死
+                // 明确提示"自动审查中：{dimension}"，避免用户误以为任务卡死
                 // 在"思考中"（每维度一次 LLM 调用，期间不流出任何 token）。
                 const review = agent.activeReview;
                 const toolStatusText = activeRunningTool
@@ -4781,13 +4781,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
                   : toolStatusText || t("chat.thinking");
                 return (
                   <div className="px-3 py-2 flex items-start" role="status" aria-live="polite" aria-label={statusText}>
-                    {/* 思考状态不再包一层背景框，让「思考中 + 提示」保持沉浸感；
+                    {/* 思考状态不再包一层背景框，让「状态 + 提示」保持沉浸感；
                         自动审查仍是独立状态，保留浅色底以区分。 */}
                     <div className={`min-w-0 text-base flex items-center gap-2 ${review ? "rounded-lg bg-accent/10 px-3 py-2 text-accent" : "text-text-secondary"}`}>
                       <span className={`w-4 h-4 border-2 rounded-full animate-spin ${review ? "border-accent/30 border-t-accent" : "border-text-tertiary/30 border-t-text-secondary"}`} />
                       <span className="shrink-0">{statusText}</span>
-                      {/* 思考中右侧轮换提示：每 3.5 秒一条，可在设置→外观关闭、自定义内容与字号字体；工具/命令执行阶段不展示 */}
-                      {!review && !toolStatusText && <ThinkingTip />}
+                      {/* 状态文字右侧轮换提示：每 3.5 秒一条，可在设置→外观关闭、自定义内容与字号字体；
+                          无论当前是思考中/执行命令中/执行工具中/自动审查中都显示 */}
+                      <ThinkingTip />
                     </div>
                   </div>
                 );

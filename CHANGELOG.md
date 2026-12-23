@@ -1,4 +1,4 @@
-## [Unreleased] — 2026-12-22
+## [1.0.682] — 2026-12-23
 
 ### 变更：发行版迁移到 GitHub，Gitee 仅同步源码
 
@@ -10,7 +10,12 @@
 - **Gitee 侧**：历史 Gitee releases（v1.0.680 / v1.0.681）已通过 API 清空，仅保留源码与 tag 同步；本地 `release/` 归档与 git tag 保留。国内主页/下载源待后续另行增加。
 - `scripts/gitee_release.py` / `scripts/verify_release.py` 标注为历史手动工具，正式流程不再调用。
 
-验证：`cargo test -p sinocode-cli updater`（53 passed）；`cargo test -p sinocode-cli guidance_text_only_cites_cli_surface_that_exists`（1 passed，含 `/upgrade` 指向 GitHub Releases 断言）；`cargo test -p sinocode-gui --lib update`（21 passed）；`scripts/check-wiring.ps1`（接线契约 200 条 + 发布链契约 6 条全过，零引用 28=基线）；`scripts/check-docs.ps1` / `scripts/check-workflows.ps1` 通过；`scripts/publish.ps1 -WhatIf` 演练通过；Gitee API 回读 releases=0、`git ls-remote --tags` 确认 v1.0.680 / v1.0.681 tag 仍在；GitHub `v1.0.681` release `draft=false`、6 资产含 `SHA256SUMS.txt`。
+### 修复：进程输出 ANSI 转义序列清理与等待提示展示
+
+- **进程输出含 ANSI 颜色/控制码**（`crates/sinocode-tools/src/lib.rs` 新增 `strip_ansi_escapes`）：Vite/cargo 等工具即使经管道也输出 SGR 颜色码，后台命令完成回执「输出尾部」在 GUI 按纯文本渲染时露出 `[39m[1m[2m` 乱码。run_command 流式/非流式/OS 沙箱、后台读取、转后台移交、诊断输出等捕获点在 `decode_output` 后统一剥离；GUI `chatTransformers.ts` 对 system/warning 事件与旧会话消息重放做兜底剥离。
+- **等待状态文案与轮换提示**（`ChatPanel.tsx`、`gui/src/i18n/locales/*`、`gui/src/services/thinkingTips.ts`）：状态文案改为「执行命令中… / 执行工具中：… / 自动审查中：…」，右侧轮换提示在所有等待阶段都显示并在设置中改称「等待提示」（每 3.5 秒一条）。
+
+验证：`cargo fmt --all -- --check`、`scripts/preflight.ps1` 12 项全绿（373s，含 Windows clippy -D warnings、extension-wasm、WSL Linux cfg clippy/check、`cargo metadata --locked`、接线契约 201 条 + 发布链契约 6 条、零引用 28=基线、文档链接、文件体积、workflow 门禁）；`scripts/publish.ps1 -WhatIf` 演练通过；Gitee API 回读 releases=0、`git ls-remote --tags` 确认 v1.0.680 / v1.0.681 tag 仍在；GitHub `v1.0.682` release `draft=false`、6 资产含 `SHA256SUMS.txt`。
 
 ## [1.0.681] — 2026-12-22
 

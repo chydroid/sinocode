@@ -1,4 +1,4 @@
-// 等待提示（「思考中...」右侧每 4.5 秒轮换一条的提示语）的数据与设置。
+// 等待提示（等待状态文字右侧每 3.5 秒轮换一条的提示语）的数据与设置。
 //
 // 设计要点：
 // - 内置约 100 条短提示（10–25 字），覆盖提示词技巧 / 快捷键 / 使用技巧；
@@ -13,7 +13,7 @@ export type ThinkingTipOrder = "shuffle" | "sequential";
 export type ThinkingTipFontStyle = "italic" | "normal";
 
 export interface ThinkingTipsSettings {
-  /** 是否在「思考中...」右侧显示轮换提示 */
+  /** 是否在等待状态文字右侧显示轮换提示 */
   enabled: boolean;
   /** 提示来源：内置 / 自定义 / 混合 */
   mode: ThinkingTipMode;

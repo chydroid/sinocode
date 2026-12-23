@@ -409,31 +409,42 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
         include:
           - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
             artifact_name: sinocode
             asset_name: sinocode-linux-amd64
           - os: windows-latest
+            target: x86_64-pc-windows-msvc
             artifact_name: sinocode.exe
             asset_name: sinocode-windows-amd64.exe
-          - os: macos-latest
+          # macos-latest 是 arm64/M1 且容量受限（2026-12-11 Release 事故 +
+          # v1.0.681 CI「job was not acquired by Runner」）。与 release.yml 同口径：
+          # Intel runner 原生构建 x86_64，aarch64 从 Intel 交叉编译。
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
             artifact_name: sinocode
             asset_name: sinocode-macos-amd64
+          - os: macos-15-intel
+            target: aarch64-apple-darwin
+            artifact_name: sinocode
+            asset_name: sinocode-macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: build-${{ matrix.os }}
+          shared-key: build-${{ matrix.target }}
       - name: 构建 CLI
-        run: cargo build --release -p sinocode-cli
+        run: cargo build --release -p sinocode-cli --target ${{ matrix.target }}
       - name: 上传构建产物
         uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset_name }}
-          path: target/release/${{ matrix.artifact_name }}
+          path: target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
 
   # ── GUI 构建（Windows） ──
   # windows-latest 自带 MSVC 工具链而无 MinGW，故 sidecar（watchdog / 随包 CLI）

@@ -116,7 +116,7 @@ export function useAgent() {
   // 自动审查阶段状态：最终结论输出后，后端依次执行多维度（安全性/性能/可维护性）
   // LLM 审查，该阶段不流出任何 token/thinking，持续可达 1~3 分钟。此前界面只剩
   // 裸"思考中..."，用户误以为任务卡死（实际结论已输出、任务在收尾）。记录当前
-  // 审查维度与序号，供 ChatPanel 显示明确的"正在自动审查"提示。
+  // 审查维度与序号，供 ChatPanel 显示明确的"自动审查中"提示。
   const [activeReview, setActiveReview] = useState<{ dimension: string; index: number } | null>(null);
   const reviewIndexRef = useRef(0);
   const unlistenRef = useRef<UnlistenFn | null>(null);
@@ -439,7 +439,7 @@ export function useAgent() {
           case "plan_rejected":
           case "review_started":
             // 立即更新审查状态（不经 rAF 延迟）：审查 LLM 调用期间无任何后续事件，
-            // UI 需要马上从"思考中"切换为"正在自动审查：{dimension}"。
+            // UI 需要马上从"思考中"切换为"自动审查中：{dimension}"。
             reviewIndexRef.current += 1;
             setActiveReview({
               dimension: streamEvent.dimension || "",

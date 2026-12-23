@@ -503,7 +503,7 @@ export default function Settings({ onClose }: SettingsProps) {
     }
   });
 
-  // 思考等待提示：纯前端 localStorage 偏好（见 services/thinkingTips.ts）
+  // 等待提示：纯前端 localStorage 偏好（见 services/thinkingTips.ts）
   const [thinkingTips, setThinkingTips] = useState<ThinkingTipsSettings>(() => loadThinkingTipsSettings());
   const [thinkingTipPreview, setThinkingTipPreview] = useState(() => pickPreviewTip(thinkingTips) ?? "");
   const thinkingTipsCustomCount = parseCustomTips(thinkingTips.customText).length;

@@ -8,7 +8,7 @@ import {
   type ThinkingTipsSettings,
 } from "../../services/thinkingTips";
 
-/// 「思考中...」右侧的轮换提示：每 4.5 秒换一条，字号/字体可在设置中调整。
+/// 等待状态文字右侧的轮换提示：每 3.5 秒换一条，字号/字体可在设置中调整。
 ///
 /// 轮播状态放在模块级 store（见 services/thinkingTips.ts）：
 /// 等待区由 Virtuoso 的 Footer 渲染，ChatPanel 重渲染会让 Footer 重挂，

@@ -60,6 +60,7 @@ $MinActionMajor = [ordered]@{
 # GitHub 强制跑 Node 24 并打 warning；上游发版前只能豁免。
 $Node20Exceptions = @{
     'arduino/setup-protoc' = 'v3.0.0 为上游最新版且仍 node20，暂无 Node 24 版本，豁免'
+    'rustsec/audit-check'  = 'v2.0.0（2024-09-23）为上游最新版且仍 node20，暂无 Node 24 版本，豁免（v1.0.681 CI 实测确认）'
 }
 
 # macOS 容量受限标签：arm64（M1，3 CPU / 7GB）队列持续紧张，2026-12-11

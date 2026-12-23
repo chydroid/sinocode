@@ -566,7 +566,7 @@ button {
 .tip-swap {
   animation: tip-swap 380ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-/* 思考等待提示默认配色：深色/高对比淡黄，浅色琥珀；用户自定义颜色以内联样式覆盖 */
+/* 等待提示默认配色：深色/高对比淡黄，浅色琥珀；用户自定义颜色以内联样式覆盖 */
 .thinking-tip {
   color: #fde68a;
 }
