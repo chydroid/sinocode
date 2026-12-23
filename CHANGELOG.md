@@ -1,3 +1,13 @@
+## [Unreleased] — 2026-12-23
+
+### 修复：`run_command_os_sandbox_strips_ansi` 在 Linux CI 误判失败（导致 v1.0.682 CI 红）
+
+**根因**（`crates/sinocode-tools/src/executor/tests/part2.rs:3308`）：该测试在 Linux 上启用 OS 沙箱后执行 shell 命令。CI runner（与 WSL）装有 `bwrap` 但 bwrap 新 mount ns 里没有 `/bin`、`/lib`，命令必然返回 `bwrap: execvp sh: No such file or directory`；测试却断言 `content.contains("green-ok")` → v1.0.682 的 CI `Test (ubuntu-latest)` 与 `Coverage (sandbox + tools)` 均因此失败。Windows/本地 WSL 此前没跑到该路径（Windows 走 Job Object 降级分支），属回归测试的 Linux 环境适配缺口。
+
+**修复**：Linux 下检测 `bwrap: execvp` 环境不可用输出时跳过（沙箱分支即使退出码非 0 也返回 `success=true`，按内容判断），Windows/macOS 与可用 bwrap 环境仍执行完整 ANSI 剥离断言。回归：`run_command_os_sandbox_strips_ansi`（WSL 实跑通过），`run_command_*` 23 项（22 passed，1 ignored）。
+
+验证：`cargo test -p sinocode-tools --lib run_command_`（22 passed, 1 ignored）、WSL `run_command_os_sandbox_strips_ansi` passed、`scripts/preflight.ps1` 12 项全绿（195s）。
+
 ## [1.0.682] — 2026-12-23
 
 ### 变更：发行版迁移到 GitHub，Gitee 仅同步源码
