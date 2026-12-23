@@ -1080,6 +1080,14 @@ $fileContracts = @(
     @{
         id = 'persistence-fingerprint-test'; path = 'crates/sinocode-core/tests/persistence_fingerprint.rs'; needle = 'persistence-schema.json'
         note = '指纹测试必须真正读取清单比对，不得退化为不读清单的自证测试'
+    },
+    @{
+        id = 'publish-watch-actions'; path = 'scripts/publish.ps1'; needle = "watch-release.ps1') -Tag $tag"
+        note = '发布后 Actions 跟踪必须真实接线到 watch-release.ps1（构建失败要能即时发现，而不是等人工开 GitHub）'
+    },
+    @{
+        id = 'watch-release-failure-report'; path = 'scripts/watch-release.ps1'; needle = 'Show-FailedJobs -RunId'
+        note = 'watch-release.ps1 必须在 run 失败时拉取失败 job/step 明细（只回读 release 会把构建失败误判为「还在进行」）'
     }
 )
 $fileContractFailures = [System.Collections.Generic.List[string]]::new()

@@ -7,6 +7,7 @@
 #   pwsh scripts/publish.ps1 -WhatIf             # 只读演练：打印计划，不改任何文件/不发布
 #   pwsh scripts/publish.ps1 -SkipChecks         # 跳过质量门（fmt/CI 对等预检/test），仅紧急发布使用
 #   pwsh scripts/publish.ps1 -SkipGitHubCheck    # 跳过发布后的 GitHub release 回读核对
+#   pwsh scripts/publish.ps1 -WatchActions       # 推送后持续跟踪 GitHub Actions 直到成功/失败
 #   pwsh scripts/publish.ps1 -OnlyPaths a,b      # 多 Agent 共享工作树时只提交指定路径
 #                                                #   （版本同步产物自动纳入；不传则提交全部改动）
 #
@@ -23,6 +24,9 @@
 #   6. GitHub release 回读核对（只读，默认开启）：tag 经 Gitee → GitHub 单向同步后，
 #      由 .github/workflows/release.yml 构建并发布 Linux / macOS(amd64+arm64) /
 #      Windows CLI、Windows NSIS 安装包与 SHA256SUMS.txt（共 6 个资产）。
+#   6.5 -WatchActions（可选）：调用 scripts/watch-release.ps1 轮询 Release/CI run，
+#      失败即时打印失败 job/step 并以非零码退出（供修复后发新补丁版本）；
+#      不加开关时也可事后单独运行 watch-release.ps1 跟踪任意 tag。
 #
 # 2026-12-22 迁移说明（维护者决定）：
 #   - Gitee 仅保留源码与 tag 同步，不再上传任何 release 安装包；本脚本已移除
@@ -41,6 +45,7 @@ param(
   [switch]$SkipChecks,     # 跳过质量门（fmt/CI 对等预检/test），仅紧急发布使用
   [switch]$WhatIf,
   [switch]$SkipGitHubCheck,  # 跳过发布后的 GitHub release 回读核对（默认开启）
+  [switch]$WatchActions,     # 推送后持续跟踪 GitHub Actions 执行结果（watch-release.ps1，只读）
   # 多 Agent 共享工作树专用：只提交指定路径（+ 版本同步自动产物）。不给就是旧行为
   # （全量提交）；工作树里有同事未提交改动时**必须**给，否则别人的代码会被卷进
   # release commit 并被打上 tag（AGENTS.md §4：禁止 git add -A / 只提交自己改的文件）。
@@ -525,6 +530,25 @@ if ($SkipGitHubCheck) {
   }
 }
 
+# ── 6.5 Actions 执行结果跟踪（-WatchActions，可选） ─────────────────────────
+# 一次性回读只能看到「此刻还没有 release」；构建 job 失败（v1.0.640/642/645
+# 即整 tag 无 release）与镜像同步停滞在回读里都表现为 404 Warn。加 -WatchActions
+# 后持续轮询 Release/CI run：失败即时打印失败 job/step 并以非零码退出，
+# 供上层（人或 Agent）着手修复后发新补丁版本。全程只读，不重跑/不上传。
+if ($WatchActions) {
+  if ($WhatIf) {
+    Warn "WhatIf：跳过 Actions 跟踪（真发布后 watch-release.ps1 才会轮询 $tag）"
+  } else {
+    Step "GitHub Actions 执行结果跟踪（$tag）"
+    & pwsh (Join-Path $PSScriptRoot 'watch-release.ps1') -Tag $tag
+    $watchCode = $LASTEXITCODE
+    if ($watchCode -ne 0) {
+      Warn "Actions 跟踪未通过（exit=$watchCode）：按上方失败 job/step 修复根因后，用 publish.ps1 发新补丁版本；不要重推同 tag。"
+      exit $watchCode
+    }
+  }
+}
+
 # ── 完成 ────────────────────────────────────────────────────────────────────
 $sw.Stop()
 Step "完成"
@@ -552,6 +576,7 @@ if ($WhatIf) {
 #     -Version 1.0.465    指定目标版本（默认取 Cargo.toml 当前版本）
 #     -SkipChecks        跳过 fmt/clippy/test 质量门（仅紧急发布）
 #     -SkipGitHubCheck   跳过发布后的 GitHub release 回读核对（只读，不会修改 GitHub）
+#     -WatchActions      推送后持续跟踪 GitHub Actions（watch-release.ps1）直到成功/失败
 #     -Note "说明"       附到 commit 末尾
 #     -WhatIf            干跑演练
 #     -OnlyPaths a,b     多 Agent 共享工作树时只提交白名单 + 版本同步产物
