@@ -1,3 +1,17 @@
+## [1.0.684] — 2026-12-24
+
+### 审计修复：信任门绕过、会话事件总线续号、e2e mock 形状、发布脚本与注释漂移
+
+本轮全面审计（Rust workspace + Tauri GUI）修复 5 项坐实 bug，记录见 `docs/bug-audit-2026-12-24.md`：
+
+1. **信任门绕过（高）**：`AgentLoop::set_project_root`（`crates/sinocode-core/src/agent/memory_accessors.rs`）与 TUI 独立循环入口 `load_project_instructions_cached`（`context/project_context_cache.rs`）全链缺少 `is_workspace_trusted` 判定，未信任仓库的 `AGENTS.md` / `SINOCODE.md` 与扩展动态资源仍被注入 prompt，与 `PluginRuntime::new` untrusted 分支「项目内 hooks/扩展/指令/MCP 已跳过」口径裂口。修复：两条注入路径均加实时信任门（不进缓存 key，`/trust on|off` 下一条消息即生效）；untrusted 分支**不标记** `project_context_applied`，保证同生命周期 AgentLoop 中途信任后可补注入。回归：`set_project_root_trust_gate_skips_injection_until_trusted`、`cached_instructions_gated_by_workspace_trust`；缓存测试统一隔离锁顺序并拆出 `invalidate_project_context_unlocked` 消除自死锁。
+2. **`SessionEventRouter` 空闲回收后续号丢失**：`crates/sinocode-server/src/session_router.rs` 在 `retire_idle` 之前多做了 `buses.retain(!is_idle)`，空闲条目被提前删除 → `retired_next_seq` 恒空 → 重建总线 `seq` 归零、客户端回放缺口。修复：删除多余 retain，统一走 `retire_idle`。回归：`test_bus_for_at_continues_seq_after_idle_prune`。
+3. **e2e mock `get_workspace_trust` 形状**：`gui/e2e/mock-tauri.ts` 返回布尔 `true`，与后端 `String` 枚举 `"trusted" | "untrusted" | "unconfirmed"` 不符 → 改为 `"trusted"`。
+4. **`build_operation_request` 注释漂移**：`crates/sinocode-core/src/agent/hooks_sandbox.rs` 文档与 match 表对齐（行为零改动；沙箱只读工具不设围栏属 v1.0.671 DSH 口径有意设计）。
+5. **`publish.ps1` commit 范围**：`Inv-Git commit -m $msg -- @staged` 限定在本次暂存路径，避免带走索引里他人预留条目（默认全量模式下行为不变）。
+
+验证：`cargo check -p sinocode-core -p sinocode-server` 通过；`project_context_cache` 6 passed、`set_project_root` 2 passed、`session_router` 14 passed；`pwsh ./scripts/preflight.ps1` 与 `check-wiring.ps1`、GUI typecheck/test 见发布质量门。
+
 ## [1.0.683] — 2026-12-23
 
 ### 修复：`run_command_os_sandbox_strips_ansi` 在 Linux CI 误判失败（导致 v1.0.682 CI 红）

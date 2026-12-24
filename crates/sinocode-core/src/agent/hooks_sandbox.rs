@@ -830,12 +830,14 @@ impl AgentLoop {
 
     /// 根据工具名和参数构造 OperationRequest
     ///
-    /// 统一入口设计：
-    /// - 文件写工具（write_file / edit_file / multi_edit / delete_file）→ FileWrite
-    /// - 文件读工具（read_file / grep / glob / ls）→ FileRead
-    /// - 命令执行工具（run_command / bash / shell）→ CommandExecute
-    /// - 网络访问工具（web_fetch / web_search）→ NetworkAccess
-    /// - 其他工具（无沙箱风险）→ None
+    /// 统一入口设计（与下方 match 表一一对应，未映射一律 None）：
+    /// - 文件写工具（edit_file / multi_edit / move_file / copy_file）→ FileWrite
+    /// - 文件删除工具（delete_file）→ FileDelete
+    /// - 文件读工具（read_file）→ FileRead
+    /// - 命令执行工具（run_command / bash / shell / terminal_open / terminal_send）→ CommandExecute
+    /// - 网络访问工具（web_fetch / web_search / http_request）→ NetworkAccess
+    /// - 其他工具 → None（v1.0.671 DSH 口径：search_files / list_directory 等
+    ///   只读工具有意不设项目根围栏，敏感文件由执行层配置保护检查覆盖）
     ///
     /// 风险等级映射：
     /// - FileRead: Low（自动放行）

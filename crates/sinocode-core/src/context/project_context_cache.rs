@@ -186,6 +186,14 @@ pub fn invalidate_project_context(root: &Path) {
     let _iso = CACHE_ISOLATION_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    invalidate_project_context_unlocked(root);
+}
+
+/// 失效的锁内实现：只动缓存表，不碰隔离锁。
+///
+/// 测试需要「持隔离锁 + 断言窗口内不变」时直接调本函数；调公开 API 会在
+/// 不可重入的 `CACHE_ISOLATION_LOCK` 上自死锁（实测挂死）。
+fn invalidate_project_context_unlocked(root: &Path) {
     if let Ok(mut guard) = cache().lock() {
         guard.remove(root);
     }
@@ -239,7 +247,16 @@ pub(crate) fn canonical_load(root: &Path) -> ProjectContextSnapshot {
 ///
 /// 与 `set_project_root` 共用同一份进程级快照与显式 reload 钩子；签名命中时
 /// 只做 stat（指令文件 + 扩展清单的 len/mtime），不重读文件、不展开 `@import`。
+///
+/// 信任门：与 `AgentLoop::set_project_root` 同口径（`memory_accessors.rs`），
+/// 未信任工作区返回 None——TUI 独立循环是 `set_project_root` 之外的第二条
+/// 项目指令注入路径，缺门会让信任模型出现裂口。信任判定实时（不进缓存
+/// key）：缓存里仍可存 trusted 期读到的内容，`/trust off` 后本函数直接
+/// 短路，快照不被消费。
 pub fn load_project_instructions_cached(root: &Path) -> Option<String> {
+    if !crate::workspace_trust::is_workspace_trusted(root) {
+        return None;
+    }
     register_reload_hook();
     get_or_load(root, || canonical_load(root)).instructions
 }
@@ -358,9 +375,24 @@ mod tests {
     /// 读到指令内容、签名命中时不重读、文件变更后能刷新。
     #[test]
     fn cached_instructions_wrapper_roundtrip() {
+        // 先 clear 再持锁：clear_project_context_cache 在测试构建下自己会取
+        // CACHE_ISOLATION_LOCK，先持锁再 clear 会自死锁（既有用例同此顺序）。
         clear_project_context_cache();
+        // 断言窗口内持隔离锁：本用例会 clear 全局缓存，并行测试的
+        // clear/invalidate 会破坏其它用例的断言窗口（反之亦然）。
+        let _iso_guard = CACHE_ISOLATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
+        // v1.0.684：入口已加工作区信任门；显式信任本临时工作区，保持原断言
+        //（能读到指令内容）有效。未信任时本函数直接短路返回 None（见下用例）。
+        // 建 .git 固定 workspace root 为本 tempdir（resolve_workspace_root 沿祖先
+        // 找标记，避免多个测试的 tempdir 解析到同一上级目录、共享信任记录）。
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        crate::workspace_trust::init_workspace_trust_manager(storage.path());
+        let _ = crate::workspace_trust::trust_workspace(&root, Some("test"));
         // 无指令文件 → None（canonical_load 走真实 loader，不注入假数据）
         assert_eq!(load_project_instructions_cached(&root), None);
 
@@ -376,9 +408,64 @@ mod tests {
         assert_eq!(first, second, "签名未变时两次结果必须一致");
     }
 
+    /// 信任门回归：未信任工作区的 TUI 独立循环入口不得返回项目指令。
+    ///
+    /// 旧行为（v1.0.684 修复前）：`load_project_instructions_cached` 无信任
+    /// 判定，`set_project_root` 注入侧有门而 TUI 侧没有——未信任仓库的
+    /// `AGENTS.md`/`SINOCODE.md` 经本函数照样进模型 prompt，信任模型裂口。
+    /// 信任记录走 `init_workspace_trust_manager` 的独立临时目录，不碰全局
+    /// `~/.sinocode` 存储；`tempdir` 无 `.git`/`.claude`/`SINOCODE.md` 标记，
+    /// `resolve_workspace_root` 解析回 tempdir 自身，与信任记录 key 一致。
+    #[test]
+    fn cached_instructions_gated_by_workspace_trust() {
+        // 先 clear 再持锁（理由同 roundtrip：clear 自身会取隔离锁）。
+        clear_project_context_cache();
+        // 同 roundtrip：持隔离锁，避免与其它缓存测试互相清空断言窗口。
+        let _iso_guard = CACHE_ISOLATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let trust_dir = tempfile::tempdir().unwrap();
+        let storage = trust_dir.path().join("trust-store");
+        std::fs::create_dir_all(&storage).unwrap();
+        // 全局信任管理器是进程级 OnceLock（先到者赢）：用独立临时存储目录初始化，
+        // 避免把测试信任记录写进真实 `~/.sinocode/workspace_trust.json`。
+        // 并行测试若已用其它目录初始化过全局，本调用是幂等 no-op——各测试
+        // 信任的 root 互不相同（tempdir），记录查不到时同样判定未信任，
+        // 两种结果对本用例的断言都成立。
+        crate::workspace_trust::init_workspace_trust_manager(&storage);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // 建 .git 固定 workspace root（理由同 roundtrip 用例注释）
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# 项目约定\n遵守惯例。").unwrap();
+
+        // 未信任：短路与「无指令文件」同形——都返回 None
+        assert_eq!(
+            load_project_instructions_cached(&root),
+            None,
+            "未信任工作区不得返回项目指令"
+        );
+
+        // 信任后（同一记录目录、同一 root）：能读到指令
+        let _ = crate::workspace_trust::trust_workspace(&root, Some("test"));
+        assert!(
+            load_project_instructions_cached(&root)
+                .as_deref()
+                .is_some_and(|s| s.contains("项目约定")),
+            "信任后 TUI 独立循环入口应读到指令"
+        );
+    }
+
     #[test]
     fn invalidate_forces_reload() {
+        // 先 clear 再持锁（理由同 roundtrip：clear 自身会取隔离锁）。
         clear_project_context_cache();
+        // 断言窗口内持隔离锁：cache_len() 是全局计数，并行测试的 clear 会让
+        // before/after 对不上（实测 before=2 → after=0）。
+        let _iso_guard = CACHE_ISOLATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         get_or_load(&root, || ProjectContextSnapshot {
@@ -387,7 +474,9 @@ mod tests {
             dynamic_resources: None,
         });
         let before = cache_len();
-        invalidate_project_context(&root);
+        // 不调公开 invalidate_project_context：它自己会取 CACHE_ISOLATION_LOCK，
+        // 本用例已持锁 → 自死锁（实测挂死）。直接调锁内实现。
+        invalidate_project_context_unlocked(&root);
         assert_eq!(
             cache_len(),
             before.saturating_sub(1),

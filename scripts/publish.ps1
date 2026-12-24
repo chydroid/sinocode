@@ -452,7 +452,10 @@ if ($WhatIf) {
   $staged = @(& git diff --cached --name-only)
   if ($staged.Count -gt 0) {
     $msg = "release v$Version"; if ($Note) { $msg += " — $Note" }
-    Inv-Git commit -m $msg
+    # 用 -- @staged 把 commit 限定在本次暂存的路径清单上：索引里若残留他人
+    # 预先 add 的条目（多 Agent 共享工作树），不会被打进发布提交；默认模式
+    # （无 -OnlyPaths）下 $stagePaths 已含全部改动，行为与全量提交一致（§3）。
+    Inv-Git commit -m $msg -- @staged
     Ok "已提交 $($staged.Count) 个文件：$($staged -join ', ')"
   } else { Warn "无待提交改动（可能已提交过），跳过 commit" }
   $headRev = (Inv-Git rev-parse HEAD).Trim()

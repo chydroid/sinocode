@@ -7336,6 +7336,16 @@ fn set_project_root_is_idempotent_on_same_agent_loop() {
         "# 项目约定\n遵守 Rust 惯用法。",
     )
     .unwrap();
+    // v1.0.684：set_project_root 已加工作区信任门；本用例断言注入发生，
+    // 须显式信任该临时工作区。建 .git 把 workspace root 固定为本 tempdir
+    //（resolve_workspace_root 沿祖先找标记，避免解析到共享的上级目录）。
+    // 全局信任管理器是进程级 OnceLock：并行测试若已初始化过，本调用幂等 no-op，
+    // 但 trust_workspace 仍向全局管理器写记录，两种情况断言都成立。
+    std::fs::create_dir_all(temp.path().join(".git")).unwrap();
+    let trust_storage = temp.path().join("trust-store");
+    std::fs::create_dir_all(&trust_storage).unwrap();
+    crate::workspace_trust::init_workspace_trust_manager(&trust_storage);
+    let _ = crate::workspace_trust::trust_workspace(temp.path(), Some("test"));
     let registry = Arc::new(ToolRegistry::default());
     let executor = Arc::new(ToolExecutor::new(
         registry,
@@ -7368,6 +7378,69 @@ fn set_project_root_is_idempotent_on_same_agent_loop() {
         agent.project_root,
         temp.path().to_path_buf(),
         "project_root 仍应更新为最后一次传入值"
+    );
+}
+
+/// v1.0.684 回归：set_project_root 信任门——未信任工作区不注入项目内指令
+/// 与扩展动态资源（旧行为：无条件注入，与 PluginRuntime untrusted 分支的
+/// 「项目内 hooks/扩展/指令/MCP 已跳过」口径裂口，恶意仓库的 AGENTS.md 可
+/// 经此进入模型 prompt）。中途信任后同一 AgentLoop 的下一次调用必须补注入
+///（未信任调用不标记 project_context_applied），且补注入后保持幂等。
+#[test]
+fn set_project_root_trust_gate_skips_injection_until_trusted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    std::fs::write(root.join("AGENTS.md"), "# 项目约定\n遵守 Rust 惯用法。").unwrap();
+    // .git 固定 workspace root；信任记录走独立临时存储，不碰 ~/.sinocode
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let trust_storage = temp.path().join("trust-store");
+    std::fs::create_dir_all(&trust_storage).unwrap();
+    crate::workspace_trust::init_workspace_trust_manager(&trust_storage);
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(
+        registry,
+        ToolContext {
+            working_dir: root.to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    let provider = MockQueueProvider::new(vec![MockQueueProvider::text_response("ok")]);
+    let mut agent = AgentLoop::new(AgentLoopConfig::default(), Arc::new(provider), executor);
+
+    crate::context::clear_project_context_cache();
+
+    // 未信任：项目指令不得进上下文（旧实现这里会注入 AGENTS.md 内容）
+    agent.set_project_root(root.clone());
+    let untrusted_msgs = agent.context.builder().build();
+    assert!(
+        !untrusted_msgs
+            .iter()
+            .any(|m| m.content.contains("遵守 Rust 惯用法")),
+        "未信任工作区的项目指令不得进上下文"
+    );
+    assert!(
+        agent.project_context_applied.is_none(),
+        "未信任调用不得标记已注入（否则中途信任后永远漏注入）"
+    );
+
+    // 中途信任：同一 AgentLoop 下一次调用补注入
+    let _ = crate::workspace_trust::trust_workspace(&root, Some("test"));
+    agent.set_project_root(root.clone());
+    let after_trust = agent.context.builder().build().len();
+    assert!(
+        after_trust > untrusted_msgs.len(),
+        "信任后必须补注入项目指令（未信任 {} → 信任 {}）",
+        untrusted_msgs.len(),
+        after_trust
+    );
+
+    // 幂等：补注入后重复调用不得重复 append
+    agent.set_project_root(root.clone());
+    assert_eq!(
+        agent.context.builder().build().len(),
+        after_trust,
+        "补注入后重复调用不得重复 append"
     );
 }
 

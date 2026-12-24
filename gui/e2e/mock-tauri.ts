@@ -135,7 +135,10 @@ export async function mockTauriAPI(
       get_version: "1.0.573-e2e",
       // 跨窗口打开项目（历史项目下拉 / 打开项目文件夹共用）：字符串枚举
       launch_new_window: "LAUNCHED",
-      get_workspace_trust: true,
+      // 形状对齐 gui/src-tauri/src/commands/plugins.rs get_workspace_trust：
+      // 返回信任状态字符串枚举 "trusted" | "untrusted" | "unconfirmed"，
+      // WorkspaceTrustGate.tsx 按 "unconfirmed" 判断是否弹信任确认。
+      get_workspace_trust: "trusted",
       mode_get: "normal",
       "plugin:notification|is_permission_granted": false,
       "plugin:notification|request_permission": "denied",

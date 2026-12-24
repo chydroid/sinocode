@@ -313,7 +313,9 @@ impl SessionEventRouter {
             bus.touch();
             return Arc::clone(bus);
         }
-        buses.retain(|_, bus| !bus.is_idle(now, IDLE_BUS_TTL));
+        // 只能走 retire_idle：它同时把被回收总线的 next_seq 记进 retired_next_seq。
+        // 旧实现在此之前先 `buses.retain(!is_idle)` 删掉空闲条目，retire_idle 随后
+        // 已无条目可删 → retired 恒空 → 续号表永远写不进，重建总线 seq 归零。
         let retired = retire_idle(&mut buses, now, IDLE_BUS_TTL);
         let start_seq = {
             let mut seq_map = self
@@ -709,6 +711,34 @@ mod tests {
             Some(3),
             "丢失的 seq=2 已不在缓冲中，应报缺口并给出下一 seq"
         );
+    }
+
+    /// 回归（2026-12-23 审计）：生产路径 `bus_for_at` 回收空闲总线后必须续号。
+    /// 旧实现在 retire_idle 之前先 retain 删掉空闲条目，续号表永远写不进。
+    #[tokio::test]
+    async fn test_bus_for_at_continues_seq_after_idle_prune() {
+        let router = SessionEventRouter::new();
+        let (id, _rx, _) = router.attach("sA", None, 0);
+        assert_eq!(router.publish("sA", token("e1")), 1);
+        assert_eq!(router.publish("sA", token("e2")), 2);
+        assert!(router.detach("sA", &id));
+
+        // 时钟推进到 TTL 之后，插入另一个会话触发生产路径回收
+        let later = Instant::now() + IDLE_BUS_TTL + Duration::from_secs(1);
+        let _other = router.bus_for_at("sB", later);
+        assert!(
+            !router.buses.lock().unwrap().contains_key("sA"),
+            "空闲总线应被回收"
+        );
+
+        // 回收后重建：seq 必须从 3 续号，而不是归零成 1
+        let (_id2, mut rx, unavailable) = router.attach("sA", None, 2);
+        assert!(
+            unavailable.is_none(),
+            "客户端已拿到最新 seq，不应报回放缺口"
+        );
+        assert_eq!(router.publish("sA", token("e3")), 3);
+        assert_eq!(recv_seq(&mut rx).await.unwrap(), (3, "e3".to_string()));
     }
 
     /// 生产路径：插入新会话总线时顺带回收已过 TTL 的空闲总线

@@ -419,6 +419,21 @@ impl AgentLoop {
             return;
         }
 
+        // 信任门（与 PluginRuntime::new 的 untrusted 分支同口径，runtime.rs:
+        // 「项目内 hooks/扩展/指令/MCP 已跳过」）：未信任工作区不注入项目内
+        // 指令文件与扩展动态资源——恶意仓库的 AGENTS.md/SINOCODE.md 同样是
+        // prompt 注入载体。信任判定实时（不进缓存 key）：`/trust on` 后下一次
+        // set_project_root 即注入，无需失效项目上下文缓存。
+        //
+        // 注意**不标记** project_context_applied：未信任时没有任何注入发生，
+        // 若提前标记，同生命周期 AgentLoop（CLI REPL）在用户中途信任后将永远
+        // 漏注入。标记只发生在 trusted 分支的注入成功路径，「只注入一次」
+        // 语义不变（未信任 = 零次注入，不存在重复 append 风险）。
+        if !crate::workspace_trust::is_workspace_trusted(&root) {
+            self.project_root = root;
+            return;
+        }
+
         // canonical_load 由缓存模块提供：指令 + 扩展动态资源一次读全。
         // loader 必须唯一——部分加载的快照写进缓存会让后到者拿不到自己的字段。
         let snapshot = pcc::get_or_load(&root, || pcc::canonical_load(&root));
