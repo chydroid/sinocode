@@ -290,6 +290,8 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // 首次 tick 立即返回 → 启动即检查一次
             interval.tick().await;
+            // 首次失败一次性提示；后续失败只落日志（25 分钟一条会刷屏）
+            let mut check_failure_notified = false;
             loop {
                 match check_and_auto_install(&current_version).await {
                     Ok(Some(AutoInstallOutcome::Installed { version })) => {
@@ -306,8 +308,22 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                         }
                         // 安装失败下个周期（25 分钟）自动重试
                     }
-                    // 无更新 / 网络静默失败 → 不打扰
-                    Ok(None) | Err(_) => {}
+                    // 确认无更新 → 不打扰
+                    Ok(None) => {}
+                    // 检查失败（网络/TLS/限流）→ 落日志 + 首次失败一次性提示
+                    // （v1.0.685：此前 Err 被静默吞掉，MITM 代理导致 TLS 校验
+                    // 失败时用户数周无感知，误以为「已是最新版本」）。
+                    Err(err) => {
+                        tracing::warn!("周期更新检查失败: {err}");
+                        if !check_failure_notified {
+                            check_failure_notified = true;
+                            if let Ok(mut v) = notes.lock() {
+                                v.push(format!(
+                                    "⚠ 更新检查失败（{err}）。每 25 分钟自动重试；可手动更新：https://github.com/chydroid/sinocode/releases"
+                                ));
+                            }
+                        }
+                    }
                 }
                 interval.tick().await;
             }

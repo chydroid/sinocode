@@ -1,3 +1,21 @@
+## [1.0.685] — 2026-12-25
+
+### 修复：TUI / REPL / GUI 自动更新全失效（本机 MITM 代理证书不被信任 + 失败静默吞掉）
+
+**根因链**（2026-12-24~25 实测坐实）：
+
+1. **主因——reqwest 只带 webpki 内置根**：本机装有 dev-sidecar 类加速代理（进程环境 `HTTPS_PROXY=http://127.0.0.1:31181`），它对 GitHub 域名做 TLS 拦截、换发自签 CA（`CN=DevSidecar…`，已装入 Windows ROOT 存储）。项目 reqwest 用 `rustls-tls` feature（= webpki-roots，只信内置 Mozilla 根），GitHub 请求一律 `invalid peer certificate: UnknownIssuer`；Gitee 域名不被拦截所以旧版 Gitee 查询能通。CLI（TUI/REPL）与 GUI 的更新检查全部因此失败。独立诊断 crate 复现：`rustls-tls` 时 GitHub ERR UnknownIssuer，改 `rustls-tls-native-roots` 后 **200 OK**。
+   **修复**：根 `Cargo.toml` reqwest features `rustls-tls` → `rustls-tls-native-roots`（webpki 根仍保留，二者并集；系统信任根里的企业/加速工具 CA 一并生效）。workspace 共享该依赖声明，CLI / GUI / core / models 全部受益。
+2. **放大器——周期任务把 Err 静默吞掉**：TUI（`crates/sinocode-cli/src/tui.rs`）与 REPL（`interactive.rs`）的周期更新任务 `Ok(None) | Err(_) => {}`，检查失败无任何日志/提示，用户误以为「已是最新版本」，数周无感知。
+   **修复**：两侧拆开分支——`Err` 落 `tracing::warn!` 日志 + **首次失败一次性可见提示**（TUI 新事件 `AppEvent::UpdateCheckFailed` 推对话区系统通知；REPL 写 `update_notes` 在提示符边界排空打印），后续失败只落日志（25 分钟一条通知会刷屏），每个周期照常自动重试。不置底栏版本号（没有可用版本，不谎称有新版）。回归：`update_check_failed_pushes_visible_notice_without_version`。
+3. **装机旧版（≤1.0.681）特有**：旧双源逻辑 Gitee 优先，而 Gitee releases 已清空（API count=0）→ `gitee_ok=true` → GitHub 失败仅 debug 日志 → 谎报「当前已是最新版本」。1.0.682+ 单 GitHub 源失败会返回 Err 不再谎报；本版把 Err 可见化后闭环。装机旧版无法自我修复（updater 本身坏了），需手动下载新版覆盖。
+
+### 修复：日志文件跨天不换（TUI/REPL 常驻数天时当日日志恒空）
+
+`LogWriter`（`crates/sinocode-cli/src/logging.rs`）只在启动时按日期建文件，进程挂几天就把全部日志写进启动那天的文件；其它短命进程每天新建当日文件（error 级无事件时恒 0 字节），表现为「新日志恒空、旧日志疯长」，排查更新失败时当日日志完全无信息。修复：`LogWriter` 记录当前日期，**write 边界**发现本地日期变化即按 `sinocode-<新日期>.log` 重开文件（仅对日期命名路径生效；打开失败保持旧文件继续写，绝不因滚动失败丢日志），大小轮转/7 天清理约定不变。回归：`log_writer_rolls_to_new_file_on_date_change`、`log_writer_same_date_keeps_file`、`log_writer_non_dated_path_never_rolls`、`log_writer_write_boundary_triggers_daily_roll`。
+
+验证：`cargo test -p sinocode-cli` 824 passed；`cargo check --workspace --all-targets` 通过；`pwsh ./scripts/preflight.ps1` 12 项全绿（含 WSL Linux clippy）；workspace 全量测试与 GUI vitest 见发布质量门。GUI 侧 `update.rs` 代码无需改动（reqwest workspace 共享已修）。
+
 ## [1.0.684] — 2026-12-24
 
 ### 审计修复：信任门绕过、会话事件总线续号、e2e mock 形状、发布脚本与注释漂移

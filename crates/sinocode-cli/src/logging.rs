@@ -92,6 +92,8 @@ pub(crate) struct LogWriter {
     path: std::path::PathBuf,
     max_size: u64,
     max_rotations: usize,
+    /// 当前文件对应的本地日期（YYYY-MM-DD）。跨天时按当日日期重开新文件。
+    current_date: String,
 }
 
 impl LogWriter {
@@ -106,6 +108,25 @@ impl LogWriter {
             path,
             max_size,
             max_rotations,
+            current_date: today_date_string(),
+        }
+    }
+
+    /// 测试/内部用：以指定「当前日期」构造，便于模拟跨天。
+    #[cfg(test)]
+    fn with_date(
+        file: std::fs::File,
+        path: std::path::PathBuf,
+        max_size: u64,
+        max_rotations: usize,
+        date: String,
+    ) -> Self {
+        Self {
+            file: std::sync::Mutex::new(file),
+            path,
+            max_size,
+            max_rotations,
+            current_date: date,
         }
     }
 
@@ -138,10 +159,52 @@ impl LogWriter {
             }
         }
     }
+
+    /// v1.0.685：跨天滚动。TUI/REPL 常驻数天时，旧实现把全部日志写进启动
+    /// 那天的文件，当日日志恒空。日期变化即按 `sinocode-<新日期>.log`
+    /// 重开文件（沿用大小轮转/清理约定），后续写入全部落新文件。
+    ///
+    /// 只对 `sinocode-YYYY-MM-DD.log` 命名的路径生效；其它命名的文件
+    /// （测试或调用方自定义路径）保持原路径不动，避免误改语义。
+    fn maybe_roll_date(&mut self, today: &str) {
+        if today == self.current_date {
+            return;
+        }
+        let Some(name) = self.path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let Some(date_part) = name
+            .strip_prefix("sinocode-")
+            .and_then(|rest| rest.strip_suffix(".log"))
+        else {
+            return;
+        };
+        if !is_valid_iso_date(date_part) || date_part != self.current_date {
+            return;
+        }
+        let new_path = self.path.with_file_name(format!("sinocode-{today}.log"));
+        let Ok(new_file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&new_path)
+        else {
+            // 打开失败保持旧文件继续写，绝不因滚动失败丢日志
+            return;
+        };
+        if let Ok(mut guard) = self.file.lock() {
+            *guard = new_file;
+            self.path = new_path;
+            self.current_date = today.to_string();
+        }
+    }
 }
 
 impl std::io::Write for LogWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // 跨天检查每次 write 都做：取本地日期是进程内缓存的廉价调用，
+        // 且日志默认 error 级、事件稀疏，不构成热路径。
+        let today = today_date_string();
+        self.maybe_roll_date(&today);
         // 检查是否需要轮转（每 4KB 检查一次以减少开销）
         if buf.len() >= 4096 {
             self.maybe_rotate();
@@ -160,6 +223,11 @@ impl std::io::Write for LogWriter {
             .map_err(|_| std::io::Error::other("日志锁获取失败"))?;
         guard.flush()
     }
+}
+
+/// 当前本地日期（YYYY-MM-DD），与 main.rs 的日志文件命名同源。
+fn today_date_string() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
 // =============================================================================
@@ -226,5 +294,140 @@ impl<W: std::io::Write> std::io::Write for RedactingWriter<W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.flush_sanitized()?;
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn log_writer_rolls_to_new_file_on_date_change() {
+        let dir = tempfile::tempdir().unwrap();
+        // 直接测滚动机制（固定日期）：write 边界每次取真实当日日期，
+        // 若在本测试里走 write 会被真实日期干扰；write 触发另有专门测试。
+        let old_path = dir.path().join("sinocode-2026-12-24.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&old_path)
+            .unwrap();
+        let mut writer = LogWriter::with_date(
+            file,
+            old_path.clone(),
+            10 * 1024 * 1024,
+            5,
+            "2026-12-24".to_string(),
+        );
+        // 旧文件先落一行（直接写内层句柄，模拟跨天前的既有内容）
+        writer
+            .file
+            .lock()
+            .unwrap()
+            .write_all(b"day one line\n")
+            .unwrap();
+
+        writer.maybe_roll_date("2026-12-25");
+        // 滚动后写入走新句柄（同样直接写内层，避开真实日期）
+        writer
+            .file
+            .lock()
+            .unwrap()
+            .write_all(b"day two line\n")
+            .unwrap();
+        writer.flush().unwrap();
+
+        let new_path = dir.path().join("sinocode-2026-12-25.log");
+        assert_eq!(
+            std::fs::read_to_string(&old_path).unwrap(),
+            "day one line\n",
+            "旧日期文件不应再收到跨天后的写入"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&new_path).unwrap(),
+            "day two line\n",
+            "跨天后的写入必须落到当日新文件"
+        );
+        assert_eq!(writer.path, new_path);
+        assert_eq!(writer.current_date, "2026-12-25");
+    }
+
+    #[test]
+    fn log_writer_same_date_keeps_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // 用真实今天：write 边界取真实日期，同日语义必须与真实时钟一致
+        let today = today_date_string();
+        let path = dir.path().join(format!("sinocode-{today}.log"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut writer =
+            LogWriter::with_date(file, path.clone(), 10 * 1024 * 1024, 5, today.clone());
+        writer.maybe_roll_date(&today);
+        writer.write_all(b"same day\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.path, path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "same day\n");
+    }
+
+    #[test]
+    fn log_writer_non_dated_path_never_rolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut writer = LogWriter::with_date(
+            file,
+            path.clone(),
+            10 * 1024 * 1024,
+            5,
+            "2026-12-24".to_string(),
+        );
+        writer.maybe_roll_date("2026-12-25");
+        writer.write_all(b"custom\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.path, path, "非日期命名路径不得被滚动改名");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom\n");
+        assert!(
+            !dir.path().join("sinocode-2026-12-25.log").exists(),
+            "不得凭空创建日期命名文件"
+        );
+    }
+
+    #[test]
+    fn log_writer_write_boundary_triggers_daily_roll() {
+        // 生产语义验证：write 自身取当日日期，构造时日期若是「昨天」，
+        // 第一次 write 就应换到当日文件（不需要外部显式调用）。
+        let dir = tempfile::tempdir().unwrap();
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let old_path = dir.path().join(format!("sinocode-{yesterday}.log"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&old_path)
+            .unwrap();
+        let mut writer =
+            LogWriter::with_date(file, old_path.clone(), 10 * 1024 * 1024, 5, yesterday);
+        writer.write_all(b"after midnight\n").unwrap();
+        writer.flush().unwrap();
+        let today = today_date_string();
+        let new_path = dir.path().join(format!("sinocode-{today}.log"));
+        assert_eq!(
+            std::fs::read_to_string(&new_path).unwrap(),
+            "after midnight\n",
+            "write 边界必须完成跨天换文件"
+        );
+        assert!(
+            std::fs::read_to_string(&old_path).unwrap().is_empty(),
+            "旧文件不应收到跨天写入"
+        );
     }
 }

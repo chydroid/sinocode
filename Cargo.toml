@@ -30,7 +30,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.684"
+version = "1.0.685"
 edition = "2021"
 authors = ["SinoCode Team"]
 license = "Apache-2.0"
@@ -71,7 +71,12 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 
 # ── HTTP 客户端 (用于模型 API 调用) ──
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "charset", "http2"] }
+# rustls-tls-native-roots：在 webpki 内置根之外并入操作系统信任根。
+# 本机 MITM 代理（dev-sidecar 等加速工具）对 GitHub 域名做 TLS 拦截、
+# 换发自签 CA（已装入 Windows ROOT 存储）；只带 webpki-roots 时 rustls 报
+# UnknownIssuer，CLI/GUI 更新检查全部静默失败（2026-12-24 实测）。
+# native-roots 特性已蕴含 rustls-tls（webpki 根仍保留，二者并集）。
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "charset", "http2"] }
 
 # ── 日志与追踪 ──
 tracing = "0.1"

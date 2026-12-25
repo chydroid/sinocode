@@ -226,6 +226,10 @@ pub(crate) enum AppEvent {
     /// 打开期间周期检查发现新版本但自动安装失败（下载/校验/解包/权限）。
     /// 底栏保留「可用」提示并推一条带手动更新入口的 toast；下个周期自动重试。
     UpdateInstallFailed { version: String, reason: String },
+    /// 打开期间周期检查本身失败（网络/TLS/限流，拿不到 release 列表）。
+    /// v1.0.685：不再完全静默——首次失败推一条一次性系统通知，后续失败
+    /// 只落日志；每个周期照常自动重试。不置底栏版本号（没有可用版本）。
+    UpdateCheckFailed { reason: String },
     /// `todo_write` 维护的任务清单快照（引擎归一后 core 会发 TaskSteps 事件）。
     ///
     /// 只更新 App 里的展示快照，供只读 `/todolist`（别名 `/todo`）查阅：
@@ -6834,6 +6838,15 @@ impl App {
                     ));
                 }
             }
+            AppEvent::UpdateCheckFailed { reason } => {
+                // 检查失败（拿不到 release 列表）：一次性对话区通知，让用户知道
+                // 「自动更新没在工作」而不是误以为已是最新（2026-12-24 事故：
+                // MITM 代理换发证书 → UnknownIssuer → 周期任务把 Err 静默吞掉，
+                // 用户数周无感知）。发送侧只发首次失败，这里无需再去重。
+                self.push_notice(&format!(
+                    "更新检查失败（{reason}）。每 25 分钟自动重试；可手动更新：https://github.com/chydroid/sinocode/releases"
+                ));
+            }
             AppEvent::TaskSteps { steps, current } => {
                 // 只回灌展示快照：todo_write 的状态权威在 core AgentLoop，
                 // 这里的赋值不触碰 messages/推理任务，查看动作零副作用。
@@ -8357,6 +8370,8 @@ pub async fn run_tui(
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // 首次 tick 立即返回 → 启动即检查一次（对齐旧启动检查时机）
             interval.tick().await;
+            // 首次失败一次性提示；后续失败只落日志（25 分钟一条通知会刷屏）
+            let mut check_failure_notified = false;
             loop {
                 match check_and_auto_install(&current_version).await {
                     Ok(Some(crate::updater::AutoInstallOutcome::Installed { version })) => {
@@ -8369,8 +8384,20 @@ pub async fn run_tui(
                     })) => {
                         let _ = update_tx.send(AppEvent::UpdateInstallFailed { version, reason });
                     }
-                    // 无更新 / 网络静默失败 → 保持沉默
-                    Ok(None) | Err(_) => {}
+                    // 确认无更新 → 保持沉默
+                    Ok(None) => {}
+                    // 检查失败（网络/TLS/限流）→ 落日志 + 首次失败一次性可见提示。
+                    // v1.0.685 之前 Err 被静默吞掉，本机 MITM 代理导致 TLS 校验
+                    // 失败时用户完全无感知，误以为「已是最新版本」。
+                    Err(err) => {
+                        tracing::warn!("周期更新检查失败: {err}");
+                        if !check_failure_notified {
+                            check_failure_notified = true;
+                            let _ = update_tx.send(AppEvent::UpdateCheckFailed {
+                                reason: err.to_string(),
+                            });
+                        }
+                    }
                 }
                 interval.tick().await;
             }

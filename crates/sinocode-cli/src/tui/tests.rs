@@ -5740,6 +5740,28 @@ fn update_install_failed_sets_available_notice() {
     assert!(app.update_installed.is_none(), "安装失败不应置「已装」");
 }
 
+/// v1.0.685：检查失败（拿不到 release 列表）必须可见——推一条系统通知，
+/// 不置底栏版本号（没有可用版本，不能谎称「有新版」）。
+#[test]
+fn update_check_failed_pushes_visible_notice_without_version() {
+    let mut app = test_app();
+    let before = app.messages.len();
+    app.handle_app_event(AppEvent::UpdateCheckFailed {
+        reason: "更新检查未完成：GitHub 更新源不可用（UnknownIssuer）".to_string(),
+    });
+    assert!(
+        app.update_notice.is_none(),
+        "检查失败没有可用版本号，不得置底栏「可用」"
+    );
+    assert!(app.update_installed.is_none(), "检查失败不应置「已装」");
+    assert_eq!(app.messages.len(), before + 1, "应推一条系统通知");
+    let text = app.messages.last().unwrap().content.as_text();
+    assert!(
+        text.contains("更新检查失败") && text.contains("github.com/chydroid/sinocode/releases"),
+        "通知须含失败说明与手动更新入口，实际: {text}"
+    );
+}
+
 /// 思考内容要活到轮次结束：正文 token 不再清空思考区，`StreamDone`
 /// 把思考转正到 assistant 消息的 `reasoning_content`（用户实测：流式一结束
 /// 思考就消失，只剩工具卡片）。

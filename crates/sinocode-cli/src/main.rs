@@ -364,6 +364,11 @@ async fn main_inner() -> anyhow::Result<()> {
             // v1.0.418：包一层 RedactingWriter，落盘前抹掉 URL 的整段 query。
             // 放在 LogWriter 之内、外层之外——这样脱敏发生在轮转检查之后、
             // 真正落盘之前，两者互不干扰。
+            //
+            // v1.0.685：LogWriter 增加跨天滚动——TUI/REPL 一挂数天，旧实现
+            // 把全部日志写进启动那天的文件；其它短命进程每天新建当日文件
+            //（error 级无事件时恒 0 字节），表现为「新日志恒空、旧日志疯长」，
+            // 排查更新失败时当日日志完全无信息。跨天即在 write 边界换文件。
             .with_writer(std::sync::Mutex::new(RedactingWriter::new(LogWriter::new(
                 f,
                 log_path.clone(),
