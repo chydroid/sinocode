@@ -114,6 +114,91 @@ pub(crate) fn decode_file_content(bytes: &[u8]) -> String {
     decode_terminal_output(bytes)
 }
 
+/// GUI 文件编辑链路的写回编码（与 `decode_file_content` 读侧口径对称）。
+///
+/// 在 tools 侧 `FileEncoding`（UTF-8 / GBK / Shift_JIS / Big5 + UTF-8 BOM）之外，
+/// GUI 读侧额外支持 UTF-16 LE/BE（记事本「Unicode」另存），写回必须同样支持。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuiWriteEncoding {
+    Tools(sinocode_tools::FileEncoding, bool),
+    Utf16 { big_endian: bool },
+}
+
+/// 探测磁盘原文件的编码，供 GUI 写回链路保持「编码往返一致」（H2 契约）。
+///
+/// UTF-16 BOM 优先（与 `decode_file_content` 同序），其余复用 tools 侧
+/// `decode_with_encoding`：UTF-8 BOM → UTF-8 → GBK → Shift_JIS → Big5 → lossy。
+pub(crate) fn detect_write_encoding(bytes: &[u8]) -> GuiWriteEncoding {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return GuiWriteEncoding::Utf16 { big_endian: false };
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return GuiWriteEncoding::Utf16 { big_endian: true };
+    }
+    let (_, encoding, has_bom) = sinocode_tools::decode_with_encoding(bytes);
+    GuiWriteEncoding::Tools(encoding, has_bom)
+}
+
+/// 按探测到的编码把文本编回字节（与 `decode_file_content` / `detect_write_encoding` 配对）。
+///
+/// 返回 `(字节, 是否无损)`。Legacy 编码无法表示新内容中的字符时返回 `false`
+/// 且不产出字节——GUI 写回是用户显式保存，静默写成 `&#NNNN;` 实体会损坏源码，
+/// 调用方必须把 `false` 转成用户可见错误并拒写。
+pub(crate) fn encode_for_gui_write(content: &str, encoding: GuiWriteEncoding) -> (Vec<u8>, bool) {
+    match encoding {
+        GuiWriteEncoding::Tools(enc, has_bom) => {
+            sinocode_tools::encode_with_encoding(content, enc, has_bom)
+        }
+        GuiWriteEncoding::Utf16 { big_endian } => {
+            let mut out = Vec::with_capacity(content.len() * 2 + 2);
+            let bom: [u8; 2] = if big_endian {
+                [0xFE, 0xFF]
+            } else {
+                [0xFF, 0xFE]
+            };
+            out.extend_from_slice(&bom);
+            for unit in content.encode_utf16() {
+                let bytes = if big_endian {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                };
+                out.extend_from_slice(&bytes);
+            }
+            (out, true)
+        }
+    }
+}
+
+/// Legacy 编码无法无损表示内容时的统一拒写错误（用户可见，指导转 UTF-8）。
+pub(crate) fn lossy_encoding_error(path: &std::path::Path) -> String {
+    format!(
+        "文件 {} 的原编码无法表示新内容中的部分字符，已取消写入以避免损坏文件。\
+         请先将文件转换为 UTF-8 再保存，或移除无法用原编码表示的字符。",
+        path.display()
+    )
+}
+
+/// GUI 写回链路的统一编码入口：按磁盘原字节保持编码/BOM 往返一致（H2）。
+///
+/// `original` 为写回前读到的磁盘原字节；`None`（新建文件或旧内容不可读）
+/// 保持既往行为——按 UTF-8 无 BOM 写出。原编码无法无损表示新内容时报错拒写。
+pub(crate) fn encode_gui_write_bytes(
+    original: Option<&[u8]>,
+    content: &str,
+    path: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    let Some(original) = original else {
+        return Ok(content.as_bytes().to_vec());
+    };
+    let encoding = detect_write_encoding(original);
+    let (bytes, lossless) = encode_for_gui_write(content, encoding);
+    if !lossless {
+        return Err(lossy_encoding_error(path));
+    }
+    Ok(bytes)
+}
+
 /// 按 16-bit code unit 解码 UTF-16 内容（不处理 BOM，由调用方剥离）
 fn decode_utf16(data: &[u8], big_endian: bool) -> String {
     let mut units: Vec<u16> = Vec::with_capacity(data.len() / 2);
@@ -2131,5 +2216,104 @@ mod bundled_cli_path_tests {
 
         let _ = std::fs::remove_dir_all(&unrelated);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod gui_write_encoding_tests {
+    use super::{
+        decode_file_content, detect_write_encoding, encode_for_gui_write, encode_gui_write_bytes,
+        GuiWriteEncoding,
+    };
+    use std::path::Path;
+
+    fn roundtrip(original: &[u8], new_content: &str) -> Vec<u8> {
+        let bytes = encode_gui_write_bytes(Some(original), new_content, Path::new("t.txt"))
+            .expect("编码应无损");
+        assert_eq!(
+            decode_file_content(&bytes),
+            new_content,
+            "写回字节经读侧解码必须还原新内容"
+        );
+        bytes
+    }
+
+    #[test]
+    fn gbk_file_roundtrip_preserves_encoding() {
+        let (original, _, had_errors) = encoding_rs::GBK.encode("echo 你好\r\nrem 旧行\r\n");
+        assert!(!had_errors);
+        let bytes = roundtrip(&original, "echo 你好\r\nrem 新行\r\n");
+        assert!(
+            std::str::from_utf8(&bytes).is_err(),
+            "含中文的 GBK 写回字节不应是合法 UTF-8（否则已被静默转码）"
+        );
+        let (decoded, _, had_errors) = encoding_rs::GBK.decode(&bytes);
+        assert!(!had_errors);
+        assert_eq!(decoded, "echo 你好\r\nrem 新行\r\n");
+    }
+
+    #[test]
+    fn utf16_le_and_be_roundtrip_preserve_bom() {
+        for (bom, big_endian) in [([0xFFu8, 0xFEu8], false), ([0xFE, 0xFF], true)] {
+            let mut original = bom.to_vec();
+            for unit in "Write-Host 你好\r\n".encode_utf16() {
+                let bytes = if big_endian {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                };
+                original.extend_from_slice(&bytes);
+            }
+            assert_eq!(
+                detect_write_encoding(&original),
+                GuiWriteEncoding::Utf16 { big_endian }
+            );
+            let bytes = roundtrip(&original, "Write-Host 世界\r\n");
+            assert_eq!(&bytes[..2], &bom, "UTF-16 BOM 必须原样保留");
+        }
+    }
+
+    #[test]
+    fn utf8_bom_is_preserved_on_write_back() {
+        let mut original = vec![0xEF, 0xBB, 0xBF];
+        original.extend_from_slice("line1\nline2\n".as_bytes());
+        let bytes = roundtrip(&original, "line1\nline2-changed\n");
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "UTF-8 BOM 必须保留");
+    }
+
+    #[test]
+    fn plain_utf8_and_new_file_stay_utf8_without_bom() {
+        let bytes = roundtrip("hello\n".as_bytes(), "hello world\n");
+        assert_eq!(bytes, b"hello world\n");
+        // 新建文件（无磁盘原字节）：保持既往 UTF-8 无 BOM 行为，中文也不转 GBK。
+        let bytes = encode_gui_write_bytes(None, "新文件 中文\n", Path::new("new.txt"))
+            .expect("新建应成功");
+        assert_eq!(bytes, "新文件 中文\n".as_bytes());
+    }
+
+    #[test]
+    fn legacy_encoding_rejects_unrepresentable_chars() {
+        let (original, _, _) = encoding_rs::GBK.encode("echo 你好\r\n");
+        let err = encode_gui_write_bytes(Some(&original), "echo 😀\r\n", Path::new("a.bat"))
+            .expect_err("GBK 无法表示 emoji，必须拒写而非写成实体");
+        assert!(err.contains("UTF-8"), "错误须指导用户转 UTF-8: {err}");
+        // 直接配对 API 的 lossless 标记同样为 false（调用方契约）。
+        let (_, lossless) = encode_for_gui_write(
+            "😀",
+            GuiWriteEncoding::Tools(
+                sinocode_tools::FileEncoding::Legacy(encoding_rs::GBK),
+                false,
+            ),
+        );
+        assert!(!lossless);
+    }
+
+    #[test]
+    fn crlf_and_lf_survive_encoding_roundtrip() {
+        let (original, _, _) = encoding_rs::GBK.encode("行一\r\n行二");
+        let bytes = roundtrip(&original, "行一\r\n行二改");
+        let text = decode_file_content(&bytes);
+        assert!(text.contains("\r\n"), "CRLF 不得在编码往返中被改写");
+        assert!(!text.ends_with('\n'), "无结尾换行的文件不得被追加换行");
     }
 }

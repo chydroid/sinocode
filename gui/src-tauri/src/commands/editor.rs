@@ -11,7 +11,7 @@ use crate::commands::fs::grep_content;
 use crate::commands::mcp::resolve_command_path;
 use crate::commands::util::{get_project_root, validate_path_within_root};
 use crate::dto::*;
-use crate::{decode_file_content, decode_terminal_output, AppState};
+use crate::{decode_file_content, decode_terminal_output, encode_gui_write_bytes, AppState};
 
 /// 内联代码补全
 #[tauri::command]
@@ -554,40 +554,47 @@ pub(crate) async fn apply_replacements(
         // v1.0.509：必须逐段保留原换行符。此前用 `content.lines()` + `join("\n")`
         // 重建，会把整份 CRLF 文件改成 LF —— 一次「替换一行」就造成全文件 diff
         // （git 显示每行都改），在 Windows 项目上是破坏性副作用。
-        let mut changed = false;
-        let mut new_content = String::with_capacity(content.len());
-        for (idx, segment) in content.split_inclusive('\n').enumerate() {
-            let (body, terminator) = match segment.strip_suffix('\n') {
-                Some(without_lf) => match without_lf.strip_suffix('\r') {
-                    Some(without_crlf) => (without_crlf, "\r\n"),
-                    None => (without_lf, "\n"),
-                },
-                None => (segment, ""),
-            };
-            // items 的 line 是 1-based
-            match items.iter().find(|it| it.line as usize == idx + 1) {
-                // 安全检查：仅当行内容匹配 old_text 时才替换
-                // （防止文件在预览后被修改导致替换错误行）
-                Some(item) if body == item.old_text => {
-                    new_content.push_str(&item.new_text);
-                    new_content.push_str(terminator);
-                    changed = true;
-                }
-                _ => {
-                    new_content.push_str(body);
-                    new_content.push_str(terminator);
-                }
-            }
-        }
+        let (new_content, changed) = apply_line_replacements(&content, &items);
 
         if changed {
-            tokio::fs::write(&validated, &new_content)
+            // 编码往返一致（H2）：与 write_file_content 同口径，按磁盘原编码
+            // 重编码写回（上面 content_bytes 即本次读到的原字节）。此前直接写
+            // UTF-8 字符串，一次「替换一行」就把 GBK/UTF-16/BOM 文件整体转码。
+            let bytes = encode_gui_write_bytes(Some(&content_bytes), &new_content, &validated)?;
+            tokio::fs::write(&validated, &bytes)
                 .await
                 .map_err(|e| format!("写入文件失败 {}: {}", file_path, e))?;
             count += 1;
         }
     }
     Ok(count)
+}
+
+/// 按 1-based 行号精准替换（R3b-11），逐段保留原换行符（v1.0.509）。
+///
+/// 仅当行内容与 `old_text` 完全一致时才替换（防止预览后文件被修改导致
+/// 替换错误行）。返回 `(新内容, 是否发生替换)`。
+fn apply_line_replacements(content: &str, items: &[ReplacePreview]) -> (String, bool) {
+    let mut changed = false;
+    let mut new_content = String::with_capacity(content.len());
+    for (idx, segment) in content.split_inclusive('\n').enumerate() {
+        let (body, terminator) = match segment.strip_suffix('\n') {
+            Some(without_lf) => match without_lf.strip_suffix('\r') {
+                Some(without_crlf) => (without_crlf, "\r\n"),
+                None => (without_lf, "\n"),
+            },
+            None => (segment, ""),
+        };
+        match items.iter().find(|it| it.line as usize == idx + 1) {
+            Some(item) if body == item.old_text => {
+                new_content.push_str(&item.new_text);
+                changed = true;
+            }
+            _ => new_content.push_str(body),
+        }
+        new_content.push_str(terminator);
+    }
+    (new_content, changed)
 }
 
 /// 格式化文件
@@ -715,5 +722,88 @@ pub(crate) fn ext_to_prettier_parser(ext: &str) -> String {
         "ts" | "tsx" => "typescript".to_string(),
         "js" | "jsx" => "babel".to_string(),
         _ => "babel".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod apply_replacements_encoding_tests {
+    use super::apply_line_replacements;
+    use crate::dto::ReplacePreview;
+    use crate::{decode_file_content, encode_gui_write_bytes};
+    use std::path::Path;
+
+    fn replace_line(content: &str, line: u32, old_text: &str, new_text: &str) -> (String, bool) {
+        let items = vec![ReplacePreview {
+            file_path: "t".to_string(),
+            line,
+            old_text: old_text.to_string(),
+            new_text: new_text.to_string(),
+        }];
+        apply_line_replacements(content, &items)
+    }
+
+    /// GBK 文件替换一行后必须仍按 GBK 写回，且 CRLF 完整保留。
+    #[test]
+    fn gbk_replacement_roundtrip_keeps_encoding_and_crlf() {
+        let (original, _, had_errors) = encoding_rs::GBK.encode("echo 你好\r\necho 旧行\r\n");
+        assert!(!had_errors);
+        let content = decode_file_content(&original);
+        let (new_content, changed) = replace_line(&content, 2, "echo 旧行", "echo 新行");
+        assert!(changed);
+        let bytes =
+            encode_gui_write_bytes(Some(&original), &new_content, Path::new("a.bat")).unwrap();
+        assert!(
+            std::str::from_utf8(&bytes).is_err(),
+            "GBK 中文写回不应变成合法 UTF-8（否则一次替换即全文件转码）"
+        );
+        assert_eq!(decode_file_content(&bytes), "echo 你好\r\necho 新行\r\n");
+    }
+
+    /// UTF-16 LE（记事本「Unicode」）文件替换后 BOM 与字节序不得丢失。
+    #[test]
+    fn utf16_replacement_roundtrip_keeps_bom() {
+        let mut original = vec![0xFF, 0xFE];
+        for unit in "Write-Host 你好\r\nWrite-Host 旧行\r\n".encode_utf16() {
+            original.extend_from_slice(&unit.to_le_bytes());
+        }
+        let content = decode_file_content(&original);
+        let (new_content, changed) =
+            replace_line(&content, 2, "Write-Host 旧行", "Write-Host 新行");
+        assert!(changed);
+        let bytes =
+            encode_gui_write_bytes(Some(&original), &new_content, Path::new("a.ps1")).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE], "UTF-16 LE BOM 必须保留");
+        assert_eq!(
+            decode_file_content(&bytes),
+            "Write-Host 你好\r\nWrite-Host 新行\r\n"
+        );
+    }
+
+    /// 替换文本含原编码无法表示的字符时必须拒写（返回错误），不得写成实体。
+    #[test]
+    fn gbk_replacement_rejects_unrepresentable_chars() {
+        let (original, _, _) = encoding_rs::GBK.encode("echo 你好\r\n");
+        let content = decode_file_content(&original);
+        let (new_content, changed) = replace_line(&content, 1, "echo 你好", "echo 😀");
+        assert!(changed);
+        let err = encode_gui_write_bytes(Some(&original), &new_content, Path::new("a.bat"))
+            .expect_err("GBK 无法表示 emoji，必须拒写");
+        assert!(err.contains("UTF-8"), "错误须指导转 UTF-8: {err}");
+    }
+
+    /// 行内容不匹配（预览后文件被改）时不得替换、不得触发写回。
+    #[test]
+    fn mismatched_line_is_not_replaced() {
+        let (new_content, changed) = replace_line("行一\n行二\n", 2, "别的行", "新行");
+        assert!(!changed);
+        assert_eq!(new_content, "行一\n行二\n");
+    }
+
+    /// 无结尾换行的文件替换末行后不得被追加换行。
+    #[test]
+    fn last_line_without_newline_keeps_no_trailing_newline() {
+        let (new_content, changed) = replace_line("a\r\nb", 2, "b", "c");
+        assert!(changed);
+        assert_eq!(new_content, "a\r\nc");
     }
 }

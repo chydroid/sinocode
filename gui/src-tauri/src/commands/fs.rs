@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::commands::util::{get_project_root, validate_path_within_root, validate_rename_source};
 use crate::dto::*;
 use crate::state::PreviewServerHandle;
-use crate::{decode_file_content, AppState};
+use crate::{decode_file_content, encode_gui_write_bytes, AppState};
 
 /// 列出目录内容
 #[tauri::command]
@@ -307,7 +307,13 @@ pub(crate) async fn write_file_content(
     // IPC 直写都走这里）：「新建不覆盖」的守卫只在调用方语义是「新建」时
     // 由前端 FileTree 的 list_files 查重实现，不能在后端一刀切，否则保存
     // 已存在的文件会被误拒。
-    tokio::fs::write(&validated, &content)
+    // 编码往返一致（H2）：读侧 `decode_file_content` 支持 UTF-8 BOM / UTF-16 /
+    // GBK 等，写回必须按磁盘原编码重编码。此前直接写 UTF-8 字符串，GBK 的
+    // .bat/.cmd、UTF-16 的 .ps1、带 BOM 文件在 GUI 一保存就被静默转成
+    // UTF-8 无 BOM——原编辑器/解释器再按原编码打开就是乱码。
+    let original = tokio::fs::read(&validated).await.ok();
+    let bytes = encode_gui_write_bytes(original.as_deref(), &content, &validated)?;
+    tokio::fs::write(&validated, &bytes)
         .await
         .map_err(|e| format!("写入文件失败: {}", e))
 }
@@ -380,7 +386,11 @@ fn write_project_prompt(root: &Path, content: &str) -> std::io::Result<PathBuf> 
             Err(e) => return Err(e),
         }
     } else {
-        std::fs::write(&path, content)?;
+        // 与 write_file_content 同口径：覆盖既有本地覆盖文件时保留原编码/BOM。
+        let original = std::fs::read(&path).ok();
+        let bytes = encode_gui_write_bytes(original.as_deref(), content, &path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(&path, bytes)?;
     }
     Ok(path)
 }
@@ -1226,6 +1236,26 @@ mod project_prompt_tests {
             loaded.contains("PROJECT_PROMPT_MARKER_9F3C"),
             "保存的项目提示词必须被 core 指令加载器识别: {loaded}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 覆盖既有 GBK 本地覆盖文件时，保存不得把文件静默转成 UTF-8。
+    #[test]
+    fn overwriting_gbk_prompt_preserves_encoding() {
+        let root = temp_root("gbk-prompt");
+        let path = root.join(PROJECT_PROMPT_FALLBACK_FILE);
+        let (original, _, had_errors) = encoding_rs::GBK.encode("# 项目规则\r\n旧内容\r\n");
+        assert!(!had_errors);
+        std::fs::write(&path, &original).unwrap();
+
+        write_project_prompt(&root, "# 项目规则\r\n新内容\r\n").expect("保存 GBK 提示词");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            std::str::from_utf8(&bytes).is_err(),
+            "GBK 中文写回不应变成合法 UTF-8（否则已被静默转码）"
+        );
+        let prompt = read_project_prompt(&root).expect("读取提示词");
+        assert_eq!(prompt.content, "# 项目规则\r\n新内容\r\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

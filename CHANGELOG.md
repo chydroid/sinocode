@@ -1,3 +1,45 @@
+## [1.0.686] — 2026-12-25
+
+### 修复：GUI 编辑器保存 / 项目级查找替换 / 项目提示词保存把 GBK、UTF-16、带 BOM 文件静默转码为 UTF-8
+
+**根因**（第 31 轮全面审计坐实，详见 `docs/bug-audit-2026-12-25.md`）：GUI 读路径
+`decode_file_content`（`gui/src-tauri/src/lib.rs`）支持 UTF-8 BOM 剥离、UTF-16 LE/BE、
+GBK/Shift_JIS/Big5 兜底，但丢弃编码信息；三处写回点全部直接 `fs::write(path, content)`
+写 UTF-8 字符串——
+
+1. `commands/fs.rs::write_file_content`（编辑器 Ctrl+S / 全部保存 / 格式化写回，`write_file` 转发同路径）；
+2. `commands/editor.rs::apply_replacements`（项目级查找替换「应用」，v1.0.509 修了 CRLF 保留但编码仍丢）；
+3. `commands/fs.rs::write_project_prompt`（设置页保存项目提示词，覆盖既有本地覆盖文件）。
+
+于是 GBK `.bat/.cmd`（本项目 CLI `write_file` 新建 .bat 默认就是 GBK）在 GUI 一保存即变
+UTF-8 无 BOM，`cmd.exe` 按 ANSI 解码 → 中文乱码；记事本「Unicode」另存的 UTF-16 `.ps1`
+保存后 BOM 与字节序全丢；带 UTF-8 BOM 的文件保存后 BOM 被剥离（PowerShell 5.1 对无 BOM
+UTF-8 中文按 ANSI 解码，v1.0.543 段有同型事故）。tools 侧模型编辑链路 2026-11-21 已按
+「编码往返一致（H2）」修复（`decode_with_encoding` + `encode_with_encoding`），GUI 人肉
+编辑链路一直漏网。
+
+**修复**：`lib.rs` 新增 GUI 写回编码层（与读侧口径对称）：`detect_write_encoding`
+（UTF-16 BOM 优先，其余复用 `sinocode_tools::decode_with_encoding`）、
+`encode_for_gui_write`（UTF-16 用 `encode_utf16` + 原 BOM 编回）、统一入口
+`encode_gui_write_bytes`——写回前重读磁盘原字节探测编码，按原编码 + BOM 重编码；
+原编码无法无损表示新内容时**报错拒写**（提示转 UTF-8），绝不静默写成 `&#NNNN;` 实体；
+新建文件保持既往 UTF-8 无 BOM。三处写回点全部改走该入口。`apply_replacements` 的
+逐行替换循环收口为 `apply_line_replacements` 纯函数（1-based 行号 + old_text 全行
+匹配守卫 + 逐段保留 CRLF/LF/无结尾换行，逻辑不变），生产与测试共用。
+
+**回归**（16 个断言场景，全部走生产函数）：`gui_write_encoding_tests` 6 项
+（GBK 往返仍为 GBK、UTF-16 LE/BE BOM 保留、UTF-8 BOM 保留、纯 UTF-8/新建仍
+UTF-8 无 BOM、GBK 拒写 emoji、CRLF/无结尾换行不被改写）；
+`apply_replacements_encoding_tests` 5 项（GBK/UTF-16 替换往返、不可编码字符拒写、
+行不匹配不替换、末行无换行不追加）；`project_prompt_tests` 新增
+`overwriting_gbk_prompt_preserves_encoding`。
+
+**验证**：`cargo check -p sinocode-gui --all-targets` 通过；`cargo test -p sinocode-gui`
+190 passed / 0 failed；`cargo fmt --all -- --check` 通过；`check-wiring.ps1` 201 条契约
+全绿、零引用棘轮 28/28 无新增；`pwsh ./scripts/preflight.ps1`（含 WSL Linux clippy）与
+前端 typecheck/test 见发布质量门。GUI crate 按 CI 口径不在 clippy 矩阵内
+（`--exclude sinocode-gui`），本次改动未触碰其它 crate。
+
 ## [1.0.685] — 2026-12-25
 
 ### 修复：TUI / REPL / GUI 自动更新全失效（本机 MITM 代理证书不被信任 + 失败静默吞掉）
