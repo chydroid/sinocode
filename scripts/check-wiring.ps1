@@ -1012,6 +1012,22 @@ $contracts = @(
     @{
         id = 'repl-paste-aware-enter'; needle = 'PasteAwareEnter::new'; minHits = 1
         note = 'Windows REPL 必须把 Enter 绑到 PasteAwareEnter；删掉绑定 = 粘贴文本里的换行逐行提交'
+    },
+    @{
+        id = 'subagent-manager-router'; needle = 'SubagentManager::with_router('; minFiles = 5
+        note = '五处生产装配点（TUI/REPL setup/batch status/GUI state/fork worker）都必须 with_router 携带路由器；退回 new() = 子代理推理丢路由/前缀剥离/failover（2026-12-25 审计 A）'
+    },
+    @{
+        id = 'subagent-fork-project-root-env'; needle = '.env("SINOCODE_PROJECT_ROOT"'; minHits = 1
+        note = 'fork 派生 worker 必须把父 executor 工作目录经环境变量传给子进程；缺它 worker 会退回进程 cwd（2026-12-25 审计 B2）'
+    },
+    @{
+        id = 'subagent-worker-project-root-resolve'; needle = 'crate::absolutize_project_dir(&crate::resolve_project_dir('; minHits = 1
+        note = 'fork worker 项目根必须走主入口同款 resolve+absolutize（SINOCODE_PROJECT_ROOT > cwd）；退回 config.general.project_root 会跑去 GUI 上次打开的项目（2026-12-25 审计 B1）'
+    },
+    @{
+        id = 'server-permission-rules-loading'; needle = 'load_server_permission_rules('; minHits = 3
+        note = 'server 权限规则加载函数须同时被启动装配与热重载调用（定义+两处调用）；退回 Default::default() = CLI /permissions 与项目 settings.json 对 server 全部失效（2026-12-25 审计 C3/C4）'
     }
 )
 

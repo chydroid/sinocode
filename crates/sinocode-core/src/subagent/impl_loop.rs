@@ -100,9 +100,14 @@ impl SubagentManager {
 
         // ── 3. 构造子进程命令 ──
         let mut cmd = tokio::process::Command::new(&worker_path);
+        // fork worker 的项目根必须与父会话一致：worker 侧刻意不读
+        // config.general.project_root（GUI「上次打开的项目」状态），
+        // 靠这个环境变量把父 executor 的工作目录传过去。
+        let worker_project_root = self.executor.context().working_dir.clone();
         cmd.arg("subagent-worker")
             .arg(&config_path)
             .arg(task)
+            .env("SINOCODE_PROJECT_ROOT", &worker_project_root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

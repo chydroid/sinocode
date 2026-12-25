@@ -800,9 +800,13 @@ impl ReplSession {
 
         // v1.0.405：批量任务同样注入子代理管理器。clone_isolated 共享注册表，
         // run_subagents_parallel 已由主 ReplSession 注册，此处仅绑定管理器。
-        let subagent_manager = Arc::new(SubagentManager::new(
+        // batch_router 随后会 move 进 EngineSpec，须先 fork 一份给子代理，
+        // 否则子代理推理退回固定 provider 非流式（无路由/前缀剥离/failover）。
+        let subagent_router = sinocode_core::fork_router(&batch_router, None);
+        let subagent_manager = Arc::new(SubagentManager::with_router(
             provider.clone(),
             task_executor.clone(),
+            subagent_router,
         ));
 
         // 创建 AgentLoop

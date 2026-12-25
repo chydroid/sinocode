@@ -1,3 +1,63 @@
+## [1.0.687] — 2026-12-25
+
+### 修复：子代理五处装配点丢路由器 + fork worker 项目根/审批口径分裂 + server 权限装配三处错误（第 32 轮审计）
+
+**根因**（详见 `docs/bug-audit-2026-12-25-r2.md`，基线 eeedff98 / v1.0.686）：
+
+**A 组（5 处，中）**：`SubagentManager::new()` 不带路由器，子代理推理
+（`subagent/impl_loop.rs::run_subagent_inference`）退回固定 provider 的**非流式
+chat()**——无流式聚合（长输出读超时）、无「模型→提供商」路由与 `provider/` 前缀
+剥离（v1.0.556 修好的线上 404 形态在这些入口原样复发）、无 failover。TUI 主路径
+早已 `with_router + fork_router`，但 REPL `setup.rs:322`（收了 router 参数却没
+用）、`/batch` `status.rs:803`、GUI 启动 `state.rs:549`、GUI 热重载 `state.rs:1366`、
+fork worker `subagent_worker.rs:66` 五处仍用 `new()`。全部改为
+`with_router(..., fork_router(&router, None))`；`provider_factory::BuiltRuntime`
+增 `router` 字段（本就构建了 router 只是没暴露）；status.rs 在 `batch_router`
+move 进 EngineSpec 前先 fork 一份。生产侧 `SubagentManager::new(` 已零调用。
+
+**B 组（fork worker，高）**：① `subagent_worker.rs:46-51` 用
+`config.general.project_root`（GUI「上次打开的项目」持久化状态）当项目根且未
+absolutize——父会话在项目 X，fork 子代理却跑去 GUI 上次打开的项目 Y 改文件；改走
+主入口同款 `absolutize_project_dir(resolve_project_dir(None, env))`。② 父进程
+`run_agent_loop_fork` 补 `.env("SINOCODE_PROJECT_ROOT", executor.working_dir)`
+把工作目录传给子进程（Fork 当前仅 SDK/集成测试可达，属边界防御）。③
+`provider_factory.rs` executor `skip_approval: true` 短路整个审批门（用户 ask
+规则、recommended 档 Dangerous 审批在 worker 里全部无条件放行），且
+permission_mode/阈值/空闲超时/命令白名单全部硬编码；`create_executor` 签名对齐
+`runtime.rs` 标准口径（`agent_cfg + allowed_commands`），`skip_approval=false`
+（worker 无审批 UI，Ask 档由 executor 返回 RequiresApproval fail-closed），其余
+全部读配置、空串 mode 回落 recommended。不动 SubagentManager 内部审批语义
+（§9.54）与 script store 持久化（§9.55 S5）。
+
+**C 组（server，高/中/低）**：① `main.rs:330`
+`skip_approval: config.agent.auto_approve_low_risk` 把「阈值收紧到 Medium」开关
+误接成「跳过审批门」，该开关默认 true → 默认部署下所有 requires_approval 工具
+无条件 Allow，chat.rs 自动拒绝泵形同虚设；改恒 false。② `:337` 空闲超时硬编码
+28800 → 读 `config.agent.command_idle_timeout_secs`。③ `:358`
+`permission_rules: Default::default()` 恒空表——`/permissions` 用户级规则与项目级
+settings.json 对 server 全部失效（GUI 2026-10-26 修过同型）；抽
+`load_server_permission_rules` 走 `permission_io::load_permission_rules`（与 GUI
+同款），ToolContext 装配抽 `build_tool_context` 供启动与测试共用。④ 热重载
+`apply_hot_reload_config` 补 4d：经 `permission_rules_handle()` 按新根重新加载
+规则（`with_working_dir` 共享 rules Arc，写句柄即生效）。
+
+**回归**：core `test_subagent_manager_router_wiring_changes_inference_path`
+（有/无 router 前缀剥离行为差异 + derive 继承）；CLI provider_factory 3 项
+（审批口径来自配置 / 覆盖值透传+空串回落 / 项目根解析与主入口一致）；server
+`test_tool_context_approval_and_rules_come_from_config`、
+`test_hot_reload_refreshes_permission_rules_from_new_root`。接线契约新增 4 条：
+`subagent-manager-router`（minFiles=5）、`subagent-fork-project-root-env`、
+`subagent-worker-project-root-resolve`、`server-permission-rules-loading`
+（minHits=3）。
+
+**验证**：`cargo check -p sinocode-cli -p sinocode-server` / `-p sinocode-gui`
+通过；`cargo test -p sinocode-server` 63 passed、`-p sinocode-cli --bin sinocode`
+827 passed、`-p sinocode-core --lib subagent` 137 passed、
+`--test subagent_fork_test` 5 passed、`-p sinocode-gui` 190 passed，全部 0 failed；
+`cargo fmt --all -- --check` 通过；`check-wiring.ps1` 205 条契约全绿、零引用棘轮
+28/28 无新增；`pwsh ./scripts/preflight.ps1`（含 WSL Linux clippy）与全量回归见
+发布质量门。
+
 ## [1.0.686] — 2026-12-25
 
 ### 修复：GUI 编辑器保存 / 项目级查找替换 / 项目提示词保存把 GBK、UTF-16、带 BOM 文件静默转码为 UTF-8

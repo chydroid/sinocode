@@ -120,6 +120,76 @@ async fn auth_middleware(
     Ok(next.run(request).await)
 }
 
+/// 加载服务端权限规则：用户级 `~/.sinocode/permissions.json` + 项目级 `settings.json`
+///
+/// 与 CLI / GUI 共用 `sinocode_tools::permission_io`，三个入口对同一份规则表
+/// 得出一致判定。启动装配与配置热重载都走这里，避免两处口径分裂。
+fn load_server_permission_rules(project_root: &str) -> sinocode_tools::types::PermissionRules {
+    sinocode_tools::permission_io::load_permission_rules(
+        dirs::home_dir()
+            .map(|h| h.join(".sinocode").join("permissions.json"))
+            .as_deref(),
+        Some(std::path::Path::new(project_root)),
+    )
+}
+
+/// 装配服务端 ToolContext（启动路径与回归测试共用同一实现）。
+///
+/// 审批口径与 CLI / GUI 一致：`skip_approval=false`，模式/阈值/命令白名单/
+/// 空闲超时全部来自 `config.agent` / `config.general`，权限规则从磁盘加载。
+fn build_tool_context(
+    config: &SinoCodeConfig,
+    project_root: &str,
+    plugin_runtime: Arc<RwLock<PluginRuntime>>,
+) -> ToolContext {
+    ToolContext {
+        working_dir: project_root.to_string(),
+        plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
+        // auto_approve_low_risk 是「阈值收紧到 Medium」的开关，不是「跳过审批」。
+        // 误接成 skip_approval 会让默认配置下所有 requires_approval 工具无条件
+        // Allow，chat.rs 的自动拒绝泵形同虚设。server 无审批 UI，Ask 档由
+        // executor 返回 RequiresApproval fail-closed。
+        skip_approval: false,
+        permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
+        // 与 permission_mode 同源：脚本内嵌套调用按宿主同一阈值判定审批（S1）
+        auto_approve_low_risk: Arc::new(std::sync::RwLock::new(config.agent.auto_approve_low_risk)),
+        timeout_ms: 30_000,
+        max_file_read_size: 10 * 1024 * 1024,
+        command_timeout_secs: 120,
+        command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(
+            config.agent.command_idle_timeout_secs,
+        )),
+        default_shell: Arc::new(std::sync::RwLock::new(
+            sinocode_tools::types::ShellKind::from_config(&config.agent.default_shell),
+        )),
+        os_sandbox_config: None,
+        checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
+        session_history_searcher: None,
+        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(plugin_runtime))),
+        output_callback: Arc::new(std::sync::RwLock::new(None)),
+        allowed_commands: if config.general.allowed_commands.is_empty() {
+            None
+        } else {
+            Some(config.general.allowed_commands.clone())
+        },
+        allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
+        session_allowed_commands: Arc::new(
+            std::sync::RwLock::new(std::collections::HashSet::new()),
+        ),
+        tool_timeouts: Default::default(),
+        permission_rules: load_server_permission_rules(project_root),
+        protected_files: Default::default(),
+        runtime_overrides: Default::default(),
+        // v1.0.437：路径白名单（用户逐条确认，默认空）
+        path_allowlist: Default::default(),
+        current_tool_name: Default::default(),
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        stdin_request_tx: None,
+        file_fingerprints: Default::default(),
+        lsp: config.lsp.clone(),
+    }
+}
+
 /// 将热重载后的配置应用到全部派生组件。
 ///
 /// 抽成独立函数以便回归测试直接驱动（审计 #6）：refresh 顺序为
@@ -227,6 +297,16 @@ async fn apply_hot_reload_config(
         );
     }
 
+    // 4d. 权限规则随新根重新加载：`/permissions` 写入的用户级规则与项目级
+    // settings.json 的 deny/ask/allow 都必须热生效，否则改了等于没改。
+    // with_working_dir 共享同一个 rules Arc，故放在 4c 之后仍写得到当前 executor。
+    {
+        let rules_handle = current_executor.permission_rules_handle();
+        *rules_handle.write().unwrap_or_else(|e| e.into_inner()) =
+            load_server_permission_rules(&reload_project_root);
+        tracing::info!("配置热重载：permission_rules 已按新根重新加载");
+    }
+
     // R13-F16: 5. 重建 plugin_runtime（hooks/skills/commands 改动需热重载生效）
     // R13-DEEP-011: 在锁外构建新的 PluginRuntime，避免写锁持有跨
     // reload().await 阻塞所有 plugin_runtime 读请求（如 chat hook 执行）。
@@ -324,48 +404,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let tool_context = ToolContext {
-        working_dir: project_root.clone(),
-        plan_mode: Arc::new(std::sync::RwLock::new(config.agent.plan_mode)),
-        skip_approval: config.agent.auto_approve_low_risk,
-        permission_mode: Arc::new(std::sync::RwLock::new(config.agent.permission_mode.clone())),
-        // 与 permission_mode 同源：脚本内嵌套调用按宿主同一阈值判定审批（S1）
-        auto_approve_low_risk: Arc::new(std::sync::RwLock::new(config.agent.auto_approve_low_risk)),
-        timeout_ms: 30_000,
-        max_file_read_size: 10 * 1024 * 1024,
-        command_timeout_secs: 120,
-        command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(28_800)),
-        default_shell: Arc::new(std::sync::RwLock::new(
-            sinocode_tools::types::ShellKind::from_config(&config.agent.default_shell),
-        )),
-        os_sandbox_config: None,
-        checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
-        session_history_searcher: None,
-        skill_loader: Some(Arc::new(PluginRuntimeSkillLoader::new(
-            plugin_runtime.clone(),
-        ))),
-        output_callback: Arc::new(std::sync::RwLock::new(None)),
-        allowed_commands: if config.general.allowed_commands.is_empty() {
-            None
-        } else {
-            Some(config.general.allowed_commands.clone())
-        },
-        allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
-        session_allowed_commands: Arc::new(
-            std::sync::RwLock::new(std::collections::HashSet::new()),
-        ),
-        tool_timeouts: Default::default(),
-        permission_rules: Default::default(),
-        protected_files: Default::default(),
-        runtime_overrides: Default::default(),
-        // v1.0.437：路径白名单（用户逐条确认，默认空）
-        path_allowlist: Default::default(),
-        current_tool_name: Default::default(),
-        cancellation_token: tokio_util::sync::CancellationToken::new(),
-        stdin_request_tx: None,
-        file_fingerprints: Default::default(),
-        lsp: config.lsp.clone(),
-    };
+    let tool_context = build_tool_context(&config, &project_root, plugin_runtime.clone());
     let mut executor = ToolExecutor::new_with_policy(
         registry,
         tool_context,
@@ -1394,6 +1433,98 @@ mod tests {
             allowed.contains(&new_root),
             "热重载后沙箱白名单应指向新根，实际: {:?}",
             allowed
+        );
+    }
+
+    /// 回归（2026-12-25 审计 C1/C2/C3）：服务端 ToolContext 装配不得把
+    /// auto_approve_low_risk 误接成 skip_approval（默认 true 会让所有
+    /// requires_approval 工具无条件放行）；空闲超时须读配置；权限规则须从
+    /// 项目级 settings.json 加载，而不是恒为空表。
+    #[test]
+    fn test_tool_context_approval_and_rules_come_from_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".sinocode")).unwrap();
+        std::fs::write(
+            root.join(".sinocode").join("settings.json"),
+            r#"{"permissions": {"deny": ["edit_file"]}}"#,
+        )
+        .unwrap();
+
+        let mut config = sinocode_core::SinoCodeConfig::default();
+        assert!(
+            config.agent.auto_approve_low_risk,
+            "默认配置该开关为 true——正是旧 bug 全量放行的触发条件"
+        );
+        config.agent.command_idle_timeout_secs = 600;
+
+        let plugin_runtime = Arc::new(RwLock::new(
+            sinocode_plugins::runtime::PluginRuntime::empty(root.to_path_buf()),
+        ));
+        let ctx = build_tool_context(&config, &root.to_string_lossy(), plugin_runtime);
+
+        assert!(
+            !ctx.skip_approval,
+            "auto_approve_low_risk 是阈值开关，不得短路审批门"
+        );
+        assert_eq!(
+            *ctx.command_idle_timeout_secs
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+            600,
+            "命令空闲超时须读 config.agent，不得硬编码 28800"
+        );
+        assert!(
+            ctx.permission_rules
+                .deny
+                .iter()
+                .any(|r| r.contains("edit_file")),
+            "项目级 settings.json 的 deny 规则必须加载，实际: {:?}",
+            ctx.permission_rules.deny
+        );
+    }
+
+    /// 回归（2026-12-25 审计 C4）：热重载改 project_root 后，permission_rules
+    /// 必须按新根重新加载（with_working_dir 共享 rules Arc，句柄写入即生效）。
+    #[tokio::test]
+    async fn test_hot_reload_refreshes_permission_rules_from_new_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_root = tmp.path().join("ruled-project");
+        std::fs::create_dir_all(new_root.join(".sinocode")).unwrap();
+        std::fs::write(
+            new_root.join(".sinocode").join("settings.json"),
+            r#"{"permissions": {"deny": ["run_command"]}}"#,
+        )
+        .unwrap();
+
+        let state = make_test_state();
+        {
+            let executor = state.executor.read().await;
+            let rules = executor
+                .permission_rules_handle()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            assert!(
+                !rules.deny.iter().any(|r| r.contains("run_command")),
+                "前提：旧根不含该 deny 规则"
+            );
+        }
+
+        let mut new_config = state.config.read().await.clone();
+        new_config.general.project_root = Some(new_root.to_string_lossy().into_owned());
+        apply_hot_reload_config(&state, &new_config, ".").await;
+
+        let executor = state.executor.read().await;
+        let rules = executor
+            .permission_rules_handle()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(
+            rules.deny.iter().any(|r| r.contains("run_command")),
+            "热重载后必须加载新根 settings.json 的 deny 规则，实际: {:?}",
+            rules.deny
         );
     }
 }

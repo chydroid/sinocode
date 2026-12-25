@@ -546,7 +546,11 @@ impl AppState {
             let default_provider_name = router.default_provider_name();
             if let Some(name) = default_provider_name {
                 if let Some(provider) = router.get_provider(name) {
-                    let manager = SubagentManager::new(provider.clone(), executor.clone());
+                    let manager = SubagentManager::with_router(
+                        provider.clone(),
+                        executor.clone(),
+                        sinocode_core::fork_router(&router, None),
+                    );
                     tracing::info!("子代理管理器已初始化（provider: {}）", name);
                     Some(Arc::new(manager))
                 } else {
@@ -1363,7 +1367,11 @@ impl AppState {
             let default_provider_name = router.default_provider_name();
             if let Some(name) = default_provider_name {
                 if let Some(provider) = router.get_provider(name) {
-                    let manager = SubagentManager::new(provider.clone(), self.executor.clone());
+                    let manager = SubagentManager::with_router(
+                        provider.clone(),
+                        self.executor.clone(),
+                        sinocode_core::fork_router(&router, None),
+                    );
                     tracing::info!("子代理管理器已重建（provider: {}）", name);
                     Some(Arc::new(manager))
                 } else {

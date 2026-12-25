@@ -44,11 +44,14 @@ pub async fn run_worker(config_path: PathBuf, task: String) -> Result<u8> {
 
     // ── 加载 SinoCodeConfig 并构建 provider/executor ──
     let cc_config = load_config();
-    let project_dir = cc_config
-        .general
-        .project_root
-        .clone()
-        .unwrap_or_else(|| ".".to_string());
+    // 与主入口同一优先级：父进程注入的 SINOCODE_PROJECT_ROOT > 进程 cwd。
+    // 刻意不读 config.general.project_root（GUI「上次打开的项目」持久化状态），
+    // 否则 fork 出的子代理会跑去别的项目改文件；absolutize 保证绝对路径 +
+    // 剥 Windows `\\?\` 前缀，与主会话的路径/沙箱判定同坐标系。
+    let project_dir = crate::absolutize_project_dir(&crate::resolve_project_dir(
+        None,
+        std::env::var("SINOCODE_PROJECT_ROOT").ok(),
+    ));
     let model_hint = cc_config.general.default_model.clone();
     let oss = false;
 
@@ -63,7 +66,11 @@ pub async fn run_worker(config_path: PathBuf, task: String) -> Result<u8> {
         task.len()
     );
 
-    let manager = SubagentManager::new(runtime.provider.clone(), runtime.executor.clone());
+    let manager = SubagentManager::with_router(
+        runtime.provider.clone(),
+        runtime.executor.clone(),
+        sinocode_core::fork_router(&runtime.router, None),
+    );
     let result = manager.execute(config, task).await;
 
     // ── 清理临时配置文件 ──

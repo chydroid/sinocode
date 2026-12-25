@@ -1821,3 +1821,107 @@ fn test_subagent_prompt_cache_key_inherited_by_derived_manager() {
         "执行副本必须继承父会话缓存路由键，否则子代理每轮推理冷启动"
     );
 }
+
+/// 2026-12-25 审计（A）回归：生产装配点必须用 `with_router` 携带路由器。
+///
+/// `new()` 构造的 manager 无路由器，推理退回固定 provider 的非流式 chat()：
+/// 无流式聚合、无「模型→提供商」路由与前缀剥离、无 failover。CLI REPL /
+/// batch / GUI（启动+热重载）/ fork worker 五处装配点曾全部用 `new()`。
+/// 这里断言两条链路的行为差异 + 执行副本继承路由器，装配点本身由
+/// check-wiring 的 `subagent-manager-router` 契约防回退。
+#[tokio::test]
+async fn test_subagent_manager_router_wiring_changes_inference_path() {
+    use sinocode_models::router::ModelRouter;
+
+    struct RecordingProvider {
+        config: ProviderConfig,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for RecordingProvider {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<ChatResponse> {
+            self.seen.lock().unwrap().push(request.model.clone());
+            Ok(ChatResponse {
+                capture: Default::default(),
+                id: "rec-id".to_string(),
+                model: request.model.clone(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("ok"),
+                    finish_reason: "stop".to_string(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        fn config(&self) -> &ProviderConfig {
+            &self.config
+        }
+    }
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(RecordingProvider {
+        config: ProviderConfig {
+            default_model: "auto/hy4free".to_string(),
+            available_models: vec!["auto/hy4free".to_string()],
+            ..ProviderConfig::openai("mock-key")
+        },
+        seen: seen.clone(),
+    });
+    let dyn_provider: Arc<dyn ModelProvider> = provider.clone();
+    let mut router = ModelRouter::new();
+    router.add_provider("magpie", dyn_provider.clone(), None);
+    router.set_default_provider("magpie");
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, ToolContext::default()));
+
+    // 无路由器（旧装配）：带 provider/ 前缀的模型名原样发出（线上 404 形态）
+    let bare = SubagentManager::new(dyn_provider.clone(), executor.clone());
+    assert!(bare.router.is_none());
+    let req = ChatRequest::new(
+        "magpie/auto/hy4free",
+        vec![ChatMessage::user("只读任务：回答 ok")],
+    );
+    let _ = bare
+        .run_subagent_inference(req, "sub-bare", 0)
+        .await
+        .expect("固定 provider 直连应成功");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        ["magpie/auto/hy4free"],
+        "无路由器时前缀原样透传——这正是必须补 with_router 的原因"
+    );
+    seen.lock().unwrap().clear();
+
+    // 有路由器（修复后装配）：前缀在路由层剥掉，发出的请求是裸名
+    let wired =
+        SubagentManager::with_router(dyn_provider.clone(), executor.clone(), router.clone());
+    assert!(wired.router.is_some());
+    let req = ChatRequest::new(
+        "magpie/auto/hy4free",
+        vec![ChatMessage::user("只读任务：回答 ok")],
+    );
+    let _ = wired
+        .run_subagent_inference(req, "sub-wired", 0)
+        .await
+        .expect("路由链路应成功");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        ["auto/hy4free"],
+        "with_router 装配必须走路由链路（含前缀剥离）"
+    );
+
+    // 执行副本（derive_with_router(None)）必须继承路由器，否则装配了也白装
+    let derived = wired.derive_with_router(None);
+    assert!(
+        derived.router.is_some(),
+        "执行副本必须继承 with_router 注入的路由器"
+    );
+}

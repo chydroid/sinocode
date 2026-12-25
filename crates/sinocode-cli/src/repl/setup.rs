@@ -319,7 +319,11 @@ impl ReplSession {
         if let Err(e) = executor.registry().register_subagent_tools() {
             tracing::warn!("子代理工具注册失败: {}", e);
         }
-        let manager = SubagentManager::new(provider, executor.clone());
+        let manager = SubagentManager::with_router(
+            provider,
+            executor.clone(),
+            sinocode_core::fork_router(router, None),
+        );
 
         // v1.0.425：创建时即按 effort 解析并发度，而不是等用户切档位才生效
         if let Some(level) = effort {
