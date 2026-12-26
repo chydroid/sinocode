@@ -524,10 +524,44 @@ export function parseAskUserArgs(
   return { question, options, kind, placeholder, submissionSchema, timeoutSecs };
 }
 
+/// 判断持久化消息是否为引擎注入的 user 消息（不是用户真实输入）。
+///
+/// 与 core `is_agent_injected_user_message` 同源双轨：
+/// 1. 新数据按 `name === "agent-injected"` 标记（ChatMessage::user_injected 写入，
+///    随会话持久化，map_session_messages 透传）；
+/// 2. 旧会话存量消息无标记，按已知注入文本前缀兜底（与 AgentLoop::is_agent_hint 同表）。
+///
+/// 注入消息不渲染成用户气泡、不计入轮次编号：否则无事件流会话（rewind 后
+/// events 置空、老会话）恢复时，续跑护栏/守卫提示会被当作用户输入展示，
+/// 且 roundIndexByRenderIndex 整体错位——回退按钮把错误轮次传给后端。
+export function isAgentInjectedMessage(m: SessionMessage): boolean {
+  if (m.role !== "user") return false;
+  if (m.name === "agent-injected") return true;
+  const t = m.content.trim();
+  return (
+    t.startsWith("（系统提示）") ||
+    t.startsWith("(系统提示)") ||
+    t.startsWith("[系统提示") ||
+    t.startsWith("进度检查：") ||
+    t.startsWith("请继续当前任务") ||
+    t.startsWith("你已达到最大迭代次数") ||
+    t.startsWith("【Task Gate】") ||
+    t.startsWith("【Goal Gate】") ||
+    t.startsWith("[分支摘要]") ||
+    t.startsWith("<prepare-next-turn-context>") ||
+    t.startsWith("[Text Loop Recovery]") ||
+    t.startsWith("=== 原始用户任务目标 ===") ||
+    t.startsWith("<system-reminder>")
+  );
+}
+
 export function displayItemsFromMessages(
   messages: SessionMessage[]
 ): ChatDisplayItem[] {
-  const items: ChatDisplayItem[] = messages
+  // 注入消息（agent-injected / 旧数据文本前缀）不是用户输入：剔除后再装配，
+  // 避免渲染成用户气泡并污染轮次编号与「最后一条用户消息」定位。
+  const visibleMessages = messages.filter((m) => !isAgentInjectedMessage(m));
+  const items: ChatDisplayItem[] = visibleMessages
     .filter((m) => m.content.trim().length > 0)
     .map((m): ChatDisplayItem => {
       const messageId = m.id ?? undefined;
@@ -540,8 +574,8 @@ export function displayItemsFromMessages(
   // 后端剥离（v1.0.160 误伤），导致总结退化成普通消息——分隔线/标题/卡片全部丢失。
   // v1.0.313：仅「真正的收尾总结」才注入；阶段性小结（仍要继续动手）不注入。
   // v1.0.315：同时检查「选择性完成」门控。
-  const lastUserMsgIdx = messages.map((m) => m.role).lastIndexOf("user");
-  const hadToolCalls = messages.some(
+  const lastUserMsgIdx = visibleMessages.map((m) => m.role).lastIndexOf("user");
+  const hadToolCalls = visibleMessages.some(
     (m, i) =>
       Array.isArray(m.toolCalls) &&
       m.toolCalls.length > 0 &&
@@ -615,7 +649,11 @@ export function backfillOriginalTimestamps(
     return changed ? out : items;
   }
   const userMsgs = (messages || []).filter(
-    (m) => m.role === "user" && m.content.trim().length > 0 && Boolean(m.timestamp)
+    (m) =>
+      m.role === "user" &&
+      !isAgentInjectedMessage(m) &&
+      m.content.trim().length > 0 &&
+      Boolean(m.timestamp)
   );
   const asstMsgs = (messages || []).filter(
     (m) => m.role === "assistant" && Boolean(m.timestamp)

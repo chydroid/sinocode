@@ -395,6 +395,55 @@ describe("displayItemsFromMessages", () => {
     const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
     expect(last.content.trimStart().startsWith("<summary-start>")).toBe(false);
   });
+
+  // v1.0.688：无事件流会话（rewind 后 events 置空、老会话）恢复走本路径时，
+  // 引擎注入的 user 消息（agent-injected 标记 / 旧数据文本前缀）不得渲染成
+  // 用户气泡，否则 roundIndexByRenderIndex 错位、回退按钮传错轮次。
+  it("agent-injected 标记的注入 user 消息不渲染成用户气泡", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("原始任务"),
+      makeAssistantMsg("已完成"),
+      makeUserMsg("继续"),
+      { ...makeUserMsg("【Task Gate】请复核后继续"), name: "agent-injected" },
+    ]);
+    expect(items).toHaveLength(3);
+    expect(items.filter((it) => it.type === "user").map((it) => it.content)).toEqual([
+      "原始任务",
+      "继续",
+    ]);
+  });
+
+  it("旧数据无标记时按注入文本前缀兜底过滤（is_agent_hint 同表）", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("真实任务"),
+      makeUserMsg("（系统提示）上下文即将耗尽"),
+      makeUserMsg("<system-reminder>压缩续行提醒</system-reminder>"),
+      makeUserMsg("请继续当前任务，不要重复已完成的步骤"),
+      makeAssistantMsg("收到"),
+    ]);
+    expect(items.filter((it) => it.type === "user").map((it) => it.content)).toEqual([
+      "真实任务",
+    ]);
+  });
+
+  it("name 非 agent-injected 的 user 消息（如 fewshot 以外的具名消息）不受影响", () => {
+    const items = displayItemsFromMessages([
+      { ...makeUserMsg("用户输入"), name: "someone" },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0].type).toBe("user");
+  });
+
+  it("注入消息位于末尾时不影响终态总结判定（最后一条用户消息定位不被污染）", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("修复登录 bug"),
+      { ...makeAssistantMsg(""), toolCalls: [{ name: "read_file" }] },
+      makeAssistantMsg("## 任务完成\n已修复登录 bug"),
+      { ...makeUserMsg("你已达到最大迭代次数，请总结当前进度"), name: "agent-injected" },
+    ]);
+    const last = items[items.length - 1] as Extract<ChatDisplayItem, { type: "assistant" }>;
+    expect(last.content.trimStart().startsWith("<summary-start>")).toBe(true);
+  });
 });
 
 // ============================================================================
@@ -2217,6 +2266,38 @@ describe("backfillOriginalTimestamps", () => {
       },
     ];
     expect(backfillOriginalTimestamps([], messages)).toEqual([]);
+  });
+
+  it("v1.0.688：agent-injected 注入消息不进入 user 时间匹配池", () => {
+    // 事件重建出的 user 项缺时间；messages 里混有注入消息。
+    // 旧实现按序兜底会把注入消息的时间/稳定 id 错配给真实用户气泡。
+    const items: ChatDisplayItem[] = [
+      { type: "user", content: "真实任务" },
+    ];
+    const messages: SessionMessage[] = [
+      {
+        role: "user",
+        content: "【Task Gate】请复核后继续",
+        name: "agent-injected",
+        id: "inj-1",
+        timestamp: "2026-07-02T11:00:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+      {
+        role: "user",
+        content: "真实任务",
+        id: "real-1",
+        timestamp: "2026-07-02T10:00:00Z",
+        model: null,
+        tokensUsed: null,
+        toolCalls: null,
+      },
+    ];
+    const out = backfillOriginalTimestamps(items, messages);
+    expect((out[0] as { timestamp?: string }).timestamp).toBe("2026-07-02T10:00:00Z");
+    expect((out[0] as { messageId?: string }).messageId).toBe("real-1");
   });
 
   it("没有可用 user 项时保留 tool_call 等非时间项不受影响", () => {

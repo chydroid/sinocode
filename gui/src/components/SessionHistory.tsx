@@ -19,6 +19,7 @@ import {
 } from "react-icons/fi";
 import { useSessions } from "../hooks/useSessions";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { isAgentInjectedMessage } from "../utils/chatTransformers";
 import type { SessionMetadata, SessionDetail } from "../types";
 
 /// 后端会话状态（Rust Debug 名，如 `Running`/`Completed`）→ 历史面板展示语义。
@@ -116,8 +117,10 @@ export const SessionPreview = memo(function SessionPreview({
     );
   }
 
-  // 最近 5 条消息
-  const recentMessages = detail.messages.slice(-5);
+  // 最近 5 条消息（剔除引擎注入的 user 消息，避免把守卫/续跑提示标成「用户」）
+  const recentMessages = detail.messages
+    .filter((m) => !isAgentInjectedMessage(m))
+    .slice(-5);
   // 使用的模型（优先从事件获取，回退到元数据）
   const usedModel = extractUsedModel(detail, fallbackModel);
 

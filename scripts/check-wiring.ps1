@@ -280,6 +280,10 @@ $contracts = @(
         note = '会话缓存路由键必须由唯一格式化点生成：AgentLoop 主路径与压缩等辅助请求共用，避免格式漂移让同会话请求散列到不同缓存区'
     },
     @{
+        id = 'gated-chat-cache-key'; needle = 'with_session_cache_key('; minHits = 4
+        note = '三个 gated 一次性直连入口（lightweight/stream/direct）都必须给无键请求补会话缓存键（定义+三处调用）；缺任一处会让 /review /simplify /recap、自动标题、GUI inline_edit 重发整段历史时被网关散列到别的缓存区，前缀全 miss（2026-12-26 缓存命中率专项）'
+    },
+    @{
         id = 'session-route-stickiness'; needle = 'route_for_session('; minFiles = 3
         note = '同会话必须沿用已选模型：路由决策（router 定义）与两条生产调用点（step_infer 能力判定 / step_prompt 当前模型展示）缺一处就会退化成按轮复杂度切模型、逐轮换缓存命名空间'
     },
@@ -1028,6 +1032,10 @@ $contracts = @(
     @{
         id = 'server-permission-rules-loading'; needle = 'load_server_permission_rules('; minHits = 3
         note = 'server 权限规则加载函数须同时被启动装配与热重载调用（定义+两处调用）；退回 Default::default() = CLI /permissions 与项目 settings.json 对 server 全部失效（2026-12-25 审计 C3/C4）'
+    },
+    @{
+        id = 'gui-rewind-truncate-clean'; needle = 'rewind_truncate_len(&checkpoint.conversation_snapshot, &data.messages'; minHits = 2
+        note = 'GUI 轮次回退与检查点回退两处生产调用必须走同一清洗计数；退回「快照非 system 计数-1」会被 fewshot/续跑护栏注入虚增，本轮用户消息删不掉（2026-12-26 审计 A）'
     }
 )
 
@@ -1104,6 +1112,10 @@ $fileContracts = @(
     @{
         id = 'watch-release-failure-report'; path = 'scripts/watch-release.ps1'; needle = 'Show-FailedJobs -RunId'
         note = 'watch-release.ps1 必须在 run 失败时拉取失败 job/step 明细（只回读 release 会把构建失败误判为「还在进行」）'
+    },
+    @{
+        id = 'gui-injected-message-filter'; path = 'gui/src/utils/chatTransformers.ts'; needle = 'isAgentInjectedMessage(m)'
+        note = '无事件流会话恢复（displayItemsFromMessages）与时间戳回填（backfillOriginalTimestamps）都必须过滤引擎注入 user 消息，否则注入消息渲染成用户气泡且回退轮次错位（2026-12-26 审计 B）'
     }
 )
 $fileContractFailures = [System.Collections.Generic.List[string]]::new()

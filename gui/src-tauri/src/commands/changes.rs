@@ -260,31 +260,16 @@ pub(crate) async fn rewind_to_round(
         .map_err(|e| format!("加载会话失败: {}", e))?;
 
     // 计算该轮的回退截断点。
-    // 注意：round_info.message_count 是【Agent 内部完整消息数】（含系统提示、
-    // CodeGraph/repo_map/记忆等注入的 system 消息），它远大于 GUI 会话里真正持久化的
-    // user/assistant/tool 消息数。直接用 `message_count - 1` 截断会话消息会导致：
-    //   - 截断点大概率 > 会话消息总数 → Vec::truncate 什么都不做，
-    //     于是"回退"只回滚了文件，对话历史一条没变（表现为按钮"没完全实现"）；
-    //   - 若截断点落在更尾部轮次，还会误删后续轮次的消息。
-    // 正确做法：以该轮检查点快照中【非 system（会话可见）】消息数为准，
-    // 再减 1 去掉本轮用户消息本身，即为回退后应保留的条数。
+    // round_info.message_count 是 Agent 内部完整消息数（含 system/fewshot/
+    // agent-injected 等装配与注入消息），不能直接拿来截断会话历史；
+    // 快照「非 system 计数 - 1」同样会被 fewshot（写前自动检查点）与
+    // 续跑护栏注入（"继续"轮）虚增，导致截断点偏大、本轮用户消息删不掉。
+    // 正确做法：以快照中本轮真实用户消息的稳定 id 在会话历史里定位截断点。
     let checkpoint = manager
         .get_checkpoint(&round_info.checkpoint_id)
         .await
         .map_err(|e| format!("读取回退检查点对话快照失败: {}", e))?;
-    let session_visible_count = checkpoint
-        .conversation_snapshot
-        .iter()
-        .filter(|m| {
-            m.get("role")
-                .and_then(|r| r.as_str())
-                .map(|r| r != "system")
-                .unwrap_or(false)
-        })
-        .count();
-    let truncate_to = session_visible_count
-        .saturating_sub(1)
-        .min(data.messages.len());
+    let truncate_to = rewind_truncate_len(&checkpoint.conversation_snapshot, &data.messages, true);
     let original_len = data.messages.len();
     let mut new_data = data.clone();
     new_data.messages.truncate(truncate_to);
@@ -879,25 +864,13 @@ pub(crate) async fn rewind_checkpoint_opt(
         .await
         .map_err(|e| format!("读取检查点快照失败: {}", e))?;
 
-    // 截断逻辑同 rewind_to_round：用快照中非 system 消息数 - 1
-    let session_visible_count = checkpoint
-        .conversation_snapshot
-        .iter()
-        .filter(|m| {
-            m.get("role")
-                .and_then(|r| r.as_str())
-                .map(|r| r != "system")
-                .unwrap_or(false)
-        })
-        .count();
-    let truncate_to = session_visible_count.saturating_sub(1);
-
-    // 3. 加载当前会话并截断
+    // 3. 加载当前会话并截断（恢复到检查点时刻的对话状态，不再多减一条）
     let data = state
         .session_store
         .load(&session_id)
         .await
         .map_err(|e| format!("加载会话失败: {}", e))?;
+    let truncate_to = rewind_truncate_len(&checkpoint.conversation_snapshot, &data.messages, false);
 
     let original_len = data.messages.len();
     let effective_truncate = truncate_to.min(original_len);
@@ -960,6 +933,169 @@ pub(crate) fn count_physical_file_lines(path: &str) -> usize {
     std::fs::read_to_string(path)
         .map(|s| s.lines().count())
         .unwrap_or(0)
+}
+
+/// 计算回退后会话历史应保留的消息数。
+///
+/// 快照来自 AgentLoop 内部完整历史，含 system / fewshot / session-context 信封
+/// 等每轮重建的装配消息；而会话历史经 `clean_chat_messages` 清洗后落盘。
+/// 两侧口径不一致，直接数快照「非 system 消息数」会被 fewshot（写前自动
+/// 检查点在 step_build_prompt 之后创建）虚增，截断点偏大导致回退不完整。
+///
+/// `before_round_user = true`（轮次回退）：截断到快照中最后一条**真实用户
+/// 消息**之前（该消息即本轮输入，连同其后消息一并移除）。引擎注入的 user
+/// 消息（`agent-injected`，如"继续"轮的续跑护栏提示在创建轮次检查点之前
+/// push）不算真实用户消息，须按 core 同源判定跳过。
+/// `before_round_user = false`（检查点回退）：保留到快照末尾（恢复到检查点
+/// 时刻的对话状态，与 CLI `/rewind` 的整段恢复语义一致）。
+///
+/// 定位策略（优先级从高到低）：
+/// 1. 目标前缀的最后一条消息带稳定 id 时，在当前会话历史里按 id 精确定位
+///    ——压缩/裁剪改变历史前缀时计数法必然错位，id 不受影响；
+/// 2. 旧会话消息可能无 id：按「同口径清洗后的前缀长度」计数；
+/// 3. 目标前缀为空（回退到会话开头）→ 0。
+fn rewind_truncate_len(
+    snapshot: &[serde_json::Value],
+    session_messages: &[sinocode_models::types::ChatMessage],
+    before_round_user: bool,
+) -> usize {
+    let cleaned: Vec<sinocode_models::types::ChatMessage> =
+        crate::persistence::clean_chat_messages(
+            sinocode_core::session_store::messages_from_persisted_values(snapshot.to_vec())
+                .unwrap_or_default(),
+        )
+        .into_iter()
+        .filter(|m| m.role != "system")
+        .collect();
+    let keep_len = if before_round_user {
+        match cleaned.iter().rposition(|m| {
+            m.role == "user" && !sinocode_core::agent::is_agent_injected_user_message(m)
+        }) {
+            Some(pos) => pos,
+            None => 0,
+        }
+    } else {
+        cleaned.len()
+    };
+    if keep_len == 0 {
+        return 0;
+    }
+    if let Some(last_id) = cleaned[keep_len - 1].id.as_deref() {
+        if let Some(pos) = session_messages
+            .iter()
+            .position(|m| m.id.as_deref() == Some(last_id))
+        {
+            return (pos + 1).min(session_messages.len());
+        }
+    }
+    keep_len.min(session_messages.len())
+}
+
+/// 回退截断计数回归测试：快照含装配/注入消息时不得虚增截断点。
+#[cfg(test)]
+mod rewind_truncate_tests {
+    use super::rewind_truncate_len;
+    use sinocode_models::types::ChatMessage;
+
+    fn snapshot_json(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+        messages
+            .iter()
+            .map(|m| sinocode_core::session_store::persisted_message_value(m).unwrap())
+            .collect()
+    }
+
+    /// 轮次回退：快照 = 上轮历史 + 本轮用户消息。截断点必须是本轮用户消息
+    /// 之前（保留上轮历史），fewshot/system/信封不得计入。
+    #[test]
+    fn round_rewind_excludes_assembly_messages() {
+        let u1 = ChatMessage::user("第一轮任务");
+        let a1 = ChatMessage::assistant("第一轮回复");
+        let u2 = ChatMessage::user("第二轮任务");
+        let mut fewshot = ChatMessage::user("虚构示例");
+        fewshot.name = Some("fewshot".to_string());
+        let sys = ChatMessage::system("系统提示");
+        let session = vec![
+            u1.clone(),
+            a1.clone(),
+            u2.clone(),
+            ChatMessage::assistant("第二轮回复"),
+        ];
+        let snapshot = snapshot_json(&[sys, fewshot, u1, a1, u2]);
+        assert_eq!(rewind_truncate_len(&snapshot, &session, true), 2);
+    }
+
+    /// "继续"轮：创建轮次检查点之前引擎已 push 续跑护栏注入（agent-injected
+    /// user 消息）。它不是真实用户输入，不得把截断点向后推。
+    #[test]
+    fn round_rewind_skips_agent_injected_hint() {
+        let u1 = ChatMessage::user("原始任务");
+        let a1 = ChatMessage::assistant("已完成");
+        let u2 = ChatMessage::user("继续");
+        let hint = ChatMessage::user_injected("【Task Gate】请复核后继续");
+        let session = vec![u1.clone(), a1.clone(), u2.clone(), hint.clone()];
+        let snapshot = snapshot_json(&[u1, a1, u2, hint]);
+        assert_eq!(rewind_truncate_len(&snapshot, &session, true), 2);
+    }
+
+    /// 快照末尾是注入消息（无真实用户消息可锚定其后的尾部）时，按最后一条
+    /// 真实用户消息定位；旧会话无 id 时退回序数计数。
+    #[test]
+    fn round_rewind_falls_back_to_ordinal_without_ids() {
+        let mut u1 = ChatMessage::user("任务");
+        let mut a1 = ChatMessage::assistant("回复");
+        let mut u2 = ChatMessage::user("继续");
+        u1.id = None;
+        a1.id = None;
+        u2.id = None;
+        let session = vec![u1.clone(), a1.clone(), u2.clone()];
+        let snapshot = snapshot_json(&[u1, a1, u2]);
+        assert_eq!(rewind_truncate_len(&snapshot, &session, true), 2);
+    }
+
+    /// 检查点回退（写前自动检查点）：快照含 fewshot 装配段，保留长度按清洗
+    /// 后快照末尾定位，fewshot 不得虚增；恢复到快照时刻而非再减一条。
+    #[test]
+    fn checkpoint_rewind_restores_to_snapshot_tail() {
+        let u1 = ChatMessage::user("改文件");
+        let mut fewshot = ChatMessage::user("虚构示例");
+        fewshot.name = Some("fewshot".to_string());
+        let a1 = ChatMessage::assistant("准备写入");
+        let session = vec![
+            u1.clone(),
+            a1.clone(),
+            ChatMessage::tool_result("c1", "已写入"),
+            ChatMessage::assistant("完成"),
+        ];
+        let snapshot = snapshot_json(&[ChatMessage::system("提示"), fewshot, u1, a1]);
+        assert_eq!(rewind_truncate_len(&snapshot, &session, false), 2);
+    }
+
+    /// 历史被压缩改写（前缀与快照不再一一对应）时，id 锚定仍能精确定位。
+    #[test]
+    fn id_anchor_survives_prefix_rewrite() {
+        let summary = ChatMessage::system("[已压缩历史摘要] …");
+        let u1 = ChatMessage::user("最近一轮任务");
+        let a1 = ChatMessage::assistant("最近一轮回复");
+        let u2 = ChatMessage::user("本轮任务");
+        // 会话历史已被压缩：只剩摘要 + 尾部；快照仍是压缩前全量。
+        let session = vec![summary.clone(), u1.clone(), a1.clone(), u2.clone()];
+        let old = ChatMessage::user("很久以前的任务");
+        let snapshot = snapshot_json(&[old, u1, a1, u2]);
+        // 摘要在会话清洗时保留（system 角色由 GUI 完成分支剔除，此处模拟
+        // 落盘形态：不含 system）——id 锚定应命中 a1，保留 3 条。
+        let session_no_sys: Vec<ChatMessage> =
+            session.into_iter().filter(|m| m.role != "system").collect();
+        assert_eq!(rewind_truncate_len(&snapshot, &session_no_sys, true), 2);
+    }
+
+    /// 首轮回退：快照只有本轮用户消息（+装配段）→ 清空历史。
+    #[test]
+    fn first_round_rewind_truncates_to_zero() {
+        let u1 = ChatMessage::user("第一轮");
+        let session = vec![u1.clone(), ChatMessage::assistant("回复")];
+        let snapshot = snapshot_json(&[ChatMessage::system("提示"), u1]);
+        assert_eq!(rewind_truncate_len(&snapshot, &session, true), 0);
+    }
 }
 
 /// 临时脚本过滤判定测试

@@ -1258,6 +1258,13 @@ async fn blocking_batch_wait_does_not_trip_mutation_stall() {
 /// 假失败需要**单轮**卡顿 4s（相对 300ms 即 13 倍降速），并行跑全量测试时
 /// 也不会出现；用例另持 `test_batch_lock` 进一步降低争用。
 ///
+/// v1.0.688 Linux 取证：WSL 经 /mnt/d drvfs 对本仓库跑 `collect_git_snapshot`
+/// 需 ~5s，首轮 prompt 构建就跨过 4×1s 止损线（首轮只读新目标尚不产生推进
+/// 指纹，属守卫设计语义）。注意 `run_turn` 每个新用户轮次都会复位
+/// `git_snapshot_loaded`，预置该标志无效；正确做法是把 `project_root` 指向
+/// 测试临时目录（非 git 仓库、原生文件系统，git 探测毫秒级返回 None，同
+/// `prompt_trajectory.rs` 先例），让用例只度量推理延迟这一变量。
+///
 /// 变异验证：把 `if mutation_stall_applicable && !first_mutation_seen` 改成
 /// `if false`，墙钟不再复位，约第 14 轮撞 4s 止损，本用例精确失败。
 #[tokio::test]
@@ -1298,6 +1305,7 @@ async fn readonly_exploration_of_new_targets_is_progress() {
     agent.config.no_content_wall_clock_timeout_secs = 0;
     agent.config.no_mutation_stall_secs = 1;
     *agent.executor.context().permission_mode.write().unwrap() = "full".to_string();
+    agent.project_root = temp.path().to_path_buf();
 
     let (output, _) = agent
         .run_turn("检查项目并修复问题".to_string())

@@ -356,6 +356,12 @@ export interface SessionMessage {
   model: string | null;
   tokensUsed: number | null;
   toolCalls: unknown[] | null;
+  /**
+   * 消息 name 标记（后端 map_session_messages 透传 ChatMessage.name）。
+   * `"agent-injected"` 表示引擎注入的 user 消息（守卫提示/续跑护栏/分支摘要等），
+   * 不是用户真实输入：展示层不渲染成用户气泡、不计入轮次编号。
+   */
+  name?: string | null;
 }
 
 /** timed ask_user 跨进程投影（与后端 ask_user_projection::PendingQuestion 对齐） */

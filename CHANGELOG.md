@@ -1,3 +1,71 @@
+## [1.0.688] — 2026-12-26
+
+### 修复：GUI 回退截断计数被装配/注入消息虚增 + 无事件流恢复把注入消息当用户输入（第 33 轮审计）
+
+**根因**（详见 `docs/bug-audit-2026-12-26.md`，基线 5f54cd34 / v1.0.687）：
+
+**A（高）**：GUI `rewind_to_round` / `rewind_checkpoint_opt` 用「检查点快照非
+system 消息数 − 1」截断会话持久化历史，但快照是 AgentLoop 内部完整历史——写前
+自动检查点含 fewshot 装配段（每轮 10 条）、轮次检查点在「继续」轮续跑护栏
+`user_injected` push 之后创建；而会话落盘经 `clean_chat_messages` 剔 fewshot/信封、
+保留 agent-injected。两侧口径不一致 ⇒ 截断点偏大 ⇒ 回退后本轮用户消息删不掉/
+误截（实测最近 30 个会话 18 个含注入消息）。新增
+`rewind_truncate_len(snapshot, session_messages, before_round_user)`：快照按落盘
+同口径清洗；轮次回退定位最后一条**真实**用户消息（core
+`is_agent_injected_user_message` 同源判定）截断到它之前；检查点回退保留清洗后
+快照全长（对齐 CLI `/rewind` 整段恢复语义）；优先按消息稳定 id 锚定（抗压缩
+改写），无 id 退回序数计数。回归测试 6 例（`changes.rs::rewind_truncate_tests`）。
+
+**B（中）**：无事件流会话恢复（`events=None`——**A 的回退路径本身就置空 events
+且保留注入消息**，重开必现）走 `displayItemsFromMessages`，前端不滤
+agent-injected 注入消息：守卫/续跑提示被渲染成用户气泡，
+`roundIndexByRenderIndex` 轮次号整体错位，回退按钮把错误 roundIndex 传给后端；
+`backfillOriginalTimestamps` 的 user 时间匹配池同样被污染。修复：
+`SessionMessage` 增 `name` 字段（后端 `map_session_messages` 早已透传）；新增
+`isAgentInjectedMessage`（name 标记 + 旧数据文本前缀兜底，与 core
+`is_agent_hint` 同表）；`displayItemsFromMessages` 先过滤再装配（终态总结判定的
+「最后一条用户消息」同口径）；backfill user 池同口径排除；`SessionHistory` 预览
+不再把注入消息标成「用户」。vitest 新增 5 例回归。
+
+**接线契约**：`check-wiring.ps1` 新增 `gui-rewind-truncate-clean`（两处生产调用
+minHits=2，needle 避开同文件测试防虚增）与 `gui-injected-message-filter`
+（chatTransformers 两处消费点）。
+
+### 改进：输入缓存命中率专项——gated 一次性直连补会话缓存键
+
+**根因**：`agent/builder.rs` 三个引擎归一入口（`gated_lightweight_chat` /
+`gated_lightweight_chat_stream` / `gated_direct_chat`）拿到 `session_id` 只用于
+hook context，不设 `prompt_cache_key`。REPL `/review` `/simplify`（整段会话历史
+×4 维度重发，最大收益点）、非流式回退（`run.rs:1455`）、`/recap`、自动标题、
+GUI `gated_gui_chat` / `editor.rs` 等直调路径与主循环共享同一历史前缀，却被网关
+散列到不同缓存区，前缀全 miss。主循环五条装配路径、Tier 分层、唯一格式化点、
+压缩带键、子代理键继承、粘性路由逐点核对均良好（详见审计文档专项节，不动）。
+
+**修复**：新增 `with_session_cache_key`，三个入口在 PrepareRequest Gate 之后统一
+兜底——无键且会话 id 非空白时补 `cache_tracker::session_cache_key(sid)`（与主循环
+同格式）；显式键与 Gate 改写键优先。单测 2 例（探针 provider 断言到达请求的键）；
+接线契约 `gated-chat-cache-key`（minHits=4）。batch 子任务随机键属可接受设计，不改。
+
+### 测试修复：只读探索守卫用例在 WSL drvfs 下环境敏感（非产品 bug）
+
+`readonly_exploration_of_new_targets_is_progress` 在 WSL 必挂：首轮
+`collect_git_snapshot` 经 /mnt/d drvfs 对整个仓库跑 git 耗 ~5s，直接跨过测试
+1s×4 止损线；首轮只读新目标不产生推进指纹属守卫设计语义（iter1 起才复位），
+内容从未丢失（DIAG 逐层取证，已全部还原）。生产阈值默认 600s 无实际影响。
+修复：测试把 `project_root` 指向测试临时目录（非 git 仓库，git 探测毫秒级返回
+None，同 `prompt_trajectory.rs` 先例）。预置 `git_snapshot_loaded` 无效——
+`run_turn` 每个新用户轮次开头复位该标志。Windows/WSL 单跑均绿（WSL 首轮
+prompt 构建 5290ms → 45ms）。
+
+**排除项**（核实非 bug，不修）：`chat.rs` 历史切片有双守卫；updater 版本比较/
+SHA256SUMS 按名选行已正确；guard/install_record 的 panic/unwrap 全在测试；
+MessagesSynced GUI 明确不渲染。详见审计文档排除表。
+
+**验证**：`cargo check -p sinocode-gui`、`cargo test -p sinocode-gui --lib
+rewind_truncate`（6/6）、`check-wiring.ps1`（契约 206+9 条全过、棘轮无新增）、
+gui `npm run typecheck` + vitest（chatTransformers 189/189）；发布前按 §2 完整
+序列（preflight 含 WSL Linux clippy、workspace clippy/test、e2e）收尾。
+
 ## [1.0.687] — 2026-12-25
 
 ### 修复：子代理五处装配点丢路由器 + fork worker 项目根/审批口径分裂 + server 权限装配三处错误（第 32 轮审计）

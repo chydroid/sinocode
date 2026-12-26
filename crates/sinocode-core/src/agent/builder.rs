@@ -353,6 +353,22 @@ async fn apply_prepare_request_gate(
     Ok(request)
 }
 
+/// 一次性直连请求的会话缓存键兜底（2026-12-26 缓存命中率专项）。
+///
+/// `/review` `/simplify` `/recap`、自动标题、GUI inline_edit 等直连路径与主
+/// 循环共享同一会话历史前缀；不带 `prompt_cache_key` 时网关会把它们散列到
+/// 不同缓存区，整段历史前缀白白 miss。默认键必须与主循环同格式（唯一格式
+/// 化点 `cache_tracker::session_cache_key`）；调用方显式设置的键优先，
+/// Gate 改写出的键同样保留。
+fn with_session_cache_key(request: ChatRequest, session_id: Option<&str>) -> ChatRequest {
+    match (request.prompt_cache_key.is_none(), session_id) {
+        (true, Some(sid)) if !sid.trim().is_empty() => {
+            request.with_prompt_cache_key(crate::cache_tracker::session_cache_key(sid))
+        }
+        _ => request,
+    }
+}
+
 /// 一次性文本推理（引擎归一 B0/B1）：给 GUI 的 optimize_prompt / inline_edit /
 /// recap 等直调路径补上 PrepareRequest Gate deny/modify 与 ModelRouter
 /// failover，且**不跑工具循环、不落会话历史**。
@@ -365,6 +381,7 @@ pub async fn gated_lightweight_chat(
     request: ChatRequest,
 ) -> crate::error::CoreResult<ChatResponse> {
     let request = apply_prepare_request_gate(hook_manager, session_id, request).await?;
+    let request = with_session_cache_key(request, session_id);
     // 推理 + failover：一次性调用常带显式模型（inline_completion 绑定快速模型），
     // 不能被自动路由覆盖。chat_with_fallback 保留 request.model 且按 provider
     // 冷却/回退链尝试；不跑工具循环、不落历史。
@@ -392,6 +409,7 @@ pub async fn gated_lightweight_chat_stream(
     >,
 > {
     let request = apply_prepare_request_gate(hook_manager, session_id, request).await?;
+    let request = with_session_cache_key(request, session_id);
     router
         .route_and_chat_stream(route_input, request)
         .await
@@ -408,6 +426,7 @@ pub async fn gated_direct_chat(
     request: ChatRequest,
 ) -> crate::error::CoreResult<ChatResponse> {
     let request = apply_prepare_request_gate(hook_manager, session_id, request).await?;
+    let request = with_session_cache_key(request, session_id);
     provider
         .chat(request)
         .await
@@ -606,5 +625,147 @@ mod tests {
             .await
             .expect_err("Gate 应拒绝");
         assert!(matches!(err, crate::error::CoreError::HookGateDenied(_)));
+    }
+
+    /// 记录收到请求的 prompt_cache_key 的探针 provider（缓存键接线回归用）。
+    struct KeyProbeProvider {
+        seen_keys: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        streaming: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for KeyProbeProvider {
+        fn config(&self) -> &ProviderConfig {
+            static CFG: std::sync::OnceLock<ProviderConfig> = std::sync::OnceLock::new();
+            CFG.get_or_init(|| ProviderConfig::openai("probe-key"))
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::OpenAI
+        }
+        async fn chat(
+            &self,
+            req: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<ChatResponse> {
+            self.seen_keys
+                .lock()
+                .unwrap()
+                .push(req.prompt_cache_key.clone());
+            Ok(ChatResponse {
+                capture: Default::default(),
+                id: "probe".into(),
+                model: req.model.clone(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: ChatMessage::assistant("ok"),
+                    finish_reason: "stop".into(),
+                }],
+                usage: Usage::default(),
+                thinking: None,
+            })
+        }
+        async fn chat_stream(
+            &self,
+            req: ChatRequest,
+        ) -> sinocode_models::error::ModelResult<
+            Box<
+                dyn futures::Stream<
+                        Item = sinocode_models::error::ModelResult<
+                            sinocode_models::types::ChatStreamChunk,
+                        >,
+                    > + Unpin
+                    + Send,
+            >,
+        > {
+            self.seen_keys
+                .lock()
+                .unwrap()
+                .push(req.prompt_cache_key.clone());
+            if !self.streaming {
+                return Err(sinocode_models::error::ModelError::UnsupportedFeature(
+                    "流式输出".to_string(),
+                ));
+            }
+            Ok(Box::new(futures::stream::empty()))
+        }
+    }
+
+    fn key_probe_parts(
+        streaming: bool,
+    ) -> (ModelRouter, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn ModelProvider> = Arc::new(KeyProbeProvider {
+            seen_keys: seen.clone(),
+            streaming,
+        });
+        let mut router = ModelRouter::new();
+        router.add_provider("probe".to_string(), provider, None);
+        router.set_default_provider("probe".to_string());
+        (router, seen)
+    }
+
+    /// 缓存命中率专项：三个 gated 一次性入口都必须给无键请求补会话缓存键，
+    /// 且与主循环唯一格式化点同格式；否则 /review /recap 等重发整段历史的
+    /// 请求被网关散列到别的缓存区，前缀全 miss。
+    #[tokio::test]
+    async fn gated_chats_default_to_session_cache_key() {
+        let expected = crate::cache_tracker::session_cache_key("sid-42");
+        let request = || ChatRequest::new("probe-model", vec![ChatMessage::user("hi")]);
+
+        let (router, seen) = key_probe_parts(false);
+        gated_lightweight_chat(&router, None, Some("sid-42"), request())
+            .await
+            .expect("lightweight 应成功");
+        let provider = router.get_provider("probe").expect("probe provider");
+        gated_direct_chat(provider, None, Some("sid-42"), request())
+            .await
+            .expect("direct 应成功");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[Some(expected.clone()), Some(expected.clone())],
+            "非流式两个入口都必须携带会话缓存键"
+        );
+
+        let (router, seen) = key_probe_parts(true);
+        let stream = gated_lightweight_chat_stream(&router, None, Some("sid-42"), request(), "hi")
+            .await
+            .expect("stream 应成功");
+        drop(stream);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[Some(expected)],
+            "流式入口必须携带会话缓存键"
+        );
+    }
+
+    /// 显式键优先；无会话 id（或空白 id）不得凭空造键。
+    #[tokio::test]
+    async fn gated_chats_preserve_explicit_key_and_skip_empty_session() {
+        let (router, seen) = key_probe_parts(false);
+        let explicit = ChatRequest::new("probe-model", vec![ChatMessage::user("hi")])
+            .with_prompt_cache_key("caller-key");
+        gated_lightweight_chat(&router, None, Some("sid-42"), explicit)
+            .await
+            .expect("显式键请求应成功");
+        gated_lightweight_chat(
+            &router,
+            None,
+            None,
+            ChatRequest::new("probe-model", vec![ChatMessage::user("hi")]),
+        )
+        .await
+        .expect("无会话请求应成功");
+        gated_lightweight_chat(
+            &router,
+            None,
+            Some("   "),
+            ChatRequest::new("probe-model", vec![ChatMessage::user("hi")]),
+        )
+        .await
+        .expect("空白会话请求应成功");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[Some("caller-key".to_string()), None, None],
+            "显式键必须保留；无/空白会话 id 不得造键"
+        );
     }
 }
