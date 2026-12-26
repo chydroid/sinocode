@@ -1210,30 +1210,30 @@ export default function Layout() {
             )}
           </div>
 
-        {/* 右侧面板：仪表盘模式下不卸载 ChatPanel，仅用 CSS 隐藏 */}
-        {!rightPanelCollapsed && (
-          <>
-            {/* 拖拽分隔条（纯交互或仪表盘模式下隐藏） */}
-            {!focusMode && !dashboardVisible && (
-              <div
-                className="w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
-                onMouseDown={(e) => handleMouseDown("chatPanel", e)}
-              />
-            )}
-            <div
-              style={focusMode ? undefined : { width: chatPanelWidth }}
-              className={`${
-                dashboardVisible ? 'hidden' : ''
-              } ${
-                focusMode
-                  ? "flex-1 overflow-hidden flex flex-col"
-                  : "flex-shrink-0 bg-surface-secondary/80 overflow-hidden flex flex-col transition-all duration-200"
-              }`}
-            >
-              {renderRightPanel()}
-            </div>
-          </>
+        {/* 右侧面板：折叠 / 仪表盘模式都不卸载 ChatPanel，仅用 CSS 隐藏。
+            此前折叠走条件渲染（整棵卸载），重挂载只能靠 OPEN_SESSIONS_KEY
+            恢复真实 id 的标签，默认标签 "default" 的对话不在持久化名单里，
+            表现为「隐藏 AI 面板再展开后内容消失」。与中间区域 Editor 同一
+            策略：常驻挂载，CSS 切换显隐。 */}
+        {/* 拖拽分隔条（纯交互 / 仪表盘 / 折叠模式下隐藏） */}
+        {!focusMode && !dashboardVisible && !rightPanelCollapsed && (
+          <div
+            className="w-1.5 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors flex-shrink-0"
+            onMouseDown={(e) => handleMouseDown("chatPanel", e)}
+          />
         )}
+        <div
+          style={focusMode ? undefined : { width: chatPanelWidth }}
+          className={`${
+            dashboardVisible || rightPanelCollapsed ? 'hidden' : ''
+          } ${
+            focusMode
+              ? "flex-1 overflow-hidden flex flex-col"
+              : "flex-shrink-0 bg-surface-secondary/80 overflow-hidden flex flex-col transition-all duration-200"
+          }`}
+        >
+          {renderRightPanel()}
+        </div>
       </div>
 
       {/* 底部状态栏 */}

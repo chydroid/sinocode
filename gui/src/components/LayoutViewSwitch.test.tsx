@@ -9,6 +9,7 @@
 // 这里 mock 掉重型子组件（Monaco / ChatPanel / 文件树等），只保留真实的
 // Layout + TitleBar + Editor 事件接线，验证「点了就有反应」这条契约。
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useEffect } from "react";
 import { render, screen, fireEvent, act, within, waitFor } from "@testing-library/react";
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../contexts/ThemeContext";
@@ -55,9 +56,19 @@ vi.mock("@monaco-editor/react", () => ({
   DiffEditor: () => <div data-testid="monaco-diff-stub" />,
 }));
 
-// 重型面板桩：保留可识别文本，便于断言"哪个视图可见"
+// 重型面板桩：保留可识别文本，便于断言"哪个视图可见"。
+// chatPanelMounts 记录挂载次数：折叠 AI 面板若走条件卸载会 +1，
+// 「常驻挂载」契约要求它始终为 1。
+const { chatPanelMounts } = vi.hoisted(() => ({
+  chatPanelMounts: { count: 0 },
+}));
 vi.mock("./ChatPanel", () => ({
-  default: () => <div data-testid="chat-panel-stub" />,
+  default: () => {
+    useEffect(() => {
+      chatPanelMounts.count += 1;
+    }, []);
+    return <div data-testid="chat-panel-stub" />;
+  },
 }));
 vi.mock("./FileTree", () => ({
   default: () => <div data-testid="file-tree-stub" />,
@@ -122,6 +133,7 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    chatPanelMounts.count = 0;
     // get_config 返回二实例标记，跳过启动期会话恢复；其余命令给空数据。
     // 必须返回 Promise：部分调用点直接 .catch()
     mockInvoke(async (cmd: string) => {
@@ -302,6 +314,55 @@ describe("Layout 中间区域视图切换（Diff 查看器 ↔ 工具 Tab）", (
     const z = Number(/z-\[(\d+)\]/.exec(wrapper.className)?.[1]);
     expect(z).toBeGreaterThan(50);
     expect(z).toBeLessThan(60);
+  });
+
+  it("隐藏 AI 面板再展开：ChatPanel 不卸载（折叠只是 CSS 隐藏）", async () => {
+    renderLayout();
+    await act(async () => {});
+
+    const stub = screen.getByTestId("chat-panel-stub");
+    expect(chatPanelMounts.count).toBe(1);
+    expect(isCssHidden(stub)).toBe(false);
+
+    // 折叠：条件卸载会让 ChatPanel 内部会话态（含默认标签 "default" 的
+    // 对话，它不在 OPEN_SESSIONS_KEY 持久化名单里）丢失——事故场景
+    fireEvent.click(screen.getByLabelText("隐藏 AI 面板"));
+    await act(async () => {});
+    expect(screen.getByTestId("chat-panel-stub")).toBe(stub);
+    expect(chatPanelMounts.count).toBe(1);
+    expect(isCssHidden(stub)).toBe(true);
+
+    // 展开：同一实例直接可见，内容不丢
+    fireEvent.click(screen.getByLabelText("显示 AI 面板"));
+    await act(async () => {});
+    expect(screen.getByTestId("chat-panel-stub")).toBe(stub);
+    expect(chatPanelMounts.count).toBe(1);
+    expect(isCssHidden(stub)).toBe(false);
+  });
+
+  it("折叠 AI 面板期间打开工具 Tab 再展开：ChatPanel 全程同一实例", async () => {
+    renderLayout();
+    await act(async () => {});
+
+    const stub = screen.getByTestId("chat-panel-stub");
+    fireEvent.click(screen.getByLabelText("隐藏 AI 面板"));
+    await act(async () => {});
+    expect(isCssHidden(stub)).toBe(true);
+
+    // 折叠态打开中间区域的工具 Tab，再展开 AI 面板：
+    // ChatPanel 是同一实例，未经历卸载重挂（会话内容不丢）
+    const menu = await openToolsMenu();
+    fireEvent.click(within(menu).getByText("会话历史"));
+    await act(async () => {});
+    await within(editorTablist()).findByText("会话历史");
+    expect(chatPanelMounts.count).toBe(1);
+    expect(isCssHidden(stub)).toBe(true);
+
+    fireEvent.click(screen.getByLabelText("显示 AI 面板"));
+    await act(async () => {});
+    expect(chatPanelMounts.count).toBe(1);
+    expect(screen.getByTestId("chat-panel-stub")).toBe(stub);
+    expect(isCssHidden(stub)).toBe(false);
   });
 
   it("工具 Tab 打开后再开 Diff 查看器、再关 Diff：工具 Tab 状态保留", async () => {
