@@ -22,8 +22,28 @@ impl KillRing {
     const MAX: usize = 32;
 
     pub(crate) fn push(&mut self, text: String) {
+        self.push_directed(text, false, false);
+    }
+
+    /// 带方向与累积的剪切入环（Emacs kill / Pi `kill-ring.ts` 同款语义）。
+    ///
+    /// - `prepend`：向后删除（Ctrl+W / Ctrl+U）的片段拼在已有条目**前面**，
+    ///   向前删除（Alt+D / Ctrl+K）拼在**后面**——连续剪切后 Ctrl+Y 一次
+    ///   贴回的是按原文顺序拼好的整段，而不是只剩最后一小截。
+    /// - `accumulate`：与最近一条合并（连续 kill）；否则新开一条。
+    pub(crate) fn push_directed(&mut self, text: String, prepend: bool, accumulate: bool) {
         if text.is_empty() {
             return;
+        }
+        if accumulate {
+            if let Some(front) = self.entries.front_mut() {
+                if prepend {
+                    front.insert_str(0, &text);
+                } else {
+                    front.push_str(&text);
+                }
+                return;
+            }
         }
         if self.entries.len() == Self::MAX {
             self.entries.pop_back();
@@ -75,20 +95,79 @@ fn prev_char(text: &str, cursor: usize) -> Option<(usize, char)> {
     text[..cursor].char_indices().next_back()
 }
 
-/// 向后移动一个词的起点（bash `backward-word` 语义）
+/// 词字符分类（Pi `word-navigation.ts` 口径）：空白 / ASCII 标点 / 词。
+/// CJK 归入「词」——连续的中文仍按整段一个词处理（既有约定不回退）。
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum CharClass {
+    Space,
+    Punct,
+    Word,
+}
+
+fn char_class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Space
+    } else if matches!(
+        c,
+        '(' | ')'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | '<'
+            | '>'
+            | '.'
+            | ','
+            | ';'
+            | ':'
+            | '\''
+            | '"'
+            | '!'
+            | '?'
+            | '+'
+            | '-'
+            | '='
+            | '*'
+            | '/'
+            | '\\'
+            | '|'
+            | '&'
+            | '%'
+            | '^'
+            | '$'
+            | '#'
+            | '@'
+            | '~'
+            | '`'
+    ) {
+        CharClass::Punct
+    } else {
+        CharClass::Word
+    }
+}
+
+/// 向后移动一个词的起点（Pi `findWordBackward` 语义）
 ///
-/// 先吃掉光标前的空白，再吃掉词字符——所以「停在词首」和「停在词中」
-/// 都回到当前词的开头，不会像按下 Backspace 那样只退一个字符。
+/// 先吃掉光标前的空白，再按类别退回：词段退到词首（内部标点仍是边界，
+/// `foo(bar` 从末尾退到 `bar` 开头而不是整段）；标点连段整段退回。
+/// 换行是硬边界：退到行首即停，不把上一行卷进来（Pi 按逻辑行编辑同款）。
 pub(crate) fn word_start(text: &str, cursor: usize) -> usize {
     let mut pos = cursor.min(text.len());
     while let Some((i, c)) = prev_char(text, pos) {
-        if !c.is_whitespace() {
+        if c == '\n' || !c.is_whitespace() {
             break;
         }
         pos = i;
     }
+    let Some((_, c)) = prev_char(text, pos) else {
+        return pos;
+    };
+    if c == '\n' {
+        return pos;
+    }
+    let class = char_class(c);
     while let Some((i, c)) = prev_char(text, pos) {
-        if c.is_whitespace() {
+        if c == '\n' || char_class(c) != class {
             break;
         }
         pos = i;
@@ -115,18 +194,25 @@ pub fn normalize_editor_readback(text: &str) -> String {
     text.strip_suffix('\n').unwrap_or(&text).to_string()
 }
 
-/// 向前移动一个词的终点（bash `forward-word` 语义）
+/// 向前移动一个词的终点（Pi `findWordForward` 语义，与 [`word_start`] 对称）
 pub(crate) fn word_end(text: &str, cursor: usize) -> usize {
     let mut pos = cursor.min(text.len());
-    // 先吃掉光标后的空白，再吃掉整段词字符
+    // 先吃掉光标后的空白（换行是硬边界，不跨行）
     while let Some(c) = char_at(text, pos) {
-        if !c.is_whitespace() {
+        if c == '\n' || !c.is_whitespace() {
             break;
         }
         pos += c.len_utf8();
     }
+    let Some(c) = char_at(text, pos) else {
+        return pos;
+    };
+    if c == '\n' {
+        return pos;
+    }
+    let class = char_class(c);
     while let Some(c) = char_at(text, pos) {
-        if c.is_whitespace() {
+        if c == '\n' || char_class(c) != class {
             break;
         }
         pos += c.len_utf8();
@@ -668,6 +754,43 @@ mod tests {
             ring.peek(),
             Some(format!("x{}", KillRing::MAX + 4).as_str())
         );
+    }
+
+    #[test]
+    fn kill_ring_accumulates_consecutive_kills_by_direction() {
+        let mut ring = KillRing::default();
+        // 向前删（Ctrl+K / Alt+D）：片段拼在后面
+        ring.push_directed("a".to_string(), false, false);
+        ring.push_directed("b".to_string(), false, true);
+        assert_eq!(ring.peek(), Some("ab"));
+        assert_eq!(ring.len(), 1, "连续 kill 合并为一条");
+        // 向后删（Ctrl+W / Ctrl+U）：片段拼在前面，保持原文顺序
+        ring.push_directed("Z".to_string(), true, true);
+        assert_eq!(ring.peek(), Some("Zab"));
+        // accumulate=false 新开一条；空片段不进环也不破坏合并链
+        ring.push_directed(String::new(), false, true);
+        ring.push_directed("c".to_string(), false, false);
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.peek(), Some("c"));
+        assert_eq!(ring.get(1), Some("Zab"));
+    }
+
+    #[test]
+    fn word_boundaries_split_punctuation_runs_and_stop_at_newline() {
+        // 词段与标点段分别成词（Pi word-navigation 口径）
+        let text = "foo(bar)";
+        assert_eq!(word_start(text, text.len()), 7, "末尾 `)` 是独立标点段");
+        assert_eq!(word_start(text, 7), 4, "`bar` 词段退到 `(` 之后");
+        assert_eq!(word_start(text, 4), 3, "`(` 是独立标点段");
+        assert_eq!(word_start(text, 3), 0, "`foo` 词段");
+        assert_eq!(word_end(text, 0), 3);
+        assert_eq!(word_end(text, 3), 4);
+        assert_eq!(word_end(text, 4), 7);
+        assert_eq!(word_end(text, 7), 8);
+        // 换行是硬边界：行首不再后退、行尾不再前进
+        let text = "ab\ncd";
+        assert_eq!(word_start(text, 3), 3, "行首 Ctrl+W 不吞上一行");
+        assert_eq!(word_end(text, 2), 2, "行尾 Alt+D 不吞换行");
     }
 
     #[test]

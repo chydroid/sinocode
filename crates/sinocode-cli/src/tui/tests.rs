@@ -1184,6 +1184,8 @@ fn card_keys_do_not_hijack_the_unfocused_normal_mode() {
 fn set_input(app: &mut App, text: &str, cursor_byte: usize) {
     app.input = text.to_string();
     app.cursor_position = cursor_byte;
+    // 模拟一次非剪切编辑：打断连续剪切的合并（与真实打字/粘贴同口径）
+    app.note_non_kill_edit();
 }
 
 // ── 多行输入（§9.18）──
@@ -2527,9 +2529,65 @@ fn ctrl_k_and_ctrl_u_fill_the_kill_ring_newest_first() {
     assert_eq!(app.input, "", "Ctrl+U 剪到行首");
     assert_eq!(app.cursor_position, 0);
 
-    // 最近剪掉的是「中文abc」，yank 先贴它
+    // 连续 kill 合并成一条（Pi kill-ring 语义）：Ctrl+K 向前拼「尾巴」、
+    // Ctrl+U 向后删拼前面，Ctrl+Y 一次贴回按原文顺序拼好的整段
     app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
-    assert_eq!(app.input, "中文abc");
+    assert_eq!(app.input, "中文abc尾巴");
+    assert_eq!(app.kill_ring.len(), 1, "连续剪切合并为一条");
+}
+
+#[test]
+fn consecutive_ctrl_w_merges_into_one_kill_and_typing_breaks_the_chain() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    set_input(&mut app, "fix the login", "fix the login".len());
+
+    // 连按三次 Ctrl+W：三个片段按原文顺序合并成一条
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    assert_eq!(app.input, "");
+    assert_eq!(app.kill_ring.len(), 1, "连续 Ctrl+W 只占一条");
+    app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "fix the login", "Ctrl+Y 一次贴回整段");
+
+    // 打字打断合并：下一次剪切新开一条，Alt+Y 仍能轮换到旧片段
+    app.handle_editing_mode(key(KeyCode::Char('x')), &tx);
+    assert_eq!(app.input, "fix the loginx");
+    app.handle_editing_mode(ctrl(KeyCode::Char('u')), &tx);
+    assert_eq!(app.kill_ring.len(), 2, "非剪切编辑后的 kill 新开一条");
+    assert_eq!(app.kill_ring.peek(), Some("fix the loginx"));
+}
+
+#[test]
+fn ctrl_w_stops_at_punctuation_and_newline_boundaries() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    // Pi word-navigation 口径：词内标点是断词边界，不整段吞掉
+    set_input(&mut app, "foo(bar)", "foo(bar)".len());
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    assert_eq!(app.input, "foo(bar", "先删标点段 `)`");
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    assert_eq!(app.input, "foo(", "再删词段 `bar`，停在 `(` 前");
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    assert_eq!(app.input, "foo", "再删标点 `(`");
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    assert_eq!(app.input, "", "最后删词 `foo`");
+    // 连续剪切合并后一次贴回原文
+    app.handle_editing_mode(ctrl(KeyCode::Char('y')), &tx);
+    assert_eq!(app.input, "foo(bar)");
+
+    // 换行是硬边界：行首 Ctrl+W 不把上一行卷进来
+    set_input(&mut app, "上一行\n下一行", "上一行\n".len());
+    app.handle_editing_mode(ctrl(KeyCode::Char('w')), &tx);
+    assert_eq!(app.input, "上一行\n下一行", "行首 Ctrl+W 是空操作");
+    // Alt+D 同样不跨行：上一行行尾不吞 `\n`
+    set_input(&mut app, "上一行\n下一行", "上一行".len());
+    app.handle_editing_mode(
+        crossterm::event::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert_eq!(app.input, "上一行\n下一行", "行尾 Alt+D 是空操作");
 }
 
 #[test]
@@ -7482,7 +7540,8 @@ fn delete_forward_and_delete_word_forward_edit_input() {
 fn alt_y_yank_pop_cycles_kill_ring() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
-    // 造两条剪切片段：先剪 "aaa" 再剪 "bbb"（最近一条是 bbb）
+    // 造两条剪切片段：先剪 "aaa" 再剪 "bbb"（最近一条是 bbb）。
+    // set_input 模拟非剪切编辑，打断连续 kill 的合并，两条各自成环。
     set_input(&mut app, "aaa", 3);
     app.handle_key_event(ctrl(KeyCode::Char('u')), &tx);
     assert_eq!(app.input, "");

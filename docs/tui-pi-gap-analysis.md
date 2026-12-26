@@ -79,3 +79,30 @@
 - `cargo test -p sinocode-gui --lib`：176 passed；`gui && npm run typecheck` 通过
 - `pwsh ./scripts/check-wiring.ps1`：197 条契约 0 失败，零引用模块 28/28
 - `cargo metadata --locked`、`pwsh ./scripts/check-docs.ps1`：通过
+
+## 六、第三轮（2026-12-26）：编辑内核语义对齐 + 同步输出
+
+| 能力 | Pi 参考 | 本项目落地 | 证据 |
+|---|---|---|---|
+| 同步输出 CSI 2026 | `terminal.ts` 每帧 `?2026h/l` 包裹防撕裂 | 事件循环唯一生产 `terminal.draw` 由 `draw_synchronized` 包裹（crossterm `Begin/EndSynchronizedUpdate`，全平台 ANSI；best-effort，失败路径也收尾） | `tui.rs` `draw_synchronized` |
+| 词边界识别标点 | `word-navigation.ts`（空白/标点/词三类） | `char_class` 三分类：词段与 ASCII 标点段分别成词（`foo(bar)` 逐段删）、CJK 连段仍整段一个词、`\n` 硬边界不跨行 | `tui_edit.rs` `word_start`/`word_end` |
+| kill-ring 连续剪切合并 | `kill-ring.ts`（prepend/append 累积） | `push_directed(text, prepend, accumulate)`：连续 Ctrl+W/Ctrl+U 片段拼前面、Alt+D/Ctrl+K 拼后面，Ctrl+Y 一次贴回按原文顺序的整段；任何非剪切编辑（打字/粘贴/撤销/历史回填/草稿恢复）打断合并链 | `tui_edit.rs` `KillRing::push_directed`、`tui.rs` `last_kill`/`note_non_kill_edit` |
+
+设计要点：`last_kill` 只在四个剪切动作置位；`note_non_kill_edit` 收口全部
+非剪切编辑路径（含粘贴、历史搜索还原、草稿恢复、项目切换清空）。
+**不能**把打断收口进 `record_undo`——剪切动作同样压撤销帧，会把合并链掐断
+（本轮实测踩过，已回退为逐路径挂接）。
+
+同轮修复 GUI：隐藏 AI 面板再展开内容丢失——`Layout.tsx` 折叠走条件渲染把
+ChatPanel 整棵卸载，默认标签 `default` 的会话不在 `OPEN_SESSIONS_KEY`
+持久化名单里，重挂载即丢。改为与仪表盘一致的 CSS `hidden`（常驻挂载），
+回归测试断言折叠/展开全程同一实例（`LayoutViewSwitch.test.tsx`）。
+
+### 第三轮验证
+
+- `cargo check -p sinocode-cli`、`cargo test -p sinocode-cli`：831 passed
+- `cargo clippy -p sinocode-cli --all-targets -- -D warnings`：通过
+- `cargo fmt --all -- --check`：通过
+- `pwsh ./scripts/check-wiring.ps1`：207 条契约 0 失败，零引用模块 28/28
+- `gui && npm run typecheck && npm run test`：942 passed / 1 skipped
+- `gui && npm run test:e2e`：15 passed

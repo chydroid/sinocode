@@ -836,6 +836,9 @@ pub struct App {
     interjections: Vec<InterjectionEcho>,
     /// 剪切环：`Ctrl+K` / `Ctrl+U` / `Ctrl+W` 剪掉的片段，`Ctrl+Y` 取回最近一条
     kill_ring: tui_edit::KillRing,
+    /// 上一次输入框改动是否是「剪切」（Ctrl+W/U/K、Alt+D）：连续的剪切
+    /// 合并成一条（Emacs / Pi kill-ring 语义），任何其它改动打断合并。
+    last_kill: bool,
     /// 上一次 Ctrl+Y 插入的片段范围与剪切环下标（Alt+Y 轮换粘贴用）。
     /// 复用前会核对范围内容仍等于该片段，避免其它编辑后误替换。
     last_yank: Option<(std::ops::Range<usize>, usize)>,
@@ -1679,6 +1682,7 @@ impl App {
             interject_armed: false,
             interjections: Vec::new(),
             kill_ring: tui_edit::KillRing::default(),
+            last_kill: false,
             last_yank: None,
             undo_stack: tui_edit::UndoStack::default(),
             pasted: tui_edit::PasteStore::default(),
@@ -2649,6 +2653,7 @@ impl App {
         }
         let next = self.queue().pop_front();
         if let Some(next) = next {
+            self.note_non_kill_edit();
             self.clear_input_selection();
             self.input = next;
             // cursor_position 是字节偏移：队列项长度与旧草稿不同，不同步会让
@@ -2717,6 +2722,7 @@ impl App {
         let popped = self.queue().pop_back();
         match popped {
             Some(text) => {
+                self.note_non_kill_edit();
                 self.clear_input_selection();
                 self.input = text;
                 // cursor_position 是字节偏移，不是字符数：中文消息用字符数会落在
@@ -3448,6 +3454,7 @@ impl App {
             return;
         };
         let text = self.selected_input_text(&range);
+        self.note_non_kill_edit();
         self.record_undo();
         self.input.replace_range(range.clone(), "");
         self.cursor_position = range.start;
@@ -3695,6 +3702,7 @@ impl App {
             return false;
         }
         self.input = draft.text;
+        self.note_non_kill_edit();
         // 光标落末尾（字节偏移；中文按字节，不能用字符数）
         self.cursor_position = self.input.len();
         // 记下基线：恢复出来的内容与磁盘一致，不该被下一轮节流再写一次
@@ -3774,6 +3782,7 @@ impl App {
         self.input.clear();
         self.cursor_position = 0;
         self.clear_input_selection();
+        self.note_non_kill_edit();
         // 新项目自己的草稿：恢复成功会同步基线；失败则把基线置空，
         // 避免下一次节流把空内容写盘删掉别的项目的草稿。
         if !self.restore_input_draft() {
@@ -3833,6 +3842,7 @@ impl App {
             Some(i) => i - 1,
         };
         self.history_index = Some(idx);
+        self.note_non_kill_edit();
         self.input = self.history[idx].clone();
         self.cursor_position = self.input.len();
         true
@@ -3845,9 +3855,11 @@ impl App {
         };
         if i + 1 < self.history.len() {
             self.history_index = Some(i + 1);
+            self.note_non_kill_edit();
             self.input = self.history[i + 1].clone();
         } else {
             self.history_index = None;
+            self.note_non_kill_edit();
             self.input = std::mem::take(&mut self.history_draft);
         }
         self.cursor_position = self.input.len();
@@ -4060,6 +4072,7 @@ impl App {
 
     /// 把 `[start, end)` 换成候选文本并把光标挪到末尾
     fn apply_completion(&mut self, start: usize, end: usize, chosen: &str) {
+        self.note_non_kill_edit();
         self.clear_input_selection();
         self.record_undo();
         self.input.replace_range(start..end, chosen);
@@ -4136,6 +4149,7 @@ impl App {
         match status {
             Ok(s) if s.success() => match std::fs::read_to_string(&path) {
                 Ok(text) => {
+                    self.note_non_kill_edit();
                     self.invalidate_completion();
                     self.clear_input_selection();
                     self.input = tui_edit::normalize_editor_readback(&text);
@@ -5341,6 +5355,7 @@ impl App {
             KeyCode::Esc => {
                 self.input = hs.saved_input;
                 self.cursor_position = hs.saved_cursor;
+                self.note_non_kill_edit();
                 self.set_status_flash("已取消历史搜索");
                 return true;
             }
@@ -5349,12 +5364,14 @@ impl App {
             {
                 self.input = hs.saved_input;
                 self.cursor_position = hs.saved_cursor;
+                self.note_non_kill_edit();
                 self.set_status_flash("已取消历史搜索");
                 return true;
             }
             KeyCode::Enter => {
                 if let Some(&idx) = hs.matches.get(hs.cursor) {
                     let entry = self.history[idx].clone();
+                    self.note_non_kill_edit();
                     self.record_undo();
                     self.clear_input_selection();
                     self.input = entry;
@@ -5474,6 +5491,7 @@ impl App {
                     .cloned()
                     .collect();
                 self.input_mode = InputMode::Editing;
+                self.note_non_kill_edit();
                 self.input = selected_text;
                 self.cursor_position = self.input.len();
                 self.history_index = None;
@@ -5817,6 +5835,12 @@ impl App {
         self.undo_stack.record(&self.input, self.cursor_position);
     }
 
+    /// 非剪切类编辑收口：打断连续剪切的合并（打字/删字符/粘贴/撤销/历史
+    /// 回填/补全写回都算），并作废 Alt+Y 轮换锚点。四个剪切动作不走这里。
+    fn note_non_kill_edit(&mut self) {
+        self.last_kill = false;
+    }
+
     /// ↑↓：编辑态在缓冲内上/下移一行（§9.18 边界①），已在首/末行时依次回退：
     /// ① 翻输入历史（空输入或正在浏览时，Pi editor History 约定）→ ② 滚动对话。
     /// 滚动与生成态无关：手动上滚由 `follow_bottom` 保护，不会被流式输出抢走。
@@ -5888,7 +5912,9 @@ impl App {
         }
         self.record_undo();
         let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
-        self.kill_ring.push(cut);
+        // 连续 Ctrl+W 合并成一条（prepend：先剪的词排在前面），Ctrl+Y 一次贴回整段
+        self.kill_ring.push_directed(cut, true, self.last_kill);
+        self.last_kill = true;
     }
 
     /// Alt+D / Alt+Delete：删掉光标后一个词，剪下的内容进 kill ring
@@ -5904,7 +5930,8 @@ impl App {
         }
         self.record_undo();
         let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
-        self.kill_ring.push(cut);
+        self.kill_ring.push_directed(cut, false, self.last_kill);
+        self.last_kill = true;
     }
 
     /// Delete / Shift+Delete / Ctrl+D：删除光标后的一个字符（有选区时删选区）。
@@ -5912,6 +5939,7 @@ impl App {
     /// 此前编辑态完全没有前向删除键：Delete 在多数终端会落到字符分支被吞掉，
     /// 用户只能先把光标移到目标后面再 Backspace。
     fn delete_char_forward(&mut self) {
+        self.note_non_kill_edit();
         if let Some(range) = self.take_input_selection() {
             self.record_undo();
             self.input.replace_range(range.clone(), "");
@@ -5948,7 +5976,8 @@ impl App {
         self.record_undo();
         let from = self.cursor_position;
         let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
-        self.kill_ring.push(cut);
+        self.kill_ring.push_directed(cut, false, self.last_kill);
+        self.last_kill = true;
     }
 
     /// Ctrl+U：剪掉光标到行首（多行输入下「行首」= 上一 `\n` 之后；
@@ -5970,11 +5999,13 @@ impl App {
         self.record_undo();
         let to = self.cursor_position;
         let cut = tui_edit::cut(&mut self.input, &mut self.cursor_position, from, to);
-        self.kill_ring.push(cut);
+        self.kill_ring.push_directed(cut, true, self.last_kill);
+        self.last_kill = true;
     }
 
     /// Ctrl+Y：把最近剪掉的那段贴回光标处
     fn yank(&mut self) {
+        self.note_non_kill_edit();
         self.clear_input_selection();
         let Some(chunk) = self.kill_ring.peek().map(str::to_string) else {
             return;
@@ -5990,6 +6021,7 @@ impl App {
     /// 只有紧接 Ctrl+Y 之后、且那次插入的文本仍原样在缓冲里时才替换——用户
     /// 已经继续编辑过就当作普通按键，不误删无关文本。
     fn yank_pop(&mut self) {
+        self.note_non_kill_edit();
         let Some((range, idx)) = self.last_yank.clone() else {
             self.set_status_flash("先 Ctrl+Y 粘贴，再用 Alt+Y 轮换");
             return;
@@ -6030,6 +6062,7 @@ impl App {
 
     /// Ctrl+Z：撤销上一次改动输入文本的操作
     fn undo_edit(&mut self) {
+        self.note_non_kill_edit();
         if let Some((text, cursor)) = self.undo_stack.undo() {
             self.clear_input_selection();
             self.input = text;
@@ -6042,6 +6075,7 @@ impl App {
     /// 只把 `input` 清空还不够：节流窗口内的旧内容可能已经写进了草稿文件，
     /// 重启后会「恢复」一条早就发出去的指令。这里立即写空（= 删草稿文件）。
     fn clear_input_after_send(&mut self) {
+        self.note_non_kill_edit();
         self.clear_input_selection();
         self.input.clear();
         self.cursor_position = 0;
@@ -6051,6 +6085,7 @@ impl App {
 
     /// 在光标位置插入字符（有选区时替换选区，单帧撤销）
     fn insert_char(&mut self, c: char) {
+        self.note_non_kill_edit();
         self.record_undo();
         if let Some(range) = self.take_input_selection() {
             self.input.replace_range(range.clone(), "");
@@ -6140,6 +6175,7 @@ impl App {
             return;
         }
         self.invalidate_completion();
+        self.note_non_kill_edit();
         self.record_undo();
         if let Some(range) = self.take_input_selection() {
             self.input.replace_range(range.clone(), "");
@@ -6166,6 +6202,7 @@ impl App {
             return;
         }
         self.invalidate_completion();
+        self.note_non_kill_edit();
         self.record_undo();
         if let Some(range) = self.take_input_selection() {
             self.input.replace_range(range.clone(), "");
@@ -6176,6 +6213,7 @@ impl App {
 
     /// 删除光标前一个字符（有选区先删选区；占位符按整段删除）
     fn delete_char(&mut self) {
+        self.note_non_kill_edit();
         if let Some(range) = self.take_input_selection() {
             self.record_undo();
             self.input.replace_range(range.clone(), "");
@@ -7787,6 +7825,24 @@ fn pop_thin_cursor() {
     write_cursor_ansi(&mut io::stdout(), CURSOR_DEFAULT_ANSI.as_bytes());
 }
 
+/// 同步输出（DEC 私有模式 2026，Pi `terminal.ts` 每帧包裹同款）：
+/// 一帧的差分更新在 `?2026h`…`?2026l` 之间提交，支持的终端整帧原子刷新，
+/// 消除流式高频重绘时的撕裂/闪烁。ratatui 的 backend 与本函数各持一个
+/// `io::stdout()` 句柄，但同一物理终端按写入顺序消费字节，包裹即生效。
+/// 与光标形状/OSC 同款 best-effort：老终端忽略未知私有模式，写失败不致命。
+fn draw_synchronized(
+    terminal: &mut ratatui::Terminal<CrosstermBackend<io::Stdout>>,
+    render_frame: impl FnOnce(&mut ratatui::Frame<'_>),
+) -> anyhow::Result<()> {
+    use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+    let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
+    let result = terminal.draw(render_frame);
+    // 无论成败都要收尾：失败路径直接向上抛，不能把终端留在同步模式里
+    let _ = execute!(io::stdout(), EndSynchronizedUpdate);
+    result?;
+    Ok(())
+}
+
 /// 挂起 TUI：还原终端给外部编辑器/子进程接管
 fn suspend_terminal() -> anyhow::Result<()> {
     // 交出终端前清掉进度环/标签状态，避免编辑器期间卡在「working」
@@ -8484,7 +8540,7 @@ pub async fn run_tui(
                 jump_hint: None,
                 input_view: render::InputView::default(),
             };
-            terminal.draw(|f| {
+            draw_synchronized(&mut terminal, |f| {
                 frame_info = render::ui(f, &app);
             })?;
             app.note_frame(frame_info);

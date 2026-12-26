@@ -1,3 +1,37 @@
+## [Unreleased] — GUI 隐藏 AI 面板后内容丢失修复 + TUI 对标 Pi 第三轮（编辑内核/同步输出）
+
+### 修复：GUI 折叠 AI 面板再展开，对话内容消失
+
+**根因**：`Layout.tsx` 的 `rightPanelCollapsed` 走条件渲染
+`{!rightPanelCollapsed && …}`，折叠即把 ChatPanel 整棵卸载。重挂载后会话只能
+靠 localStorage `OPEN_SESSIONS_KEY` 恢复，而该持久化名单**过滤掉默认标签
+`id="default"`**（后端首条消息前会话都挂在默认标签上）；`loadedSession` prop
+早已被 `handleSessionLoaded` 消费为 null，兜底恢复也接不上——最常见的
+「在默认标签里聊着天，隐藏面板再展开」场景必现内容清空。
+
+**修复**：折叠改为与仪表盘模式同款的 CSS `hidden`（ChatPanel 常驻挂载不卸载），
+拖拽分隔条随折叠隐藏。与中间区域 Editor「常驻挂载 + CSS 显隐」既有策略统一。
+回归：`LayoutViewSwitch.test.tsx` 新增 2 例，断言折叠→展开、折叠期间开工具
+Tab 再展开，ChatPanel 全程同一实例（挂载计数恒 1）。
+
+### 改进：TUI 对标 Pi 第三轮（详见 `docs/tui-pi-gap-analysis.md` §六）
+
+- **同步输出 CSI 2026**：事件循环唯一生产 `terminal.draw` 由
+  `draw_synchronized` 包裹（`?2026h`…`?2026l`），流式高频重绘不再撕裂；
+  best-effort，老终端忽略未知私有模式，draw 失败也收尾不留同步模式。
+- **词边界识别标点**（Pi `word-navigation.ts` 口径）：`char_class` 三分类
+  （空白/ASCII 标点/词），`foo(bar)` 的 Ctrl+W 逐段删而非整段吞；CJK 连段
+  仍整段一个词；`\n` 硬边界，行首 Ctrl+W / 行尾 Alt+D 不跨行。
+- **kill-ring 连续剪切合并**（Pi `kill-ring.ts` 口径）：`push_directed` 带
+  方向累积——连续 Ctrl+W/Ctrl+U 拼前面、Alt+D/Ctrl+K 拼后面，Ctrl+Y 一次
+  贴回按原文顺序的整段；打字/粘贴/撤销/历史回填/草稿恢复等非剪切编辑
+  （`note_non_kill_edit`）打断合并链。既有「Ctrl+K 后 Ctrl+U 各自成条」
+  测试期望按新语义更新。
+
+**验证**：`cargo test -p sinocode-cli` 831 passed；clippy `-D warnings`、
+`cargo fmt --check`、`check-wiring.ps1`（207 契约 0 失败）全绿；
+GUI typecheck + vitest 942 passed、Playwright e2e 15 passed。
+
 ## [1.0.688] — 2026-12-26
 
 ### 修复：GUI 回退截断计数被装配/注入消息虚增 + 无事件流恢复把注入消息当用户输入（第 33 轮审计）
