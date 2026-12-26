@@ -13,7 +13,7 @@
   <a href="README.zh-CN.md">中文文档</a>
 </p>
 
-🟢 **Stable** | Current version `1.0.690`
+🟢 **Stable** | Current version `1.0.691`
 
 ## Why SinoCode
 
@@ -220,6 +220,7 @@ User data from the previous product name is migrated automatically on first laun
 - [MCP conformance gate](docs/mcp-conformance.md) — offline conformance suite, baseline decisions and conditions for adopting the official suite
 - [Model failover analysis](docs/model-failover-2026-11-30.md) — why a provider cooldown used to look like "model not found" and how routing now resolves it
 - [Automatic model switch policy](docs/model-switch-policy.md) — the only two conditions that may switch models automatically (provider failure, 64 no-output iterations), and which stall guards now only stop
+- [Main-loop gap analysis vs Pi/DSH](docs/pi-dsh-loop-gap-2026-12-26.md) — PrepareRequest gate coverage on the routed path and outcome-unknown tool placeholders, with excluded candidates
 - [Configuration catalog](docs/config-catalog.md) — generated field-by-field guide for `config.toml` (from `sinocode config schema`; machine-readable twin at [docs/config-schema.json](docs/config-schema.json))
 - [Security policy](SECURITY.md) — vulnerability reporting, data/permission boundaries and reproducible-dependency constraints
 

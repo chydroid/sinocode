@@ -1146,6 +1146,117 @@ async fn test_repair_moves_system_note_after_tool_result() {
     );
 }
 
+/// 结果不可恢复时的占位必须按「结果未知」保守口径引导（对照 DSH
+/// repair.ts `TOOL_OUTCOME_UNKNOWN`）：副作用工具先核实外部状态或询问用户，
+/// 只读/幂等才可直接重试。旧文案「请用相同或更完整的参数重新调用」会把
+/// 可能已执行成功的副作用调用引向盲目重试，造成双重副作用。
+#[tokio::test]
+async fn test_repair_placeholder_warns_against_blind_retry() {
+    let _guard = crate::test_batch_lock().await;
+    sinocode_tools::tool_result_store::clear_results_and_history();
+    let mut agent = create_default_test_agent();
+    let id = "repair-unknown-outcome-v1";
+    let tc = ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: r#"{"command":"echo hi"}"#.to_string(),
+        },
+    };
+    agent.messages = vec![
+        ChatMessage::user("执行任务"),
+        ChatMessage::assistant_with_tools("", vec![tc]),
+    ];
+
+    agent.repair_unpaired_tool_calls().await;
+
+    assert_eq!(agent.messages.len(), 3, "应补一条占位 tool_result");
+    let tool = &agent.messages[2];
+    assert_eq!(tool.tool_call_id.as_deref(), Some(id));
+    let text = tool.content.as_text_cow();
+    assert!(
+        text.starts_with("[工具调用结果缺失"),
+        "占位前缀是 heuristics 的识别锚点，必须保留，实际: {text}"
+    );
+    assert!(
+        text.contains("结果未知"),
+        "必须声明执行结果未知，实际: {text}"
+    );
+    assert!(
+        text.contains("只读或幂等"),
+        "只读/幂等可直接重试的例外必须保留，实际: {text}"
+    );
+    assert!(
+        text.contains("副作用") && text.contains("切勿盲目重试"),
+        "副作用操作必须引导先核实/询问而非盲目重试，实际: {text}"
+    );
+    assert!(
+        text.contains("read_tool_result"),
+        "既有结果取回指引必须保留，实际: {text}"
+    );
+    assert!(
+        !crate::agent::heuristics::tool_result_is_informative(&text),
+        "占位不得被低产出守卫当成有效信息"
+    );
+    sinocode_tools::tool_result_store::clear_results_and_history();
+}
+
+/// 历史修复的恢复通道必须走 `read_result`（内存 miss 回读落盘 spill）：
+/// 超过单条上限的大结果只落盘不进内存，旧 `get_result` 只看内存，
+/// 会把可无损取回的真实结果误换成占位。
+#[tokio::test]
+async fn test_repair_restores_oversize_result_from_spill() {
+    let _guard = crate::test_batch_lock().await;
+    sinocode_tools::tool_result_store::clear_results_and_history();
+    let mut agent = create_default_test_agent();
+    let id = "repair-spill-restore-v1";
+    let huge = "spill-content-".repeat(1024 * 1024 / 14 + 64);
+    sinocode_tools::tool_result_store::store_result(id, &huge);
+    assert!(
+        sinocode_tools::tool_result_store::get_result(id).is_none(),
+        "用例前提：超大结果不进内存，只有落盘副本"
+    );
+    let tc = ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_file".to_string(),
+            arguments: r#"{"file_path":"big.log"}"#.to_string(),
+        },
+    };
+    agent.messages = vec![
+        ChatMessage::user("读大文件"),
+        ChatMessage::assistant_with_tools("", vec![tc]),
+    ];
+
+    agent.repair_unpaired_tool_calls().await;
+
+    assert_eq!(agent.messages.len(), 3);
+    let tool = &agent.messages[2];
+    let text = tool.content.as_text_cow();
+    assert!(
+        text.contains(&huge),
+        "落盘副本必须被完整恢复，而不是换成占位"
+    );
+    assert!(
+        !text.contains("工具调用结果缺失"),
+        "可恢复的结果不得走占位路径"
+    );
+    let spill = std::env::current_dir()
+        .unwrap()
+        .join(".sinocode")
+        .join("tool-results");
+    if let Ok(entries) = std::fs::read_dir(&spill) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(id) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    sinocode_tools::tool_result_store::clear_results_and_history();
+}
+
 /// v1.0.603 回归：默认提醒阈值 16（64 使 26 分钟空转零干预）。
 /// 用户规则（2026-12-17）：16 轮只提醒 + 强制行动，4 倍（64 轮）才止损。
 #[test]

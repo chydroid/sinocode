@@ -1,3 +1,79 @@
+## [1.0.691] — 2026-12-26
+
+主循环对标 Pi / DSH：修复 PrepareRequest Gate 路由主路径整体旁路 + 不可恢复结果
+占位引导盲目重试。完整取证与已排除候选见
+[docs/pi-dsh-loop-gap-2026-12-26.md](docs/pi-dsh-loop-gap-2026-12-26.md)。
+
+### 修复 1：PrepareRequest Gate 在路由主路径完全缺失（对照 Pi agent-loop.ts:228）
+
+**根因**：`prepare_request_decision`（`agent/hooks_sandbox.rs:125`）此前只在直连
+分支（`step_infer_with_provider`）与子代理单轮（`run_single.rs:396`）触发。
+GUI/TUI 生产路径装有 router、走 `step_infer` 路由分支——装了 PrepareRequest
+钩子的插件在主路径上拒绝/改写 model/temperature/max_tokens/system/注入
+additional_context **全部静默旁路**。且 `route_and_chat*` 会用路由结果覆盖
+`request.model`（`router.rs:1600`/`:2020`），即便补钩子、模型改写也会被覆盖。
+
+**修复**：
+- 路由分支 thinking 注入后、推理前补 Gate（`agent/step_infer.rs:452`）：
+  Denied → `CoreError::HookGateDenied`（`run_loop.rs:1343` 既有干净收尾）；
+  Proceed → `apply_prepare_request_proceed`（只进本轮请求副本，不落历史）。
+- 钩子改写模型时（对比路由选定模型，`step_infer.rs:472`）走定向链路：新增
+  `try_model_stream_inference`（`agent/stream_inference.rs:349`，
+  `router.chat_stream_for_model`）与 `try_model_non_stream_inference`（`:408`，
+  `router.chat_for_model`），与子代理同链路（provider/ 前缀解析 + 认领候选 +
+  冷却/兜底）；不动 `router.user_override`/粘性路由（PrepareRequest 契约是请求级）。
+  流式与非流式回退两个 select! 分支都覆盖。观测钩子成对触发，方法名
+  `chat_stream_for_model`/`chat_for_model` 与路由路径可区分。
+- `try_route_non_stream_inference` 的响应解析提取为共享
+  `parse_non_stream_response`（`stream_inference.rs:455`，语义不变）。
+
+**回归**：`agent/tests/part2.rs` 新增 3 测试（路由分支拒绝干净收尾 / patch 送达
+wire 且历史不混入钩子片段 / 模型改写送达 provider 且 user_override 保持 None）。
+接线契约 `prepare-request-router-gate`（minHits=3）+
+`prepare-request-model-directed`（minHits=2）。`docs/sdk.md` 补路由覆盖说明。
+
+### 修复 2：不可恢复工具结果的占位引导盲目重试（对照 DSH repair.ts:32）
+
+**根因**：`repair_unpaired_tool_calls` 第 3 步占位文案是「若任务需要，请用相同
+或更完整的参数重新调用」。对**可能已执行但结果未落盘**的副作用工具（写入/删除/
+发送/执行命令），这会引导模型盲目重试造成双重副作用。DSH 区分
+TOOL_NOT_STARTED（可直接重试）与 TOOL_OUTCOME_UNKNOWN（"retry only if
+read-only or idempotent; … Do not retry blindly"）；SinoCode 无 call-start
+持久记录、无法区分两种事实，统一按保守口径是唯一安全选择。
+
+**修复**：
+- 占位改为「结果未知」口径（`agent/step_infer.rs:264`）：只读/幂等可直接重试；
+  副作用先核实外部状态或询问用户，切勿盲目重试；保留 `read_tool_result` 取回
+  指引。前缀 `[工具调用结果缺失` 保留（`heuristics.rs:2255` 低产出守卫识别锚点）。
+- 恢复通道 `get_result`（仅内存）→ `read_result`（内存 miss 回读落盘 spill，
+  `step_infer.rs:247`）：超单条上限的大结果只落盘不进内存，旧通道会把可无损
+  取回的真实结果误换成占位。
+
+**回归**：`agent/tests/part1.rs` 新增 2 测试（占位语义断言 + 超大结果从落盘
+副本完整恢复）。
+
+### 已排除（等价或有意设计，勿重复立项）
+
+DSH inbox claim/restoreInterrupted ↔ `soft_interrupt.rs:261`/`:382`（快照=队列∪
+in-flight）；DSH interruptedBlocks ↔ collect_stream 取消分支保留已产出内容；
+Pi length 截断整批 fail ↔ `is_truncated_finish_reason` 一线（v1.0.511）；
+Pi declareToolChanges ↔ Tier1 前缀字节稳定有意设计（AGENTS.md §6）。
+逐项依据见差距分析文档 §三。
+
+### 验证
+
+- `cargo test -p sinocode-core --lib prepare_request`（6 过）/ `--lib repair`（4 过）
+- `cargo test -p sinocode-core` 全量：2855 lib + 集成 + doc 全绿
+- §2 完整序列：fmt --check / check --workspace --all-targets / clippy（CI 同参
+  `--exclude sinocode-gui`）/ clippy extension-wasm / test --workspace（含 core
+  2855、tools 916 全绿）/ test extension-wasm / mcp_conformance / check-wiring
+  （213 契约 + 9 发布链全过，零引用棘轮 28=28）/ metadata --locked /
+  gui typecheck + vitest（942 过）+ Playwright e2e（15 过）
+- `preflight.ps1`：12 项全绿（含 WSL Linux cfg clippy ×2 + 下游 check）
+- 已知无关项：本机新版 clippy 对 `sinocode-gui`（本次未改动，CI clippy 口径
+  明确排除该 crate）报 6 条既有 lint（changes.rs:971 / config.rs:1935 /
+  lib.rs:1180 / config_store.rs:752），不属本次修复范围，未动。
+
 ## [1.0.690] — 2026-12-26
 
 修复弱模型「占位命令循环」：60 次 echo 占位 0 次真实调用，三层守卫全失效。

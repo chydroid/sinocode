@@ -8880,3 +8880,184 @@ async fn worktree_tools_enter_list_exit_restore_paths() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// =======================================================================
+// 2026-12-26 Pi 对照：PrepareRequest Gate 必须在路由主路径生效
+// =======================================================================
+
+/// 捕获实际送达 provider 的 ChatRequest 的 Mock（路由分支 PrepareRequest 回归用）。
+struct GateCaptureProvider {
+    config: sinocode_models::provider::ProviderConfig,
+    seen: Arc<std::sync::Mutex<Option<ChatRequest>>>,
+}
+
+#[async_trait::async_trait]
+impl sinocode_models::provider::ModelProvider for GateCaptureProvider {
+    async fn chat(
+        &self,
+        request: ChatRequest,
+    ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
+        use sinocode_models::types::{ChatResponse, Choice, Usage};
+        *self.seen.lock().unwrap() = Some(request);
+        Ok(ChatResponse {
+            capture: Default::default(),
+            id: "gate-mock".to_string(),
+            model: "gate-mock".to_string(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage::assistant("好的"),
+                finish_reason: "stop".to_string(),
+            }],
+            usage: Usage::default(),
+            thinking: None,
+        })
+    }
+    fn provider_type(&self) -> sinocode_models::provider::ProviderType {
+        sinocode_models::provider::ProviderType::OpenAI
+    }
+    fn config(&self) -> &sinocode_models::provider::ProviderConfig {
+        &self.config
+    }
+}
+
+fn routed_gate_agent() -> (AgentLoop, Arc<std::sync::Mutex<Option<ChatRequest>>>) {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let provider = GateCaptureProvider {
+        config: sinocode_models::provider::ProviderConfig::openai("mock-key"),
+        seen: seen.clone(),
+    };
+    let mut agent = create_test_agent(GateCaptureProvider {
+        config: sinocode_models::provider::ProviderConfig::openai("mock-key"),
+        seen: seen.clone(),
+    });
+    let mut router = sinocode_models::router::ModelRouter::new();
+    router.add_provider("gw", Arc::new(provider), None);
+    agent.set_router(router);
+    agent.last_user_input = Some("帮我完成任务".to_string());
+    agent.messages.push(ChatMessage::user("帮我完成任务"));
+    (agent, seen)
+}
+
+fn prepare_request_gate_hook(command: &str) -> Hook {
+    Hook {
+        if_condition: None,
+        name: "router-prepare-request".to_string(),
+        event: HookEvent::PrepareRequest,
+        hook_type: HookType::Command,
+        command: Some(command.to_string()),
+        prompt: None,
+        agent_config: None,
+        matcher: None,
+        enabled: true,
+        status_message: None,
+        timeout: None,
+        async_run: false,
+        mode: Some(HookMode::Gate),
+    }
+}
+
+/// CRITICAL 回归：路由主路径（GUI/TUI 生产形态，装有 router）必须执行
+/// PrepareRequest Gate——deny 钩子必须拦截本轮推理并返回 HookGateDenied，
+/// 且 provider 不得收到任何请求。修复前路由分支从不调用 Gate，deny 被整体旁路。
+#[tokio::test]
+async fn test_prepare_request_gate_denies_router_branch() {
+    let (mut agent, seen) = routed_gate_agent();
+    let mut hm = HookManager::new();
+    hm.register(prepare_request_gate_hook("echo deny"));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    let result = agent.step_infer().await;
+    match result {
+        Err(CoreError::HookGateDenied(reason)) => {
+            assert!(!reason.is_empty(), "拦截原因不应为空");
+        }
+        other => panic!(
+            "路由分支 deny 钩子必须返回 HookGateDenied，实际: {:?}",
+            other
+        ),
+    }
+    assert!(
+        seen.lock().unwrap().is_none(),
+        "deny 后 provider 不得收到任何请求"
+    );
+}
+
+/// CRITICAL 回归：路由主路径的 PrepareRequest 改写（temperature/max_tokens/
+/// system）与 additional_context 注入必须进入**实际送达 provider** 的请求，
+/// 且动态上下文只进本轮请求副本、不写入会话历史。
+#[tokio::test]
+async fn test_prepare_request_gate_patch_reaches_router_request() {
+    let (mut agent, seen) = routed_gate_agent();
+    let history_len = agent.messages.len();
+    let mut hm = HookManager::new();
+    let (command, payload_path) = ptu_payload_command(
+        r#"{"modified_request": {"temperature": 0.7, "max_tokens": 4321, "system": "保持简洁"}, "additional_context": "本轮请输出中文"}"#,
+    );
+    hm.register(prepare_request_gate_hook(&command));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    agent.step_infer().await.expect("放行钩子不应阻断推理");
+    let _ = std::fs::remove_file(&payload_path);
+
+    let guard = seen.lock().unwrap();
+    let request = guard.as_ref().expect("provider 必须收到请求");
+    assert_eq!(request.temperature, Some(0.7), "temperature 改写必须生效");
+    assert_eq!(request.max_tokens, Some(4321), "max_tokens 改写必须生效");
+    let wire = request
+        .messages
+        .iter()
+        .map(|m| m.content.as_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wire.contains("<prepare-request-hook-system>") && wire.contains("保持简洁"),
+        "system 片段必须追加进本轮请求"
+    );
+    assert!(
+        wire.contains("<prepare-request-hook-context>") && wire.contains("本轮请输出中文"),
+        "additional_context 必须注入本轮请求"
+    );
+    drop(guard);
+    assert_eq!(
+        agent.messages.len(),
+        history_len + 1,
+        "钩子注入不得写入会话历史（只多一条正常 assistant 回复）"
+    );
+    assert!(
+        !agent
+            .messages
+            .iter()
+            .any(|m| m.content.as_text().contains("prepare-request-hook")),
+        "会话历史不得混入钩子注入片段"
+    );
+}
+
+/// CRITICAL 回归：PrepareRequest 改写 model 时，路由分支不得被
+/// route_and_chat*（会用路由结果覆盖 request.model）静默撤销——必须走
+/// chat_stream_for_model / chat_for_model 定向链路把改写模型真实送达 provider。
+/// 且请求级改写不得篡改用户会话级选择（router.user_override 保持不变）。
+#[tokio::test]
+async fn test_prepare_request_model_override_reaches_provider_via_router() {
+    let (mut agent, seen) = routed_gate_agent();
+    let mut hm = HookManager::new();
+    let (command, payload_path) =
+        ptu_payload_command(r#"{"modified_request": {"model": "hook-chosen-model"}}"#);
+    hm.register(prepare_request_gate_hook(&command));
+    agent.set_hook_manager(Arc::new(RwLock::new(hm)));
+
+    agent.step_infer().await.expect("放行钩子不应阻断推理");
+    let _ = std::fs::remove_file(&payload_path);
+
+    let guard = seen.lock().unwrap();
+    let request = guard.as_ref().expect("provider 必须收到请求");
+    assert_eq!(
+        request.model, "hook-chosen-model",
+        "钩子改写的模型必须真实送达 provider，而不是被路由结果覆盖"
+    );
+    drop(guard);
+    assert_eq!(
+        agent.router.as_ref().unwrap().user_override(),
+        None,
+        "请求级改写不得篡改用户会话级模型选择"
+    );
+}

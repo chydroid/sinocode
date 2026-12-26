@@ -238,11 +238,13 @@ impl AgentLoop {
                         // tool 结果之间注入的 system 提示（churn 收敛/doom_loop 策略）
                         // 使第 2 步严格顺序判定把真实结果当"孤立"删除。store 在
                         // finalize_tool_call 里已存全量结果，此处直接取回即可无损恢复。
+                        // 走 read_result（内存 miss 回读落盘 spill），大结果被容量
+                        // 淘汰后崩溃恢复仍可无损取回。
                         let placeholders: Vec<ChatMessage> = unpaired
                             .iter()
                             .map(|id| {
                                 let restored =
-                                    sinocode_tools::tool_result_store::get_result(id);
+                                    sinocode_tools::tool_result_store::read_result(id);
                                 match restored {
                                     Some(content) => {
                                         warn!(
@@ -259,8 +261,11 @@ impl AgentLoop {
                                     }
                                     None => ChatMessage::tool_result(
                                         id,
-                                        "[工具调用结果缺失：该调用的执行结果已不可恢复。\
-                                         若任务需要，请用相同或更完整的参数重新调用；\
+                                        "[工具调用结果缺失：该调用可能已开始执行，但结果未被持久记录，\
+                                         执行结果未知（可能未执行、也可能已执行成功或失败）。\
+                                         请按工具语义决定是否重试：只读或幂等操作可以直接重新调用；\
+                                         可能产生副作用的操作（写入、删除、发送、支付、执行命令等），\
+                                         先核实外部实际状态或询问用户，切勿盲目重试造成重复副作用。\
                                          若该结果此前已成功获取，可用 read_tool_result(tool_call_id) 取回。]",
                                     ),
                                 }
@@ -438,6 +443,40 @@ impl AgentLoop {
                 request = request.with_extended_thinking(thinking);
             }
 
+            // P0-1（2026-12-26 Pi 对照）：路由分支是 GUI/TUI 生产主路径，此前
+            // 从不调用 PrepareRequest Gate——装了该钩子的插件在主路径完全不生效
+            //（拒绝/改写 model/temperature/max_tokens/system/注入 additional_context
+            // 全部旁路），只有直连分支与子代理单轮过门。这里与 step_infer_with_provider
+            // 同口径补齐：拒绝 → HookGateDenied（上层按策略性控制流干净收尾）；
+            // 放行 → 应用请求改写与本轮动态上下文（只进本轮请求副本，不落历史）。
+            request = match self.prepare_request_decision().await {
+                PrepareRequestDecision::Denied(reason) => {
+                    warn!("PrepareRequest 钩子拦截本轮推理（router 分支）: {}", reason);
+                    return Err(CoreError::HookGateDenied(reason));
+                }
+                PrepareRequestDecision::Proceed {
+                    modified_request,
+                    additional_context,
+                } => self.apply_prepare_request_proceed(
+                    request,
+                    modified_request,
+                    additional_context,
+                ),
+            };
+            // route_and_chat* 会用 route_for_session 的结果覆盖 request.model，
+            // 钩子改写模型必须走「按请求模型解析提供商」的定向路径
+            //（chat_stream_for_model / chat_for_model，与子代理同链路：显式
+            // provider/ 前缀解析 + 认领候选 + 冷却/兜底）。改写只作用于本轮请求，
+            // 不动 router.user_override / 粘性路由——那是用户会话级选择，
+            // PrepareRequest 的契约是请求级（与直连分支只改 request.model 一致）。
+            let hook_model_override = self
+                .last_inference_model
+                .as_deref()
+                .is_some_and(|routed| routed != request.model);
+            if hook_model_override {
+                self.last_inference_model = Some(request.model.clone());
+            }
+
             // 尝试路由流式推理（带取消 + 超时包装）
             //
             // 与 step_infer_with_provider 相同的 M6 加固：推理入口支持取消。
@@ -476,7 +515,14 @@ impl AgentLoop {
                 }
                 r = tokio::time::timeout(
                     stream_timeout,
-                    self.try_route_stream_inference(&user_input_owned, request.clone()),
+                    async {
+                        if hook_model_override {
+                            self.try_model_stream_inference(request.clone()).await
+                        } else {
+                            self.try_route_stream_inference(&user_input_owned, request.clone())
+                                .await
+                        }
+                    },
                 ) => {
                     match r {
                         Ok(result) => result,
@@ -493,7 +539,17 @@ impl AgentLoop {
                                 }
                                 r2 = tokio::time::timeout(
                                     inference_timeout,
-                                    self.try_route_non_stream_inference(&user_input_owned, request),
+                                    async {
+                                        if hook_model_override {
+                                            self.try_model_non_stream_inference(request).await
+                                        } else {
+                                            self.try_route_non_stream_inference(
+                                                &user_input_owned,
+                                                request,
+                                            )
+                                            .await
+                                        }
+                                    },
                                 ) => {
                                     match r2 {
                                         Ok(result) => result,

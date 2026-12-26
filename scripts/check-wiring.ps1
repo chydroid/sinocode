@@ -170,6 +170,14 @@ $contracts = @(
         note = '轮次间扩展钩子需保留定义与触发点'
     },
     @{
+        id = 'prepare-request-router-gate'; needle = 'self.prepare_request_decision()'; minHits = 3
+        note = 'PrepareRequest Gate 必须覆盖三条推理路径：路由主分支 (step_infer)、直连分支 (step_infer_with_provider)、子代理单轮 (run_single)；2026-12-26 前路由主路径整体旁路'
+    },
+    @{
+        id = 'prepare-request-model-directed'; needle = 'try_model_stream_inference'; minHits = 2
+        note = 'PrepareRequest 模型改写必须走定向链路（route_and_chat* 会覆盖 request.model）：定义 (stream_inference.rs) + 路由分支调用点 (step_infer.rs)'
+    },
+    @{
         id = 'script-tool-catalog'; needle = '.with_tool_catalog('; minFiles = 1
         note = 'host.rs 必须注入工具目录快照，否则 tools.search/describe 在生产路径静默不可用'
     },

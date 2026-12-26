@@ -337,6 +337,131 @@ impl AgentLoop {
         )
         .await;
 
+        self.parse_non_stream_response(response).await
+    }
+
+    /// PrepareRequest 钩子改写模型后的定向流式推理（2026-12-26 Pi 对照）。
+    ///
+    /// route_and_chat_stream 会用路由结果覆盖 request.model，钩子的模型改写
+    /// 必须走「按请求模型解析提供商」的 chat_stream_for_model（与子代理同链路：
+    /// 显式 provider/ 前缀解析 + 认领候选 + 冷却/兜底）。观测走独立的
+    /// chat_stream_for_model 方法名，与路由路径可区分。
+    pub(super) async fn try_model_stream_inference(
+        &mut self,
+        request: ChatRequest,
+    ) -> CoreResult<(
+        String,
+        Vec<ToolCall>,
+        Option<sinocode_models::types::Usage>,
+        Option<crate::stream_rules::RuleTriggerResult>,
+        Option<String>,
+    )> {
+        let router = self
+            .router
+            .as_ref()
+            .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
+
+        let started = std::time::Instant::now();
+        self.observe_provider_request("chat_stream_for_model", &request, 0)
+            .await;
+        match router.chat_stream_for_model(request.clone()).await {
+            Ok(stream) => {
+                self.observe_provider_response(
+                    "chat_stream_for_model",
+                    &request,
+                    0,
+                    true,
+                    started,
+                    serde_json::json!({ "status": "stream_started" }),
+                )
+                .await;
+                debug!("PrepareRequest 模型改写：定向流式推理");
+                self.collect_stream(stream).await
+            }
+            Err(stream_err) => {
+                self.observe_provider_response(
+                    "chat_stream_for_model",
+                    &request,
+                    0,
+                    false,
+                    started,
+                    serde_json::json!({
+                        "status": "error",
+                        "error": stream_err.to_string(),
+                    }),
+                )
+                .await;
+                debug!("定向流式推理不可用（{}），回退到定向非流式", stream_err);
+                self.try_model_non_stream_inference(request)
+                    .await
+                    .map_err(|e| {
+                        CoreError::Internal(format!(
+                            "定向流式推理失败: {}; 定向非流式回退也失败: {}",
+                            stream_err, e
+                        ))
+                    })
+            }
+        }
+    }
+
+    /// PrepareRequest 钩子改写模型后的定向非流式推理（chat_for_model 同链路）。
+    pub(super) async fn try_model_non_stream_inference(
+        &mut self,
+        request: ChatRequest,
+    ) -> CoreResult<(
+        String,
+        Vec<ToolCall>,
+        Option<sinocode_models::types::Usage>,
+        Option<crate::stream_rules::RuleTriggerResult>,
+        Option<String>,
+    )> {
+        let router = self
+            .router
+            .as_ref()
+            .ok_or_else(|| CoreError::Internal("路由器未设置".to_string()))?;
+
+        let started = std::time::Instant::now();
+        self.observe_provider_request("chat_for_model", &request, 0)
+            .await;
+        let response = match router.chat_for_model(request.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.observe_provider_response(
+                    "chat_for_model",
+                    &request,
+                    0,
+                    false,
+                    started,
+                    serde_json::json!({ "status": "error", "error": e.to_string() }),
+                )
+                .await;
+                return Err(CoreError::ModelError(format!("{}", e)));
+            }
+        };
+        self.observe_provider_response(
+            "chat_for_model",
+            &request,
+            0,
+            true,
+            started,
+            serde_json::json!({ "status": "completed" }),
+        )
+        .await;
+
+        self.parse_non_stream_response(response).await
+    }
+
+    /// 非流式响应 → 推理五元组的共享解析（路由与定向路径共用，语义不变）。
+    async fn parse_non_stream_response(
+        &mut self,
+        response: sinocode_models::types::ChatResponse,
+    ) -> CoreResult<(
+        String,
+        Vec<ToolCall>,
+        Option<sinocode_models::types::Usage>,
+        Option<crate::stream_rules::RuleTriggerResult>,
+        Option<String>,
+    )> {
         let thinking = response.thinking;
         let usage = Some(response.usage);
 

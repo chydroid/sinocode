@@ -130,6 +130,13 @@ WIT 接口并独立立项；`extension-wasm` 默认关闭，进程内 Rust 扩�
 | 配置 | 事件名 `ProviderRequest` / `ProviderResponse` 可在 `hooks.json` 与 `.claude`/`.sinocode` settings.json 中使用；兼容层与 `HookManager` 共用**唯一**事件名解析源 |
 | WASM 边界 | WIT 未定义这两个事件，`to_wit_event` 返回 `None` 并**不派发**给 WASM 扩展。刻意不折叠到 `PrepareRequest`（会让 guest 把只读观测误认成可改写请求）。要支持需扩 WIT 并独立立项；进程内 Rust 扩展不受此限制 |
 
+**PrepareRequest 路径覆盖（2026-12-26 起）**：`PrepareRequest` Gate 覆盖**三条**推理
+路径——路由主分支（`step_infer`，GUI/TUI 生产）、直连分支（`step_infer_with_provider`）、
+子代理单轮（`run_single`）。此前路由主分支整体旁路（拒绝/改写全部不生效）。钩子改写
+`model` 时走定向链路 `chat_stream_for_model` / `chat_for_model`（观测方法名同名，
+与路由路径可区分），只作用于本轮请求，不改 `router.user_override` / 粘性路由。
+详见 [pi-dsh-loop-gap-2026-12-26.md](pi-dsh-loop-gap-2026-12-26.md)。
+
 **未覆盖范围（不宣称完整）**：`goal_gate.rs` / `review.rs` / `context/digest.rs` /
 `subagent/impl_loop.rs` / `builder.rs` 的连通性探测等辅助 provider 调用是独立组件、
 不属于每轮推理主循环，本轮未接观测。想全覆盖需逐一评估是否携带 `hook_manager`
