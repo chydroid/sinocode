@@ -4,7 +4,7 @@
 > DSH：`D:\develop\sinocode-ref\deepseek-harness\packages\core\agent-loop\src\`（agent.ts / inbox.ts）
 > 与 `packages\core\session\src\repair.ts`。本文只记录**本轮核实过的差异**：
 > 两个真实缺陷已修复（v1.0.691），其余候选逐项排除并给出依据，防止重复立项。
-> 压缩能力的对标另见 [compaction-benchmark-pi-dsh.md](compaction-benchmark-pi-dsh.md)。
+> 压缩能力的对标文档已按 2026-12-05 决策移出仓库（本地 `docs/compaction-benchmark-pi-dsh.md` 保留备查，不入库）。
 
 ## 一、已修复缺陷 1：PrepareRequest Gate 在路由主路径整体旁路（对照 Pi）
 

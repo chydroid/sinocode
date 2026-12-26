@@ -81,6 +81,10 @@ similar = { workspace = true }
 regex = "1"
 base64 = "0.22"
 
+# 剪贴板图片粘贴（v1.0.692）：Windows CF_DIB → BMP → PNG 转码。
+# 与 sinocode-tools 同一 image 0.25 锁版本；bmp 是纯 feature 开关，无新依赖。
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+
 # 内部依赖
 sinocode-core = { workspace = true }
 sinocode-models = { workspace = true }

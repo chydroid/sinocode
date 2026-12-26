@@ -1062,6 +1062,22 @@ $contracts = @(
     @{
         id = 'gui-rewind-truncate-clean'; needle = 'rewind_truncate_len(&checkpoint.conversation_snapshot, &data.messages'; minHits = 2
         note = 'GUI 轮次回退与检查点回退两处生产调用必须走同一清洗计数；退回「快照非 system 计数-1」会被 fewshot/续跑护栏注入虚增，本轮用户消息删不掉（2026-12-26 审计 A）'
+    },
+    @{
+        id = 'tui-clipboard-image'; needle = 'read_clipboard_image'; minHits = 3
+        note = 'TUI Ctrl+V 必须先读剪贴板图片（Windows/非 Windows 两处定义 + paste_from_clipboard 调用）；删掉调用 = 粘贴图片退化成乱码文本（2026-12-26 DSH/Pi 对标 B）'
+    },
+    @{
+        id = 'initial-images-wiring'; needle = '.set_initial_images('; minFiles = 2
+        note = 'REPL run.rs 与 TUI engine_adapter.rs 两条推理路径都须把 @image: 解析出的图片注入 AgentLoop；删掉任一处 = 该入口图片静默丢失（2026-12-26 对标 B）'
+    },
+    @{
+        id = 'image-reference-extract'; needle = 'extract_image_references('; minFiles = 2
+        note = 'TUI submit_message 与 REPL run 都必须经 extract_image_references 解析 @image: 引用；TUI 不接 = 图片路径当纯文本发给模型（2026-12-26 对标 B）'
+    },
+    @{
+        id = 'image-support-gate'; needle = '.supports_images('; minFiles = 2
+        note = 'TUI 与 REPL 发送图片前都必须查 router.supports_images；删掉门控 = 纯文本模型收到多模态消息报 provider 400（2026-12-26 对标 B）'
     }
 )
 

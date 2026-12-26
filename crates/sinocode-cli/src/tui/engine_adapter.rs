@@ -80,6 +80,11 @@ pub(crate) struct EngineTurnConfig {
     /// 回写槽：本轮结束后引擎把最新压缩状态发布到这里，供下一轮再灌回。
     pub context_snapshot_store:
         Option<Arc<RwLock<Option<sinocode_core::context::ContextSnapshot>>>>,
+    /// 本轮随消息附带的图片（(media_type, base64) 列表，v1.0.692 @image: 引用）。
+    ///
+    /// build_engine 之后、run_turn 之前经 `set_initial_images` 注入，
+    /// core 在构造当轮 user 消息时消费为多模态块（与 REPL 同一条通路）。
+    pub initial_images: Vec<(String, String)>,
 }
 
 /// 一轮推理的句柄（替代旧的 `JoinHandle::abort()`）。
@@ -581,6 +586,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         reasoning_effort,
         context_snapshot,
         context_snapshot_store,
+        initial_images,
     } = cfg;
 
     // ── 1. 装配引擎（B0 唯一装配口：router + hook_manager 强制注入）──
@@ -641,6 +647,11 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         spec = spec.with_context_snapshot_store(store);
     }
     let (mut agent, mirror) = sinocode_core::build_engine(spec);
+
+    // 多模态输入：run_turn 注入当轮 user 消息时消费（run_loop.rs）。
+    if !initial_images.is_empty() {
+        agent.set_initial_images(initial_images);
+    }
 
     // 历史里的摘要信封 → `compacted_summary` 回填 + builder 重建。
     // `build_engine` 内部 `set_messages` 已做，但快照可能覆盖字段，这里再
@@ -897,6 +908,7 @@ pub(crate) async fn run_agent_loop(
         reasoning_effort,
         context_snapshot: None,
         context_snapshot_store: None,
+        initial_images: Vec::new(),
     };
     let handle = spawn_engine_turn(cfg);
     let _ = handle.run.await;

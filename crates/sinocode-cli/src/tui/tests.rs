@@ -9086,3 +9086,205 @@ fn clicking_collapsed_thinking_expands_only_that_message() {
     assert!(!back.contains("第一条思考正文"), "{back}");
     assert_eq!(back, collapsed, "收起后回到逐字一致的折叠视图");
 }
+
+// ── v1.0.692：TUI @image: 多模态输入 + Ctrl+V 剪贴板图片 ──
+
+/// 写一张最小合法 PNG（1×1 红点），返回其路径
+fn write_test_png(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("shot.png");
+    let img = image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0]));
+    img.save(&path).expect("写测试 PNG 失败");
+    path
+}
+
+/// @image: 引用坏路径：中止本轮（消息不入历史、不置生成中），错误可见
+#[tokio::test]
+async fn submit_message_aborts_on_bad_image_reference() {
+    let mut app = test_app();
+    let dir = tempfile::tempdir().unwrap();
+    app.project_dir = dir.path().to_path_buf();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.submit_message("看看这张图 @image:missing.png".to_string(), false, tx);
+
+    assert!(!app.is_generating, "图片加载失败不得启动推理");
+    assert!(
+        app.messages.iter().all(super::is_local_display_message),
+        "失败轮不得把 user 消息写进历史: {:?}",
+        app.messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.as_text()))
+            .collect::<Vec<_>>()
+    );
+    let notices: Vec<String> = app.messages.iter().map(|m| m.content.as_text()).collect();
+    assert!(
+        notices.iter().any(|t| t.contains("[图片错误]")),
+        "必须向用户显示图片错误: {notices:?}"
+    );
+}
+
+/// 模型声明不支持图片：中止本轮并提示换模型（与 REPL 同口径）
+#[tokio::test]
+async fn submit_message_aborts_when_model_lacks_image_support() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = write_test_png(dir.path());
+    let mut cfg = ProviderConfig::openai("no-vision-key");
+    cfg.supports_images = false;
+    let provider: Arc<dyn ModelProvider> = Arc::new(StaticModelsProvider(cfg));
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+    let mut app = App::new(provider, executor, "fake-model".to_string(), false, 200_000);
+    app.history.clear();
+    app.history_persist = false;
+    app.session_persist = false;
+    app.draft_path = None;
+    app.draft_saved_text.clear();
+    app.project_dir = dir.path().to_path_buf();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.submit_message(format!("看看 @image:{}", png.display()), false, tx);
+
+    assert!(!app.is_generating, "模型不支持图片时不得启动推理");
+    let notices: Vec<String> = app.messages.iter().map(|m| m.content.as_text()).collect();
+    assert!(
+        notices.iter().any(|t| t.contains("不支持图片输入")),
+        "必须提示换多模态模型: {notices:?}"
+    );
+}
+
+/// 端到端：@image: 引用经 submit_message → EngineTurnConfig.initial_images →
+/// core set_initial_images，权威历史里的当轮 user 消息必须是带 Image 块的
+/// 多模态消息，且正文已剥掉 @image: 标记。
+#[tokio::test]
+async fn submit_message_delivers_image_as_multimodal_user_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = write_test_png(dir.path());
+    let provider = Arc::new(FlakyStreamProvider {
+        stream_calls: AtomicUsize::new(1), // 首轮直接走流式收尾，不触发回退
+        chat_calls: AtomicUsize::new(0),
+    });
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let executor = Arc::new(ToolExecutor::new(registry, Default::default()));
+    let mut app = App::new(provider, executor, "fake-model".to_string(), false, 200_000);
+    app.history.clear();
+    app.history_persist = false;
+    app.session_persist = false;
+    app.draft_path = None;
+    app.draft_saved_text.clear();
+    app.project_dir = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    app.submit_message(format!("看看这张图 @image:{}", png.display()), false, tx);
+    assert!(app.is_generating);
+    assert!(
+        !app.messages[0].content.as_text().contains("@image:"),
+        "展示历史的正文应剥掉 @image: 标记"
+    );
+
+    let mut synced: Option<Vec<ChatMessage>> = None;
+    for _ in 0..200 {
+        match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(AppEvent::MessagesSynced(msgs))) => {
+                synced = Some(msgs);
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+    app.abort_inference_task();
+    let msgs = synced.expect("应收到权威历史同步事件");
+    let user = msgs
+        .iter()
+        .find(|m| m.role == "user" && m.content.as_text().contains("看看这张图"))
+        .expect("权威历史应含本轮 user 消息");
+    assert!(
+        user.content.has_image(),
+        "当轮 user 消息必须携带 Image 块（initial_images 接线缺失时为纯文本）"
+    );
+    assert!(
+        !user.content.as_text().contains("@image:"),
+        "权威历史正文同样不得残留 @image: 标记"
+    );
+}
+
+/// Ctrl+V 门控：审批挂起 / 非编辑态下不得把图片引用漏进输入框。
+/// 不真读系统剪贴板：只在有图/无图两种情形下都必须先过门控——
+/// 用审批挂起态验证输入框保持原样（读剪贴板本身由平台 API 保证）。
+#[tokio::test]
+async fn paste_from_clipboard_respects_approval_gate() {
+    let mut app = test_app();
+    let _answered = push_approval(&mut app);
+    set_input(&mut app, "原有草稿", "原有草稿".len());
+    app.paste_from_clipboard();
+    assert_eq!(app.input, "原有草稿", "审批挂起时粘贴不得改输入框");
+
+    let mut app = test_app();
+    app.input_mode = InputMode::Normal;
+    set_input(&mut app, "导航模式", "导航模式".len());
+    app.paste_from_clipboard();
+    assert_eq!(app.input, "导航模式", "非编辑态粘贴不得改输入框");
+}
+
+/// CF_DIB → BMP 文件头拼接：40 字节头 + BI_BITFIELDS 掩码的像素偏移必须
+/// 把头(40)+3 个掩码(12) 全算进去，否则解码从掩码开始、整幅花屏。
+#[cfg(windows)]
+#[test]
+fn dib_to_bmp_computes_pixel_offset_with_bitfields_masks() {
+    // 构造最小 DIB：BITMAPINFOHEADER(40) + 3×u32 掩码 + 4 字节像素
+    let mut dib = vec![0u8; 40 + 12 + 4];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+    dib[4..8].copy_from_slice(&1i32.to_le_bytes()); // biWidth
+    dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // biHeight
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+    let bmp = dib_to_bmp(&dib).expect("合法 DIB 应能拼 BMP");
+    assert_eq!(&bmp[0..2], b"BM");
+    assert_eq!(
+        u32::from_le_bytes(bmp[2..6].try_into().unwrap()) as usize,
+        bmp.len(),
+        "文件头 size 必须是全文件长"
+    );
+    assert_eq!(
+        u32::from_le_bytes(bmp[10..14].try_into().unwrap()),
+        14 + 40 + 12,
+        "像素偏移 = 文件头14 + 头40 + 掩码12"
+    );
+    assert_eq!(&bmp[14..], &dib[..], "DIB 原文必须原样跟随文件头");
+
+    // 普通 24 位无掩码：偏移就是 14+40
+    let mut plain = vec![0u8; 40 + 4];
+    plain[0..4].copy_from_slice(&40u32.to_le_bytes());
+    plain[14..16].copy_from_slice(&24u16.to_le_bytes());
+    let bmp = dib_to_bmp(&plain).expect("24 位 DIB 应能拼 BMP");
+    assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 14 + 40);
+
+    // 残片：不足 12 字节 / 头长越界一律 None，不 panic
+    assert!(dib_to_bmp(&[0u8; 8]).is_none());
+    let mut huge_header = vec![0u8; 44];
+    huge_header[0..4].copy_from_slice(&9999u32.to_le_bytes());
+    assert!(dib_to_bmp(&huge_header).is_none());
+}
+
+/// 拼出的 BMP 必须能被 image crate 解码并转 PNG（read_clipboard_image 的转码链）
+#[cfg(windows)]
+#[test]
+fn dib_to_bmp_output_decodes_and_converts_to_png() {
+    // 2×2 24 位 bottom-up DIB，行 4 字节对齐（2*3=6 → 补齐到 8）
+    let mut dib = vec![0u8; 40 + 16];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+    // 像素全 0（黑），只要可解码即可
+    let bmp = dib_to_bmp(&dib).expect("拼 BMP");
+    let img = image::load_from_memory(&bmp).expect("BMP 应可解码");
+    assert_eq!((img.width(), img.height()), (2, 2));
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("转 PNG");
+    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+}

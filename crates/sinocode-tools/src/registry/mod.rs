@@ -2575,10 +2575,14 @@ impl ToolRegistry {
                 },
                 "required": ["description"]
             }))
-            .with_system_prompt_snippet("创建会话目标与成功条件（多步任务开工时用）")
+            .with_system_prompt_snippet(
+                "用户直接请求是长程多步目标时主动创建会话目标与成功条件（无须用户说出「目标」，任何语言均可推断；单轮小任务不用）",
+            )
             .with_usage_guidelines([
-                "只在用户给出明确目标、且当前没有目标时调用",
-                "不要用目标工具替代 todo_write；todo 是步骤，goal 是验收标准"
+                "用户的直接请求本身是长程多步目标时，开工前主动调用创建目标；不要求用户明确说「目标」，任何语言的请求都可以推断目标意图",
+                "单轮就能完成的小任务不要创建目标；已有目标时改用 update_goal，不要重复创建",
+                "不要用目标工具替代 todo_write；todo 是步骤，goal 是验收标准",
+                "criteria 写成可逐条核对的验收条件，Goal Gate 收尾时逐条对照；目标真正达成才算完成"
             ])
             .with_deferred(),
         )?;

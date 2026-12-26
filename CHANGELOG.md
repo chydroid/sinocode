@@ -1,3 +1,80 @@
+## [1.0.692] — 2026-12-26
+
+完成任务能力对标 DSH / Pi 第二轮：自动目标推断引导（GUI/TUI/REPL 共用 core 工具
+索引）+ TUI Ctrl+V 剪贴板图片粘贴与 `@image:` 多模态发送链补齐。完整取证见
+[docs/pi-dsh-loop-gap-2026-12-26.md](docs/pi-dsh-loop-gap-2026-12-26.md)。
+
+### 改进 1：create_goal 从「被动等待用户说目标」改为「主动推断长程目标」（对照 DSH tool-goal）
+
+**根因**：`register_goal_tools` 的 create_goal 索引行是「创建会话目标与成功条件
+（多步任务开工时用）」，guidelines 第一条是「只在用户给出明确目标、且当前没有
+目标时调用」——模型把它理解成必须等用户显式说「目标」才建。DSH 的
+`packages/goal/tool-goal/src/index.ts:53/:117` 语义是：用户直接请求本身是长程
+多步任务时**主动**创建目标与验收条件，无须用户提到「目标」，任何语言均可推断。
+本项目 goal 工具、Goal Gate、GUI/TUI/REPL 装配全部现成（core 单源），缺的只是
+触发引导，属提示词层缺陷而非能力缺失。
+
+**修复**（`crates/sinocode-tools/src/registry/mod.rs` `register_goal_tools`）：
+- 索引行改为「用户直接请求是长程多步目标时主动创建会话目标与成功条件（无须用户
+  说出「目标」，任何语言均可推断；单轮小任务不用）」。
+- guidelines 改 4 条：长程请求开工前主动建目标（任何语言）；单轮小任务不建、
+  已有目标走 update_goal 不重复创建；不替代 todo_write（todo 是步骤、goal 是
+  验收标准）；criteria 写成可逐条核对的验收条件，Goal Gate 收尾逐条对照。
+- GUI/TUI/REPL 三入口共用同一注册路径，无须逐端改动。
+
+**注意**：create_goal 的 Tier1 索引行文案变化会改变系统提示词前缀字节 →
+prompt cache 在升级后首轮失效一次，属版本升级预期，不是缓存事故。
+
+**回归**：`registry/tests.rs` 新增
+`create_goal_hints_encourage_proactive_goal_inference`（断言索引行与 guidelines
+的主动推断/任何语言/单轮不建语义）。
+
+### 改进 2：TUI Ctrl+V 支持粘贴剪贴板图片 + `@image:` 发送链（对照 Pi clipboard-image）
+
+**根因**：REPL 自 v1.0.463 起支持 `@image:<路径>` 多模态输入
+（`repl/run.rs::extract_image_references`），但 TUI `submit_message` 不解析该
+语法——图片引用被当纯文本发给模型；且 Ctrl+V 只读文本剪贴板
+（`get_clipboard_string`），截图后粘贴得到乱码或空。Pi 的 TUI 有完整的剪贴板
+图片读取（`packages/tui/native/win32/src/win32-platform.c`）。
+
+**修复**（`crates/sinocode-cli/src/tui.rs` / `tui/engine_adapter.rs`）：
+- `paste_from_clipboard`：先做与 `handle_paste` 一致的门控（session_tree /
+  搜索浮层 / 待审批 / 非 Editing 态走原文本分支），再 `read_clipboard_image()`
+  图片优先——有图存 `%TEMP%/sinocode-clipboard-<uuid>.png`，以 `@image:<路径> `
+  插入输入框并提示；无图/读取失败回退文本粘贴，行为不变。
+- 新增 `read_clipboard_image()`：Windows 用 `Clipboard::new_attempts(10)` 重试
+  打开，注册格式 `"PNG"`（浏览器复制）优先，CF_DIBV5/CF_DIB（截图/画图）经
+  `dib_to_bmp` 补 BITMAPFILEHEADER 后由 `image` crate（0.25，仅 png+bmp 特性）
+  解码转 PNG；像素偏移按头计算（COREHEADER 12 / 40+ 调色板 / BI_BITFIELDS 3
+  掩码 / BI_ALPHABITFIELDS 4 掩码），对齐 Pi `dib_pixel_offset`。非 Windows 走
+  wl-paste / xclip `-t image/png`，无图 `Ok(None)` 静默回退。
+- `submit_message`：入历史后调
+  `ReplSession::extract_image_references`（与 REPL 同一解析）；加载错误逐条
+  提示并中止本轮（不置生成中）；有图先查 `router.supports_images`（剥 provider
+  前缀），不支持则提示切换模型并中止；通过后经
+  `EngineTurnConfig.initial_images` → `AgentLoop::set_initial_images` 注入当轮
+  user 消息，引用文本剥除，与 REPL 口径一致。
+
+**回归**：`tui/tests.rs` 新增 6 测试（坏引用中止 / 模型不支持中止 / 图片经
+MessagesSynced 落为多模态 user 消息且无 `@image:` 残留 / 审批态粘贴门控 /
+DIB 掩码偏移计算 / DIB→BMP→PNG 全链路解码）。接线契约 4 条：
+`tui-clipboard-image`、`initial-images-wiring`、`image-reference-extract`、
+`image-support-gate`。依赖新增 `image = 0.25`（default-features off，png+bmp），
+锁文件既有 0.25.10 复用，无新传递依赖树。
+
+### 修复 3：v1.0.691 tag CI「Documentation Links」坏链
+
+`docs/pi-dsh-loop-gap-2026-12-26.md` 引用了已按 2026-12-05 决策移出仓库的
+`compaction-benchmark-pi-dsh.md`，导致文档链接检查 job 失败；已把链接改为
+说明文字（本地保留备查、不入库）。本版发布同时验证该 job 回绿。
+
+**验证**：`cargo fmt --all -- --check`、`cargo test -p sinocode-tools --lib
+registry`（49 通过）、`cargo test -p sinocode-cli --bin sinocode`（837 通过）、
+`pwsh scripts/check-wiring.ps1`（217 契约 + 零引用棘轮 28/28）、
+`pwsh scripts/preflight.ps1 -Full`（含 WSL Linux clippy）、
+`cargo test --workspace`、mcp_conformance、`cargo metadata --locked`、
+gui typecheck / vitest / e2e。
+
 ## [1.0.691] — 2026-12-26
 
 主循环对标 Pi / DSH：修复 PrepareRequest Gate 路由主路径整体旁路 + 不可恢复结果

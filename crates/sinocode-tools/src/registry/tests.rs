@@ -534,6 +534,41 @@ fn subagent_control_deferred_hints_include_required_field_names() {
     );
 }
 
+/// v1.0.692（DSH 对标）：create_goal 必须引导模型**主动推断目标意图**——
+/// 用户的直接请求本身是长程多步目标时就创建，不要求用户说出「目标」二字。
+/// 旧文案「只在用户给出明确目标时调用」把创建时机锁死在用户显式点名，
+/// 长程任务因此不建目标、Goal Gate 无从对照验收。索引行与装载指南都要守住。
+#[test]
+fn create_goal_hints_encourage_proactive_goal_inference() {
+    let registry = ToolRegistry::default();
+    let section = registry.deferred_tools_section();
+    let row = section
+        .lines()
+        .find(|line| line.starts_with("- create_goal:"))
+        .unwrap_or_else(|| panic!("deferred 索引缺少 create_goal：{section}"));
+    assert!(
+        row.contains("长程") && row.contains("主动"),
+        "create_goal 索引必须引导长程任务主动建目标，实际：{row}"
+    );
+    assert!(
+        row.contains("无须用户"),
+        "create_goal 索引必须写明不要求用户显式说「目标」，实际：{row}"
+    );
+
+    let tool = registry
+        .take_deferred("create_goal")
+        .expect("create_goal 应在延迟池");
+    let joined = tool.usage_guidelines.join("\n");
+    assert!(
+        joined.contains("主动") && joined.contains("任何语言"),
+        "create_goal 装载指南必须允许从任何语言的直接请求推断目标意图，实际：{joined}"
+    );
+    assert!(
+        joined.contains("单轮"),
+        "create_goal 装载指南必须排除单轮小任务，避免目标泛滥：{joined}"
+    );
+}
+
 /// v1.0.655：write_file 收编进 edit_file，原 write_file 的路径别名约束测试
 /// 改挂在 edit_file 上。edit_file 的 schema.required 是 ["file_path"]（硬必填），
 /// 路径别名 file_path/path/file 由 anyOf 的「三者至少给其一」软校验覆盖——

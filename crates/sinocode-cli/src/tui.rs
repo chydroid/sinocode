@@ -2507,6 +2507,31 @@ impl App {
         if record {
             self.remember_history(&user_message);
         }
+        // v1.0.692：@image:<路径> 多模态输入（REPL v1.0.463 同款解析，TUI 补齐）。
+        // 任何加载/能力错误都中止本轮（消息不入历史、状态不置生成中），
+        // 与 repl/run.rs 的口径一致；引用文本从消息里剥掉，图片走
+        // EngineTurnConfig.initial_images → AgentLoop::set_initial_images。
+        let (user_message, initial_images, image_errors) =
+            crate::repl::ReplSession::extract_image_references(&user_message, &self.project_dir);
+        if !image_errors.is_empty() {
+            for err in &image_errors {
+                self.push_notice(&format!("[图片错误] {err}"));
+            }
+            self.push_notice("请修正 @image: 引用后重发（本轮消息未发送）。");
+            return;
+        }
+        if !initial_images.is_empty() {
+            let bare = api_model_name(&self.provider, &self.provider_name, &self.model_name);
+            let supported = self.router.supports_images(&bare).unwrap_or(true);
+            if !supported {
+                self.push_notice(&format!(
+                    "[图片错误] 当前模型 {} 不支持图片输入，请用 /model 切换多模态模型后重发（本轮消息未发送）。",
+                    self.model_name
+                ));
+                return;
+            }
+            self.push_notice(&format!("[图片] 已附带 {} 张图片", initial_images.len()));
+        }
         // 首轮 AI 命名候选：本轮开始前无**真实对话正文**（首轮）且指令超长
         // （>30 汉字 / 60 英文字符）且未人工命名时记下首条指令，
         // MessagesSynced 收口落盘后 spawn 概括任务（与 GUI/REPL 同一 core 口径）。
@@ -2631,6 +2656,7 @@ impl App {
             reasoning_effort: self.reasoning_effort,
             context_snapshot: self.context_snapshot.clone(),
             context_snapshot_store: Some(self.context_snapshot_store.clone()),
+            initial_images,
         };
         let handle = engine_adapter::spawn_engine_turn(cfg);
         // 保存取消令牌供 stop_generation 优雅取消（替代 JoinHandle::abort()）。
@@ -3482,6 +3508,37 @@ impl App {
 
     /// Ctrl+V / Shift+Insert：从系统剪贴板粘贴（走与 bracketed paste 同一条入口）
     fn paste_from_clipboard(&mut self) {
+        // 门控与 handle_paste 一致：模态/审批态下文本会被吞掉或改道搜索框，
+        // 图片分支若不在这里同判，会把 @image: 引用漏进搜索串或白写临时文件。
+        if self.session_tree.is_some()
+            || self.search_overlay.is_some()
+            || self.pending_approval.is_some()
+            || self.input_mode != InputMode::Editing
+        {
+            match read_clipboard() {
+                Ok(text) if !text.is_empty() => self.handle_paste(text),
+                Ok(_) => {}
+                Err(e) => self.set_status_flash(format!("读取剪贴板失败：{e}")),
+            }
+            return;
+        }
+        // 图片优先（对标 Pi clipboard-image.ts）：剪贴板有图时存临时 PNG，
+        // 以 @image: 引用插入输入框，发送链与 REPL 共用同一套多模态解析。
+        match read_clipboard_image() {
+            Ok(Some(png)) => {
+                let path = std::env::temp_dir()
+                    .join(format!("sinocode-clipboard-{}.png", uuid::Uuid::new_v4()));
+                if let Err(e) = std::fs::write(&path, &png) {
+                    self.set_status_flash(format!("保存剪贴板图片失败：{e}"));
+                    return;
+                }
+                self.handle_paste(format!("@image:{} ", path.display()));
+                self.set_status_flash("已粘贴剪贴板图片（@image: 引用，发送时随消息附带）");
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => tracing::debug!("读取剪贴板图片失败，回退文本粘贴: {e}"),
+        }
         match read_clipboard() {
             Ok(text) if !text.is_empty() => self.handle_paste(text),
             Ok(_) => self.set_status_flash("剪贴板为空"),
@@ -7967,6 +8024,130 @@ fn read_clipboard() -> anyhow::Result<String> {
         }
     }
     Err(anyhow::anyhow!("没有可用的剪贴板读取工具（{last_err}）"))
+}
+
+/// 读取系统剪贴板里的图片，转成 PNG 字节（Ctrl+V 图片粘贴，对标 Pi）。
+///
+/// 返回 `Ok(None)` = 剪贴板没有图片（正常情况，回退文本粘贴）；
+/// `Err` = 有图但读取/转码失败（调用方记日志后同样回退文本）。
+#[cfg(windows)]
+fn read_clipboard_image() -> anyhow::Result<Option<Vec<u8>>> {
+    use clipboard_win::{formats, raw};
+    // 与 get_clipboard_string 同款带重试打开：其它进程短暂持有剪贴板时
+    // 直接 open 会失败（截图工具/浏览器复制瞬间尤其常见）。
+    let _clip = clipboard_win::Clipboard::new_attempts(10)
+        .map_err(|e| anyhow::anyhow!("打开剪贴板失败：{e:?}"))?;
+    // 注册格式 "PNG"（浏览器复制图片时提供）优先：无需转码。
+    if let Some(png_format) = raw::register_format("PNG") {
+        if raw::is_format_avail(png_format.get()) {
+            let mut data = Vec::new();
+            raw::get_vec(png_format.get(), &mut data)
+                .map_err(|e| anyhow::anyhow!("读取剪贴板 PNG 失败：{e:?}"))?;
+            if !data.is_empty() {
+                return Ok(Some(data));
+            }
+        }
+    }
+    // 截图/画图复制走 CF_DIBV5 / CF_DIB：BITMAPINFOHEADER + 像素，
+    // 补上 14 字节 BMP 文件头即是完整 BMP，交给 image crate 解码转 PNG。
+    for format in [formats::CF_DIBV5, formats::CF_DIB] {
+        if !raw::is_format_avail(format) {
+            continue;
+        }
+        let mut dib = Vec::new();
+        raw::get_vec(format, &mut dib).map_err(|e| anyhow::anyhow!("读取剪贴板位图失败：{e:?}"))?;
+        let Some(bmp) = dib_to_bmp(&dib) else {
+            continue;
+        };
+        let img = image::load_from_memory(&bmp)
+            .map_err(|e| anyhow::anyhow!("解码剪贴板位图失败：{e}"))?;
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| anyhow::anyhow!("编码剪贴板图片失败：{e}"))?;
+        return Ok(Some(png));
+    }
+    Ok(None)
+}
+
+/// CF_DIB(V5) 裸字节 → 完整 BMP 文件（补 BITMAPFILEHEADER）。
+///
+/// 像素偏移必须按头算：BITMAPINFOHEADER(40) 后可能有调色板；
+/// BI_BITFIELDS(3)/BI_ALPHABITFIELDS(6) 时 40 字节头后还跟着 3/4 个
+/// u32 掩码（截图工具常见的 32 位 top-down DIB 即此形态）。
+/// 偏移算错会把掩码/调色板当像素，解出整幅花屏。
+#[cfg(windows)]
+fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 12 {
+        return None;
+    }
+    let read_u32 = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?))
+    };
+    let read_u16 = |at: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(dib.get(at..at + 2)?.try_into().ok()?))
+    };
+    let header_size = read_u32(0)? as usize;
+    let pixel_offset = if header_size == 12 {
+        // BITMAPCOREHEADER：调色板项 3 字节（RGBTRIPLE）
+        let bits = read_u16(10)?;
+        let colors = if bits <= 8 { 1usize << bits } else { 0 };
+        header_size + colors * 3
+    } else {
+        if header_size < 40 || header_size > dib.len() || dib.len() < 40 {
+            return None;
+        }
+        let bits = read_u16(14)?;
+        let compression = read_u32(16)?;
+        let mut colors = read_u32(32)? as usize;
+        if colors == 0 && bits <= 8 {
+            colors = 1usize << bits;
+        }
+        let mut offset = header_size + colors * 4;
+        if header_size == 40 && compression == 3 {
+            offset += 3 * 4;
+        }
+        if header_size == 40 && compression == 6 {
+            offset += 4 * 4;
+        }
+        offset
+    };
+    if pixel_offset > dib.len() {
+        return None;
+    }
+    let file_size = 14usize.checked_add(dib.len())?;
+    if file_size > u32::MAX as usize {
+        return None;
+    }
+    let mut bmp = Vec::with_capacity(file_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 4]);
+    bmp.extend_from_slice(&((14 + pixel_offset) as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_image() -> anyhow::Result<Option<Vec<u8>>> {
+    // Wayland 优先（wl-paste 能列出类型，空剪贴板不会串到 X11 的旧内容），
+    // 其次 X11 的 xclip；macOS 的 pbpaste 不支持图片，交由文本分支处理。
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--type", "image/png", "--no-newline"]),
+        (
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-o"],
+        ),
+    ];
+    for (cmd, args) in candidates {
+        match std::process::Command::new(cmd).args(*args).output() {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+                return Ok(Some(out.stdout));
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    Ok(None)
 }
 
 /// 把偏移收到字符边界上（不越界、不 panic）
