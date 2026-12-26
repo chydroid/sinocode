@@ -839,19 +839,14 @@ impl AgentLoop {
         // （会话实证整批子代理耗时显示 0ms），在本函数入口自行计时并回填。
         let tool_started = std::time::Instant::now();
 
-        // 获取子代理管理器
-        let manager = match self.subagent_manager {
-            Some(ref m) => m,
-            None => {
-                return self.executor.execute("run_subagents_parallel", args).await;
-            }
-        };
-
         // 解析 tasks 数组（统一容错：字符串化 / 错 key / 顶层扁平参数 / 字符串元素）
         // v1.0.449：容错收口到 crate::subagent::parse_parallel_tasks ——
         // 此前该容错只在执行器 fallback 上接线，agent 拦截路径（真正执行的这条）
         // 漏接了，导致「首次必失败、看报错再重试才成功」。同时把错误文案换成
         // 带完整 JSON 示例的版本，重试引导更精确。
+        // 2026-12-26：解析与占位拦截移到 manager 判断之前——manager 未初始化时
+        // 也要先拦下整批占位（否则占位批次落到 executor fallback，错误文案变成
+        // 「管理器未初始化」，模型拿不到「占位不是任务」的纠偏信号）。
         let tasks_arr = crate::subagent::parse_parallel_tasks(args).map_err(|message| {
             sinocode_tools::error::ToolError::InvalidArguments {
                 tool: "run_subagents_parallel".to_string(),
@@ -867,6 +862,51 @@ impl AgentLoop {
                 message: "tasks 不能为空数组，请至少提供一个子任务。".to_string(),
             });
         }
+        // 占位子代理拦截（2026-12-26 17:55 会话）：模型把 prompt="noop" 的任务
+        // 真实派发出去，子代理各自烧一整轮推理后无事可做。占位任务不是任务，
+        // 整批全是占位时直接拒绝；混有真实任务时剔除占位项再派发。
+        let noop_count = tasks_arr
+            .iter()
+            .filter(|t| {
+                t.get("prompt")
+                    .and_then(|p| p.as_str())
+                    .is_some_and(super::heuristics::is_noop_prompt_text)
+            })
+            .count();
+        if noop_count == task_count {
+            return Err(sinocode_tools::error::ToolError::InvalidArguments {
+                tool: "run_subagents_parallel".to_string(),
+                message: "所有子任务的 prompt 都是占位文本（noop/placeholder 等），未派发。\
+                          占位任务不会「避免空转」。请给每个子任务写真实、自包含的指令，\
+                          或直接调用你真正需要的工具；若已无事可做，直接输出最终结论收尾。"
+                    .to_string(),
+            });
+        }
+        let tasks_arr: Vec<serde_json::Value> = if noop_count > 0 {
+            warn!(
+                "子代理: 剔除 {} 个占位任务（prompt 为 noop/placeholder），剩余 {} 个真实任务",
+                noop_count,
+                task_count - noop_count
+            );
+            tasks_arr
+                .into_iter()
+                .filter(|t| {
+                    !t.get("prompt")
+                        .and_then(|p| p.as_str())
+                        .is_some_and(super::heuristics::is_noop_prompt_text)
+                })
+                .collect()
+        } else {
+            tasks_arr
+        };
+        let task_count = tasks_arr.len();
+        // 获取子代理管理器（占位拦截之后：混批剔除的剩余任务才交给 fallback）
+        let manager = match self.subagent_manager {
+            Some(ref m) => m,
+            None => {
+                return self.executor.execute("run_subagents_parallel", args).await;
+            }
+        };
         // v1.0.345：从硬编码 7 改为与 SubagentManager 并发上限对齐。
         // v1.0.425：进一步改为取**实际并发度**（`with_max_concurrent(8)` 后即为 8），
         // 而非兜底天花板 12 —— 否则 High 档下模型合法地派 6~8 个会被无理由拒绝，

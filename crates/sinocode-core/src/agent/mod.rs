@@ -3543,6 +3543,14 @@ pub struct AgentLoop {
     /// 每次 `run_turn` 开始归零，与 `recent_tool_signatures` 的重置口径一致。
     repeat_tool_advisory_count: usize,
 
+    /// 连续「整批占位」轮数（echo noop / noop 子代理等，见
+    /// [`heuristics::is_placeholder_round`]）。任何含真实操作的批次归零。
+    ///
+    /// 达到 [`heuristics::PLACEHOLDER_FUSE_ROUNDS`] 后 step_decide 熔断：
+    /// 拒绝执行占位调用，回执直接给出模型宣称要调用的工具名+参数说明
+    /// （2026-12-26 17:55 会话：60 次占位 0 次真实调用，三层守卫全失效）。
+    placeholder_round_streak: u64,
+
     /// v1.0.456：压缩摘要回显纠正是否已用过（每轮任务至多一次，防循环重试）。
     /// 实测 bug：任务收尾轮恰逢上下文折叠时，模型输入以刚注入的
     /// 「[历史消息摘要: …]」user 消息收尾，弱模型把摘要原文复述成"最终报告"，

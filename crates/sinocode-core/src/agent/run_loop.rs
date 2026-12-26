@@ -604,6 +604,8 @@ impl AgentLoop {
         // `recent_tool_signatures.clear()` 打断（对齐 ZCode「新用户输入重置 streak」），
         // 提示配额也应同步归零，不能把用户显式续跑后的再次尝试当成同一轮。
         self.repeat_tool_advisory_count = 0;
+        // 占位熔断的连续计数同理按 run 计：新用户输入打断占位串。
+        self.placeholder_round_streak = 0;
 
         // 重置分类系统的重试计数器（新对话轮次开始）
         self.state.think_only_retries = 0;
@@ -1557,7 +1559,17 @@ impl AgentLoop {
                     // 两个守卫都关闭时不做任何计算（零开销）。
                     let reasoning_guard_needed = max_low_output_enabled
                         || (mutation_stall_applicable && !first_mutation_seen);
+                    // 占位轮豁免堵漏（2026-12-26 17:55 会话）：模型每轮换措辞写
+                    // 「我要停止占位、直接调用 memory_search」，8-gram 判重认为
+                    // 是「新推理」→ 低产出计数每轮归零、落笔墙钟每轮复位，两条
+                    // 守卫全程沉默（60 次占位约 15 分钟）。说「要停止占位」但
+                    // 行动仍是占位＝没有推进：整批占位的轮次不认推理进展。
+                    let placeholder_round = self
+                        .last_inference_tool_calls
+                        .as_deref()
+                        .is_some_and(super::heuristics::is_placeholder_round);
                     let reasoning_progress = reasoning_guard_needed
+                        && !placeholder_round
                         && super::heuristics::reasoning_has_new_content(&self.messages);
                     if max_low_output_enabled {
                         let iter_tools: Vec<(&str, bool)> = self

@@ -807,6 +807,13 @@ fn run_command_family_arg(tool_name: &str, args_json: &str) -> Option<String> {
 /// - `Get-Content a.log -Tail 4` → `Get-Content a.log`（按目标文件区分，不同文件不同族）
 /// - `rg foo src` / `Select-String -Path a.rs pattern` → 按首个非旗标实参区分
 pub(super) fn command_family(cmd: &str) -> String {
+    // 纯占位命令（echo noop / cd X && echo skip 等）归一为同一个族：
+    // 占位文本每轮不同（noop/skip/done/stop…），按「首词+首个实参」聚合会把
+    // 每个变体当成新目标，churn 与低产出的 novel_target 判定全部失效
+    // （2026-12-26 17:55 会话：60 次占位无一聚合）。
+    if is_placeholder_command(cmd) {
+        return "noop-placeholder".to_string();
+    }
     // v1.0.603：先剥掉纯粹的 `cd <dir>` 前缀段。
     // 实测（2026-11-27 GUI 会话）模型大量写 `cd D:\develop\sinocode; git status ...`、
     // `cd gui && npx tsc ...`。旧实现取「首词 + 首个非旗标参数」，于是
@@ -909,6 +916,191 @@ pub(super) fn is_readonly_probe_command(cmd: &str) -> bool {
     // low_output_iterations，守卫永远不触发。现在纯占位轮进入计数分支，
     // 短输出（<24 字符）非信息性 → 计数递增 → 达到阈值后 nudge 介入。
     any_segment || any_noop
+}
+
+/// 判断一条 `run_command` 命令是否为「纯占位」：每一段都是无副作用的
+/// echo / Write-Output / cd 之类，**不含任何真实读取或写操作段**。
+///
+/// 与 [`is_readonly_probe_command`] 的区别：后者对「echo 分隔标题 + 真实读取」
+/// 的组合命令也返回 true（那是合法取证）；本函数只认「整条命令什么都没做」。
+/// `git status; echo ---` 不是占位；`echo noop` / `cd X && echo skip` 是。
+///
+/// 2026-12-26 17:55 会话实证：弱模型（thinking low）反复发 `echo noop/skip/
+/// placeholder` 占位并在 intent 里宣称「下一条直接调用 memory_search」，
+/// 60 次占位 0 次真实调用。doom_loop 只认完全相同签名（参数每轮不同）、
+/// churn 按 `echo X` 的 X 区分目标（每个变体都是"新目标"）、低产出计数被
+/// 每轮换措辞的「我要停止占位」推理归零——三层守卫全部失效。占位必须被
+/// 单独识别：它不产生任何信息，推理再"新"也不算推进。
+pub(super) fn is_placeholder_command(cmd: &str) -> bool {
+    let segments = split_command_segments(cmd);
+    if segments.is_empty() {
+        return false;
+    }
+    // 纯 cd / true / :（无 echo 等输出段）保留原有命令族口径：cd 是合法的
+    // 目录切换，v1.0.603 契约要求 `command_family("cd X")` 仍按目标区分。
+    // 占位循环的实证形态都带 echo/Write-Output 输出段，这里不扩大打击面。
+    let has_output_segment = segments.iter().any(|segment| {
+        segment
+            .split_whitespace()
+            .next()
+            .map(|head| {
+                let head = head.to_lowercase();
+                head == "echo" || head == "write-output" || head == "write-host"
+            })
+            .unwrap_or(false)
+    });
+    if !has_output_segment {
+        return false;
+    }
+    for segment in &segments {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let Some(first) = tokens.first() else {
+            return false;
+        };
+        // 引号内可能藏真实动作或分隔符（`echo "noop; Remove-Item x"`），
+        // split_command_segments 不感知引号，宁漏判不误判：带引号一律不认占位。
+        if segment.contains('"') || segment.contains('\'') || segment.contains('`') {
+            return false;
+        }
+        // 重定向即真实写操作，不是占位（交给写守卫处理）。
+        if tokens
+            .iter()
+            .any(|t| *t == ">" || *t == ">>" || t.starts_with('>'))
+        {
+            return false;
+        }
+        // `echo x | Remove-Item` 之类经管道有真实副作用，不算占位。
+        if segment.contains('|') {
+            return false;
+        }
+        let first_lower = first.to_lowercase();
+        let is_noop_head = *first == "cd"
+            || first_lower == "pushd"
+            || first_lower == "chdir"
+            || first_lower == "echo"
+            || first_lower == "write-output"
+            || first_lower == "write-host"
+            || first_lower == "true"
+            || *first == ":";
+        if !is_noop_head {
+            return false;
+        }
+    }
+    true
+}
+
+/// 本轮工具调用批次是否**全部**是占位动作（纯占位命令 / noop 子代理任务）。
+///
+/// 供低产出与首次落笔两个守卫共用：占位轮的「新推理」（模型每轮换措辞写
+/// 「我要停止占位」）不构成推进，不得据此归零计数或复位墙钟。
+pub(super) fn is_placeholder_round(tool_calls: &[ToolCall]) -> bool {
+    !tool_calls.is_empty()
+        && tool_calls.iter().all(|tc| {
+            let args: serde_json::Value =
+                serde_json::from_str(&tc.function.arguments).unwrap_or(serde_json::Value::Null);
+            match tc.function.name.as_str() {
+                "run_command" => args
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(is_placeholder_command),
+                "run_subagents_parallel" => {
+                    crate::subagent::parse_parallel_tasks(&args).is_ok_and(|tasks| {
+                        !tasks.is_empty()
+                            && tasks.iter().all(|t| {
+                                t.get("prompt")
+                                    .and_then(|p| p.as_str())
+                                    .is_some_and(is_noop_prompt_text)
+                            })
+                    })
+                }
+                _ => false,
+            }
+        })
+}
+
+/// 文本是否为「无操作占位」：noop / no-op / placeholder / skip / 占位 等
+/// 单词级变体（可带连字符后缀，如 stop-placeholder-loop）。
+///
+/// 只认**整段文本就是占位词**的情形，不做子串匹配——正常指令里出现
+/// "placeholder" 一词（如「把占位符替换为真实值」）不是占位。
+pub(super) fn is_noop_prompt_text(text: &str) -> bool {
+    let normalized: String = text
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`')
+        .trim()
+        .to_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    const NOOP_HEADS: &[&str] = &[
+        "noop",
+        "no-op",
+        "placeholder",
+        "skip",
+        "占位",
+        "空操作",
+        "无操作",
+    ];
+    // 连字符复合占位（stop-placeholder-loop / noop-task）：整段拆词后
+    // 每个词素都是占位词或无动作填充词才算；必须含至少一个占位词素——
+    // 「replace-the-placeholder」含真实动词 replace，不在其列。
+    const FILLER_WORDS: &[&str] = &[
+        "stop", "loop", "task", "cmd", "command", "test", "no", "op", "do", "nothing", "idle",
+        "switch", "next", "step", "the", "a", "just", "only",
+    ];
+    if normalized.contains('-') {
+        let parts: Vec<&str> = normalized.split('-').filter(|p| !p.is_empty()).collect();
+        if !parts.is_empty()
+            && parts.iter().any(|p| NOOP_HEADS.contains(p))
+            && parts
+                .iter()
+                .all(|p| NOOP_HEADS.contains(p) || FILLER_WORDS.contains(p))
+        {
+            return true;
+        }
+    }
+    NOOP_HEADS.iter().any(|head| {
+        normalized == *head
+            || normalized.strip_prefix(head).is_some_and(|rest| {
+                rest.starts_with('-') || rest.starts_with(' ') || rest.starts_with('_')
+            })
+    })
+}
+
+/// 连续多少轮「整批占位」后熔断（拒绝执行并给出真实工具的调用说明）。
+///
+/// 第 1 轮放行（可能是模型的一次性口误，占位输出本身无害）；第 2 轮起拒绝，
+/// 对齐 DSH repeat-tool-reminder「尽早给可执行出路」的取向——占位不产生
+/// 任何信息，多放行一轮只是白烧一次往返。
+pub(super) const PLACEHOLDER_FUSE_ROUNDS: u64 = 2;
+
+/// 生成占位熔断回执：点名模型宣称要调用的工具并直接给出参数说明。
+///
+/// `announced`：从 intent/正文里提取、且在注册表（含延迟池）真实存在的
+/// 工具名及其参数说明。延迟工具的 schema 不在模型可见清单里，必须把字段
+/// 名直接写进回执，否则模型只能继续猜（同 invalid_arguments_feedback 的教训）。
+pub(super) fn build_placeholder_fuse_feedback(
+    rounds: u64,
+    announced: &[(String, String)],
+) -> String {
+    let mut out = format!(
+        "【系统拦截】你已连续 {rounds} 轮只发送占位命令（echo/noop 等），没有任何真实操作，本批占位调用未执行。\
+         占位命令不会「避免空转」，恰恰就是空转本身。不要再发任何形式的占位/切换说明命令："
+    );
+    if announced.is_empty() {
+        out.push_str("下一轮直接发起你真正要做的工具调用；若已无事可做，直接输出最终结论收尾。");
+    } else {
+        out.push_str("你在说明中宣称要调用的工具真实存在，下一轮直接按名发起 tool_call（宿主会自动装载并执行，无需任何前置命令）：");
+        for (name, spec) in announced {
+            if spec.is_empty() {
+                out.push_str(&format!("\n- {name}"));
+            } else {
+                out.push_str(&format!("\n- {name} 参数：{spec}"));
+            }
+        }
+        out.push_str("\n若决定不调用这些工具，直接输出最终结论收尾，不要再发占位命令。");
+    }
+    out
 }
 
 /// 把命令行拆成「原子段」：按 `;`、`&&`、`||` 切分，逐段判定。

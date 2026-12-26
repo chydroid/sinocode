@@ -1,3 +1,54 @@
+## [1.0.690] — 2026-12-26
+
+修复弱模型「占位命令循环」：60 次 echo 占位 0 次真实调用，三层守卫全失效。
+
+### 根因（2026-12-26 17:55 会话取证）
+
+会话 `session_202612251632376810001.jsonl` 17:55 后 123 次工具调用中 **60 次纯占位**
+`run_command("echo noop/skip/placeholder …")`、3 次 `prompt="noop"` 子代理批、
+**0 次** `memory_search`/`memory_save` 真实调用（qwen4-max、thinking low、full 权限，
+约 15 分钟无产出）。每条占位的 intent 都宣称「下一条直接调用 memory_search」，
+reasoning 每轮换措辞写「我要停止占位」，行动却仍是占位。
+
+**memory_search 本身无故障**：执行链路完好，0 次真实调用意味着从未被执行；
+它是诱因（延迟工具 schema 不在模型可见清单，模型犹豫不敢直接调），不是故障点。
+
+三层守卫的失效通道：
+1. doom_loop 只认完全相同签名——占位文本每轮不同，签名永不重复；
+2. churn/`command_family` 按「首词+首个实参」聚合——`echo X` 每个变体都是"新目标"；
+3. 低产出/落笔墙钟被 `reasoning_has_new_content` 归零——换措辞的「我要停止占位」
+   被 8-gram 判重认作新推理，`reasoning_progress` 每轮为真。
+
+### 修复（对标 DSH repeat-tool-reminder「给可执行出路」；Pi 无可移植守卫）
+
+- **占位识别**（`agent/heuristics.rs`）：`is_placeholder_command` 只认整条命令
+  每段都是 echo/Write-Output/cd 等且无重定向/引号/管道、并含输出段；
+  `git status; echo ---` 合法取证与纯 `cd X`（v1.0.603 命令族契约）不受影响。
+  `is_placeholder_round` 判整批（含全 noop 子代理批）；`is_noop_prompt_text`
+  词级判定不做子串匹配（「把占位符替换为真实值」不是 noop）。
+- **命令族聚合**：占位命令统一归 `noop-placeholder` 族，60 个变体不再拆散计数。
+- **推理进展堵漏**（`agent/run_loop.rs`）：`reasoning_progress` 增加
+  `!placeholder_round`——整批占位轮不认「新推理」，低产出与落笔墙钟不再被口号归零。
+- **占位熔断**（`agent/step_decide.rs`）：连续 2 轮整批占位即拒绝执行
+  （Started+失败 Finished 配对、recoverable、手动计迭代防 max_iterations 失效），
+  回执从 intent/正文提取宣称工具名、经 registry（含延迟池+MCP 目录）核实后附
+  完整参数说明——把「下一条直接调用 memory_search」变成可执行指令。
+  提示走 tool_result 回执，Tier1 与 `<deferred_tools>` 静态索引零改动，
+  不重蹈 v1.0.633 累计推理守卫的缓存事故。
+- **noop 子代理拦截**（`agent/tool_execution.rs`）：全 noop prompt 整批拒绝
+  （先于 manager 缺失兜底，避免误报「管理器未初始化」）；混批剔除占位项再派发。
+
+### 验证
+
+- 新增回归 11 例（占位判定正反例/命令族聚合/推理堵漏/熔断集成含延迟工具
+  schema 回执/真实批归零/noop 子代理整批拒绝与混批剔除），
+  `cargo test -p sinocode-core` 2850 全绿；`cargo test --workspace` 全绿；
+  extension-wasm 测试与 `mcp_conformance` 全绿。
+- `check-wiring.ps1` 新增 4 条契约（placeholder-round-fuse / placeholder-command-family /
+  placeholder-fuse-feedback / noop-subagent-reject），211 条契约全过。
+- `preflight.ps1` 12 项全绿（含 WSL Linux cfg clippy）。
+- 复盘全文：`docs/repeat-reasoning-governance.md` §10。
+
 ## [1.0.689] — 2026-12-26
 
 GUI 隐藏 AI 面板后内容丢失修复 + TUI 对标 Pi 第三轮（编辑内核/同步输出）。

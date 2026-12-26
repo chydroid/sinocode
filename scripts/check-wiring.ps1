@@ -909,6 +909,24 @@ $contracts = @(
         note = 'heuristics 定义 + run_loop 用完整命令判定（不是命令族）；按命令族判定会把 git branch -D / git diff --output 误判为只读，允许模型用带副作用的命令刷掉低产出计数'
     },
     @{
+        # 2026-12-26 17:55 会话：60 次 echo 占位 0 次真实调用，doom_loop/churn/低产出三层守卫全失效
+        id = 'placeholder-round-fuse'; needle = 'is_placeholder_round'; minFiles = 3
+        note = 'heuristics 定义 + run_loop 推理进展堵漏 + step_decide 连续占位熔断；缺任一处占位循环重新畅通（needle 不带括号：run_loop 函数引用与 heuristics 函数指针不带调用括号）'
+    },
+    @{
+        id = 'placeholder-command-family'; needle = 'is_placeholder_command'; minFiles = 1
+        minHits = 3
+        note = 'heuristics 内定义 + command_family 聚合 + is_placeholder_round 判定（函数指针不带括号）；缺则 echo 变体各算新目标，churn 永不聚合'
+    },
+    @{
+        id = 'placeholder-fuse-feedback'; needle = 'build_placeholder_fuse_feedback('; minFiles = 2
+        note = 'heuristics 定义 + step_decide 熔断回执；回执必须点名宣称工具并附延迟工具参数说明，否则模型只能继续猜'
+    },
+    @{
+        id = 'noop-subagent-reject'; needle = 'is_noop_prompt_text'; minFiles = 2
+        note = 'heuristics 定义 + tool_execution 占位子代理整批拒绝/混批剔除（函数指针不带括号）；缺则 prompt=noop 的任务被真实派发空烧子代理推理'
+    },
+    @{
         # v1.0.631：任务明确要求落盘、却迟迟没有第一次成功写操作时，必须按墙钟升级，
         # 不能只依赖会被只读成功/todo_write 稀释的轮数计数（2026-12-05 21:26 40 分钟 0 写实证）
         id = 'mutation-stall-guard'; needle = 'mutation_stall_action('; minFiles = 2

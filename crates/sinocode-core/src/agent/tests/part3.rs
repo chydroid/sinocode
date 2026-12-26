@@ -1248,3 +1248,185 @@ fn tool_images_attach_multimodal_when_model_supports_vision() {
     assert!(json.contains("返回的图片（共 1 张）"), "{json}");
     assert!(json.contains("image/png"), "{json}");
 }
+
+// ===================================================================
+// 占位命令熔断（2026-12-26 17:55 会话：60 次 echo 占位 0 次真实调用）
+// ===================================================================
+
+fn placeholder_echo_call(id: &str, text: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: serde_json::json!({
+                "command": format!("echo {text}"),
+                "intent": "避免空转，下一条直接调用:memory_search 检索项目记忆"
+            })
+            .to_string(),
+        },
+    }
+}
+
+fn drive_placeholder_round(agent: &mut AgentLoop, call: ToolCall) {
+    agent.state.state = AgentState::Deciding;
+    agent
+        .messages
+        .push(ChatMessage::assistant_with_tools("", vec![call.clone()]));
+    agent.last_inference_tool_calls = Some(vec![call]);
+    agent.last_inference_content = Some(String::new());
+    agent.last_finish_reason = Some("tool_calls".to_string());
+}
+
+/// 连续两轮整批占位 → 第二轮熔断：拒绝执行、回执点名宣称工具（含延迟池里的
+/// memory_search）并附参数说明、手动计一次迭代、回 BuildingPrompt。
+#[tokio::test]
+async fn placeholder_fuse_trips_on_second_round_with_announced_tool_spec() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    agent
+        .executor
+        .registry()
+        .register_memory_tools()
+        .expect("记忆工具应注册为延迟工具");
+    let mut events = agent.subscribe().expect("应可订阅 agent 事件");
+
+    // 第 1 轮放行（一次性口误无实害），只累计 streak。
+    drive_placeholder_round(&mut agent, placeholder_echo_call("ph-1", "noop"));
+    agent.step_decide().await.expect("第一轮占位应放行执行");
+    assert_eq!(agent.placeholder_round_streak, 1);
+    assert_eq!(agent.state.state, AgentState::Executing);
+
+    // 第 2 轮整批占位 → 熔断。
+    drive_placeholder_round(&mut agent, placeholder_echo_call("ph-2", "skip"));
+    let iteration_before = agent.state.iteration;
+    agent.step_decide().await.expect("熔断应正常回下一轮");
+    assert_eq!(agent.placeholder_round_streak, 2);
+    assert_eq!(
+        agent.state.state,
+        AgentState::BuildingPrompt,
+        "熔断后必须回 BuildingPrompt，不得执行占位命令"
+    );
+    assert_eq!(
+        agent.state.iteration,
+        iteration_before + 1,
+        "熔断不经 ToolExecutionComplete，必须手动计迭代，否则 max_iterations 失效"
+    );
+
+    let feedback = agent
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("ph-2"))
+        .map(|m| m.content.as_text().to_string())
+        .expect("熔断必须补配对 tool_result");
+    assert!(
+        feedback.contains("memory_search"),
+        "回执应点名宣称工具: {feedback}"
+    );
+    assert!(
+        feedback.contains("query"),
+        "延迟工具必须附参数说明: {feedback}"
+    );
+    assert!(
+        feedback.contains("最终结论"),
+        "回执应给出收尾出路: {feedback}"
+    );
+
+    // 事件契约：先 Started 再配对的失败 Finished（前端按 Started 建卡片）。
+    let mut saw_started = false;
+    let mut saw_failed = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            AgentStreamEvent::ToolCallStarted { call_id, .. } if call_id == "ph-2" => {
+                saw_started = true;
+            }
+            AgentStreamEvent::ToolCallFinished {
+                call_id,
+                success,
+                recoverable,
+                ..
+            } if call_id == "ph-2" => {
+                assert!(!success, "熔断调用必须以失败收尾");
+                assert!(recoverable, "熔断是可恢复拦截，不是致命错误");
+                saw_failed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_started && saw_failed, "Started/Finished 必须配对");
+}
+
+/// 真实操作批次必须归零占位计数：偶尔一条 echo 分隔命令不构成熔断前提。
+#[tokio::test]
+async fn placeholder_streak_resets_on_real_tool_round() {
+    let mut agent = create_test_agent(MockProvider::new_with_text_response("unused"));
+    drive_placeholder_round(&mut agent, placeholder_echo_call("ph-r1", "noop"));
+    agent.step_decide().await.expect("第一轮占位应放行");
+    assert_eq!(agent.placeholder_round_streak, 1);
+
+    let real = ToolCall {
+        id: "real-1".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "read_file".to_string(),
+            arguments: r#"{"file_path":"Cargo.toml"}"#.to_string(),
+        },
+    };
+    drive_placeholder_round(&mut agent, real);
+    agent.step_decide().await.expect("真实调用应正常执行");
+    assert_eq!(agent.placeholder_round_streak, 0);
+    assert_eq!(agent.state.state, AgentState::Executing);
+}
+
+/// 全 noop prompt 的子代理批次必须整批拒绝（manager 未初始化也要拦，
+/// 不能落到 executor fallback 报「管理器未初始化」误导模型）。
+#[tokio::test]
+async fn noop_subagent_batch_rejected_even_without_manager() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let args = serde_json::json!({
+        "tasks": [
+            {"description": "占位一", "prompt": "noop"},
+            {"description": "占位二", "prompt": "placeholder"}
+        ]
+    });
+    let err = agent
+        .execute_subagents_parallel_tool("sub-1", &args)
+        .await
+        .expect_err("整批占位必须拒绝");
+    let msg = format!("{err}");
+    assert!(msg.contains("占位"), "错误应说明占位不是任务: {msg}");
+    assert!(
+        !msg.contains("未初始化"),
+        "占位拦截必须先于 manager 缺失兜底: {msg}"
+    );
+}
+
+/// 混批：剔除占位项后剩余真实任务照常派发（不因个别占位整批作废）。
+#[tokio::test]
+async fn mixed_subagent_batch_strips_noop_and_dispatches_real_tasks() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let provider: Arc<dyn sinocode_models::provider::ModelProvider> = Arc::new(MockProvider::new());
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext::default(),
+    ));
+    let manager = Arc::new(SubagentManager::new(provider, executor));
+    agent.set_subagent_manager(manager.clone());
+
+    let args = serde_json::json!({
+        "tasks": [
+            {"description": "占位", "prompt": "noop"},
+            {"description": "真实任务", "prompt": "阅读 Cargo.toml 并报告 workspace 成员列表"}
+        ]
+    });
+    let result = agent
+        .execute_subagents_parallel_tool("sub-2", &args)
+        .await
+        .expect("混批剔除占位后应正常派发");
+    assert!(result.success, "剩余真实任务应派发成功");
+    let text = result.content.unwrap_or_default();
+    assert!(
+        text.contains("已派出 1 个子代理"),
+        "占位项必须被剔除、只派发 1 个真实任务，实际回执: {text}"
+    );
+}

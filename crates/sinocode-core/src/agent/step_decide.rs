@@ -692,6 +692,101 @@ impl AgentLoop {
         // 当 tool_calls 为空时尝试从 content 中解析出工具调用。
         Self::recover_text_wrapped_tool_call(&mut content, &mut tool_calls);
 
+        // ── 占位命令熔断（2026-12-26 17:55 会话事故）──────────────────────
+        // 弱模型（thinking low）在 reasoning 里每轮正确写「停止占位、直接按名
+        // 调用 memory_search」，下一轮却又发 `echo noop/skip/placeholder` 占位：
+        // 60 次占位 0 次真实调用。doom_loop 只认完全相同签名（占位文本每轮
+        // 不同）、churn 按 `echo X` 区分目标、低产出被换措辞的「新推理」每轮
+        // 归零——三层守卫全部失效。这里按「整批都是占位」语义熔断：连续第
+        // PLACEHOLDER_FUSE_ROUNDS 轮起拒绝执行，回执直接点名模型宣称要调用
+        // 的工具（从 intent/正文提取、注册表含延迟池核实）并附完整参数说明，
+        // 把「下一条直接调用 X」变成可执行的指令而不是又一句口号。
+        if is_placeholder_round(&tool_calls) {
+            self.placeholder_round_streak += 1;
+        } else if !tool_calls.is_empty() {
+            self.placeholder_round_streak = 0;
+        }
+        if self.placeholder_round_streak >= PLACEHOLDER_FUSE_ROUNDS {
+            let rounds = self.placeholder_round_streak;
+            // 从占位调用的 intent 与本轮正文里提取「宣称要调用的工具名」：
+            // 只认注册表（含延迟池 / MCP 目录）真实存在的名字，避免把
+            // 「memory」「tools」这类普通词误报成工具。
+            let mut announcement = String::new();
+            for tc in &tool_calls {
+                if let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                {
+                    if let Some(intent) = args.get("intent").and_then(|v| v.as_str()) {
+                        announcement.push_str(intent);
+                        announcement.push('\n');
+                    }
+                }
+            }
+            announcement.push_str(&content);
+            let mut announced: Vec<(String, String)> = Vec::new();
+            // 先按「非名字字符」切词；每个词再按 `:` 拆出前缀候选——MCP 工具名
+            // 可能形如 `server:tool`（整词优先查），而中文正文里的
+            // 「调用:memory_search」也会落在同一词里，冒号前缀必须剥掉再查，
+            // 否则最常见的宣称写法反而提取不到。
+            for word in announcement.split(|c: char| {
+                !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == ':')
+            }) {
+                let word = word.trim_matches(|c| c == '-' || c == '.');
+                if word.is_empty() {
+                    continue;
+                }
+                let mut candidates: Vec<&str> = vec![word];
+                candidates.extend(word.split(':').filter(|part| !part.is_empty()));
+                for token in candidates {
+                    let token = token.trim_matches(|c| c == '-' || c == '.');
+                    if token.len() < 4 || announced.iter().any(|(n, _)| n == token) {
+                        continue;
+                    }
+                    if let Some(tool) = self.executor.registry().get(token) {
+                        let spec = format_param_spec(Some(&tool.parameters));
+                        announced.push((token.to_string(), spec));
+                    }
+                }
+                if announced.len() >= 4 {
+                    break;
+                }
+            }
+            warn!(
+                "占位命令熔断：连续 {} 轮整批占位（宣称调用 {:?}），本批 {} 个占位调用全部拒绝",
+                rounds,
+                announced
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>(),
+                tool_calls.len()
+            );
+            let feedback = build_placeholder_fuse_feedback(rounds, &announced);
+            for tc in &tool_calls {
+                let _ = self
+                    .event_tx
+                    .send(AgentStreamEvent::ToolCallStarted {
+                        call_id: tc.id.clone(),
+                        tool_name: tc.function.name.clone(),
+                        arguments: tc.function.arguments.clone(),
+                    })
+                    .await;
+                self.emit_tool_finished_failed(
+                    &tc.id,
+                    &tc.function.name,
+                    format!("占位命令已连续 {rounds} 轮，未执行；请直接调用真实工具或收尾"),
+                    true,
+                )
+                .await;
+                self.messages
+                    .push(ChatMessage::tool_result(&tc.id, &feedback));
+            }
+            // 与 Plan Mode 记录分支同口径：不经 ToolExecutionComplete 事件
+            // 直接回 BuildingPrompt 时必须手动计一次迭代，否则 max_iterations
+            // 对占位熔断循环失效（模型持续占位时可无限烧轮次）。
+            self.state.iteration += 1;
+            self.transition_to(AgentState::BuildingPrompt, None);
+            return Ok(());
+        }
+
         // ── 参数为空/缺必填字段的调用前置拦截（v1.0.557）──
         //
         // 【为什么必须放在这里】此前的参数完整性闸门只内联在

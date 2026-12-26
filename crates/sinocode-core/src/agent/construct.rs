@@ -282,6 +282,7 @@ impl AgentLoop {
             task_tree: crate::task_tree::TaskTree::new(),
             stop_reminder_injected: false,
             repeat_tool_advisory_count: 0,
+            placeholder_round_streak: 0,
             digest_echo_retry_used: false,
             parallel_hint_applicable: false,
             parallel_hints_sent: 0,

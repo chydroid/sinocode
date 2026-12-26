@@ -9076,3 +9076,191 @@ async fn unknown_tool_mcp_fallback_reports_not_found_with_suggestion() {
         "未注册的内置工具不应被误报成 MCP 服务器故障，实际: {msg}"
     );
 }
+
+// ===================================================================
+// 占位命令识别（2026-12-26 17:55 会话：60 次 echo 占位 0 次真实调用）
+// ===================================================================
+
+#[test]
+fn test_is_placeholder_command_positives() {
+    assert!(is_placeholder_command("echo noop"));
+    assert!(is_placeholder_command("echo skip-placeholder-loop"));
+    assert!(is_placeholder_command("Write-Output placeholder"));
+    assert!(is_placeholder_command("Write-Host done"));
+    assert!(is_placeholder_command("cd D:\\develop && echo skip"));
+    assert!(is_placeholder_command("echo switching; echo next-step"));
+}
+
+#[test]
+fn test_is_placeholder_command_negatives() {
+    assert!(!is_placeholder_command(""));
+    assert!(!is_placeholder_command("git status"));
+    // echo 分隔标题 + 真实读取是合法取证，不是占位
+    assert!(!is_placeholder_command("git status; echo ---"));
+    assert!(!is_placeholder_command(
+        "echo ---; Get-Content a.log -Tail 4"
+    ));
+    // 重定向是真实写操作，交给写守卫处理
+    assert!(!is_placeholder_command("echo x > f.txt"));
+    assert!(!is_placeholder_command("echo x >>f.txt"));
+    // 引号内可能藏真实动作或分隔符，宁漏判不误判
+    assert!(!is_placeholder_command("echo \"noop; Remove-Item x\""));
+    assert!(!is_placeholder_command("echo 'skip && cargo build'"));
+    // 管道下游可能是真实动作
+    assert!(!is_placeholder_command("echo x | Remove-Item"));
+    // 纯 cd / true / : 保留原命令族口径（v1.0.603 契约），不扩大打击面
+    assert!(!is_placeholder_command("cd D:\\develop"));
+    assert!(!is_placeholder_command("true"));
+    assert!(!is_placeholder_command(":"));
+}
+
+#[test]
+fn test_placeholder_variants_converge_to_one_family() {
+    assert_eq!(command_family("echo noop"), "noop-placeholder");
+    assert_eq!(command_family("echo skip"), "noop-placeholder");
+    assert_eq!(
+        command_family("cd D:\\develop && echo placeholder"),
+        "noop-placeholder"
+    );
+    // 真实命令族不受影响
+    assert_eq!(command_family("git status; echo ---"), "git status");
+}
+
+fn placeholder_run_command(id: &str, command: &str, intent: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: serde_json::json!({"command": command, "intent": intent}).to_string(),
+        },
+    }
+}
+
+#[test]
+fn test_is_placeholder_round_batches() {
+    // 整批占位 → true（含多个占位变体）
+    let batch = vec![
+        placeholder_run_command("p1", "echo noop", "下一条直接调用 memory_search"),
+        placeholder_run_command("p2", "echo skip", "切换"),
+    ];
+    assert!(is_placeholder_round(&batch));
+
+    // 混有真实调用 → false（真实批次必须归零占位计数）
+    let mixed = vec![
+        placeholder_run_command("p1", "echo noop", "占位"),
+        ToolCall {
+            id: "r1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: r#"{"file_path":"Cargo.toml"}"#.to_string(),
+            },
+        },
+    ];
+    assert!(!is_placeholder_round(&mixed));
+    assert!(!is_placeholder_round(&[]));
+
+    // 全 noop prompt 的子代理批次 → true；混真实任务 → false
+    let noop_subagents = ToolCall {
+        id: "s1".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_subagents_parallel".to_string(),
+            arguments: serde_json::json!({
+                "tasks": [{"prompt": "noop"}, {"prompt": "placeholder"}]
+            })
+            .to_string(),
+        },
+    };
+    assert!(is_placeholder_round(std::slice::from_ref(&noop_subagents)));
+    let mixed_subagents = ToolCall {
+        id: "s2".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_subagents_parallel".to_string(),
+            arguments: serde_json::json!({
+                "tasks": [{"prompt": "noop"}, {"prompt": "审查 crates/sinocode-core/src/agent/mod.rs 的占位守卫"}]
+            })
+            .to_string(),
+        },
+    };
+    assert!(!is_placeholder_round(std::slice::from_ref(
+        &mixed_subagents
+    )));
+}
+
+#[test]
+fn test_is_noop_prompt_text_word_level_only() {
+    assert!(is_noop_prompt_text("noop"));
+    assert!(is_noop_prompt_text("  NO-OP  "));
+    assert!(is_noop_prompt_text("placeholder"));
+    assert!(is_noop_prompt_text("stop-placeholder-loop"));
+    assert!(is_noop_prompt_text("skip"));
+    assert!(is_noop_prompt_text("占位"));
+    assert!(is_noop_prompt_text("空操作"));
+    assert!(is_noop_prompt_text("\"noop\""));
+    // 正常指令里出现占位词不是 noop：不做子串匹配
+    assert!(!is_noop_prompt_text("把占位符替换为真实值"));
+    assert!(!is_noop_prompt_text(
+        "replace the placeholder with real data"
+    ));
+    assert!(!is_noop_prompt_text("skipping rocks is fun"));
+    assert!(!is_noop_prompt_text(""));
+    assert!(!is_noop_prompt_text("   "));
+}
+
+#[test]
+fn test_placeholder_fuse_feedback_names_announced_tools() {
+    let announced = vec![(
+        "memory_search".to_string(),
+        "query(string,必填)".to_string(),
+    )];
+    let feedback = build_placeholder_fuse_feedback(2, &announced);
+    assert!(feedback.contains("memory_search"), "{feedback}");
+    assert!(feedback.contains("query"), "{feedback}");
+    assert!(feedback.contains("2"), "{feedback}");
+    // 没有可核实的宣称工具时也要给出可执行出路（直接调用或收尾）
+    let bare = build_placeholder_fuse_feedback(3, &[]);
+    assert!(bare.contains("最终结论"), "{bare}");
+}
+
+/// 占位轮不得被「换措辞的新推理」豁免：reasoning_has_new_content 对
+/// 每轮不同措辞判 true，但 is_placeholder_round 也为 true，run_loop 的
+/// 组合条件（guard_needed && !placeholder_round && has_new_content）
+/// 必须为 false，否则低产出计数每轮归零、守卫全程沉默（事故通道①）。
+#[test]
+fn test_placeholder_round_blocks_reasoning_progress() {
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut older = ChatMessage::assistant_with_tools(
+        "",
+        vec![placeholder_run_command("p0", "echo noop", "占位")],
+    );
+    older.reasoning_content =
+        Some("先检查项目结构再决定下一步操作然后进行验证最后总结结论".to_string());
+    messages.push(older);
+    let mut current = ChatMessage::assistant_with_tools(
+        "",
+        vec![placeholder_run_command(
+            "p1",
+            "echo skip",
+            "下一条直接调用 memory_search",
+        )],
+    );
+    current.reasoning_content =
+        Some("我要停止占位行为，接下来立即按名字发起记忆检索工具的真实调用".to_string());
+    let tool_calls = current.tool_calls.clone().unwrap_or_default();
+    messages.push(current);
+
+    assert!(
+        reasoning_has_new_content(&messages),
+        "换措辞的推理本身会被 8-gram 判重认作新内容（事故前提）"
+    );
+    let placeholder_round = is_placeholder_round(&tool_calls);
+    assert!(placeholder_round);
+    let reasoning_progress = true && !placeholder_round && reasoning_has_new_content(&messages);
+    assert!(
+        !reasoning_progress,
+        "整批占位的轮次不得据「新推理」认定推进"
+    );
+}
