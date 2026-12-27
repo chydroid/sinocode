@@ -40,7 +40,7 @@ impl AgentLoop {
                 .push(ChatMessage::assistant(Self::strip_empty_link_refs(
                     &content,
                 )));
-            self.messages.push(ChatMessage::user(
+            self.messages.push(ChatMessage::user_injected(
                 "[系统提示：你的上一次响应在完成前被截断。请从中断处继续输出，不要重复已输出的内容。]"
             ));
 

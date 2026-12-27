@@ -450,6 +450,43 @@ describe("displayItemsFromMessages", () => {
     expect(items[0].type).toBe("user");
   });
 
+  // v1.0.698：自愈/后台任务/续写类引擎注入 user 消息（新数据带标记，旧会话
+  // 存量按文本前缀兜底，与 core is_agent_hint 同表）不得渲染成用户气泡。
+  it("自愈与后台任务提醒不渲染成用户输入（新标记 + 旧文本前缀）", () => {
+    const legacyNudges = [
+      "[后台任务完成] 2 个子代理并行执行（run_subagents_parallel）\n结论：ok",
+      "[后台任务未完成即放弃] 批次（run_subagents_parallel）：等待超时",
+      "[后台任务失败] 后台命令 #1（run_command）：已终止",
+      "请继续执行任务。若任务还未完成，请用工具继续工作。",
+      "你前几次返回的响应都是空的、没有任何内容。请转变思路：",
+      "你提到了要执行的操作，但没有实际调用工具。",
+      "上次推理出错，请重新尝试执行任务。",
+      "上次推理超时，请继续尝试，但简化你的方法。",
+      "【系统纠正】你上一轮返回的工具调用全部无效。",
+      "【最终纠正】你连续 3 次返回的工具名都不在可用工具列表中。",
+      '{"pending":true,"callId":"c1"}\n[ask_user 等待超时]',
+      "[read_file 返回的图片（共 1 张），请直接查看]",
+      "[read_file 返回了 1 张图片，但当前模型 x 不支持图像输入，图片未注入上下文。]",
+    ];
+    const items = displayItemsFromMessages([
+      makeUserMsg("真实任务"),
+      { ...makeUserMsg("[后台任务完成] 批次（run_subagents_parallel）：ok"), name: "agent-injected" },
+      ...legacyNudges.map((text) => makeUserMsg(text)),
+      makeAssistantMsg("收到"),
+    ]);
+    expect(items.filter((it) => it.type === "user").map((it) => it.content)).toEqual([
+      "真实任务",
+    ]);
+  });
+
+  it("用户自带的方括号/相似开头文本不被误过滤", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("[附件] 我上传了一份日志，帮我分析"),
+      makeUserMsg("请修复登录页面的样式问题"),
+    ]);
+    expect(items.filter((it) => it.type === "user")).toHaveLength(2);
+  });
+
   it("注入消息位于末尾时不影响终态总结判定（最后一条用户消息定位不被污染）", () => {
     const items = displayItemsFromMessages([
       makeUserMsg("修复登录 bug"),

@@ -556,7 +556,20 @@ export function isAgentInjectedMessage(m: SessionMessage): boolean {
     t.startsWith("<prepare-next-turn-context>") ||
     t.startsWith("[Text Loop Recovery]") ||
     t.startsWith("=== 原始用户任务目标 ===") ||
-    t.startsWith("<system-reminder>")
+    t.startsWith("<system-reminder>") ||
+    t.startsWith("[后台任务完成]") ||
+    t.startsWith("[后台任务未完成即放弃]") ||
+    t.startsWith("[后台任务失败]") ||
+    t.startsWith("请继续执行任务") ||
+    t.startsWith("你前几次") ||
+    t.startsWith("你提到了要执行的操作") ||
+    t.startsWith("上次推理出错") ||
+    t.startsWith("上次推理超时") ||
+    t.startsWith("【系统纠正】") ||
+    t.startsWith("【最终纠正】") ||
+    t.startsWith('{"pending":true') ||
+    (t.startsWith("[") && t.includes("返回的图片（共")) ||
+    (t.startsWith("[") && t.includes("张图片，但当前模型"))
   );
 }
 

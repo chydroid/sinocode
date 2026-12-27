@@ -277,6 +277,19 @@ impl AgentLoop {
             // 没有 agent-injected 标记，按文本前缀兜底，避免被渲染成用户输入。
             || t.starts_with("=== 原始用户任务目标 ===")
             || t.starts_with("<system-reminder>")
+            || t.starts_with("[后台任务完成]")
+            || t.starts_with("[后台任务未完成即放弃]")
+            || t.starts_with("[后台任务失败]")
+            || t.starts_with("请继续执行任务")
+            || t.starts_with("你前几次")
+            || t.starts_with("你提到了要执行的操作")
+            || t.starts_with("上次推理出错")
+            || t.starts_with("上次推理超时")
+            || t.starts_with("【系统纠正】")
+            || t.starts_with("【最终纠正】")
+            || t.starts_with("{\"pending\":true")
+            || (t.starts_with('[') && t.contains("返回的图片（共"))
+            || (t.starts_with('[') && t.contains("张图片，但当前模型"))
     }
 
     /// 向上回溯，找出"继续"背后真正的用户目标任务。
@@ -2053,7 +2066,7 @@ impl AgentLoop {
                     {
                         self.digest_echo_retry_used = true;
                         warn!("最终回复是压缩摘要回显，注入纠正提示重入主循环重试一次");
-                        self.messages.push(ChatMessage::user(
+                        self.messages.push(ChatMessage::user_injected(
                             "<system-reminder>你上一条回复输出的是上下文压缩摘要原文，而非任务总结，属无效回复。请基于本次实际工作（做了什么、修改/验证了哪些文件、结论与遗留问题）重新输出任务总结；严禁复述任何以「[历史消息摘要」或「[已压缩历史摘要]」开头的段落。</system-reminder>".to_string(),
                         ));
                         continue;
@@ -2628,7 +2641,7 @@ impl AgentLoop {
                                 }
                             }
                             if !replaced {
-                                self.messages.push(ChatMessage::user(pending_text));
+                                self.messages.push(ChatMessage::user_injected(pending_text));
                             }
                             info!("ask_user 超时返回 pending 结果: {}", ask_call_id);
                             let _ = self

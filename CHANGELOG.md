@@ -1,3 +1,43 @@
+## [1.0.698] — 2026-12-27
+
+### 修复：引擎自愈/后台任务提醒类 user 消息被渲染成用户输入（v1.0.697 同根因残留面）
+
+- **根因**（全面审计发现，详见 `docs/bug-audit-2026-12-27.md`）：v1.0.697 只修了
+  确定性折叠摘要一处；agent 循环里还有 **20 处**引擎注入点仍以
+  `ChatMessage::user(...)`（无 `agent-injected` 标记）写入会话历史，且文案前缀
+  不在 `is_agent_hint` / `isAgentInjectedMessage` 兜底表内——包括空响应/文本化
+  工具调用/推理失败的自愈重试提示（`请继续执行任务`与表内`请继续当前任务`
+  一字之差永不匹配）、无效工具名强纠正（【系统纠正】/【最终纠正】）、
+  推理超时提示、后台任务完成/失败/放弃提醒（`[后台任务完成]` 等三前缀）、
+  ask_user 超时 pending 兜底、工具图片 caption（多模态与降级两分支）、
+  截断/流中断续写提示与摘要回显纠正。后果：GUI 把它们渲染成用户气泡、
+  污染轮次编号（rewind 按钮传错轮次）、`resolve_root_task_goal` 可能把提醒
+  文本误当用户目标、压缩摘要 `<user_intents>` 把提醒复述成"用户指令"。
+- **修复（双轨，与 v1.0.697 同法）**：20 处注入点改用
+  `ChatMessage::user_injected`（多模态图片消息构造后补 `name` 标记；OpenAI
+  provider 多模态分支不透传 name，Anthropic/Gemini 不消费 user.name，协议安全）；
+  core `is_agent_hint` 与 GUI `isAgentInjectedMessage` **同表**补 13 组前缀
+  （图片 caption 限定 `[` 开头 + 特征子串，避免误伤用户自带方括号文本），
+  兜旧会话无标记存量。有意不改的点：迟到回答/ask_user 正常回答/用户本轮消息
+  是真实用户输入；`<prepare-request-hook-context>` 只进请求不落历史；
+  软中断插话已有标记且由展示层还原原话（判定依据见审计文档 §一）。
+- **验证**：core 新增 7 条回归（`test_self_heal_nudge_prefixes_recognized_as_agent_hint`
+  含 14 组前缀正/负例与目标回溯防污染；Invalid/TextToolCall/Failed/无效工具
+  纠正、异步兜底补发、async_nudges 注入各一条接线证明——删掉 `user_injected`
+  即精确失败）；part3 两个图片门控测试补标记断言；GUI 新增「自愈与后台任务
+  提醒不渲染成用户输入」「用户方括号文本不误过滤」两例。
+  `cargo test -p sinocode-core --lib agent::tests::part2`（318 通过）、
+  part3 图片组、`cargo clippy -p sinocode-core --all-targets -- -D warnings` 零告警、
+  GUI typecheck + vitest 962 通过。完整序列全绿：`preflight.ps1` 12 项
+  （含 Linux cfg clippy / extension-wasm）、`cargo fmt --all --check`、
+  `cargo check --workspace --all-targets`、`cargo test --workspace`
+  （48 个测试目标 `test result: ok`）、`cargo test -p sinocode-plugins
+  --features extension-wasm`、`mcp_conformance`、`check-wiring.ps1`
+  （接线契约 226 条 + 发布链 16 条全过、零引用棘轮 28/28 无新增）、
+  `cargo metadata --locked`、GUI e2e（Playwright chromium 15 passed）。
+  审计判定依据与逐点核对清单沉淀于 docs/bug-audit-2026-12-27.md
+  （按仓库既有约定本地保留、不入库，见 .gitignore `/docs/bug-audit-*.md`）。
+
 ## [1.0.697] — 2026-12-27
 
 ### 修复：TUI 自动压缩期间「正在压缩上下文...」仍是静止行（无 spinner）

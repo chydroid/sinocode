@@ -114,6 +114,247 @@ fn test_compaction_reminder_recognized_as_agent_hint() {
     );
 }
 
+/// v1.0.698 回归：自愈/后台任务/续写类引擎注入 user 消息必须带 agent-injected
+/// 标记，旧会话存量按文本前缀兜底识别（core `is_agent_hint` 与 GUI
+/// `isAgentInjectedMessage` 同表）。此前这些消息以普通 user 持久化，被 GUI
+/// 渲染成用户气泡、污染轮次编号（rewind 按钮传错轮次），还可能被
+/// `resolve_root_task_goal` 误当成用户目标。
+#[test]
+fn test_self_heal_nudge_prefixes_recognized_as_agent_hint() {
+    let legacy_texts = [
+        "[后台任务完成] 2 个子代理并行执行（run_subagents_parallel）\n结论：ok",
+        "[后台任务未完成即放弃] 批次（run_subagents_parallel）：等待超时",
+        "[后台任务失败] 后台命令 #1（run_command）：已终止",
+        "请继续执行任务。若任务还未完成，请用工具继续工作；若已完成，请立即按以下规范输出总结。",
+        "你前几次返回的响应都是空的、没有任何内容。请转变思路：",
+        "你前几次只用文字描述了操作、却没有真正调用工具。请转变思路：",
+        "你提到了要执行的操作，但没有实际调用工具。",
+        "上次推理出错，请重新尝试执行任务。",
+        "上次推理超时，请继续尝试，但简化你的方法。",
+        "【系统纠正】你上一轮返回的工具调用全部无效，这些工具名在可用工具列表中不存在。",
+        "【最终纠正】你连续 3 次返回的工具名都不在可用工具列表中。",
+        "{\"pending\":true,\"callId\":\"c1\"}\n[ask_user 等待超时；问题仍可由用户稍后回答，模型应继续当前任务，不要重复提问。]",
+        "[read_file 返回的图片（共 1 张），请直接查看]",
+        "[read_file 返回了 1 张图片，但当前模型 test-model 不支持图像输入，图片未注入上下文。\n- image/png]",
+    ];
+    for text in legacy_texts {
+        assert!(
+            AgentLoop::is_agent_hint(text),
+            "旧会话存量必须按前缀识别为引擎提示: {text}"
+        );
+        assert!(
+            crate::agent::is_agent_injected_user_message(&ChatMessage::user(text)),
+            "无标记存量必须被展示层过滤: {text}"
+        );
+    }
+    assert!(
+        !AgentLoop::is_agent_hint("请修复登录页面的样式问题"),
+        "真实用户输入不得被误判"
+    );
+    assert!(
+        !AgentLoop::is_agent_hint("[附件] 我上传了一份日志，帮我分析"),
+        "用户自带的方括号前缀不得被图片规则误伤"
+    );
+
+    // 目标回溯：这些注入文本（旧存量、无标记）不得覆盖真正的用户目标。
+    let mut agent = create_default_test_agent();
+    agent
+        .messages
+        .push(ChatMessage::user("修复上下文压缩渲染 bug"));
+    for text in legacy_texts {
+        agent.messages.push(ChatMessage::user(text));
+        assert_eq!(
+            agent.resolve_root_task_goal().as_deref(),
+            Some("修复上下文压缩渲染 bug"),
+            "注入文本不得被当成用户新目标: {text}"
+        );
+    }
+}
+
+/// 接线证明：step_decide 的 Invalid 自愈分支（普通重试 + 转变思路）注入的
+/// user 消息必须带 agent-injected 标记。删掉 `user_injected` 改回 `user`
+/// 即失败。
+#[tokio::test]
+async fn test_invalid_response_retry_nudges_are_agent_injected() {
+    let mut agent = create_default_test_agent();
+    for (preset_retries, expect_prefix) in [
+        (0u32, "请继续执行任务"),
+        (3u32, "你前几次返回的响应都是空的"),
+    ] {
+        agent.state.state = AgentState::Deciding;
+        agent.state.invalid_retries = preset_retries;
+        agent.last_inference_tool_calls = Some(Vec::new());
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("stop".to_string());
+        agent.last_inference_had_thinking = false;
+        agent.messages.push(ChatMessage::assistant(""));
+
+        agent.step_decide().await.expect("自愈应回到下一轮推理");
+        let last = agent.messages.last().expect("应注入重试提示");
+        assert!(
+            last.content.as_text().starts_with(expect_prefix),
+            "提示文案: {}",
+            last.content.as_text()
+        );
+        assert!(
+            last.is_user_injected(),
+            "Invalid 自愈提示必须带 agent-injected 标记（preset={preset_retries}）"
+        );
+    }
+}
+
+/// 接线证明：step_decide 的 TextToolCall 自愈分支（普通重试 + 转变思路）
+/// 注入的 user 消息必须带 agent-injected 标记。
+#[tokio::test]
+async fn test_text_tool_call_retry_nudges_are_agent_injected() {
+    let mut agent = create_default_test_agent();
+    for (preset_retries, expect_prefix) in [
+        (0u32, "你提到了要执行的操作"),
+        (3u32, "你前几次只用文字描述了操作"),
+    ] {
+        agent.state.state = AgentState::Deciding;
+        agent.state.text_tool_call_retries = preset_retries;
+        agent.last_inference_tool_calls = Some(Vec::new());
+        agent.last_inference_content = Some("让我先查看目录结构，然后创建需要的文件。".to_string());
+        agent.last_finish_reason = Some("stop".to_string());
+        agent.last_inference_had_thinking = false;
+        agent.messages.push(ChatMessage::assistant(
+            "让我先查看目录结构，然后创建需要的文件。",
+        ));
+
+        agent.step_decide().await.expect("自愈应回到下一轮推理");
+        let last = agent.messages.last().expect("应注入重试提示");
+        assert!(
+            last.content.as_text().starts_with(expect_prefix),
+            "提示文案: {}",
+            last.content.as_text()
+        );
+        assert!(
+            last.is_user_injected(),
+            "TextToolCall 自愈提示必须带 agent-injected 标记（preset={preset_retries}）"
+        );
+    }
+}
+
+/// 接线证明：step_decide 的 Failed 重试分支注入的 user 消息必须带标记。
+#[tokio::test]
+async fn test_failed_response_retry_nudge_is_agent_injected() {
+    let mut agent = create_default_test_agent();
+    agent.state.state = AgentState::Deciding;
+    agent.state.failed_retries = 0;
+    agent.last_inference_tool_calls = Some(Vec::new());
+    agent.last_inference_content = Some("部分输出".to_string());
+    agent.last_finish_reason = Some("error".to_string());
+    agent.last_inference_had_thinking = false;
+    agent.messages.push(ChatMessage::assistant("部分输出"));
+
+    agent
+        .step_decide()
+        .await
+        .expect("Failed 重试应回到下一轮推理");
+    let last = agent.messages.last().expect("应注入重试提示");
+    assert!(last.content.as_text().starts_with("上次推理出错"));
+    assert!(
+        last.is_user_injected(),
+        "Failed 重试提示必须带 agent-injected 标记"
+    );
+}
+
+/// 接线证明：全无效工具名的强纠正（第 1/2 次【系统纠正】与第 3 次【最终纠正】）
+/// 注入的 user 消息必须带标记。
+#[tokio::test]
+async fn test_invalid_tool_correction_nudges_are_agent_injected() {
+    let mut agent = create_default_test_agent();
+    for (preset_runs, expect_prefix) in [(0u32, "【系统纠正】"), (2u32, "【最终纠正】")]
+    {
+        agent.state.state = AgentState::Deciding;
+        agent.state.all_invalid_tool_runs = preset_runs;
+        let bogus = ToolCall {
+            id: format!("call_bogus_{preset_runs}"),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "totally_bogus_tool_xyz".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        agent.last_inference_tool_calls = Some(vec![bogus.clone()]);
+        agent.last_inference_content = Some(String::new());
+        agent.last_finish_reason = Some("tool_calls".to_string());
+        agent.last_inference_had_thinking = false;
+        agent
+            .messages
+            .push(ChatMessage::assistant_with_tools("", vec![bogus]));
+
+        agent.step_decide().await.expect("无效工具纠正应回到下一轮");
+        let last = agent.messages.last().expect("应注入强纠正提示");
+        assert!(
+            last.content.as_text().starts_with(expect_prefix),
+            "提示文案: {}",
+            last.content.as_text()
+        );
+        assert!(
+            last.is_user_injected(),
+            "无效工具纠正必须带 agent-injected 标记（preset={preset_runs}）"
+        );
+    }
+}
+
+/// 接线证明：异步工具完成但 tool_result 已被压缩裁掉时，兜底补发的
+/// `[后台任务完成]` user 消息必须带标记（否则渲染成用户气泡）。
+#[tokio::test]
+async fn test_async_completion_fallback_message_is_agent_injected() {
+    let mut agent = create_default_test_agent();
+    // 故意不放对应的 tool_result：模拟历史被压缩裁掉。
+    agent.register_async_tool(
+        crate::async_tool::AsyncTaskMeta {
+            call_id: "call_async_gone".to_string(),
+            tool_name: "run_subagents_parallel".to_string(),
+            label: "2 个子代理并行执行".to_string(),
+            max_wait_secs: 10,
+            total: 2,
+            blocking: true,
+        },
+        async { crate::async_tool::AsyncToolOutcome::success("子代理结论：ok") },
+    );
+    let mut backfilled = false;
+    for _ in 0..100 {
+        if agent.poll_async_tools().await {
+            backfilled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(backfilled, "完成后 poll 应回填");
+    let last = agent.messages.last().expect("应兜底补发一条消息");
+    assert!(last.content.as_text().starts_with("[后台任务完成]"));
+    assert!(
+        last.is_user_injected(),
+        "兜底补发的后台任务结果必须带 agent-injected 标记"
+    );
+}
+
+/// 接线证明：step_build_prompt 注入后台任务完成提醒（async_nudges）时，
+/// 落进历史的 user 消息必须带标记。
+#[tokio::test]
+async fn test_async_nudge_injection_is_agent_injected() {
+    let mut agent = create_default_test_agent();
+    agent.messages.push(ChatMessage::user("执行任务"));
+    agent
+        .async_nudges
+        .push("[后台任务完成] 后台命令 #1（run_command）：退出码 0。结果已回填。".to_string());
+    agent.step_build_prompt().await.expect("构建 prompt 应成功");
+    let nudge_msg = agent
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user" && m.content.as_text().contains("[后台任务完成]"))
+        .expect("提醒应注入历史");
+    assert!(
+        nudge_msg.is_user_injected(),
+        "后台任务完成提醒必须带 agent-injected 标记"
+    );
+}
+
 // ===================================================================
 // Text Loop / N-gram 主动恢复测试（对标 MiMo-Code text-loop-recovery + text-ngram-detection）
 // ===================================================================

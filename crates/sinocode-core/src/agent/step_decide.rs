@@ -1092,7 +1092,7 @@ impl AgentLoop {
                                 "模型连续 {} 次返回空响应，第 {} 次尝试转变思路",
                                 INVALID_NORMAL, self.state.invalid_retries
                             );
-                            self.messages.push(ChatMessage::user(
+                            self.messages.push(ChatMessage::user_injected(
                                 "你前几次返回的响应都是空的、没有任何内容。请转变思路：\n1. 每次回复都要有实质产出——要么调用工具执行具体操作，要么给出明确的进展或结论；\n2. 不要返回空白、只有标点或只有空白字符的回复；\n3. 若任务已完成，请立即按规范输出总结。",
                             ));
                         } else {
@@ -1100,7 +1100,7 @@ impl AgentLoop {
                                 "模型返回空响应（第 {}/{} 次），注入重试提示（自愈合，不打扰用户）",
                                 self.state.invalid_retries, INVALID_TOTAL
                             );
-                            self.messages.push(ChatMessage::user(
+                            self.messages.push(ChatMessage::user_injected(
                                 "请继续执行任务。若任务还未完成，请用工具继续工作；若已完成，请立即按以下规范输出总结。\n\n".to_string()
                                     + TASK_SUMMARY_INSTRUCTION,
                             ));
@@ -1131,7 +1131,7 @@ impl AgentLoop {
                                 "模型连续 {} 次仅描述未调用工具，第 {} 次尝试转变思路",
                                 TEXT_TOOL_CALL_NORMAL, self.state.text_tool_call_retries
                             );
-                            self.messages.push(ChatMessage::user(
+                            self.messages.push(ChatMessage::user_injected(
                                 "你前几次只用文字描述了操作、却没有真正调用工具。请转变思路：\n1. 不要只描述，立即用真实的工具调用落实——例如调用 list_directory 查看目录、edit_file（content 参数）创建文件；\n2. 写文件请用相对路径（相对于项目根目录），不要用绝对路径；\n3. 先调用一个工具开始行动，而不是把操作写在回复里。",
                             ));
                         } else {
@@ -1143,7 +1143,7 @@ impl AgentLoop {
                                          请直接用可用工具完成任务，而不是只描述你要做什么。\
                                          例如查看目录结构请调用 list_directory，创建文件请调用 edit_file（content 参数）。\
                                          注意：写文件请使用相对路径（相对于项目根目录），不要使用绝对路径。";
-                            self.messages.push(ChatMessage::user(nudge));
+                            self.messages.push(ChatMessage::user_injected(nudge));
                         }
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
@@ -1185,8 +1185,9 @@ impl AgentLoop {
                                 reason, self.state.failed_retries, FAILED_LIMIT
                             )))
                             .await;
-                        self.messages
-                            .push(ChatMessage::user("上次推理出错，请重新尝试执行任务。"));
+                        self.messages.push(ChatMessage::user_injected(
+                            "上次推理出错，请重新尝试执行任务。",
+                        ));
                         self.transition_to(AgentState::BuildingPrompt, None);
                         return Ok(());
                     }
@@ -1552,7 +1553,7 @@ impl AgentLoop {
                     self.state.all_invalid_tool_runs = 0;
                     // 注入最终的强纠正：告知模型可用工具列表 + 强调不要返回无效工具
                     let tool_list = self.executor.registry().names().join(", ");
-                    self.messages.push(ChatMessage::user(format!(
+                    self.messages.push(ChatMessage::user_injected(format!(
                         "【最终纠正】你连续 3 次返回的工具名都不在可用工具列表中。\n\
                          可用工具列表（请从中精确选择工具名）: {}\n\
                          下次回复必须使用上面列表中的实际工具名调用工具；\n\
@@ -1565,7 +1566,7 @@ impl AgentLoop {
                 }
 
                 // 注入强纠正提示
-                self.messages.push(ChatMessage::user(format!(
+                self.messages.push(ChatMessage::user_injected(format!(
                     "【系统纠正】你上一轮返回的工具调用全部无效，这些工具名在可用工具列表中不存在。\n\
                      可用工具列表（请从中选择）: {}\n\
                      请务必使用上面列表中实际存在的工具名重新发起调用；\n\

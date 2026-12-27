@@ -1311,7 +1311,7 @@ impl AgentLoop {
                 model,
                 notes.join("\n")
             );
-            self.messages.push(ChatMessage::user(caption));
+            self.messages.push(ChatMessage::user_injected(caption));
             return;
         }
         let caption = format!(
@@ -1323,8 +1323,9 @@ impl AgentLoop {
             .iter()
             .map(|img| (img.media_type.clone(), img.data.clone()))
             .collect();
-        self.messages
-            .push(ChatMessage::user_multimodal(&caption, pairs));
+        let mut image_msg = ChatMessage::user_multimodal(&caption, pairs);
+        image_msg.name = Some(ChatMessage::INJECTED_MARKER.to_string());
+        self.messages.push(image_msg);
     }
 
     /// 放弃剩余工具调用：为每个调用补一条 tool_result，避免悬空。

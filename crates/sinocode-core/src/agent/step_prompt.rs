@@ -28,7 +28,7 @@ impl AgentLoop {
         let nudges = self.take_async_nudges();
         if !nudges.is_empty() {
             let notice = nudges.join("\n");
-            self.messages.push(ChatMessage::user(notice));
+            self.messages.push(ChatMessage::user_injected(notice));
         }
 
         // 调试日志：记录构建 Prompt 时的状态

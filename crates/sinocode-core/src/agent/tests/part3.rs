@@ -1233,6 +1233,10 @@ fn tool_images_degrade_to_text_when_model_lacks_vision() {
     assert!(json.contains("不支持图像输入"), "{json}");
     assert!(!json.contains("image_url"), "不得注入图像块: {json}");
     assert!(json.contains("image/png"), "应保留媒体类型元信息: {json}");
+    assert!(
+        last.is_user_injected(),
+        "图片降级说明是引擎注入，必须带 agent-injected 标记（不得渲染成用户气泡）"
+    );
 }
 
 /// 支持图像的模型保持原行为：注入多模态 user 消息。
@@ -1247,6 +1251,14 @@ fn tool_images_attach_multimodal_when_model_supports_vision() {
     let json = serde_json::to_string(last).unwrap();
     assert!(json.contains("返回的图片（共 1 张）"), "{json}");
     assert!(json.contains("image/png"), "{json}");
+    assert!(
+        last.is_user_injected(),
+        "工具图片多模态消息是引擎注入，必须带 agent-injected 标记"
+    );
+    assert!(
+        crate::agent::is_agent_injected_user_message(last),
+        "多模态图片消息必须被展示层过滤（含文本前缀兜底）"
+    );
 }
 
 // ===================================================================

@@ -169,7 +169,7 @@ impl AgentLoop {
                 "异步工具完成但未找到对应 tool_result（call_id={}），以用户消息补发",
                 c.call_id
             );
-            self.messages.push(ChatMessage::user(format!(
+            self.messages.push(ChatMessage::user_injected(format!(
                 "[后台任务完成] {}（{}）\n{}",
                 c.label, c.tool_name, text
             )));

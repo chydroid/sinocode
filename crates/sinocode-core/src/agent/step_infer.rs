@@ -1125,7 +1125,7 @@ impl AgentLoop {
                 self.messages.push(ChatMessage::assistant(
                     "推理超时，请简化请求或分解为更小的步骤。",
                 ));
-                self.messages.push(ChatMessage::user(
+                self.messages.push(ChatMessage::user_injected(
                     "上次推理超时，请继续尝试，但简化你的方法。",
                 ));
 

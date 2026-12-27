@@ -551,7 +551,7 @@ impl AgentLoop {
                     self.messages.push(ChatMessage::assistant(
                         "推理超时，请简化请求或分解为更小的步骤。",
                     ));
-                    self.messages.push(ChatMessage::user(
+                    self.messages.push(ChatMessage::user_injected(
                         "上次推理超时，请继续尝试，但简化你的方法。",
                     ));
 
@@ -582,7 +582,7 @@ impl AgentLoop {
                     "模型返回空工具名/空ID 的工具调用（第 {} 次），注入纠正后重试",
                     consecutive_empty_tool_runs
                 );
-                self.messages.push(ChatMessage::user(
+                self.messages.push(ChatMessage::user_injected(
                     "【系统纠正】你上一轮的工具调用缺少工具名或 ID，属无效调用。\
                      请用本对话实际可用的工具名重新发起调用；若无需调用工具，请直接用文字回答用户。",
                 ));
@@ -621,7 +621,7 @@ impl AgentLoop {
                 if !content.trim().is_empty() {
                     self.messages.push(ChatMessage::assistant(&content));
                 }
-                self.messages.push(ChatMessage::user(
+                self.messages.push(ChatMessage::user_injected(
                     "【系统纠正】你上一轮把工具调用写进了正文，框架无法执行，本轮无任何工具结果。\
                      请用原生 tool_calls 重新发起；若确实无需调用工具，请直接用文字回答。",
                 ));
@@ -727,7 +727,7 @@ impl AgentLoop {
                              </system-reminder>"
                             .to_string()
                     };
-                    self.messages.push(ChatMessage::user(&reminder));
+                    self.messages.push(ChatMessage::user_injected(&reminder));
                     self.stop_reminder_injected = true;
                     continue;
                 }
@@ -825,7 +825,7 @@ impl AgentLoop {
                 msgs.push(ChatMessage::assistant(Self::strip_empty_link_refs(
                     &accumulated_content,
                 )));
-                msgs.push(ChatMessage::user(
+                msgs.push(ChatMessage::user_injected(
                     "[系统提示：你上一次响应在流式传输中中断。\
                      请从中断处继续输出，不要重复已输出的内容。]",
                 ));
