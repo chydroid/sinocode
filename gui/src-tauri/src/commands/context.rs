@@ -96,6 +96,14 @@ pub(crate) async fn compress_context_impl(
     )
     .await?;
 
+    // 压缩开始即推进度 Warning（与运行中 step_compact_with 同一文案前缀），
+    // 前端按 COMPACTION_PROGRESS_PREFIX 渲染「正在压缩上下文」动画行；
+    // compaction 事件落地后由 pushCompactionItem 清除。必须在取
+    // current_messages 写锁**之前**发：LLM 摘要期间锁被占用，事件只有
+    // 先发出去，动画才有机会在等待期间播放。失败路径不发 error 事件
+    //（会触发中断横幅副作用），由前端 catch 清除该进度行。
+    let _ = app_handle.emit("agent-event", idle_compaction_progress_event(&sid));
+
     let before;
     let after;
     let summary = {
@@ -176,6 +184,18 @@ pub(crate) async fn compress_context_impl(
         sid
     );
     Ok("compacted".to_string())
+}
+
+/// 空闲态手动压缩的「正在压缩上下文」进度事件（Warning 型 agent-event）。
+///
+/// 文案与 core `step_compact_with` 的进度 Warning 保持同一前缀
+/// （前端 `COMPACTION_PROGRESS_PREFIX` 按前缀识别并渲染动画行）。
+/// 抽成独立函数是为了不构造整套 `AppState` 也能单测事件形状。
+fn idle_compaction_progress_event(session_id: &str) -> crate::events::AgentEventData {
+    crate::events::build_agent_event_data(
+        session_id,
+        &sinocode_core::agent::AgentStreamEvent::Warning("正在压缩上下文...".to_string()),
+    )
 }
 
 /// 触发一次压缩相关的 Hook（引擎归一 B5）。
@@ -266,5 +286,18 @@ mod tests {
         fire_compact_hook(&hm, HookEvent::PostCompact, "s1", false)
             .await
             .expect("Observer 不应返回 Err");
+    }
+
+    #[test]
+    fn idle_compact_emits_progress_warning_shape() {
+        let data = idle_compaction_progress_event("s1");
+        assert_eq!(data.event_type, "warning");
+        assert_eq!(data.session_id, "s1");
+        let content = data.data.get("content").and_then(|v| v.as_str());
+        assert_eq!(content, Some("正在压缩上下文..."));
+        assert!(
+            content.unwrap().starts_with("正在压缩上下文"),
+            "文案前缀必须与前端 COMPACTION_PROGRESS_PREFIX 一致"
+        );
     }
 }

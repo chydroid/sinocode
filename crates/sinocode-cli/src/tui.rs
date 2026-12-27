@@ -476,6 +476,9 @@ struct ChatCacheKey {
     thinking_len: usize,
     output_len: usize,
     is_generating: bool,
+    /// 空闲态手动压缩在途：压缩状态行/spinner 由它决定，漏列会让
+    /// `/compact` 后对话区不出现「压缩上下文中」动画行。
+    compact_inflight: bool,
     status: AppStatus,
     /// 本轮定格摘要：(耗时秒, 输入, 输出, 是否成功, 文案, 工具数, 失败数,
     /// 改动文件数, 新增行, 删除行, 待办完成, 待办总数)。
@@ -1816,6 +1819,7 @@ impl App {
                     thinking_len: 0,
                     output_len: 0,
                     is_generating: false,
+                    compact_inflight: false,
                     status: AppStatus::Idle,
                     turn_summary: None,
                     queued: (0, 0),
@@ -4636,6 +4640,7 @@ impl App {
             thinking_len: self.current_thinking.len(),
             output_len: self.current_output.len(),
             is_generating: self.is_generating,
+            compact_inflight: self.compact_inflight,
             status: self.status,
             turn_summary: self.turn_summary.as_ref().map(|s| {
                 (
@@ -8870,7 +8875,7 @@ pub async fn run_tui(
         // 主循环会一直停在 `dirty=false` 的空转分支，spinner 帧永远不变——
         // 用户看到的仍是静止的「●」，误以为卡死。80ms 与 spinner.rs 同周期，
         // 既看得见动画又不至于每帧都重建对话文档（签名只在帧号变时才变）。
-        if app.is_generating {
+        if app.is_generating || app.compact_inflight {
             let now = std::time::Instant::now();
             let elapsed_ms = now.duration_since(app.animation_clock).as_millis();
             if elapsed_ms >= 80 {

@@ -17,6 +17,19 @@ use sinocode_core::agent::AgentStreamEvent;
 // 跨窗口串根事故）。
 use crate::commands::util::get_project_root;
 
+/// 从会话事件流恢复目标条件：取最后一条 `GoalUpdated` 的 condition
+/// （含 None——`/goal clear` 与模型 clear 都以 None 快照落盘）。
+/// 无事件或无 GoalUpdated 时返回 None。resume/switch 共用，保证
+/// `state.goal_condition` 跟随切换后的会话而不是残留上一个会话的目标。
+pub(crate) fn goal_condition_from_events(
+    events: Option<&Vec<AgentStreamEvent>>,
+) -> Option<sinocode_core::goal_evaluator::GoalCondition> {
+    events?.iter().rev().find_map(|event| match event {
+        AgentStreamEvent::GoalUpdated { condition, .. } => Some(condition.clone()),
+        _ => None,
+    })?
+}
+
 /// 从会话元数据中提取项目文件夹名（`e:/develop/novel_reader` → `novel_reader`）
 ///
 /// 无法判定归属时返回 `None`，前端会退化为不带前缀显示 —— 不猜项目，
@@ -579,6 +592,10 @@ pub(crate) async fn resume_session(
         tracing::info!("已恢复事件历史，事件数: {}", current_events.len());
     }
 
+    // 恢复目标条件：state.goal_condition 是窗口级共享状态，不随恢复回写
+    // 会把上一个会话的目标带进本会话的 Goal Gate / /goal status。
+    *state.goal_condition.write().await = goal_condition_from_events(data.events.as_ref());
+
     // 设置当前会话 ID 并持久化（用于应用启动时恢复）
     {
         let mut sid = state.current_session_id.write().await;
@@ -707,13 +724,13 @@ pub(crate) async fn switch_session(
     save_last_session_id(&session_id).await;
     // 任务栏窗口名跟随切换后的会话名：轻量切换不重载历史，标题从存储元数据读；
     // 会话尚未落盘（新标签还没发消息）时无名字 → 保持原标题。
-    let new_title = state
-        .session_store
-        .load(&session_id)
-        .await
-        .ok()
-        .and_then(|d| d.title);
+    let loaded = state.session_store.load(&session_id).await.ok();
+    let new_title = loaded.as_ref().and_then(|d| d.title.clone());
     state.sync_session_window_title(new_title.as_deref());
+    // 目标条件跟随切换后的会话（与 resume_session 同口径）：未落盘的新标签
+    // 无事件流 → None；已落盘会话取最后一条 GoalUpdated 快照。
+    *state.goal_condition.write().await =
+        goal_condition_from_events(loaded.as_ref().and_then(|d| d.events.as_ref()));
     Ok(())
 }
 
@@ -988,6 +1005,9 @@ pub(crate) async fn new_session(
         *state.current_iteration_count.write().await = 0;
         state.current_tool_call_decisions.write().await.clear();
     }
+
+    // 目标条件同为窗口级状态：新会话不得继承上一会话的目标。
+    *state.goal_condition.write().await = None;
 
     // 生成新会话 ID
     let session_id = sinocode_core::generate_session_id(None);
@@ -1465,6 +1485,39 @@ mod session_field_tests {
             tokens.is_some() && tokens.unwrap().is_null(),
             "tokensUsed 应为 null（无 per-message token 统计）"
         );
+    }
+
+    /// 会话恢复的目标条件：取事件流最后一条 GoalUpdated（含 None 快照），
+    /// 无事件/无 GoalUpdated 时为 None——上一会话的目标不得残留。
+    #[test]
+    fn goal_condition_from_events_takes_last_snapshot() {
+        let goal = sinocode_core::goal_evaluator::GoalCondition::custom("修复缺陷", vec![]);
+        let events = vec![
+            AgentStreamEvent::GoalUpdated {
+                condition: Some(goal.clone()),
+                criteria_evaluations: Vec::new(),
+            },
+            AgentStreamEvent::System("中间事件".to_string()),
+            AgentStreamEvent::GoalUpdated {
+                condition: None,
+                criteria_evaluations: Vec::new(),
+            },
+        ];
+        assert!(
+            goal_condition_from_events(Some(&events)).is_none(),
+            "最后一条 None 快照表示目标已清除"
+        );
+
+        let events_set = vec![AgentStreamEvent::GoalUpdated {
+            condition: Some(goal.clone()),
+            criteria_evaluations: Vec::new(),
+        }];
+        let restored = goal_condition_from_events(Some(&events_set)).expect("应恢复目标");
+        assert_eq!(restored.description, "修复缺陷");
+
+        assert!(goal_condition_from_events(None).is_none());
+        let no_goal = vec![AgentStreamEvent::System("无关事件".to_string())];
+        assert!(goal_condition_from_events(Some(&no_goal)).is_none());
     }
 
     #[test]

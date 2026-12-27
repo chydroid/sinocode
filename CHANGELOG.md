@@ -1,3 +1,63 @@
+## [1.0.694] — 2026-12-27
+
+两条线修复：「正在压缩上下文」动画在 GUI/TUI 播放不出来（用户报告）；
+自动目标引导的恢复与生命周期仍有 5 处口径缺陷（对照 v1.0.693 复查发现）。
+
+### 修复 1：压缩进度动画（GUI + TUI）
+
+- **GUI 空闲 /compact 无进度事件**：`commands/context.rs` 空闲压缩在
+  PreCompact gate 通过后、取 current_messages 写锁前，先发 warning 型
+  agent-event「正在压缩上下文...」（纯函数
+  `idle_compaction_progress_event` + 形状单测）。此前压缩期间前端无任何
+  可渲染事件，`compaction-progress-slide` 动画行永远不出现。
+- **失败清场**：`ChatPanel.tsx` /compact catch 块用导出的
+  `clearCompactionProgress`（`chatTransformers.ts`）过滤本会话的压缩进度
+  warning 行，压缩失败不残留转圈行；后端失败路径不发 error 事件，避免
+  误弹中断横幅。新增测试「空闲 /compact 失败时清除进度行」。
+- **运行中队列条文案**：`chat.compact.requested` 由冒充满文案改为
+  「已排队压缩，将在迭代边界执行」（en: "Compaction queued; runs at the
+  next iteration boundary"），不再让静态队列条冒充正在播放的动画。
+- **TUI `compact_inflight` 不进渲染管线**：`tui.rs` 把该标志纳入
+  `ChatCacheKey`（此前压缩期间缓存键不变、画面完全不重绘）、动画 tick
+  条件加 `|| app.compact_inflight`；`chat_doc.rs` 状态行/spinner/
+  `live_status_badge`（「⟳ 压缩上下文中」）/`live_status_meta`
+  （「(模型摘要压缩中…)」，不给旧轮次耗时/token）四处同步。新增渲染测试
+  断言 spinner 随帧推进（⠋→⠙）、缓存键变化、完成后收口消失。
+
+### 修复 2：goal 恢复折叠语义（core）
+
+- `construct.rs::restore_goal_condition_from_history` 由「取最后一条
+  create_goal」重写为**按时间序折叠成功调用**：create 置值、update 合并
+  （缺省 description/criteria 沿用现有值，与 `goal_tools.rs` 执行语义
+  一致）、`clear: true` 清空；只采信成功回执（已创建/已更新/已清除前缀），
+  失败 update 不再污染恢复结果。参数先经 `normalize_goal_tool_args`
+  归一（stringified criteria、goal/task/name/title 别名）。新增 4 个
+  回归测试：update 覆盖+criteria 继承、别名/字符串化归一、clear 后新
+  create、忽略失败 update。
+
+### 修复 3：GUI goal 生命周期（state.goal_condition 串会话/复活）
+
+- `commands/session.rs`：`resume_session` / `switch_session` 恢复事件后
+  用 `goal_condition_from_events`（逆序取最后一条 GoalUpdated，含 None
+  清除态）回写 `state.goal_condition`；`new_session` 显式清空。此前切换/
+  新建会话沿用旧会话目标，Goal Gate 拿别人的目标评当前会话。
+- `commands/chat.rs` /clear：清 `state.goal_condition` + 广播
+  `GoalUpdated(None)`；落盘由 `persist_messages_now`（load-merge-save，
+  events 从磁盘旧值透传）改为 `persist_session_snapshot` 全量落盘，
+  否则旧 GoalUpdated 事件残留会让 /clear 后的目标在下次恢复时复活。
+- `docs/sdk.md` §7 同步恢复口径与 GUI 生命周期说明。
+
+### 验证
+
+- 靶向：core `--lib goal` 89 passed（含新增 4）；sinocode-gui 198 passed
+  （含 goal_condition_from_events 快照测试）；CLI `tui::` 519 passed
+  （含 compact_inflight 渲染测试）；GUI 后端 commands::context 4 passed。
+- 全量：`cargo test --workspace` 0 失败（core 2862 / tools 917 / cli 844
+  等）；`-p sinocode-plugins --features extension-wasm` 与
+  `mcp_conformance` 全过；vitest 953 passed（含新增失败清场测试）；
+  Playwright e2e 15 passed；`preflight.ps1` 12 项全绿（含 WSL Linux cfg
+  clippy）；接线契约 225 条 + 发布链 13 条全过、零引用棘轮无新增。
+
 ## [1.0.693] — 2026-12-27
 
 自动目标引导补齐「用户可见性」闭环：v1.0.692 让模型主动 create_goal 之后，

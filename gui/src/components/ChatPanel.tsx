@@ -49,6 +49,7 @@ import {
   collapseCompletedProcesses,
   stampStableIds,
   mergePendingQuestions,
+  clearCompactionProgress,
 } from "../utils/chatTransformers";
 import {
   generateMockReasoningEvents,
@@ -2614,12 +2615,14 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       setPastedImages([]);
       if (textareaRef.current) textareaRef.current.style.height = "auto";
       if (agent.isRunning) {
-        // 运行中：加一条"压缩中"状态项，成功后由后端的 compaction 事件渲染摘要卡片
+        // 运行中：加一条「已排队」队列条（纯排队回执，不是动画进度行——
+        // 「正在压缩上下文」动画由 core 安全点的进度 Warning 触发，
+        // 成功后由后端的 compaction 事件渲染摘要卡片）。
         updateSteerItems([
           ...steerItemsRef.current,
           {
             id: `compact-${Date.now()}`,
-            text: t("chat.compact.requested") || "压缩中...",
+            text: t("chat.compact.requested") || "已排队压缩，将在迭代边界执行",
             sentAtEventCount: agent.events.length,
             status: "pending",
           },
@@ -2650,6 +2653,17 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           steerItemsRef.current.map((s) =>
             s.id.startsWith("compact-") ? { ...s, status: "failed" } : s
           )
+        );
+        // 空闲压缩失败时后端不发 error 事件（避免中断横幅副作用），
+        // 「正在压缩上下文...」进度行必须在这里清除，否则动画行永久悬挂。
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== compactSessionId) return s;
+            const items = s.displayItems.slice();
+            const before = items.length;
+            clearCompactionProgress(items);
+            return items.length === before ? s : { ...s, displayItems: items };
+          })
         );
       }
       return;

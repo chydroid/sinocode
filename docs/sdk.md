@@ -187,7 +187,12 @@ criteria_evaluations: Vec<JudgeCriterionEval> }` 是「当前自动创建/注册
 
 - 目标工具 `create_goal` / `update_goal`（含 clear）成功后（`goal_tools.rs`）；
 - `run_turn` 开头：`restore_goal_condition_from_history` 恢复上一轮 `create_goal`
-  注册的目标后发布——GUI/TUI 每轮重建 `AgentLoop`，展示位据此立即恢复显示；
+  注册的目标后发布——GUI/TUI 每轮重建 `AgentLoop`，展示位据此立即恢复显示。
+  恢复口径（v1.0.694）：按时间序折叠历史里**成功**的目标工具调用——create 置值、
+  update 合并（缺省 description/criteria 沿用现有值）、clear 清空，取折叠终态；
+  参数先经 `normalize_goal_tool_args` 归一（stringified criteria、goal/task/name/title
+  别名），与执行路径同一套规则。失败的调用不参与折叠，clear 后无新 create/update
+  时不复活旧目标；
 - Goal Judge 得出逐条结论后（`goal_gate.rs::judge_all_satisfied`）。judge prompt
   的 criteria index 从 1 起，事件里的 `index` 已归一为 **0 基**（越界项丢弃），
   与 `GoalCondition.success_criteria` 逐条对齐。
@@ -197,7 +202,9 @@ criteria_evaluations: Vec<JudgeCriterionEval> }` 是「当前自动创建/注册
 - GUI：Tauri 事件 `{"type":"goal_updated","condition":…,"criteria_evaluations":…}`
   （`events.rs` 唯一权威出口）；当前目标固定显示在任务进度卡 TODO 列表最下
   一行（分隔线隔开），criteria 达成态在鼠标悬停目标文本时展开；会话恢复取
-  事件流里最后一条 `goal_updated`。
+  事件流里最后一条 `goal_updated`。`new_session` / `resume_session` /
+  `switch_session` / `/clear` 同步重置或恢复后端 `state.goal_condition`
+  （窗口级状态不跨会话残留；/clear 发 None 快照并落盘）。
 - TUI：`/goal set|clear|status` 本地管理；目标行 + criteria 达成态常显在
   `/tasks` 弹窗最下方（终端无 hover），状态栏另有 🎯 摘要格。
 - REPL：轮末总结行追加 `🎯 目标「…」条件 m/n 达成`；`/goal status` 逐条达成态。

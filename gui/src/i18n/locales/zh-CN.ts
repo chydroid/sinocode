@@ -103,7 +103,7 @@ const zhCN = {
   "chat.ask_user.note_label": "补充",
   "chat.ask_user.back": "← 返回重选",
   "chat.ask_user.submit_without_note": "直接提交",
-  "chat.compact.requested": "正在压缩上下文...",
+  "chat.compact.requested": "已排队压缩，将在迭代边界执行",
 
   // R-v1.0.309: 飞书双向通知
   // 消息渠道

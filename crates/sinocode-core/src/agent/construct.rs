@@ -731,16 +731,20 @@ impl AgentLoop {
     /// `goal_condition` 只存在于 `GoalEvaluator` 内存里。原会话在 21:09 创建
     /// 目标，21:41 收到 Goal Gate 的继续提示后再调用 `update_goal`，新实例
     /// 因看不到显式目标而报「当前没有目标；请先用 create_goal 创建」。
-    /// 这里只恢复由 `create_goal` 产生的 Custom 目标，不覆盖宿主显式调用
-    /// `set_goal_condition` 写入的状态，也不改变 `/goal clear` 的语义。
+    /// 恢复口径（v1.0.694）：按时间序折叠历史里**成功**的目标工具调用——
+    /// `create_goal` 置值、`update_goal` 合并（缺省 description/criteria 沿用
+    /// 现有值，与 `goal_tools.rs` 执行语义一致）、`clear: true` 清空；取折叠
+    /// 终态。参数先经 `normalize_goal_tool_args` 归一（stringified criteria、
+    /// goal/task/name/title 别名），与执行路径同一套规则。不覆盖宿主显式调用
+    /// `set_goal_condition` 写入的状态，也不改变 `/goal clear` 的语义：
+    /// clear 之后没有新的成功 create/update 时不复活旧目标。
     pub fn restore_goal_condition_from_history(&mut self) {
         if self.goal_condition().is_some() {
             return;
         }
-        // `/goal clear` 的结果也在历史里；它之后的 create_goal 才应恢复。
-        // 否则 clear 后每次 update_goal 入口都会把旧目标复活。
-        let mut cleared_after_last_create = false;
-        let mut successful_create_ids: std::collections::HashSet<&str> =
+        // 只采信真正成功的调用：失败 create/update 的参数不能被当成已注册
+        // 目标。成功回执前缀与 `goal_tools.rs` 的返回文案一一对应。
+        let mut successful_goal_ids: std::collections::HashSet<&str> =
             std::collections::HashSet::new();
         for message in &self.messages {
             if message.role != "tool" {
@@ -749,43 +753,55 @@ impl AgentLoop {
             let Some(id) = message.tool_call_id.as_deref() else {
                 continue;
             };
-            if message.content.as_text().starts_with("已创建目标") {
-                successful_create_ids.insert(id);
+            let text = message.content.as_text();
+            if text.starts_with("已创建目标")
+                || text.starts_with("已更新目标")
+                || text.starts_with("已清除目标条件")
+            {
+                successful_goal_ids.insert(id);
             }
         }
-        for message in self.messages.iter().rev() {
+        // 折叠终态：(description, criteria)。None = 无目标（初始或已 clear）。
+        let mut folded: Option<(String, Vec<String>)> = None;
+        for message in &self.messages {
             let Some(tool_calls) = &message.tool_calls else {
                 continue;
             };
             for tool_call in tool_calls {
-                if tool_call.function.name == "update_goal"
-                    && serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
-                        .ok()
-                        .and_then(|args| args.get("clear").and_then(|value| value.as_bool()))
-                        == Some(true)
-                {
-                    cleared_after_last_create = true;
-                    break;
-                }
-                if tool_call.function.name != "create_goal" {
+                let name = tool_call.function.name.as_str();
+                if name != "create_goal" && name != "update_goal" {
                     continue;
                 }
-                if !successful_create_ids.contains(tool_call.id.as_str()) {
+                if !successful_goal_ids.contains(tool_call.id.as_str()) {
                     continue;
                 }
-                if cleared_after_last_create {
-                    return;
-                }
-                let Ok(args) =
+                let Ok(raw_args) =
                     serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
                 else {
                     continue;
                 };
+                let normalized = sinocode_tools::normalize_goal_tool_args(&raw_args);
+                let args = normalized.as_ref().unwrap_or(&raw_args);
+                if name == "update_goal"
+                    && args.get("clear").and_then(|value| value.as_bool()) == Some(true)
+                {
+                    folded = None;
+                    continue;
+                }
                 let Some(description) = args
                     .get("description")
                     .and_then(|value| value.as_str())
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        // update 缺省 description 沿用现有值；create 必须有描述
+                        // （成功回执意味着执行时已有合法描述，此处仅防御）。
+                        match (name, folded.as_ref()) {
+                            ("update_goal", Some((existing, _))) => Some(existing.clone()),
+                            _ => None,
+                        }
+                    })
                 else {
                     continue;
                 };
@@ -798,12 +814,22 @@ impl AgentLoop {
                             .filter_map(|value| value.as_str().map(str::to_string))
                             .collect::<Vec<_>>()
                     })
+                    .or_else(|| {
+                        // update 缺省 criteria 沿用现有条件（与执行语义一致）
+                        if name == "update_goal" {
+                            folded.as_ref().map(|(_, existing)| existing.clone())
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_default();
-                let goal = crate::goal_evaluator::GoalCondition::custom(description, criteria);
-                self.set_root_goal(description);
-                self.set_goal_condition(goal);
-                return;
+                folded = Some((description, criteria));
             }
+        }
+        if let Some((description, criteria)) = folded {
+            let goal = crate::goal_evaluator::GoalCondition::custom(&description, criteria);
+            self.set_root_goal(description);
+            self.set_goal_condition(goal);
         }
     }
 

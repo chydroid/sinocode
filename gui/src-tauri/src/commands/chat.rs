@@ -1061,7 +1061,30 @@ async fn send_message_impl(
                     crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
                     *state.context_snapshot.write().await = None;
                     state.current_events.write().await.clear();
-                    persist_messages_now(&state, &session_id).await;
+                    // /clear 与 TUI 同口径：目标条件一并清除（TUI cmd_clear 清
+                    // goal_condition + goal_evaluations）。先发 None 快照再持久化：
+                    // 前端目标行即时清除，会话恢复取最后一条 GoalUpdated 也得到 None。
+                    *state.goal_condition.write().await = None;
+                    emit_goal_updated_event(&app_handle, &session_id, &state, None).await;
+                    // 不走 persist_messages_now：它 load-merge-save 时 events 从
+                    // 磁盘旧值透传，重启后旧 GoalUpdated 会把已清除的目标复活。
+                    // 全量快照落盘（含刚写入 None 快照的 current_events）。
+                    crate::persistence::persist_session_snapshot(
+                        state.session_store.clone(),
+                        &session_id,
+                        state.current_messages.clone(),
+                        state.current_events.clone(),
+                        sinocode_core::session::SessionStatus::Completed,
+                        None,
+                        Some(state.context_snapshot.clone()),
+                        *state.current_iteration_count.read().await,
+                        state.current_tool_call_decisions.read().await.clone(),
+                        None,
+                        Some(sinocode_core::session_store::normalize_project_root(
+                            &crate::commands::util::get_project_root(&state).await,
+                        )),
+                    )
+                    .await;
                     emit_system_event(
                         &app_handle,
                         &session_id,

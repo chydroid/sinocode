@@ -236,7 +236,7 @@ export type ChatDisplayItem = (
 export const COMPACTION_PROGRESS_PREFIX = "正在压缩上下文";
 
 /// 移除「正在压缩上下文...」临时提示行（压缩结束/失败/本轮结束时兜底）。
-function clearCompactionProgress(items: ChatDisplayItem[]): void {
+export function clearCompactionProgress(items: ChatDisplayItem[]): void {
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
     if (it.type === "warning" && it.content.startsWith(COMPACTION_PROGRESS_PREFIX)) {

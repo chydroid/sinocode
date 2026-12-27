@@ -370,7 +370,7 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
 
     await sendOrQueue(container, "/compact");
     await waitFor(() => {
-      expect(screen.getByText("正在压缩上下文...")).toBeTruthy();
+      expect(screen.getByText("已排队压缩，将在迭代边界执行")).toBeTruthy();
     });
 
     // compact- 项不是用户排队指令，不得吞掉首条真实指令的绿色提示
@@ -383,5 +383,32 @@ describe("ChatPanel 指令排队：插话投递到运行中的会话", () => {
     );
     expect(queueToasts).toHaveLength(1);
     expect(queueToasts[0].type).toBe("success");
+  });
+
+  it("空闲 /compact 失败时清除「正在压缩上下文」进度行", async () => {
+    // 后端在压缩开始时发进度 Warning（动画行），失败路径不发 error 事件；
+    // 前端 catch 必须清除该行，否则动画永久悬挂。
+    const idleAgent = makeAgent({
+      events: [
+        {
+          type: "warning",
+          content: "正在压缩上下文...",
+          session_id: SESSION_A,
+        },
+      ] as AgentApi["events"],
+      compressContext: vi.fn(async () => {
+        throw new Error("LLM 摘要失败");
+      }),
+    });
+    const { container } = await renderPanel(idleAgent);
+    await waitFor(() => {
+      expect(screen.getByText("正在压缩上下文...")).toBeTruthy();
+    });
+
+    await sendOrQueue(container, "/compact");
+    await waitFor(() => {
+      expect(idleAgent.compressContext).toHaveBeenCalled();
+      expect(screen.queryByText("正在压缩上下文...")).toBeNull();
+    });
   });
 });

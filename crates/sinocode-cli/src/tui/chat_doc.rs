@@ -341,7 +341,7 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     // 渲染当前思考（推理）内容——用灰色/斜体区分于 AI 正文，实时展示模型在工作。
     // 生成中即使 `current_thinking` 为空也要给这一行：不发 thinking token 的模型
     // 恰恰是「用户干等」的场景，把 spinner 只挂在 thinking 块内会漏掉它。
-    if app.is_generating || !app.current_thinking.is_empty() {
+    if app.is_generating || app.compact_inflight || !app.current_thinking.is_empty() {
         lines.push(live_status_row(app));
         // Ctrl+T 隐藏思考块：状态行保留（它报告「在干什么」），只收起正文，
         // 屏幕留给输出与工具卡片。思考仍随消息持久化，重新显示即回来。
@@ -439,6 +439,11 @@ fn active_tool_name(app: &App) -> Option<&str> {
 /// 实时状态行的左侧徽标：按当前阶段区分「思考中」与工具/命令执行、等待确认、
 /// 等待子代理、生成回答，避免命令执行期间仍显示「思考中」误导用户。
 fn live_status_badge(app: &App) -> &'static str {
+    // 空闲态手动压缩在途：本轮没有推理在跑，状态行报告的是压缩本身。
+    // 运行中排队的压缩仍走 step_compact（is_generating 路径），不进这里。
+    if app.compact_inflight && !app.is_generating {
+        return " ⟳ 压缩上下文中 ";
+    }
     if !app.async_inflight.is_empty() {
         return " ⏳ 等待子代理 ";
     }
@@ -472,7 +477,7 @@ fn live_status_row(app: &App) -> CachedRow {
             .add_modifier(Modifier::BOLD),
         live_status_badge(app).to_string(),
     )];
-    if app.is_generating {
+    if app.is_generating || app.compact_inflight {
         // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
         // sync_chat_cache 重建实时段 → 重绘，动画就转起来了。
         // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源；帧表在 tui 模块根部
@@ -494,6 +499,11 @@ fn live_status_row(app: &App) -> CachedRow {
 /// 显示一次。输入 token 等 provider 首次回报 usage 后才有；流式期间的输出
 /// 是估算值。
 fn live_status_meta(app: &App) -> Option<String> {
+    // 空闲态压缩：turn_started_at 是上一轮的旧值、token 也是旧账，
+    // 不能拿来冒充压缩耗时/用量；只给阶段文案。
+    if app.compact_inflight && !app.is_generating {
+        return Some("(模型摘要压缩中…)".to_string());
+    }
     if !(app.is_generating || app.pending_approval.is_some()) {
         return None;
     }

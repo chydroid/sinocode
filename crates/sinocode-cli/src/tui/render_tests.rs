@@ -659,6 +659,62 @@ fn live_status_badge_reflects_tool_and_waiting_phases() {
     assert!(!row.contains("思考中"), "等待子代理不得显示思考中: {row:?}");
 }
 
+/// 空闲态手动 `/compact` 在途：对话区必须出现「压缩上下文中」状态行 + spinner，
+/// 收口（compact_inflight=false）后状态行消失；帧号变化必须让缓存键变化，
+/// 否则 spinner 静止不动（动画播放不出来的根因之一）。
+#[test]
+fn compact_inflight_shows_animated_status_row_until_done() {
+    let mut a = app();
+    let width = render::chat_area_width(80, a.side_panel);
+    a.is_generating = false;
+    a.compact_inflight = true;
+    a.sync_chat_cache(width);
+
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert!(
+        first.contains("压缩上下文中"),
+        "压缩在途必须有压缩状态行，实际: {first:?}"
+    );
+    assert!(first.contains('⠋'), "压缩状态行必须带 spinner: {first:?}");
+    assert!(
+        first.contains("模型摘要压缩中"),
+        "括号段应报告压缩阶段而非旧轮次耗时: {first:?}"
+    );
+    assert!(!first.contains("思考中"), "压缩不得显示思考中: {first:?}");
+
+    // 帧号推进 → 缓存键必须变化（否则动画帧被脏标记判定「无变化」而冻结）
+    let key0 = a.chat_cache_key(width);
+    a.animation_frame = a.animation_frame.wrapping_add(1);
+    let key1 = a.chat_cache_key(width);
+    assert_ne!(key0, key1, "压缩在途时帧号变化必须触发重建");
+    a.sync_chat_cache(width);
+    let next: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert!(next.contains('⠙'), "spinner 应随帧号推进: {next:?}");
+
+    // 收口后状态行消失
+    a.compact_inflight = false;
+    a.sync_chat_cache(width);
+    let all: String = a
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .flat_map(|r| r.spans.iter().map(|s| s.text.as_ref()))
+        .collect();
+    assert!(
+        !all.contains("压缩上下文中"),
+        "压缩收口后状态行必须消失: {all:?}"
+    );
+}
+
 /// 回归：一轮内工具调用后 status 停在 ToolCalling，下一次推理开始必须复位为 Generating，
 /// 否则实时状态行/底栏会一直误报「工具执行中」，直到本轮结束才恢复。
 #[test]

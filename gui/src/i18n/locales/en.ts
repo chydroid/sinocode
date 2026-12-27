@@ -105,7 +105,7 @@ const en: TranslationDict = {
   "chat.ask_user.note_label": "Note",
   "chat.ask_user.back": "← Change selection",
   "chat.ask_user.submit_without_note": "Submit without note",
-  "chat.compact.requested": "Compacting context...",
+  "chat.compact.requested": "Compaction queued; runs at the next iteration boundary",
 
   // R-v1.0.309: Feishu two-way notification
   // Message channels

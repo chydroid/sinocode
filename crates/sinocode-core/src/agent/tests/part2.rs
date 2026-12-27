@@ -8717,6 +8717,221 @@ async fn goal_tools_do_not_restore_failed_create_goal() {
     );
 }
 
+/// 历史恢复必须采信 update_goal 的最新值：GUI 每轮重建后，恢复出的目标
+/// 应是「create → update」折叠后的终态，而不是首个 create 的旧描述。
+#[tokio::test]
+async fn goal_tools_restore_latest_update_from_history() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_create".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({
+                    "description": "旧描述",
+                    "criteria": ["旧条件"]
+                })
+                .to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_create",
+        "已创建目标：旧描述",
+    ));
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_update".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "update_goal".to_string(),
+                arguments: serde_json::json!({"description": "新描述"}).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_update",
+        "已更新目标：新描述",
+    ));
+
+    agent.restore_goal_condition_from_history();
+    let goal = agent.goal_condition().expect("update 后的目标应可恢复");
+    assert_eq!(goal.description, "新描述", "必须恢复 update 后的最新描述");
+    assert_eq!(
+        goal.success_criteria,
+        vec!["旧条件".to_string()],
+        "update 缺省 criteria 应沿用 create 的条件（与执行语义一致）"
+    );
+    assert_eq!(agent.root_goal(), Some("新描述"));
+}
+
+/// 历史恢复的目标参数必须走与执行路径同一套归一：stringified criteria
+/// 拆回数组、goal/task 别名映射 description。否则「创建时接受、恢复时丢失」。
+#[tokio::test]
+async fn goal_tools_restore_normalizes_stringified_criteria_and_aliases() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_alias".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({
+                    "goal": "别名目标",
+                    "criteria": "[\"条件一\", \"条件二\"]"
+                })
+                .to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_alias",
+        "已创建目标：别名目标",
+    ));
+
+    agent.restore_goal_condition_from_history();
+    let goal = agent
+        .goal_condition()
+        .expect("别名 + stringified 参数应可恢复");
+    assert_eq!(goal.description, "别名目标");
+    assert_eq!(
+        goal.success_criteria,
+        vec!["条件一".to_string(), "条件二".to_string()]
+    );
+}
+
+/// clear 之后再 create：恢复应取新目标（折叠语义），旧目标不复活。
+#[tokio::test]
+async fn goal_tools_restore_create_after_clear() {
+    let mut agent = create_test_agent(MockProvider::new());
+    for (id, name, args, result) in [
+        (
+            "c1",
+            "create_goal",
+            serde_json::json!({"description": "旧目标"}),
+            "已创建目标：旧目标",
+        ),
+        (
+            "c2",
+            "update_goal",
+            serde_json::json!({"clear": true}),
+            "已清除目标条件。",
+        ),
+        (
+            "c3",
+            "create_goal",
+            serde_json::json!({"description": "新目标", "criteria": ["新条件"]}),
+            "已创建目标：新目标",
+        ),
+    ] {
+        agent.messages.push(ChatMessage {
+            id: None,
+            role: "assistant".to_string(),
+            content: MessageContent::text(""),
+            tool_calls: Some(vec![ToolCall {
+                id: id.to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking_signature: None,
+            timestamp_secs: None,
+        });
+        agent.messages.push(ChatMessage::tool_result(id, result));
+    }
+
+    agent.restore_goal_condition_from_history();
+    let goal = agent
+        .goal_condition()
+        .expect("clear 后的新 create 应可恢复");
+    assert_eq!(goal.description, "新目标");
+    assert_eq!(goal.success_criteria, vec!["新条件".to_string()]);
+}
+
+/// 失败的 update_goal（无现有目标时的报错回执）不得参与折叠：
+/// 它的参数从未生效，恢复必须仍是此前成功 create 的值。
+#[tokio::test]
+async fn goal_tools_restore_ignores_failed_update() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "c_ok".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({"description": "有效目标"}).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent
+        .messages
+        .push(ChatMessage::tool_result("c_ok", "已创建目标：有效目标"));
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "c_bad".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "update_goal".to_string(),
+                arguments: serde_json::json!({"description": "非法改写"}).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "c_bad",
+        "当前没有目标；请先用 create_goal 创建",
+    ));
+
+    agent.restore_goal_condition_from_history();
+    let goal = agent.goal_condition().expect("成功 create 应可恢复");
+    assert_eq!(goal.description, "有效目标", "失败 update 不得改写恢复值");
+}
+
 // =============================================================================
 // schedule_* 工具（对标 DSH schedule_create/edit/list/view）
 // =============================================================================
