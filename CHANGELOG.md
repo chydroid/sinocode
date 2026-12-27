@@ -18,8 +18,9 @@
   （徽标 + ⠋→⠙ + 缓存键变化）与事件测试
   `compaction_warning_turns_into_live_status_not_static_notice`、
   `inference_started_clears_compaction_inflight`；`tui::` 524 项通过。
-  GUI 侧核对：`compaction-text-slide` 仍在 `vite build` 产物 CSS 中，
-  `prefers-reduced-motion` 下按设计退回静态（系统开启「减少动画」时无动效）。
+  GUI 侧核对：`compaction-text-slide` 仍在 `vite build` 产物 CSS 中；
+  `prefers-reduced-motion` 下不做位移，改走 `compaction-text-breathe`
+  （1.8s 透明度呼吸），避免完全静止被误判成压缩卡死。
 
 ### 修复：确定性折叠摘要被渲染成「用户输入的任务总结」
 
