@@ -35,8 +35,9 @@
 #     与 SHA256SUMS，详见 CHANGELOG）。
 #   - 发行包统一由 GitHub Actions release.yml 构建发布；不要在脚本里手工上传
 #     本机产物到 GitHub（会与 CI 争抢同 tag 资产名）。
-#   - 旧参数 -Build / -KeepHistory / -NoPrune / -LimitRateKB / -MaxRepoSizeGB
-#     仅为兼容旧命令保留，已忽略。
+#   - 旧参数 -Build / -KeepHistory / -NoPrune / -LimitRateKB
+#     仅为兼容旧命令保留，已忽略。-MaxRepoSizeGB 自 2026-12-27 起重新生效：
+#     作为仓库体积闸门阈值（默认 80 GB，发布时检查并自动清理）。
 # =============================================================================
 [CmdletBinding()]
 param(
@@ -56,7 +57,7 @@ param(
   [switch]$KeepHistory,    # 已忽略：Gitee Release 已停用，无历史 release 可清理
   [switch]$NoPrune,        # 已忽略：-KeepHistory 旧别名
   [int]$LimitRateKB = 0,   # 已忽略：不再向 Gitee 上传附件
-  [double]$MaxRepoSizeGB = 80  # 已忽略：本地发版不再构建，无需体积闸门
+  [double]$MaxRepoSizeGB = 80  # 仓库体积闸门阈值（GB）：发布时超标自动逐级清理，清完仍超标即中止（2026-12-27 重新接线）
 )
 
 $ErrorActionPreference = "Stop"
@@ -76,7 +77,6 @@ if ($Build) { $legacyFlags += '-Build' }
 if ($KeepHistory) { $legacyFlags += '-KeepHistory' }
 if ($NoPrune) { $legacyFlags += '-NoPrune' }
 if ($LimitRateKB -ne 0) { $legacyFlags += '-LimitRateKB' }
-if ($MaxRepoSizeGB -ne 80) { $legacyFlags += '-MaxRepoSizeGB' }
 if ($legacyFlags.Count -gt 0) {
   Warn "已忽略退役参数：$($legacyFlags -join ' ')（本地打包 / Gitee Release 已停止，发行包由 GitHub Actions release.yml 构建）"
 }
@@ -261,6 +261,25 @@ if ($SkipChecks) {
   & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'check-file-sizes.ps1')
   if ($LASTEXITCODE -ne 0) { Die "源码体积棘轮未通过，禁止发布（拆分后跑 -Update 固化新基线）" }
   Ok "源码体积棘轮通过"
+}
+
+# ── 1.6 仓库体积闸门（80 GB 硬约束，2026-12-27 重新接线）─────────────────────
+# 维护者约束：仓库总占用不得超过 80 GB，发布时必须检查并执行清理。
+# 历史：旧流程「构建完调 -Guard」在 2026-12-22 发行源迁移（不再本地构建）时
+# 被一并断线，注释却仍宣称闸门存在——仓库堆到 376 GB 才被发现。现在闸门
+# 独立于质量门（-SkipChecks 也不跳过），放在测试之后：测试刚重建的缓存一并清。
+# 清理只碰可再生构建产物（target*/incremental/deps 等），源码保护由
+# clean-build-cache.ps1 的 Assert-AllowedDeletePath 兜底。
+Step "仓库体积闸门：≤ $MaxRepoSizeGB GB（超标自动逐级清理）"
+if ($WhatIf) {
+  Warn "WhatIf：将执行 clean-build-cache.ps1 -Guard -LimitGB $MaxRepoSizeGB（超标逐级升档清理）"
+  Warn "WhatIf：清理后用 -MeasureOnly 复核，仍超 $MaxRepoSizeGB GB 即中止发布"
+} else {
+  & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'clean-build-cache.ps1') -Guard -LimitGB $MaxRepoSizeGB
+  if ($LASTEXITCODE -ne 0) { Die "体积闸门清理脚本执行失败，禁止发布" }
+  & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'clean-build-cache.ps1') -MeasureOnly -LimitGB $MaxRepoSizeGB
+  if ($LASTEXITCODE -ne 0) { Die "清理后仓库仍超过 $MaxRepoSizeGB GB，禁止发布（剩余为源码/.git/node_modules，需人工核实处置）" }
+  Ok "仓库体积闸门通过（≤ $MaxRepoSizeGB GB）"
 }
 
 # ── 2/3. 版本同步（坑 A：Cargo.toml 唯一事实源，自动 bump + sync + package-lock） ──

@@ -57,10 +57,11 @@ cd gui && npx playwright install chromium && npm run test:e2e
 
 - 版本号**唯一源**是根 `Cargo.toml` 的 `[workspace.package].version`；其余由 `scripts/sync-version.ps1` 同步，禁止手改 `tauri.conf.json` / `package.json` / README。
 - 发版只走 `pwsh scripts/publish.ps1 -Version X.Y.Z`；先 `-WhatIf` 核对「待提交改动」清单。脚本内建版本回读与 GitHub release 回读，不要跳过。
+- **仓库体积硬约束（2026-12-27 起由维护者决定）：总占用 ≤ 80 GB**。`publish.ps1` 质量门后内置体积闸门：`clean-build-cache.ps1 -Guard -LimitGB 80` 超标自动逐级清理（incremental/examples → debug 全树 → release 中间产物，保留 bundle/与 *.exe），清完用 `-MeasureOnly` 复核，仍超标即中止发布；`-SkipChecks` 不跳过该闸门。日常膨胀手动跑 `pwsh scripts/clean-build-cache.ps1 -Guard`。清理只碰可再生构建产物（永久删除、不进回收站），源码保护由 `Assert-AllowedDeletePath` 兜底。新增 `target*` 根目录会被脚本自动发现纳入清理；接线契约 `publish-repo-size-gate` / `publish-repo-size-recheck` / `clean-cache-target-root-autodiscover` 防闸门再被静默断线（2026-12-22 发行源迁移时曾断线，仓库堆到 376 GB）。
 - 每个发布版本在 `CHANGELOG.md` **顶部**新开 `## [X.Y.Z] — 日期` 段，写根因/证据/验证结果。
 - **发行源迁移（2026-12-22 起由维护者决定）**：**GitHub 是唯一发行源**，Gitee **只同步源码与 tag，不再上传 release 安装包**。
   - Gitee 网关对大附件持续 RST/重置连接（2026-10-30~12-22 多次实测；v1.0.681 只传上安装包、缺 CLI zip 与 `SHA256SUMS.txt`），已停用 Gitee Release；`publish.ps1` 不再调用 Gitee Release API、不再本地构建/打包、默认只提交 + 打 tag + push 到 Gitee（`origin = gitee`，**不要为 GitHub 单独加 push 远端**，代码/tag 由 Gitee 单向同步）。本地 GNU CLI / NSIS 构建脚本仅保留给开发自测，不再是发版步骤。
-  - 历史 Gitee releases 已清空；`git tag` 不删，`release/<历史版本>/` 构建产物目录与 `CHANGELOG.md` 历史段保留。旧参数 `-Build` / `-KeepHistory` / `-NoPrune` / `-LimitRateKB` / `-MaxRepoSizeGB` 仅兼容保留，已忽略。
+  - 历史 Gitee releases 已清空；`git tag` 不删，`release/<历史版本>/` 构建产物目录与 `CHANGELOG.md` 历史段保留。旧参数 `-Build` / `-KeepHistory` / `-NoPrune` / `-LimitRateKB` 仅兼容保留，已忽略；`-MaxRepoSizeGB` 自 2026-12-27 起重新生效为体积闸门阈值（默认 80 GB，见上条）。
   - 国内主页/下载源由维护者后续另行增加，届时再扩展更新源配置；不要擅自把第三方域名写死进客户端。
 - **GitHub 侧 release**：代码含 tag 由 Gitee 单向同步到 GitHub（`chydroid/sinocode`），
   发布动作**全部交给 `.github/workflows/release.yml`**——它在 tag 推送时构建 Linux / macOS(amd64+arm64) /

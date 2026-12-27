@@ -9,7 +9,10 @@
 #   -Aggressive   整个 target 根目录全清（cargo clean 语义，连 release 产物一起删）。
 #   -Guard        仓库总体积超过 -LimitGB（默认 80）时按 默认 → Deep → release
 #                 中间产物 逐级升档清理，每档后重新测量，达标即停。
-#                 publish.ps1 构建完就调这个模式。
+#                 publish.ps1 质量门末尾调用 -Guard 清理、再用 -MeasureOnly
+#                 复核（2026-12-27 重新接线：迁移发行源时闸门曾被断线，
+#                 仓库堆到 376 GB 才发现）。
+#   -MeasureOnly  只测量仓库总体积：超过 -LimitGB 时 exit 1（供发布门禁复核）。
 #
 # ⚠ 为什么以前"清了等于没清"（2026-10-19 实测 213 GB 事故根因）
 #   .cargo/config.toml 设了 [build] target = "x86_64-pc-windows-gnu"，所以所有
@@ -40,7 +43,8 @@ param(
     [switch]$Deep,          # 深度清理：连 debug/ 整目录一起清（含 deps）
     [switch]$Aggressive,    # 激进模式：target 根目录全清（连 release 产物）
     [switch]$Guard,         # 体积闸门：超过 -LimitGB 才动手，逐级升档
-    [double]$LimitGB = 80,  # -Guard 阈值（GB）
+    [switch]$MeasureOnly,   # 只测量：超过 -LimitGB 时 exit 1（发布门禁复核用）
+    [double]$LimitGB = 80,  # -Guard / -MeasureOnly 阈值（GB）
     [string[]]$Roots = @(), # 覆盖默认 target 根清单（一般不用传）
     [switch]$DryRun         # 只列出将要删除的目录和体积，不实际删除
 )
@@ -84,9 +88,13 @@ function Assert-AllowedDeletePath {
 
 # ── target 根目录清单 ────────────────────────────────────────────────────────
 # 本仓库同时在用多个 target 根：target（历史/裸命令）、target-gnu-cli、
-# target-gnu-gui、target-gnu-test（.sinocode/*.ps1 各自设 CARGO_TARGET_DIR），
-# 以及 gui/scripts/build-{watchdog,cli-sidecar}.mjs 的 target-{gnu,msvc}-{watchdog,cli-sidecar}。
+# target-gnu-gui、target-gnu-test（.sinocode/*.ps1 各自设 CARGO_TARGET_DIR）、
+# target-linux-wsl（preflight.ps1 的 WSL Linux cfg 检查）、target-gnu-msrv
+# （MSRV 验证），以及 gui/scripts/build-{watchdog,cli-sidecar}.mjs 的
+# target-{gnu,msvc}-{watchdog,cli-sidecar}。
 # 环境变量 CARGO_TARGET_DIR 若被外部脚本改写，也纳入清理范围。
+# ⚠ 2026-12-27 事故：清单漏了 target-linux-wsl（94.9 GB）与 target-gnu-msrv，
+#   -Guard 逐级升档清完仍超标——新增 target 根时必须同步本清单。
 function Get-TargetRoots {
     param([string[]]$Override)
     $list = @()
@@ -98,6 +106,7 @@ function Get-TargetRoots {
     }
     foreach ($n in @(
             "target", "target-gnu-cli", "target-gnu-gui", "target-gnu-test",
+            "target-linux-wsl", "target-gnu-msrv",
             "target-gnu-watchdog", "target-msvc-watchdog",
             "target-gnu-cli-sidecar", "target-msvc-cli-sidecar"
         )) {
@@ -108,6 +117,16 @@ function Get-TargetRoots {
         if (-not [System.IO.Path]::IsPathRooted($tr)) { $tr = Join-Path $projectRoot $tr }
         $list += $tr
     }
+    # 兜底自动发现：仓库根下任何 target* 目录都纳入（防清单漂移——2026-12-27
+    # 实测漏掉 target-linux-wsl 94.9 GB 导致闸门清完仍超标）。只匹配目录名
+    # 前缀 target，源码目录（crates/gui/…）不可能命中；删除前仍有
+    # Assert-AllowedDeletePath 源码保护兜底。
+    try {
+        foreach ($d in @(Get-ChildItem -LiteralPath $projectRoot -Directory -Force -ErrorAction Stop |
+                Where-Object { $_.Name -like 'target*' })) {
+            $list += $d.FullName
+        }
+    } catch { }
     return @($list | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique)
 }
 
@@ -220,6 +239,16 @@ function Invoke-ReleaseClean {
 }
 
 # ── 主流程 ───────────────────────────────────────────────────────────────────
+if ($MeasureOnly) {
+    $size = Get-RepoSizeGB
+    if ($size -gt $LimitGB) {
+        Warn "仓库体积 $size GB 超过阈值 $LimitGB GB（先跑 clean-build-cache.ps1 -Guard 清理）"
+        exit 1
+    }
+    Info "仓库体积 $size GB ≤ 阈值 $LimitGB GB"
+    exit 0
+}
+
 $targetRoots = Get-TargetRoots -Override $Roots
 if ($targetRoots.Count -eq 0) { Warn "未发现任何 target 根目录（$projectRoot 下无 target*/）" }
 $rbBefore = Get-RecycleBinEntries -RootPath $projectRoot

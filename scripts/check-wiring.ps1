@@ -1196,6 +1196,18 @@ $fileContracts = @(
         note = '发布后 Actions 跟踪必须真实接线到 watch-release.ps1（构建失败要能即时发现，而不是等人工开 GitHub）'
     },
     @{
+        id = 'publish-repo-size-gate'; path = 'scripts/publish.ps1'; needle = 'clean-build-cache.ps1'') -Guard -LimitGB $MaxRepoSizeGB'
+        note = '发布必须执行仓库体积闸门清理（≤80GB 硬约束，2026-12-27 维护者要求）；2026-12-22 发行源迁移时闸门曾被静默断线、仓库堆到 376GB'
+    },
+    @{
+        id = 'publish-repo-size-recheck'; path = 'scripts/publish.ps1'; needle = 'clean-build-cache.ps1'') -MeasureOnly -LimitGB $MaxRepoSizeGB'
+        note = '清理后必须复核体积达标（-Guard 清完仍超标时 exit 0，不复核会把超标仓库放过去发布）'
+    },
+    @{
+        id = 'clean-cache-target-root-autodiscover'; path = 'scripts/clean-build-cache.ps1'; needle = "Name -like 'target*'"
+        note = '清理脚本必须自动发现仓库根下全部 target* 目录（硬编码清单曾漏掉 target-linux-wsl 94.9GB，导致闸门清完仍超标）'
+    },
+    @{
         id = 'watch-release-failure-report'; path = 'scripts/watch-release.ps1'; needle = 'Show-FailedJobs -RunId'
         note = 'watch-release.ps1 必须在 run 失败时拉取失败 job/step 明细（只回读 release 会把构建失败误判为「还在进行」）'
     },

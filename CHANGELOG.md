@@ -1,3 +1,54 @@
+## [Unreleased]
+
+### 修复：确定性折叠摘要被渲染成「用户输入的任务总结」
+
+- **根因**（session_202612271410466360000 实证）：`enforce_context_ceiling` 的
+  确定性折叠出口用 `ChatMessage::user` 创建折叠摘要/文件读取汇总，无
+  `agent-injected` 标记，且 `is_agent_hint` 前缀表不含
+  `[历史消息摘要: ` / `[文件读取记录汇总]`——两条注入判定都落空，role=user
+  的摘要（内含折叠进来的助手结论/系统内容）被 GUI 渲染成用户气泡，甚至可能
+  被根任务回溯误当成用户新目标。LLM 压缩路径走 system 信封，不受影响。
+- **修复（双轨）**：折叠摘要/文件读取汇总改用 `ChatMessage::user_injected`
+  （context/mod.rs 两个折叠出口）；core `is_agent_hint` 与 GUI
+  `isAgentInjectedMessage` 同表补齐两个文本前缀，兜住旧会话无标记存量。
+  折叠器自身按文本 marker 识别合成摘要，再压缩不受 name 标记影响。
+- **验证**：新增 core 回归 `test_collapse_summary_is_agent_injected_not_user_input`
+  （新标记 + 旧前缀 + 真实用户不误判）与 GUI 回归（折叠摘要/文件读取汇总不渲染
+  成用户输入）；collapse 全组测试、clippy -D warnings、GUI typecheck 通过。
+
+### 仓库体积治理：376 GB 膨胀清理至 ≤80 GB，体积闸门重新接回发布流程
+
+#### 根因
+
+- **体积闸门断线**：旧流程「publish.ps1 构建完调 `clean-build-cache.ps1 -Guard`」
+  在 2026-12-22 发行源迁移（不再本地构建）时被一并移除，脚本注释却仍宣称
+  闸门存在——仓库堆到 376.38 GB（target/debug 267 GB + target-linux-wsl 94.9 GB）
+  才被发现。
+- **清理清单漏根**：`clean-build-cache.ps1` 的 target 根硬编码清单不含
+  `target-linux-wsl`（preflight WSL Linux cfg 检查产物）与 `target-gnu-msrv`，
+  即使闸门在位，清完也降不到阈值。
+
+#### 修复
+
+- 立即执行 `-Guard -LimitGB 80` 逐级清理（只删可再生构建产物，永久删除不进
+  回收站；源码保护 `Assert-AllowedDeletePath` 兜底）。
+- `clean-build-cache.ps1`：target 根清单补齐 + **自动发现仓库根下全部 `target*`
+  目录**（防清单再漂移）；新增 `-MeasureOnly`（超标 exit 1，供门禁复核）。
+- `publish.ps1`：质量门后新增独立体积闸门（`-SkipChecks` 不跳过）：
+  `-Guard` 清理 → `-MeasureOnly` 复核，仍超 80 GB 即中止发布；
+  `-MaxRepoSizeGB` 从退役参数恢复为闸门阈值（默认 80）。
+- `check-wiring.ps1` 新增 3 条发布链契约防再断线：`publish-repo-size-gate`、
+  `publish-repo-size-recheck`、`clean-cache-target-root-autodiscover`。
+- AGENTS.md §3 写入「仓库总占用 ≤ 80 GB」硬约束与日常清理指引。
+
+#### 修复后验证
+
+- `-Guard -DryRun` 演练确认三档路径覆盖全部 target 根；实际执行
+  376.38 GB → 11.94 GB（档位1 释放 190.12 GB + 档位2 释放 174.32 GB，
+  release 产物未动），`-MeasureOnly` 复核 exit 0。
+- `check-wiring.ps1` 含新契约全绿（226 接线 + 16 发布链）；三个脚本语法解析通过；
+  `publish.ps1 -WhatIf` 演练确认闸门步骤位于质量门之后、提交之前。
+
 ## [1.0.696] — 2026-12-27
 
 修复 TUI 用户报告的「v1.0.695 自动安装失败（下载失败（已尝试 4 次）:
