@@ -548,6 +548,11 @@ export function isAgentInjectedMessage(m: SessionMessage): boolean {
     t.startsWith("【Task Gate】") ||
     t.startsWith("【Goal Gate】") ||
     t.startsWith("[分支摘要]") ||
+    // 确定性折叠摘要 / 文件读取记录汇总（与 core is_agent_hint 同表）：
+    // 新数据带 agent-injected 标记，旧会话存量按文本前缀兜底，避免把折叠进来的
+    // 助手结论/系统内容渲染成「用户输入的任务总结」。
+    t.startsWith("[历史消息摘要: ") ||
+    t.startsWith("[文件读取记录汇总]") ||
     t.startsWith("<prepare-next-turn-context>") ||
     t.startsWith("[Text Loop Recovery]") ||
     t.startsWith("=== 原始用户任务目标 ===") ||

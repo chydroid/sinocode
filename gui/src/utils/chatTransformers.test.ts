@@ -426,6 +426,22 @@ describe("displayItemsFromMessages", () => {
     ]);
   });
 
+  // session_202612271410466360000：确定性折叠摘要 / 文件读取汇总被渲染成用户气泡，
+  // 折叠进来的助手结论/系统内容被误显示成「用户输入的任务总结」。新数据带标记、
+  // 旧会话存量按文本前缀兜底，两者都必须过滤（与 core is_agent_hint 同表）。
+  it("折叠摘要 / 文件读取汇总不渲染成用户输入（新标记 + 旧文本前缀）", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("真实任务"),
+      { ...makeUserMsg("[历史消息摘要: 已折叠的历史区间]\n[历史发现/结论清单]\n- 某结论"), name: "agent-injected" },
+      makeUserMsg("[历史消息摘要: 已折叠的历史区间]\n[历史发现/结论清单]\n- 某结论"),
+      makeUserMsg("[文件读取记录汇总]:\n[FILE_READ_META: file='x.php']"),
+      makeAssistantMsg("收到"),
+    ]);
+    expect(items.filter((it) => it.type === "user").map((it) => it.content)).toEqual([
+      "真实任务",
+    ]);
+  });
+
   it("name 非 agent-injected 的 user 消息（如 fewshot 以外的具名消息）不受影响", () => {
     const items = displayItemsFromMessages([
       { ...makeUserMsg("用户输入"), name: "someone" },

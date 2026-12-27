@@ -3205,7 +3205,11 @@ impl ContextManager {
                      不要重新推导一遍。\n",
                 );
             }
-            compressed_middle = vec![ChatMessage::user(&summary)];
+            // 折叠摘要是引擎注入的上下文，不是用户真实输入：必须带 agent-injected
+            // 标记，否则展示层（is_agent_injected_user_message）把它渲染成用户气泡，
+            // 摘要里折叠进来的助手结论/系统内容会被误显示成「用户输入」
+            // （session_202612271410466360000 实证：任务总结被当成用户输入）。
+            compressed_middle = vec![ChatMessage::user_injected(&summary)];
         } else if !file_read_metas.is_empty() {
             // 即使中间消息不太多，也将 META 信息汇总添加为一条元信息消息
             // 这样 LLM 有一个集中的文件读取记录
@@ -3220,8 +3224,9 @@ impl ContextManager {
                  不代表内容还在上下文里）。确需原文请直接重新读取，但不要重复读取相同的\
                  文件/相同的行范围，也不要重复推导已经得出的结论。\n",
             );
-            // 插入到中间消息的最前面
-            compressed_middle.insert(0, ChatMessage::user(&meta_summary));
+            // 插入到中间消息的最前面。同折叠摘要：引擎注入的元信息，不是用户输入，
+            // 带 agent-injected 标记避免被渲染成用户气泡。
+            compressed_middle.insert(0, ChatMessage::user_injected(&meta_summary));
         }
 
         // 重新组装：钉住的头部合成摘要保持原字节、原位置

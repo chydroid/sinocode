@@ -1860,6 +1860,63 @@ fn test_collapse_summary_strips_retrieved_context_from_root_task() {
     );
 }
 
+/// session_202612271410466360000 实证：确定性折叠摘要以普通 user 消息持久化，
+/// 展示层把它渲染成用户气泡——摘要里折叠进来的助手结论/系统内容被误显示成
+/// 「用户输入的任务总结」。折叠摘要与文件读取汇总都是引擎注入的上下文，必须
+/// 被 is_agent_injected_user_message 识别（新数据靠 agent-injected 标记，
+/// 旧会话存量靠文本前缀兜底），既不能渲染成用户输入，也不能被当成用户新目标。
+#[test]
+fn test_collapse_summary_is_agent_injected_not_user_input() {
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    msgs.push(ChatMessage::user("本轮真实任务：修复状态栏布局"));
+    for i in 0..12 {
+        msgs.push(ChatMessage::assistant(format!(
+            "第{}轮结论：{}",
+            i,
+            "分析".repeat(42)
+        )));
+        msgs.push(ChatMessage::tool_result(
+            format!("call_{}", i),
+            format!("输出{}：{}", i, "数据".repeat(30)),
+        ));
+    }
+
+    assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+    let summary_msg = msgs
+        .iter()
+        .find(|m| m.content.as_text().starts_with(COLLAPSED_SUMMARY_MARKER))
+        .expect("应产出折叠摘要");
+    assert!(
+        summary_msg.is_user_injected(),
+        "新产折叠摘要必须带 agent-injected 标记"
+    );
+    assert!(
+        crate::agent::is_agent_injected_user_message(summary_msg),
+        "折叠摘要必须被识别为引擎注入消息（前端据此过滤，不渲染成用户输入）"
+    );
+
+    // 旧会话存量：无标记的普通 user 折叠摘要 / 文件读取汇总，按文本前缀兜底识别。
+    let legacy_collapse = ChatMessage::user(format!(
+        "{COLLAPSED_SUMMARY_MARKER}已折叠的历史区间]\n[历史发现/结论清单]\n- 某结论"
+    ));
+    assert!(
+        crate::agent::is_agent_injected_user_message(&legacy_collapse),
+        "旧会话折叠摘要（无标记）必须按文本前缀识别为引擎注入"
+    );
+    let legacy_meta = ChatMessage::user(format!("{META_SUMMARY_MARKER}:\n[FILE_READ_META: x]"));
+    assert!(
+        crate::agent::is_agent_injected_user_message(&legacy_meta),
+        "旧会话文件读取汇总（无标记）必须按文本前缀识别为引擎注入"
+    );
+
+    // 真实用户输入不得被误判为注入。
+    let real_user = ChatMessage::user("本轮真实任务：修复状态栏布局");
+    assert!(
+        !crate::agent::is_agent_injected_user_message(&real_user),
+        "真实用户输入不得被误判为引擎注入"
+    );
+}
+
 /// 记录第 2 层裁剪两个出口的实际可达性与前缀稳定性（v1.0.454）。
 ///
 /// 【背景】openai 协议的前缀缓存对前缀字节改动零容忍——历史中部任何一条消息的字节
