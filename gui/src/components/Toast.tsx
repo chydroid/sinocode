@@ -10,9 +10,11 @@ import {
   FiGitBranch,
   FiRefreshCw,
   FiList,
+  FiTarget,
 } from 'react-icons/fi';
 import { TaskStepsList } from "./chat/task-progress";
 import { subscribeChatAreaTop, getChatAreaTop } from "../utils/chatAnchor";
+import type { GoalSnapshot } from "../types";
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -83,6 +85,8 @@ export interface TaskProgressSnapshot {
   steps: string[];
   current: number;
   running: boolean;
+  /** 当前目标（GoalUpdated）：固定显示在清单最下一行；可为空 */
+  goal?: GoalSnapshot | null;
 }
 
 let addToastFn: ((toast: ToastItem) => void) | null = null;
@@ -159,20 +163,44 @@ function sameProgress(
   if (a === b) return true;
   if (!a || !b) return false;
   if (a.current !== b.current || a.running !== b.running) return false;
+  if (!sameGoal(a.goal ?? null, b.goal ?? null)) return false;
   if (a.steps.length !== b.steps.length) return false;
   return a.steps.every((step, i) => step === b.steps[i]);
 }
 
-/// 发布当前任务进度（steps 为空时清空展示）
+function sameGoal(a: GoalSnapshot | null, b: GoalSnapshot | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.description !== b.description ||
+    a.completed !== b.completed ||
+    a.criteria.length !== b.criteria.length
+  ) {
+    return false;
+  }
+  if (!a.criteria.every((criterion, i) => criterion === b.criteria[i])) return false;
+  return a.evaluations.every((evaluation, i) => {
+    const other = b.evaluations[i] ?? null;
+    if (evaluation === null || other === null) return evaluation === other;
+    return (
+      evaluation.index === other.index &&
+      evaluation.met === other.met &&
+      evaluation.reason === other.reason
+    );
+  });
+}
+
+/// 发布当前任务进度（steps 与 goal 均为空时清空展示；仅 goal 也保留目标行）
 export function setToastTaskProgress(
   next: TaskProgressSnapshot | null,
 ): void {
   const normalized =
-    next && next.steps.length > 0
+    next && (next.steps.length > 0 || next.goal != null)
       ? {
           steps: [...next.steps],
           current: next.current,
           running: next.running,
+          goal: next.goal ?? null,
         }
       : null;
   if (sameProgress(taskProgress, normalized)) return;
@@ -330,7 +358,7 @@ const TaskProgressCard: React.FC<{
   const latestStep = completed.length > 0 ? completed[completed.length - 1] : null;
   // 全部步骤完成且任务已结束后显示「已完成」；中途结束（仍有未完成项）不显示，
   // 避免把中断/放弃的任务标成完成。
-  const allDone = done >= total;
+  const allDone = done >= total && (!progress.goal || progress.goal.completed);
 
   // 悬停展开：toast 条与下方清单同属一个 hover 区域，鼠标可在两者之间移动以选中复制；
   // 进入后**停留满 100ms 才展开**（hover-intent，避免鼠标路过就弹开整份清单），
@@ -421,12 +449,18 @@ const TaskProgressCard: React.FC<{
         data-testid="toast-task-progress"
       >
         <div className="flex items-center gap-2">
-          <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
-          <span className="text-xs opacity-80 tabular-nums">{done}/{total}</span>
-          {latestStep && (
+          {total > 0 ? (
+            <FiList className="w-4 h-4 flex-shrink-0 text-accent" />
+          ) : (
+            <FiTarget className="w-4 h-4 flex-shrink-0 text-accent" />
+          )}
+          {total > 0 && (
+            <span className="text-xs opacity-80 tabular-nums">{done}/{total}</span>
+          )}
+          {(latestStep ?? (total === 0 ? progress.goal?.description : null)) && (
             // 截断阀值：max-w 较默认 +48px（≈ 4 汉字 / 8 英文显示宽），让最新步骤文本多露出一截
             <span className="text-xs opacity-90 truncate max-w-[308px]">
-              {latestStep}
+              {latestStep ?? progress.goal?.description}
             </span>
           )}
           {progress.running ? (
@@ -451,7 +485,7 @@ const TaskProgressCard: React.FC<{
             closing ? "animate-collapse-up pointer-events-none" : "animate-expand-down"
           }`}
         >
-          <TaskStepsList steps={progress.steps} done={done} />
+          <TaskStepsList steps={progress.steps} done={done} goal={progress.goal} />
         </div>
       )}
     </div>
@@ -503,7 +537,15 @@ export const ToastContainer: React.FC = () => {
   }, []);
 
   const progressKey = progress
-    ? `${progress.current}|${progress.steps.join('\u0001')}`
+    ? `${progress.current}|${progress.steps.join('\u0001')}|${
+        progress.goal
+          ? `${progress.goal.description}\u0002${progress.goal.completed}\u0002${progress.goal.evaluations
+              .map((evaluation) =>
+                evaluation ? `${evaluation.index}:${evaluation.met}` : "-",
+              )
+              .join(",")}`
+          : ""
+      }`
     : '';
   const showProgress = progress !== null && dismissedProgressKey !== progressKey;
 

@@ -486,7 +486,15 @@ fn status_bar_optional(app: &App) -> Vec<BarCell> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| app.project_dir.to_string_lossy().into_owned());
     // 用户要求状态栏不显示 git 分支（`master` 等），只保留工作区文件夹名。
-    vec![BarCell::new(project_label, faint, 8)]
+    let mut cells = vec![BarCell::new(project_label, faint, 8)];
+    // 目标指示（🎯 + 截断的目标描述）：让「当前在为哪个目标工作」不用开弹窗
+    // 也能看到；优先级 7（高于品牌 6、低于项目 8），窄屏先让位。
+    // 详情与 criteria 达成态在 /tasks 弹窗底部与 /goal status。
+    if let Some(goal) = &app.goal_condition {
+        let label = clip_display_width(&goal.description, 24);
+        cells.push(BarCell::new(format!("🎯 {label}"), faint, 7));
+    }
+    cells
 }
 
 /// 新版本提示（在右段键位提示之后、状态段之前）
@@ -2652,8 +2660,14 @@ fn render_task_overlay(f: &mut Frame, area: Rect, app: &App) {
     let t = app.theme;
 
     let box_w = area.width.saturating_sub(4).clamp(24, 72);
-    // 一屏至多 16 步，给标题/计数/空行/边框留 6 行余量
-    let max_rows = area.height.saturating_sub(6).clamp(1, 16) as usize;
+    // 目标区（分隔线 + 🎯 目标行 + criteria 逐条达成态）固定在清单最下方；
+    // 高度先从预算里扣掉，步骤区在剩余空间里滚动（与 GUI 的目标行同口径）。
+    let goal_rows: u16 = match &app.goal_condition {
+        Some(goal) => 2 + goal.success_criteria.len() as u16,
+        None => 0,
+    };
+    // 一屏至多 16 步，给标题/计数/空行/边框/目标区留余量
+    let max_rows = area.height.saturating_sub(6 + goal_rows).clamp(1, 16) as usize;
     let rows = total.min(max_rows);
     // 快照可能在本帧之前缩短（TaskSteps 清空/替换）：光标先夹回有效范围，
     // 否则 skip(cursor) 会越过末尾、画出一个只有标题的空框。
@@ -2664,7 +2678,15 @@ fn render_task_overlay(f: &mut Frame, area: Rect, app: &App) {
     } else {
         0
     };
-    let content_rows: u16 = if total == 0 { 3 } else { rows as u16 + 2 };
+    let content_rows: u16 = if total == 0 {
+        if app.goal_condition.is_some() {
+            goal_rows
+        } else {
+            3
+        }
+    } else {
+        rows as u16 + 2 + goal_rows
+    };
     let box_h = content_rows.saturating_add(2).min(area.height);
     let x = area.x + (area.width.saturating_sub(box_w)) / 2;
     let y = area.y + (area.height.saturating_sub(box_h)) / 2;
@@ -2672,7 +2694,7 @@ fn render_task_overlay(f: &mut Frame, area: Rect, app: &App) {
     let inner_w = box_w.saturating_sub(2) as usize;
 
     let mut lines: Vec<Line> = Vec::new();
-    if total == 0 {
+    if total == 0 && app.goal_condition.is_none() {
         lines.push(Line::from(Span::styled(
             " 当前没有任务清单",
             Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
@@ -2685,7 +2707,7 @@ fn render_task_overlay(f: &mut Frame, area: Rect, app: &App) {
             ),
             Style::default().fg(t.muted),
         )));
-    } else {
+    } else if total > 0 {
         // 计数条：已完成绿色加粗，剩余待办用次要色
         lines.push(Line::from(vec![
             Span::styled(" 已完成 ", Style::default().fg(t.muted)),
@@ -2738,6 +2760,53 @@ fn render_task_overlay(f: &mut Frame, area: Rect, app: &App) {
                 line = line.style(Style::default().bg(Color::DarkGray));
             }
             lines.push(line);
+        }
+    }
+
+    // 目标区固定在清单最下一行，与正常步骤用一条分隔线分开（用户要求，
+    // 与 GUI 的目标行同口径）。criteria 达成态权威 = Goal Judge：
+    // ✓ 已达成 / ✗ 未达成 / · 未评估（不显示假勾选）。终端无 hover，
+    // 达成态直接常显（GUI 侧才是悬停展开）。
+    if let Some(goal) = &app.goal_condition {
+        if total > 0 {
+            lines.push(Line::from(Span::styled(
+                "─".repeat(inner_w),
+                Style::default().fg(t.border),
+            )));
+        }
+        let done_badge = if goal.completed {
+            "（已完成）"
+        } else {
+            ""
+        };
+        let goal_budget = (inner_w as u16).saturating_sub(4);
+        lines.push(Line::from(vec![
+            Span::styled(" 🎯 ", Style::default().fg(t.warn)),
+            Span::styled(
+                clip_display_width(&format!("{}{}", goal.description, done_badge), goal_budget),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        for (i, criterion) in goal.success_criteria.iter().enumerate() {
+            let evaluation = app.goal_evaluations.iter().find(|e| e.index == i);
+            let (mark, mark_style) = match evaluation {
+                Some(e) if e.met => ("✓", Style::default().fg(t.ok).add_modifier(Modifier::BOLD)),
+                Some(_) => ("✗", Style::default().fg(t.error)),
+                None => ("·", Style::default().fg(t.muted)),
+            };
+            let suffix = match evaluation {
+                Some(e) if !e.reason.is_empty() => format!("（{}）", e.reason),
+                Some(_) => String::new(),
+                None => "（未评估）".to_string(),
+            };
+            let budget = (inner_w as u16).saturating_sub(6);
+            lines.push(Line::from(vec![
+                Span::styled(format!("   {mark} "), mark_style),
+                Span::styled(
+                    clip_display_width(&format!("{criterion}{suffix}"), budget),
+                    Style::default().fg(t.muted),
+                ),
+            ]));
         }
     }
 

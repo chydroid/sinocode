@@ -308,6 +308,7 @@ impl AgentLoop {
             cache_key: std::sync::OnceLock::new(),
             watched_backgrounds: std::collections::HashSet::new(),
             goal_evaluator,
+            last_goal_evaluations: Vec::new(),
             mcp_watchdog_handles: Vec::new(),
             async_tools: crate::async_tool::AsyncToolRegistry::new(),
             async_nudges: Vec::new(),
@@ -664,6 +665,8 @@ impl AgentLoop {
         if let Some(spec) = goal.acceptance.as_ref().filter(|s| !s.is_empty()) {
             self.acceptance_spec = Some(spec.clone());
         }
+        // 新条件的旧达成态不可信：judge 尚未对照新条件评估过。
+        self.last_goal_evaluations.clear();
         let evaluator = self.goal_evaluator.get_or_insert_with(GoalEvaluator::new);
         evaluator.set_goal(goal);
     }
@@ -689,6 +692,7 @@ impl AgentLoop {
     /// （见 [`Self::set_acceptance_spec`]），生命周期跟宿主，不随 `/goal clear`
     /// 消失。要撤销验收请显式调用 `set_acceptance_spec(None)`。
     pub fn clear_goal_condition(&mut self) {
+        self.last_goal_evaluations.clear();
         if let Some(evaluator) = self.goal_evaluator.as_mut() {
             evaluator.clear_goal();
         }
@@ -697,6 +701,23 @@ impl AgentLoop {
     /// 当前注册的目标条件（/goal status）
     pub fn goal_condition(&self) -> Option<&crate::goal_evaluator::GoalCondition> {
         self.goal_evaluator.as_ref().and_then(|e| e.goal())
+    }
+
+    /// 最近一次 Goal Judge 的逐条达成态（空 = 尚未评估）
+    pub fn last_goal_evaluations(&self) -> &[crate::goal_evaluator::JudgeCriterionEval] {
+        &self.last_goal_evaluations
+    }
+
+    /// 发布目标条件快照（GoalUpdated 事件）。
+    ///
+    /// 生产调用点：目标工具 create/update/clear、run_turn 入口（跨轮恢复后
+    /// 让 GUI/TUI 重建的展示位拿到目标）、Goal Judge 得出逐条结论后。
+    /// 低频事件（每轮至常数条），走 try_send 不阻塞主循环。
+    pub fn emit_goal_updated(&self) {
+        let _ = self.event_tx.try_send(AgentStreamEvent::GoalUpdated {
+            condition: self.goal_condition().cloned(),
+            criteria_evaluations: self.last_goal_evaluations.clone(),
+        });
     }
 
     /// 当前会话的根目标（首条真实用户消息或模型显式设置）

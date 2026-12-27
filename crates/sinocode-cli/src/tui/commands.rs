@@ -72,6 +72,14 @@ pub(super) fn command_help(name: &str) -> Option<String> {
                 spec.category.label()
             ));
         }
+        // `/goal` 在目录里是 Prompt，但 TUI 端在目录分发前覆盖为本地
+        // set/clear/status（与 REPL /goal 同口径），详情按 TUI 真实行为写。
+        if spec.name == "goal" {
+            return Some(format!(
+                "/goal — 目标条件管理（Goal Gate 收尾仲裁对照它判定任务完成）\n用法：/goal set <目标描述>（注册目标，未达成会被要求继续）\n　　　/goal clear（清除目标）\n　　　/goal 或 /goal status（查看目标与逐条达成态）\n分类：{}\n执行：TUI 本地执行（跨轮持久；目标显示在 /tasks 清单最下一行，criteria 达成态随 Goal Judge 更新）",
+                spec.category.label()
+            ));
+        }
         // `/import` 在目录里是 Guidance（GUI 无导入入口），但 TUI 已能直接读
         // JSONL 落盘，故详情按 TUI 的真实行为写，不让用户以为还要跳 CLI。
         if spec.name == "import" {
@@ -206,6 +214,14 @@ impl App {
             // 与 `/compact` 的 TUI 覆盖同一手法（目录保持跨端单一事实源）。
             if spec.name == "tasks" {
                 self.open_task_overlay();
+                return true;
+            }
+            // `/goal`：目录里是 Prompt（面向 GUI 的提示词/后端命令语义），
+            // 但 TUI 端与 REPL `/goal` 同口径：本地 set/clear/status，
+            // 不惊动推理进程。目标经 EngineTurnConfig.goal_condition 跨轮
+            // 注入引擎，Goal Gate 收尾仲裁真的对照它判定（非提示词增强）。
+            if spec.name == "goal" {
+                self.cmd_goal(args);
                 return true;
             }
             return match spec.kind {
@@ -414,6 +430,9 @@ impl App {
         // /clear 与 /new 重置会话：上一份任务清单快照不再属于当前上下文
         self.task_steps.clear();
         self.task_current = 0;
+        // 目标条件同理：新会话不带旧目标（否则 Goal Gate 会拿旧目标拦新任务）
+        self.goal_condition = None;
+        self.goal_evaluations.clear();
         self.clear_search();
         self.selection = None;
         self.scroll_offset = 0;
@@ -1158,6 +1177,71 @@ impl App {
     // `/todolist`（别名 `/todo`）与 `/tasks` 的展示在 `render::render_task_overlay`：
     // 数据源仍是 `App.task_steps` / `task_current`（core 的 TaskSteps 事件回灌），
     // 但改为模态弹窗而不是 `push_notice`——查看清单不进会话历史、不提交消息。
+
+    /// `/goal set|clear|status`：本地目标条件管理（与 REPL `/goal` 同口径）。
+    ///
+    /// set/clear 只改 App 快照；目标经 `EngineTurnConfig.goal_condition`
+    /// 在下一轮 build_engine 后注入（跨轮持久），Goal Gate 收尾仲裁对照它
+    /// 判定。status 展示目标描述 + criteria 逐条达成态（权威 = Goal Judge，
+    /// 空 evaluations = 尚未评估，不显示假勾选）。零推理副作用。
+    fn cmd_goal(&mut self, args: &str) {
+        let mut parts = args.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let body = parts.next().unwrap_or("").trim();
+        match sub.as_str() {
+            "set" => {
+                if body.is_empty() {
+                    self.push_notice(
+                        "用法: /goal set <目标条件描述>（收尾仲裁将对照它判定任务完成）",
+                    );
+                    return;
+                }
+                let goal = sinocode_core::goal_evaluator::GoalCondition::custom(
+                    body.to_string(),
+                    Vec::new(),
+                );
+                self.goal_condition = Some(goal);
+                self.goal_evaluations.clear();
+                self.push_notice(&format!(
+                    "🎯 已注册目标条件：{body}\n   任务收尾时 Goal Gate 将对照该条件仲裁，未达成会被要求继续。\n   目标显示在 /tasks 清单最下一行；/goal status 查看达成态。"
+                ));
+            }
+            "clear" => {
+                self.goal_condition = None;
+                self.goal_evaluations.clear();
+                self.push_notice("已清除目标条件");
+            }
+            _ => match &self.goal_condition {
+                Some(goal) => {
+                    let mut text = format!(
+                        "🎯 当前目标条件（{}）: {}",
+                        format!("{:?}", goal.goal_type).to_lowercase(),
+                        goal.description
+                    );
+                    for (i, criterion) in goal.success_criteria.iter().enumerate() {
+                        let mark = match self.goal_evaluations.iter().find(|e| e.index == i) {
+                            Some(e) if e.met => "✓ 已达成",
+                            Some(_) => "✗ 未达成",
+                            None => "· 未评估",
+                        };
+                        text.push_str(&format!("\n  {mark}  {criterion}"));
+                        if let Some(e) = self.goal_evaluations.iter().find(|e| e.index == i) {
+                            if !e.reason.is_empty() {
+                                text.push_str(&format!("（{}）", e.reason));
+                            }
+                        }
+                    }
+                    if goal.completed {
+                        text.push_str("\n  状态：已完成");
+                    }
+                    self.push_notice(&text);
+                }
+                None => self.push_notice(
+                    "当前未注册目标条件。用 /goal set <描述> 注册；模型 create_goal 创建的目标也会显示在这里。",
+                ),
+            },
+        }
+    }
 
     // =========================================================================
     // 模型与推理

@@ -8482,6 +8482,65 @@ async fn goal_tools_create_get_update_clear() {
     assert!(agent.goal_condition().is_none());
 }
 
+/// 目标工具的成功变更必须发布 GoalUpdated 快照（GUI/TUI 目标展示位的
+/// 唯一数据源）：create 带条件、update 带新描述、clear 带 None。
+#[tokio::test]
+async fn goal_tools_emit_goal_updated_events() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let mut event_rx = agent.subscribe().unwrap();
+
+    let r = agent
+        .execute_goal_tool(
+            "create_goal",
+            &serde_json::json!({"description": "修复登录", "criteria": ["测试通过"]}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success);
+    match event_rx.try_recv().expect("create 应发布 GoalUpdated") {
+        AgentStreamEvent::GoalUpdated {
+            condition,
+            criteria_evaluations,
+        } => {
+            let condition = condition.expect("create 快照应带条件");
+            assert_eq!(condition.description, "修复登录");
+            assert!(criteria_evaluations.is_empty(), "新目标不得带旧达成态");
+        }
+        other => panic!("期望 GoalUpdated，实际: {other:?}"),
+    }
+
+    let r = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"description": "修复登录并回归"}),
+        )
+        .await
+        .unwrap();
+    assert!(r.success);
+    match event_rx.try_recv().expect("update 应发布 GoalUpdated") {
+        AgentStreamEvent::GoalUpdated { condition, .. } => {
+            assert_eq!(condition.unwrap().description, "修复登录并回归");
+        }
+        other => panic!("期望 GoalUpdated，实际: {other:?}"),
+    }
+
+    let r = agent
+        .execute_goal_tool("update_goal", &serde_json::json!({"clear": true}))
+        .await
+        .unwrap();
+    assert!(r.success);
+    match event_rx.try_recv().expect("clear 应发布 GoalUpdated") {
+        AgentStreamEvent::GoalUpdated {
+            condition,
+            criteria_evaluations,
+        } => {
+            assert!(condition.is_none(), "clear 快照应清空条件");
+            assert!(criteria_evaluations.is_empty());
+        }
+        other => panic!("期望 GoalUpdated，实际: {other:?}"),
+    }
+}
+
 /// 回归 session_202611292108397500000：GUI 每轮重建 AgentLoop 后，显式目标只
 /// 存在于历史里（create_goal 工具的 assistant.tool_calls + 成功 tool_result）。
 /// 21:41 的 update_goal 因新实例看不到 GoalCondition 而失败。这里确认目标

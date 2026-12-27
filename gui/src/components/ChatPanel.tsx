@@ -77,6 +77,7 @@ import {
 import { resolveWindowSessionTitle } from "../utils/windowTitle";
 import { deriveSessionTitle } from "../utils/sessionTitle";
 import { isLocalCommand } from "../utils/dshCommand";
+import { snapshotFromGoalEvent } from "../utils/goalSnapshot";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // 供既有测试与外部使用方从 ChatPanel 导入。
@@ -1764,7 +1765,8 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
   }, []);
 
   // 从事件流恢复任务进度（任务进度清单数据源）：
-  // 取最后一个 task_steps 事件，恢复步骤清单与完成数
+  // 取最后一个 task_steps 事件，恢复步骤清单与完成数；
+  // 同理取最后一个 goal_updated 事件恢复目标快照（null condition = 已清除）
   const restoreTaskStepsFromEvents = useCallback(
     (events: AgentStreamEvent[]) => {
       const lastTaskSteps = [...events].reverse().find((e) => e.type === "task_steps");
@@ -1773,6 +1775,10 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
           steps: lastTaskSteps.steps,
           current: lastTaskSteps.current ?? 0,
         });
+      }
+      const lastGoalUpdated = [...events].reverse().find((e) => e.type === "goal_updated");
+      if (lastGoalUpdated) {
+        agent.setGoal(snapshotFromGoalEvent(lastGoalUpdated));
       }
     },
     [agent]

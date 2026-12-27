@@ -3992,6 +3992,113 @@ fn task_overlay_handles_empty_and_reset_snapshot() {
     assert_eq!(app.messages.len(), before);
 }
 
+// ── /goal：本地目标管理 + GoalUpdated 回灌（不触发推理）──
+
+#[test]
+fn goal_command_sets_clears_and_reports_status_locally() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+
+    // set：本地注册，不排队消息、不写会话历史（目录里是 Prompt，
+    // TUI 在目录分发前拦截为本地命令——与 /tasks 同一手法）。
+    // push_notice 的回显属本端展示消息（is_local_display_message），
+    // 不进权威历史，这里断言的是权威历史下标不漂移。
+    let authoritative = |app: &App| {
+        app.messages
+            .iter()
+            .filter(|m| !super::is_local_display_message(m))
+            .count()
+    };
+    let before_authoritative = authoritative(&app);
+    assert!(app.handle_tui_slash("/goal set 修复主循环缺陷", &tx));
+    assert_eq!(
+        app.goal_condition.as_ref().unwrap().description,
+        "修复主循环缺陷"
+    );
+    assert_eq!(
+        authoritative(&app),
+        before_authoritative,
+        "/goal set 不得写权威会话历史"
+    );
+    assert!(app.queue_is_empty(), "/goal set 不得排入消息");
+    assert!(!app.is_generating, "/goal set 不得触发推理");
+
+    // status：不改变状态、不触发推理
+    assert!(app.handle_tui_slash("/goal status", &tx));
+    assert!(app.goal_condition.is_some());
+    assert_eq!(authoritative(&app), before_authoritative);
+
+    // clear：快照与达成态一起清
+    app.goal_evaluations
+        .push(sinocode_core::goal_evaluator::JudgeCriterionEval {
+            index: 0,
+            met: true,
+            reason: "已验证".to_string(),
+        });
+    assert!(app.handle_tui_slash("/goal clear", &tx));
+    assert!(app.goal_condition.is_none());
+    assert!(app.goal_evaluations.is_empty());
+    assert_eq!(authoritative(&app), before_authoritative);
+    assert!(app.queue_is_empty());
+
+    // set 无参数：只提示用法，不注册空目标
+    assert!(app.handle_tui_slash("/goal set", &tx));
+    assert!(app.goal_condition.is_none());
+}
+
+#[test]
+fn goal_updated_event_feeds_snapshot_and_none_clears() {
+    let mut app = test_app();
+    let goal = sinocode_core::goal_evaluator::GoalCondition::custom(
+        "模型创建的目标",
+        vec!["测试通过".to_string()],
+    );
+    app.handle_app_event(AppEvent::GoalUpdated {
+        condition: Some(goal),
+        criteria_evaluations: vec![sinocode_core::goal_evaluator::JudgeCriterionEval {
+            index: 0,
+            met: false,
+            reason: "尚未运行".to_string(),
+        }],
+    });
+    assert_eq!(
+        app.goal_condition.as_ref().unwrap().description,
+        "模型创建的目标"
+    );
+    assert_eq!(app.goal_evaluations.len(), 1);
+    assert!(app.messages.is_empty(), "GoalUpdated 只回灌展示快照");
+
+    // None condition = 目标已清除（update_goal clear / goal 工具路径）
+    app.handle_app_event(AppEvent::GoalUpdated {
+        condition: None,
+        criteria_evaluations: Vec::new(),
+    });
+    assert!(app.goal_condition.is_none());
+    assert!(app.goal_evaluations.is_empty());
+}
+
+#[test]
+fn session_switch_and_reset_clear_goal_snapshot() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert!(app.handle_tui_slash("/goal set 旧会话的目标", &tx));
+    // /new /clear 共用的重置路径：旧目标不得带进新会话
+    app.reset_conversation_state();
+    assert!(app.goal_condition.is_none(), "重置会话应清除目标快照");
+
+    // /resume 载入别的会话：同理清除（由下一轮 run_turn 的恢复重建）
+    assert!(app.handle_tui_slash("/goal set 另一个目标", &tx));
+    app.handle_app_event(AppEvent::SessionLoaded {
+        session_id: "sess-goal".to_string(),
+        title: None,
+        messages: vec![ChatMessage::user("新会话")],
+        project_root: None,
+        context_snapshot: None,
+    });
+    assert!(app.goal_condition.is_none(), "换会话应清除目标快照");
+    assert!(app.goal_evaluations.is_empty());
+}
+
 #[test]
 fn task_overlay_consumes_keys_and_esc_closes() {
     let mut app = test_app();

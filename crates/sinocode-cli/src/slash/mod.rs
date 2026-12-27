@@ -1162,11 +1162,33 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         println!("已清除目标条件");
                     }
                     _ => match agent_loop.goal_condition() {
-                        Some(goal) => println!(
-                            "🎯 当前目标条件（{}）: {}",
-                            format!("{:?}", goal.goal_type).to_lowercase(),
-                            goal.description
-                        ),
+                        Some(goal) => {
+                            println!(
+                                "🎯 当前目标条件（{}）: {}",
+                                format!("{:?}", goal.goal_type).to_lowercase(),
+                                goal.description
+                            );
+                            // criteria 逐条达成态：权威 = Goal Judge，
+                            // 空 evaluations = 尚未评估（不显示假勾选）
+                            let evaluations = agent_loop.last_goal_evaluations();
+                            for (i, criterion) in goal.success_criteria.iter().enumerate() {
+                                let evaluation = evaluations.iter().find(|e| e.index == i);
+                                let mark = match evaluation {
+                                    Some(e) if e.met => "✓ 已达成",
+                                    Some(_) => "✗ 未达成",
+                                    None => "· 未评估",
+                                };
+                                println!("  {mark}  {criterion}");
+                                if let Some(e) = evaluation {
+                                    if !e.reason.is_empty() {
+                                        println!("      （{}）", e.reason);
+                                    }
+                                }
+                            }
+                            if goal.completed {
+                                println!("  状态：已完成");
+                            }
+                        }
                         None => println!("当前未注册目标条件。用 /goal set <描述> 注册"),
                     },
                 },

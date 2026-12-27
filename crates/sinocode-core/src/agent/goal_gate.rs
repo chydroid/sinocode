@@ -1563,6 +1563,25 @@ impl AgentLoop {
                 if judged.is_none() {
                     warn!("Goal Gate Judge 响应解析失败，降级处理");
                 }
+                if let Some(judged) = judged.as_ref() {
+                    // judge prompt 的 index 从 1 起（`达成标准: 1. …`），这里
+                    // 归一成 0 基下标供前端逐条对照 success_criteria；越界项丢弃。
+                    let criteria_len = self
+                        .goal_condition()
+                        .map(|g| g.success_criteria.len())
+                        .unwrap_or(0);
+                    self.last_goal_evaluations = judged
+                        .criteria_evaluations
+                        .iter()
+                        .filter(|eval| eval.index >= 1 && eval.index <= criteria_len)
+                        .map(|eval| crate::goal_evaluator::JudgeCriterionEval {
+                            index: eval.index - 1,
+                            met: eval.met,
+                            reason: eval.reason.clone(),
+                        })
+                        .collect();
+                    self.emit_goal_updated();
+                }
                 judged
             }
             Err(e) => {

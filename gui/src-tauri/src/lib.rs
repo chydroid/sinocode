@@ -1906,6 +1906,21 @@ mod agent_event_data_tests {
                 steps: vec!["a".to_string(), "b".to_string()],
                 current: 1,
             },
+            AgentStreamEvent::GoalUpdated {
+                condition: Some(sinocode_core::goal_evaluator::GoalCondition::custom(
+                    "修复登录",
+                    vec!["测试通过".to_string()],
+                )),
+                criteria_evaluations: vec![sinocode_core::goal_evaluator::JudgeCriterionEval {
+                    index: 0,
+                    met: true,
+                    reason: "回归通过".to_string(),
+                }],
+            },
+            AgentStreamEvent::GoalUpdated {
+                condition: None,
+                criteria_evaluations: Vec::new(),
+            },
             AgentStreamEvent::Error("出错了".to_string()),
             AgentStreamEvent::Warning("注意".to_string()),
             AgentStreamEvent::PlanApproved { steps: 3 },

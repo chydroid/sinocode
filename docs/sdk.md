@@ -174,3 +174,37 @@ Pi 提供 `createAgentSession()` / `AgentSession` / `RpcClient` 的 TS SDK、
 等待状态与 deadline 不进入 `AgentLoopState` / `SessionData` 的序列化字节，
 因此该能力的跨进程恢复只依赖已有的消息历史，旧会话文件零迁移。契约与
 GUI `get_session.pendingQuestions` 字段见 [rpc.md](rpc.md) §3。
+
+---
+
+## 7. GoalUpdated：目标条件快照事件（v1.0.693）
+
+`AgentStreamEvent::GoalUpdated { condition: Option<GoalCondition>,
+criteria_evaluations: Vec<JudgeCriterionEval> }` 是「当前自动创建/注册的目标」
+的唯一展示数据源，低频（每轮至常数条）、默认持久化进会话事件流。
+
+**生产发布点**（`emit_goal_updated`，`agent/construct.rs`）：
+
+- 目标工具 `create_goal` / `update_goal`（含 clear）成功后（`goal_tools.rs`）；
+- `run_turn` 开头：`restore_goal_condition_from_history` 恢复上一轮 `create_goal`
+  注册的目标后发布——GUI/TUI 每轮重建 `AgentLoop`，展示位据此立即恢复显示；
+- Goal Judge 得出逐条结论后（`goal_gate.rs::judge_all_satisfied`）。judge prompt
+  的 criteria index 从 1 起，事件里的 `index` 已归一为 **0 基**（越界项丢弃），
+  与 `GoalCondition.success_criteria` 逐条对齐。
+
+**消费口径**：
+
+- GUI：Tauri 事件 `{"type":"goal_updated","condition":…,"criteria_evaluations":…}`
+  （`events.rs` 唯一权威出口）；当前目标固定显示在任务进度卡 TODO 列表最下
+  一行（分隔线隔开），criteria 达成态在鼠标悬停目标文本时展开；会话恢复取
+  事件流里最后一条 `goal_updated`。
+- TUI：`/goal set|clear|status` 本地管理；目标行 + criteria 达成态常显在
+  `/tasks` 弹窗最下方（终端无 hover），状态栏另有 🎯 摘要格。
+- REPL：轮末总结行追加 `🎯 目标「…」条件 m/n 达成`；`/goal status` 逐条达成态。
+- **wire 边界**：headless JSONL（`HeadlessEvent`）与 RPC 出站刻意不新增变体，
+  `goal_updated` 只进 GUI 事件流与会话持久化；[json.md](json.md) / [rpc.md](rpc.md)
+  的 stdout 契约无变更。
+
+达成态权威 = Goal Judge：`criteria_evaluations` 为空表示**尚未评估**，前端
+必须显示「未评估」，不得渲染假勾选。宿主 `set_goal_condition` /
+`clear_goal_condition` 会清空旧达成态（新条件未经 judge 评估）。

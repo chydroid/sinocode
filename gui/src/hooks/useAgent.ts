@@ -1,7 +1,11 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
-import type { AgentStreamEvent as BaseAgentStreamEvent, AppConfig } from "../types";
+import type {
+  AgentStreamEvent as BaseAgentStreamEvent,
+  AppConfig,
+  GoalSnapshot,
+} from "../types";
 import { toast, setToastTaskProgress } from "../components/Toast";
 import {
   notifyTaskComplete,
@@ -9,6 +13,7 @@ import {
 } from "../services/notification";
 import { applyAccentColor } from "../services/accentColor";
 import { shouldResumeRunning } from "../utils/agentRunningState";
+import { snapshotFromGoalEvent } from "../utils/goalSnapshot";
 
 // Agent event types matching backend AgentStreamEvent
 export interface AgentEvent {
@@ -44,6 +49,7 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "session_stats"
     | "stream_keepalive"
     | "task_steps"
+    | "goal_updated"
     // v1.0.433：并行子代理运行期进度（progress 报完成、step 报当前动作）
     | "subagent_progress"
     | "subagent_step"
@@ -97,6 +103,8 @@ export function useAgent() {
     steps: [],
     current: 0,
   });
+  // 当前目标条件（GoalUpdated 事件），显示在 TODO 清单最下一行（分隔线分开）
+  const [goal, setGoal] = useState<GoalSnapshot | null>(null);
   const [modelName, setModelName] = useState<string>("");
   const [toolCallCount, setToolCallCount] = useState(0);
 
@@ -108,8 +116,9 @@ export function useAgent() {
       steps: taskSteps.steps,
       current: taskSteps.current,
       running: isRunning,
+      goal,
     });
-  }, [taskSteps, isRunning]);
+  }, [taskSteps, isRunning, goal]);
 
   // 本轮任务被中断的原因（如"用户手工中断"）；正常完成或新一轮开始时为 null
   const [interruptReason, setInterruptReason] = useState<string | null>(null);
@@ -403,6 +412,9 @@ export function useAgent() {
                 current: streamEvent.current ?? 0,
               });
             }
+            break;
+          case "goal_updated":
+            setGoal(snapshotFromGoalEvent(streamEvent));
             break;
           case "command_output":
             // 命令输出不产生显示项（appendEvents 仅冲刷流式缓冲），无需即时 flush。
@@ -733,6 +745,8 @@ export function useAgent() {
     setInterruptReason(null);
     // 清空任务步骤：切换会话时避免残留上一个会话的进度条
     setTaskSteps({ steps: [], current: 0 });
+    // 清空目标快照：由会话恢复逻辑（restoreTaskStepsFromEvents）重建
+    setGoal(null);
     // 注意：不重置 isRunning，避免在 Agent 仍在运行时导致状态不一致。
     // isRunning 仅由 sendMessage(true) 和 done/error 事件(false) 控制。
   }, []);
@@ -833,6 +847,8 @@ export function useAgent() {
     maxIterations,
     taskSteps,
     setTaskSteps,
+    goal,
+    setGoal,
     modelName,
     toolCallCount,
     sendMessage,

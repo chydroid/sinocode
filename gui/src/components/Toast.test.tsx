@@ -536,4 +536,127 @@ describe("Toast", () => {
     const layer = screen.getByTestId("toast-task-progress").parentElement?.parentElement;
     expect(layer?.className).toContain("z-[80]");
   });
+
+  // ── 当前目标（固定显示在清单最下一行，与正常步骤用分隔线分开）──
+
+  const goalSnapshot = {
+    description: "修复主循环缺陷并发布新版本",
+    criteria: ["测试全部通过", "新版本已发布"],
+    evaluations: [
+      { index: 0, met: true, reason: "workspace 测试绿" },
+      null,
+    ] as Array<{ index: number; met: boolean; reason: string } | null>,
+    completed: false,
+  };
+
+  it("目标固定显示在清单最下一行，与正常步骤用分隔线分开", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一", "步骤二"],
+        current: 1,
+        running: true,
+        goal: goalSnapshot,
+      });
+    });
+    const region = screen.getByTestId("toast-task-progress-region");
+    fireEvent.mouseEnter(region);
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    const list = screen.getByTestId("task-steps-list");
+    const goalRow = screen.getByTestId("task-goal-row");
+    // 分隔线：border-t；且目标行是清单最后一个子节点
+    expect(goalRow.className).toContain("border-t");
+    expect(list.lastElementChild).toBe(goalRow);
+    expect(goalRow).toHaveTextContent("修复主循环缺陷并发布新版本");
+  });
+
+  it("criteria 达成态在目标行内（group-hover 显示），未评估项不显示假勾选", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一"],
+        current: 0,
+        running: true,
+        goal: goalSnapshot,
+      });
+    });
+    fireEvent.mouseEnter(screen.getByTestId("toast-task-progress-region"));
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    const goalRow = screen.getByTestId("task-goal-row");
+    expect(goalRow.className).toContain("group");
+    const criteria = screen.getByTestId("task-goal-criteria");
+    // hover 才可见（jsdom 不算 CSS，这里断言 hover 门控类存在）
+    expect(criteria.className).toContain("hidden");
+    expect(criteria.className).toContain("group-hover:block");
+    expect(criteria).toHaveTextContent("已达成");
+    expect(criteria).toHaveTextContent("测试全部通过");
+    expect(criteria).toHaveTextContent("workspace 测试绿");
+    expect(criteria).toHaveTextContent("未评估");
+    expect(criteria).toHaveTextContent("新版本已发布");
+    expect(criteria).not.toHaveTextContent("未达成");
+  });
+
+  it("仅目标无步骤时也显示卡片（目标行不带分隔线）", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: [],
+        current: 0,
+        running: true,
+        goal: goalSnapshot,
+      });
+    });
+    const card = screen.getByTestId("toast-task-progress");
+    expect(card).toHaveTextContent("修复主循环缺陷并发布新版本");
+    expect(card).not.toHaveTextContent("0/0");
+    fireEvent.mouseEnter(screen.getByTestId("toast-task-progress-region"));
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    const goalRow = screen.getByTestId("task-goal-row");
+    expect(goalRow.className).not.toContain("border-t");
+  });
+
+  it("目标清除后卡片随之消失（steps 也为空时）", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: [],
+        current: 0,
+        running: false,
+        goal: goalSnapshot,
+      });
+    });
+    expect(screen.getByTestId("toast-task-progress")).toBeInTheDocument();
+    act(() => {
+      setToastTaskProgress({ steps: [], current: 0, running: false, goal: null });
+    });
+    expect(screen.queryByTestId("toast-task-progress")).not.toBeInTheDocument();
+  });
+
+  it("steps 全部完成但目标未完成时不显示已完成", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一"],
+        current: 1,
+        running: false,
+        goal: goalSnapshot,
+      });
+    });
+    expect(screen.getByTestId("toast-task-progress")).not.toHaveTextContent("已完成");
+    act(() => {
+      setToastTaskProgress({
+        steps: ["步骤一"],
+        current: 1,
+        running: false,
+        goal: { ...goalSnapshot, completed: true },
+      });
+    });
+    expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("已完成");
+  });
 });

@@ -236,6 +236,15 @@ pub(crate) enum AppEvent {
     /// **不进对话历史、不触发推理、不打断当前工作进程**。空 `steps` 表示
     /// 新一轮任务开始/清单清空。
     TaskSteps { steps: Vec<String>, current: usize },
+    /// 当前目标条件快照（core `GoalUpdated`）：`condition=None` 表示已清除。
+    ///
+    /// 只更新 App 的展示快照（任务清单弹窗底部的目标行 + `/goal status`），
+    /// 不进对话历史、不触发推理。criteria 达成态权威来自 Goal Judge，
+    /// 空 evaluations 表示尚未评估（不显示假勾选）。
+    GoalUpdated {
+        condition: Option<sinocode_core::goal_evaluator::GoalCondition>,
+        criteria_evaluations: Vec<sinocode_core::goal_evaluator::JudgeCriterionEval>,
+    },
     /// 并行子代理的运行期进展（core `SubagentStep`）：底部面板按 `name` 一行。
     ///
     /// `action` 是该子代理当前在做的事（工具名 + 目标，启动时为「启动」）；
@@ -1053,6 +1062,16 @@ pub struct App {
     task_steps: Vec<String>,
     task_current: usize,
 
+    /// 当前目标条件快照（core `GoalUpdated` 事件 / `/goal set` 本地注册）。
+    ///
+    /// TUI 每轮重建引擎：宿主显式注册的目标经 `EngineTurnConfig.goal_condition`
+    /// 跨轮注入（与 context_snapshot 同一手法）；模型 create_goal 创建的目标
+    /// 由 core `restore_goal_condition_from_history` 从历史恢复。这里只存
+    /// 展示快照：任务清单弹窗底部目标行（分隔线分开）+ `/goal status`。
+    goal_condition: Option<sinocode_core::goal_evaluator::GoalCondition>,
+    /// 最近一次 Goal Judge 的逐条达成态（index 为 success_criteria 的 0 基下标）
+    goal_evaluations: Vec<sinocode_core::goal_evaluator::JudgeCriterionEval>,
+
     /// 底部「子代理工作」面板：正在工作的子代理（2026-12-20 用户要求）。
     ///
     /// 每行一个子代理（名字 + 当前动作 + 本批进度 + 已耗时），画在输入框
@@ -1757,6 +1776,8 @@ impl App {
             update_installed: None,
             task_steps: Vec::new(),
             task_current: 0,
+            goal_condition: None,
+            goal_evaluations: Vec::new(),
             subagents: Vec::new(),
             last_osc_state: None,
             diff_full: false,
@@ -2657,6 +2678,10 @@ impl App {
             context_snapshot: self.context_snapshot.clone(),
             context_snapshot_store: Some(self.context_snapshot_store.clone()),
             initial_images,
+            // 宿主注册的目标跨轮注入：TUI 每轮重建引擎，不注入则 /goal set
+            // 的目标在下一轮丢失（模型 create_goal 的目标由 core 按历史恢复，
+            // 快照可能比这里新——以 GoalUpdated 回灌为准）。
+            goal_condition: self.goal_condition.clone(),
         };
         let handle = engine_adapter::spawn_engine_turn(cfg);
         // 保存取消令牌供 stop_generation 优雅取消（替代 JoinHandle::abort()）。
@@ -6952,6 +6977,16 @@ impl App {
                 // （否则会把历史任务的清单当成本轮成果）
                 self.turn_saw_task_steps = true;
             }
+            AppEvent::GoalUpdated {
+                condition,
+                criteria_evaluations,
+            } => {
+                // 只回灌展示快照（弹窗底部目标行 + /goal status）。目标权威
+                // 在 core：宿主 /goal set 的目标经 EngineTurnConfig 注入，
+                // 模型 create_goal 的目标由 core 按历史恢复；None = 已清除。
+                self.goal_condition = condition;
+                self.goal_evaluations = criteria_evaluations;
+            }
             AppEvent::SubagentStep {
                 name,
                 action,
@@ -6996,6 +7031,10 @@ impl App {
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
                 self.task_steps.clear();
                 self.task_current = 0;
+                // 目标快照同理：本会话的目标由下一轮 run_turn 入口的
+                // restore_goal_condition_from_history + GoalUpdated 重建
+                self.goal_condition = None;
+                self.goal_evaluations.clear();
                 // 历史 assistant 消息里的 tool_calls 没有运行时卡片，渲染层
                 // 会把它们全部显示成「工具调用准备中…」。按 call_id 回填持久化
                 // 结果，恢复后直接显示为已完成/已中断的真实卡片。
@@ -7047,6 +7086,8 @@ impl App {
                 self.reply_in_flight = false;
                 self.task_steps.clear();
                 self.task_current = 0;
+                self.goal_condition = None;
+                self.goal_evaluations.clear();
                 self.rebuild_tool_cards_from_messages();
                 self.stream_tool_preview.clear();
                 self.diff_content.clear();
@@ -7151,6 +7192,8 @@ impl App {
                 self.reply_in_flight = false;
                 self.task_steps.clear();
                 self.task_current = 0;
+                self.goal_condition = None;
+                self.goal_evaluations.clear();
                 self.rebuild_tool_cards_from_messages();
                 self.stream_tool_preview.clear();
                 self.current_output.clear();

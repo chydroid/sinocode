@@ -431,6 +431,15 @@ impl AgentLoop {
         &mut self,
         user_message: String,
     ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
+        // 跨轮目标恢复：GUI/TUI 每轮重建 AgentLoop，上一轮 create_goal 注册的
+        // GoalCondition 只存在于历史里。此前只在目标工具入口恢复，导致下一轮
+        // Goal Gate 收尾仲裁看不到目标（should_judge_stop 按 has_goal 判定）。
+        // 在轮开头统一恢复一次（不覆盖宿主显式注册的状态），并把快照发给前端
+        // ——GUI/TUI 的目标展示位据此在重建后立即恢复显示。
+        self.restore_goal_condition_from_history();
+        if self.goal_condition().is_some() {
+            self.emit_goal_updated();
+        }
         // timed ask_user：若上一轮超时后用户又补了回答，先注入再开新回合。
         self.drain_late_user_answers();
         // A1 任务图接线：创建与收口**成对**放在最外层。

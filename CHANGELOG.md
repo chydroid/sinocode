@@ -1,3 +1,65 @@
+## [1.0.693] — 2026-12-27
+
+自动目标引导补齐「用户可见性」闭环：v1.0.692 让模型主动 create_goal 之后，
+目标本身在 GUI/TUI/REPL 都没有持续展示位，且 GUI 的目标只存在 AgentLoop 内存
+里、下一轮重建即丢（取证：`session_202611292108397500000.jsonl` 中 create_goal
+成功但后续轮次 Goal Gate 因无目标而空转）。本版新增 `GoalUpdated` 持久化事件
+单源广播 + 三端展示 + 跨轮恢复，并修正 judge 达成态 index 语义错位。
+
+### 修复 1：GoalUpdated 事件（core 单源，三端共用）
+
+- `AgentStreamEvent::GoalUpdated { condition: Option<GoalCondition>,
+  criteria_evaluations: Vec<JudgeCriterionEval> }`（`agent/mod.rs`），低频、
+  默认持久化（should_persist=true）；恢复时取会话历史最后一条即为当前快照。
+- 发布点全覆盖：`goal_tools.rs` create/update/clear 成功后、`goal_gate.rs`
+  judge 评估完成后、`run_loop.rs::run_turn` 开头恢复后（快照重播）。
+- `construct.rs` 新增 `restore_goal_condition_from_history()`：从历史
+  create_goal 工具调用恢复 Custom 目标（set/clear_goal_condition 同步清
+  `last_goal_evaluations`，防陈旧达成态挂到新目标上）。
+- **judge index 归一**：judge 提示词按 1 基编号返回 criterion index，运行时
+  按 0 基存储；`goal_gate.rs` 统一 1 基→0 基换算，越界丢弃，杜绝达成态错位。
+
+### 修复 2：GUI 目标行固定显示在 TODO 列表最下一行（用户指定交互）
+
+- 任务进度浮层（`chat/task-progress.tsx`）：目标行固定在 steps 之下，与正常
+  TODO 用一条分隔线（border-t）隔开；criteria 达成态**鼠标悬停目标文本时**
+  展开（group-hover），✓/✗/· 三态；criteria 为空=「未评估」，不显示假勾选。
+- 事件链：`events.rs` 序列化 `goal_updated` → `useAgent.ts` goal state →
+  Toast 总进度（无 steps 时显示 🎯 目标文本；allDone 需目标为空或已完成）。
+- **跨轮不丢**：`commands/chat.rs` 主循环与排空循环把 GoalUpdated 回写
+  `state.goal_condition`，每轮开轮注入 AgentLoop（双保险：state 注入 +
+  core 历史恢复）；`ChatPanel.tsx` 会话恢复时从事件流取最后一条 goal_updated
+  重建目标行。前端归一化单源 `utils/goalSnapshot.ts`。
+
+### 修复 3：TUI / REPL 目标展示与跨轮注入
+
+- TUI：任务浮层（`render.rs::render_task_overlay`）目标区固定在 steps 之下、
+  ─ 分隔线 + 🎯 目标行，criteria 达成态常显（终端无 hover）；状态栏 🎯 单元格
+  （优先级 7，clip 24）。`AppEvent::GoalUpdated` 泵转发 +
+  `EngineTurnConfig.goal_condition` 每轮注入；SessionLoaded /
+  ContinuationLoaded / ConversationRestored 清目标防串会话。
+- TUI `/goal set|clear|status` 斜杠命令（`tui/commands.rs::cmd_goal`），
+  status 逐条显示 criteria 达成态；`/new` 等重置路径同步清目标。
+- REPL：`turn_summary_line` 追加 🎯 目标段；`/goal set|clear|status`
+  （`slash/mod.rs`），status 用 `AgentLoop::last_goal_evaluations()`。
+
+### 接线与回归
+
+- 接线契约新增 9 条 Rust + 4 条 fileContracts（goal-updated-emit minFiles=3、
+  restore/pump/repl-arms/serialize/state-writeback minHits=2/host-inject/
+  cmd_goal、gui-goal-live-snapshot/restore/goal-row、tui-goal-overlay-row）。
+- core 回归：run_turn 跨轮恢复+快照重播、judge index 归一、goal 工具三事件
+  （`agent/tests/part1.rs` / `part2.rs`，goal 过滤 85 passed）。
+- TUI/REPL 回归：goal 命令、浮层目标行渲染（分隔线在 steps 之后）、
+  turn_summary 🎯 段（`--bin sinocode goal` 6 passed + 渲染 1 passed）。
+- GUI 回归：goalSnapshot 5 测试、Toast goal 态、字段一致性测试含 GoalUpdated
+  两样例；`npm run typecheck` / `npm run test` 全绿。
+- `docs/sdk.md` 新增 §7 GoalUpdated（发布点/消费口径；headless JSONL 与 RPC
+  刻意不新增变体，兜底臂已核实，json.md/rpc.md 无需改）。
+- 验证：`pwsh ./scripts/preflight.ps1` 12 项全绿（含 WSL Linux cfg clippy）、
+  `cargo test --workspace`、extension-wasm 测试、mcp_conformance、
+  `cargo metadata --locked`、GUI typecheck/vitest/playwright e2e 全绿。
+
 ## [1.0.692] — 2026-12-26
 
 完成任务能力对标 DSH / Pi 第二轮：自动目标推断引导（GUI/TUI/REPL 共用 core 工具

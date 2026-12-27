@@ -106,6 +106,7 @@ impl AgentLoop {
                 );
                 self.set_root_goal(description);
                 self.set_goal_condition(goal);
+                self.emit_goal_updated();
                 Ok(ToolExecutionResult::success(
                     tool_name,
                     format!("已创建目标：{description}"),
@@ -114,6 +115,7 @@ impl AgentLoop {
             "update_goal" => {
                 if args.get("clear").and_then(|v| v.as_bool()) == Some(true) {
                     self.clear_goal_condition();
+                    self.emit_goal_updated();
                     return Ok(ToolExecutionResult::success(tool_name, "已清除目标条件。"));
                 }
                 let Some(existing) = self.goal_condition().cloned() else {
@@ -129,6 +131,7 @@ impl AgentLoop {
                 let goal = crate::goal_evaluator::GoalCondition::custom(&description, criteria);
                 self.set_root_goal(&description);
                 self.set_goal_condition(goal);
+                self.emit_goal_updated();
                 Ok(ToolExecutionResult::success(
                     tool_name,
                     format!("已更新目标：{description}"),

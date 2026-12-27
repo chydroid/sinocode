@@ -1318,6 +1318,21 @@ pub enum AgentStreamEvent {
         current: usize,
     },
 
+    /// 目标条件更新（create_goal / update_goal / 宿主 set/clear / Goal Judge 评估后）。
+    ///
+    /// GUI/TUI 的目标持续展示位数据源：TODO 清单底部的目标行（GUI）、任务弹窗
+    /// 底部目标区与状态栏指示（TUI）、REPL 轮末总结的目标进度段。低频事件，
+    /// **持久化**（会话恢复取最后一条），与 TaskSteps 的恢复口径一致。
+    /// `condition=None` 表示目标已清除；`criteria_evaluations` 是最近一次
+    /// Goal Judge 的逐条达成态（空 = 尚未评估，前端不得显示假勾选）。
+    GoalUpdated {
+        /// 当前注册的目标条件；None = 已清除
+        condition: Option<crate::goal_evaluator::GoalCondition>,
+        /// 最近一次 judge 的逐条评估（index 对应 success_criteria 下标）
+        #[serde(default)]
+        criteria_evaluations: Vec<crate::goal_evaluator::JudgeCriterionEval>,
+    },
+
     /// 权威会话历史回灌（引擎归一 B0）
     ///
     /// 前端在流式过程中自行拼装的历史是**展示级**的（工具参数截断、call_id 占位、
@@ -3703,6 +3718,13 @@ pub struct AgentLoop {
     /// 当 `AgentLoopConfig.goal_judge_model` 配置时创建。在 `goal_gate_check`
     /// 中，启发式规则返回 NeedsMoreWork 时，调用此评估器做独立 judge 评估。
     goal_evaluator: Option<GoalEvaluator>,
+
+    /// 最近一次 Goal Judge 的逐条达成态（GoalUpdated 事件的数据源）。
+    ///
+    /// judge 只在配置了 judge 模型或收尾仲裁时运行；没跑过 judge 时保持空，
+    /// 前端显示「未评估」而不是假勾选。宿主 `set_goal_condition` /
+    /// `clear_goal_condition` 会重置它（新条件的旧达成态不可信）。
+    last_goal_evaluations: Vec<crate::goal_evaluator::JudgeCriterionEval>,
 
     /// MCP 后台健康监控 watchdog 任务句柄
     ///

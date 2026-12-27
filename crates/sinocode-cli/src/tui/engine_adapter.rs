@@ -85,6 +85,10 @@ pub(crate) struct EngineTurnConfig {
     /// build_engine 之后、run_turn 之前经 `set_initial_images` 注入，
     /// core 在构造当轮 user 消息时消费为多模态块（与 REPL 同一条通路）。
     pub initial_images: Vec<(String, String)>,
+    /// 宿主注册的目标条件（TUI `/goal set`）：TUI 每轮重建引擎，
+    /// build_engine 之后经 `set_goal_condition` 注入实现跨轮持久；
+    /// core `run_turn` 入口还会按历史恢复模型 create_goal 的目标。
+    pub goal_condition: Option<sinocode_core::goal_evaluator::GoalCondition>,
 }
 
 /// 一轮推理的句柄（替代旧的 `JoinHandle::abort()`）。
@@ -525,6 +529,18 @@ async fn handle_event(
         AgentStreamEvent::TaskSteps { steps, current } => {
             let _ = tx.send(AppEvent::TaskSteps { steps, current });
         }
+        // 目标条件快照：任务清单弹窗底部目标行 + /goal status 的数据源。
+        // 低频事件（create/update/clear、run_turn 入口、judge 结论后），
+        // 只回灌展示快照，不进对话历史、不触发推理。
+        AgentStreamEvent::GoalUpdated {
+            condition,
+            criteria_evaluations,
+        } => {
+            let _ = tx.send(AppEvent::GoalUpdated {
+                condition,
+                criteria_evaluations,
+            });
+        }
         // 并行子代理的运行期进展：TUI 底部面板按名字一行（2026-12-20 用户要求）。
         // 此前这两个事件被 `_ => {}` 静默丢弃，子代理在 TUI 上完全不可见。
         // 只喂展示状态，不进对话历史（core 侧 `should_persist=false`）。
@@ -587,6 +603,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         context_snapshot,
         context_snapshot_store,
         initial_images,
+        goal_condition,
     } = cfg;
 
     // ── 1. 装配引擎（B0 唯一装配口：router + hook_manager 强制注入）──
@@ -651,6 +668,11 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
     // 多模态输入：run_turn 注入当轮 user 消息时消费（run_loop.rs）。
     if !initial_images.is_empty() {
         agent.set_initial_images(initial_images);
+    }
+    // 宿主注册的目标（/goal set）：跨轮注入。core run_turn 入口会再按历史
+    // 恢复模型 create_goal 的目标（已显式注册时不覆盖）并广播 GoalUpdated。
+    if let Some(goal) = goal_condition {
+        agent.set_goal_condition(goal);
     }
 
     // 历史里的摘要信封 → `compacted_summary` 回填 + builder 重建。
@@ -909,6 +931,7 @@ pub(crate) async fn run_agent_loop(
         context_snapshot: None,
         context_snapshot_store: None,
         initial_images: Vec::new(),
+        goal_condition: None,
     };
     let handle = spawn_engine_turn(cfg);
     let _ = handle.run.await;

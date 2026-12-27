@@ -397,6 +397,32 @@ export interface SessionDetail {
 }
 
 // Agent 流式事件（与 useAgent 保持一致）
+
+/** GoalUpdated 事件的目标条件快照（core GoalCondition 的展示子集） */
+export interface GoalConditionSnapshot {
+  description: string;
+  success_criteria: string[];
+  completed: boolean;
+  goal_type?: string;
+  evaluation_count?: number;
+}
+
+/** Goal Judge 对单条成功条件的达成态（index 为 success_criteria 的 0 基下标） */
+export interface GoalCriterionEval {
+  index: number;
+  met: boolean;
+  reason: string;
+}
+
+/** 当前目标的展示快照：目标文本 + criteria + 逐条达成态（null 项 = 未评估） */
+export interface GoalSnapshot {
+  description: string;
+  criteria: string[];
+  /** 与 criteria 等长；未评估的条目为 null（不得显示假勾选） */
+  evaluations: Array<GoalCriterionEval | null>;
+  completed: boolean;
+}
+
 export interface AgentStreamEvent {
   type: string;
   session_id?: string;
@@ -423,6 +449,9 @@ export interface AgentStreamEvent {
   max?: number;
   // TaskSteps 事件：勾选式任务步骤清单
   steps?: string[];
+  // GoalUpdated 事件：当前目标条件（null = 已清除）与最近一次 judge 的逐条达成态
+  condition?: GoalConditionSnapshot | null;
+  criteria_evaluations?: GoalCriterionEval[];
   input_tokens?: number;
   output_tokens?: number;
   cost_usd?: number;

@@ -1078,6 +1078,44 @@ $contracts = @(
     @{
         id = 'image-support-gate'; needle = '.supports_images('; minFiles = 2
         note = 'TUI 与 REPL 发送图片前都必须查 router.supports_images；删掉门控 = 纯文本模型收到多模态消息报 provider 400（2026-12-26 对标 B）'
+    },
+    @{
+        # v1.0.693：自动创建的目标必须有持续展示位。发布点缺任一处 = 对应
+        # 路径的目标快照静默丢失（GUI/TUI/REPL 展示位空转）。
+        id = 'goal-updated-emit'; needle = '.emit_goal_updated()'; minFiles = 3
+        note = 'GoalUpdated 发布点：goal_tools（create/update/clear）+ goal_gate（judge 结论）+ run_loop（run_turn 入口跨轮恢复后）；缺任一路径该来源的目标不再进展示位'
+    },
+    @{
+        # needle 带 self. 前缀：裸函数名会命中 tui.rs / goal_evaluator.rs 的
+        # 注释与 construct.rs 定义，删掉真实调用点仍能假通过
+        id = 'goal-condition-restore'; needle = '.restore_goal_condition_from_history()'; minFiles = 2
+        note = '跨轮目标恢复：goal_tools 入口 + run_turn 入口两处调用；删 run_turn 调用点 = GUI/TUI 重建引擎后 Goal Gate 与展示位都看不到上一轮目标（session_202611292108397500000 回归）'
+    },
+    @{
+        # 泛用 `AgentStreamEvent::GoalUpdated` 会命中 lib.rs 内嵌测试样例与
+        # core 定义，按宿主拆成精确 needle，任一前端断链都能被单独检出
+        id = 'goal-updated-tui-pump'; needle = 'tx.send(AppEvent::GoalUpdated'; minFiles = 1
+        note = 'TUI 事件泵必须转发 GoalUpdated 进 App 快照；删掉 = /tasks 目标行与状态栏 🎯 永不更新'
+    },
+    @{
+        id = 'goal-updated-repl-arms'; needle = 'events.goal = condition'; minHits = 2
+        note = 'REPL 两条事件消费臂（流式 + 排空）都要回灌目标快照；缺一路该路径轮末总结的目标进度段消失'
+    },
+    @{
+        id = 'goal-updated-gui-serialize'; needle = '"type": "goal_updated"'; minFiles = 1
+        note = 'GUI 唯一权威序列化出口必须映射 goal_updated；删掉 = 前端实时/重放都收不到目标事件'
+    },
+    @{
+        id = 'goal-updated-gui-state-writeback'; needle = 'if let AgentStreamEvent::GoalUpdated { condition, .. } = &event'; minHits = 2
+        note = 'GUI 主事件循环与排空循环都必须把 GoalUpdated 回写 state.goal_condition；缺一路 /goal status 与下一轮注入看不到模型创建的目标'
+    },
+    @{
+        id = 'goal-tui-host-inject'; needle = 'goal_condition: self.goal_condition.clone()'; minFiles = 1
+        note = 'TUI /goal set 的目标必须经 EngineTurnConfig 注入下一轮 build_engine；删掉 = 用户注册的目标只在本地快照里，Goal Gate 从未收到'
+    },
+    @{
+        id = 'goal-tui-command'; needle = 'self.cmd_goal('; minFiles = 1
+        note = 'TUI /goal 必须在目录分发前拦截为本地命令（set/clear/status）；删掉 = /goal 文本被当 Prompt 发给模型'
     }
 )
 
@@ -1158,6 +1196,22 @@ $fileContracts = @(
     @{
         id = 'gui-injected-message-filter'; path = 'gui/src/utils/chatTransformers.ts'; needle = 'isAgentInjectedMessage(m)'
         note = '无事件流会话恢复（displayItemsFromMessages）与时间戳回填（backfillOriginalTimestamps）都必须过滤引擎注入 user 消息，否则注入消息渲染成用户气泡且回退轮次错位（2026-12-26 审计 B）'
+    },
+    @{
+        id = 'gui-goal-live-snapshot'; path = 'gui/src/hooks/useAgent.ts'; needle = 'snapshotFromGoalEvent(streamEvent)'
+        note = 'GUI 实时 goal_updated 必须归一成目标快照；删掉 = 模型创建的目标不进任务进度卡'
+    },
+    @{
+        id = 'gui-goal-restore'; path = 'gui/src/components/ChatPanel.tsx'; needle = 'snapshotFromGoalEvent(lastGoalUpdated)'
+        note = 'GUI 会话恢复必须取事件流最后一条 goal_updated 重建目标展示；删掉 = 重开会话目标行消失'
+    },
+    @{
+        id = 'gui-goal-row'; path = 'gui/src/components/chat/task-progress.tsx'; needle = 'task-goal-row'
+        note = '目标行固定在 TODO 列表最下一行（分隔线隔开），criteria 达成态悬停展开（用户明确要求）；删掉 = 自动目标又无展示位'
+    },
+    @{
+        id = 'tui-goal-overlay-row'; path = 'crates/sinocode-cli/src/tui/render.rs'; needle = 'goal_rows'
+        note = 'TUI /tasks 弹窗底部目标区（分隔线 + 🎯 目标行 + criteria 常显）；删掉 = TUI 目标只在状态栏截断展示'
     }
 )
 $fileContractFailures = [System.Collections.Generic.List[string]]::new()

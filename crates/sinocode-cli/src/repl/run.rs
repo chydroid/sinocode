@@ -45,6 +45,11 @@ pub(crate) struct TurnEvents {
     pub files: crate::turn_metrics::TurnFileChanges,
     /// 本轮最近一次 TaskSteps 快照 (已完成步数, 总步数)；None = 本轮无清单
     pub task_steps: Option<(u32, u32)>,
+    /// 当前目标条件快照（GoalUpdated；None condition = 已清除）。
+    /// 完成总结里带一段「🎯 目标 …」，criteria 达成态权威 = Goal Judge。
+    pub goal: Option<sinocode_core::goal_evaluator::GoalCondition>,
+    /// 最近一次 Goal Judge 的逐条达成态（index 为 success_criteria 的 0 基下标）
+    pub goal_evaluations: Vec<sinocode_core::goal_evaluator::JudgeCriterionEval>,
 }
 
 impl ReplSession {
@@ -1163,6 +1168,24 @@ impl ReplSession {
                             }
                         }
                     }
+                    AgentStreamEvent::GoalUpdated { condition, criteria_evaluations } => {
+                        // 完成总结用：目标快照 + judge 达成态（不逐条打印，
+                        // verbose 下给一行提示；详情走 /goal status）
+                        events.goal = condition.clone();
+                        events.goal_evaluations = criteria_evaluations;
+                        if self.verbose {
+                            stop_repl_spinner(&mut spinner);
+                            last_token_time = std::time::Instant::now();
+                            match &condition {
+                                Some(goal) => println!(
+                                    "\x1b[2m🎯 目标更新: {}{}\x1b[0m",
+                                    goal.description,
+                                    if goal.completed { "（已完成）" } else { "" }
+                                ),
+                                None => println!("\x1b[2m🎯 目标已清除\x1b[0m"),
+                            }
+                        }
+                    }
                     AgentStreamEvent::StreamKeepalive { .. } => {
                         // 流式心跳事件：CLI 无需处理，保持连接活跃即可
                     }
@@ -1360,6 +1383,13 @@ impl ReplSession {
                 }
                 AgentStreamEvent::TaskSteps { steps, current } => {
                     events.task_steps = Some((current.min(steps.len()) as u32, steps.len() as u32));
+                }
+                AgentStreamEvent::GoalUpdated {
+                    condition,
+                    criteria_evaluations,
+                } => {
+                    events.goal = condition;
+                    events.goal_evaluations = criteria_evaluations;
                 }
                 AgentStreamEvent::Done { output } => {
                     if matches!(&output, AgentOutput::Error(_)) {
@@ -1694,6 +1724,22 @@ fn turn_summary_line(
             parts.push(format!("待办 {done}/{total} 步"));
         }
     }
+    // 目标进度：GoalUpdated 是低频持久事件（run_turn 入口也会广播），
+    // 有目标就带一段；criteria 达成态权威 = judge，未评估不计入分子。
+    if let Some(goal) = &events.goal {
+        let mut seg = format!("🎯 目标「{}」", goal.description);
+        if goal.completed {
+            seg.push_str("已完成");
+        } else if !goal.success_criteria.is_empty() {
+            let met = events
+                .goal_evaluations
+                .iter()
+                .filter(|e| e.met && e.index < goal.success_criteria.len())
+                .count();
+            seg.push_str(&format!("条件 {met}/{} 达成", goal.success_criteria.len()));
+        }
+        parts.push(seg);
+    }
     if iterations > 0 {
         parts.push(format!("{iterations} 轮迭代"));
     }
@@ -1835,6 +1881,60 @@ mod turn_summary_tests {
         };
         let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(8));
         assert_eq!(line, "⏹ 本轮已停止: 8s");
+    }
+
+    /// 目标进度入总结行：有目标就带「🎯 目标 …」段；criteria 达成态
+    /// 权威 = judge（未评估不计入分子），completed 时直接报已完成。
+    #[test]
+    fn turn_summary_includes_goal_progress() {
+        let s = stats(0, 0, 0.0, 0, 0);
+        let mut goal = sinocode_core::goal_evaluator::GoalCondition::custom(
+            "修复主循环缺陷",
+            vec!["测试通过".to_string(), "已发布".to_string()],
+        );
+        let events = TurnEvents {
+            goal: Some(goal.clone()),
+            goal_evaluations: vec![sinocode_core::goal_evaluator::JudgeCriterionEval {
+                index: 0,
+                met: true,
+                reason: "workspace 测试绿".to_string(),
+            }],
+            ..Default::default()
+        };
+        let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(3));
+        assert_eq!(
+            line,
+            "✅ 本轮完成: 3s · 🎯 目标「修复主循环缺陷」条件 1/2 达成"
+        );
+        goal.completed = true;
+        let events = TurnEvents {
+            goal: Some(goal),
+            ..Default::default()
+        };
+        let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(3));
+        assert_eq!(line, "✅ 本轮完成: 3s · 🎯 目标「修复主循环缺陷」已完成");
+    }
+
+    /// 无 criteria 的目标只报描述，不画「条件 0/0」空段；无目标不画段。
+    #[test]
+    fn turn_summary_goal_without_criteria_and_absent() {
+        let s = stats(0, 0, 0.0, 0, 0);
+        let events = TurnEvents {
+            goal: Some(sinocode_core::goal_evaluator::GoalCondition::custom(
+                "只有描述",
+                vec![],
+            )),
+            ..Default::default()
+        };
+        let line = turn_summary_line(&events, &s, &s, std::time::Duration::from_secs(1));
+        assert_eq!(line, "✅ 本轮完成: 1s · 🎯 目标「只有描述」");
+        let line = turn_summary_line(
+            &TurnEvents::default(),
+            &s,
+            &s,
+            std::time::Duration::from_secs(1),
+        );
+        assert_eq!(line, "✅ 本轮完成: 1s");
     }
 
     /// 工具执行阶段的 spinner 文案必须区分命令与普通工具，不能套用「思考中」。

@@ -240,6 +240,16 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
             "steps": steps,
             "current": current,
         }),
+        // 目标条件快照：TODO 清单底部目标行的数据源（低频、持久化，
+        // 会话恢复取最后一条）。condition=None 表示目标已清除。
+        AgentStreamEvent::GoalUpdated {
+            condition,
+            criteria_evaluations,
+        } => serde_json::json!({
+            "type": "goal_updated",
+            "condition": condition,
+            "criteria_evaluations": criteria_evaluations,
+        }),
         // 引擎归一 B0：权威历史回灌（GUI 默认收不到；收到也不当作聊天事件渲染）。
         AgentStreamEvent::MessagesSynced { .. } => serde_json::json!({
             "type": "messages_synced",

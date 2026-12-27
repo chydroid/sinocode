@@ -5527,6 +5527,62 @@ async fn test_root_goal_recovered_from_history_when_engine_rebuilt() {
     );
 }
 
+/// 跨轮目标恢复接线：GUI/TUI 每轮重建 AgentLoop，上一轮 create_goal 的
+/// GoalCondition 只存在于历史里。run_turn 开头必须恢复目标并发 GoalUpdated
+/// ——否则 Goal Gate 收尾仲裁看不到目标，前端展示位重建后也一直是空的。
+#[tokio::test]
+async fn test_run_turn_restores_goal_from_history_and_emits_snapshot() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_create_goal".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({
+                    "description": "修复主循环缺陷",
+                    "criteria": ["测试通过"]
+                })
+                .to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_create_goal",
+        "已创建目标：修复主循环缺陷",
+    ));
+    assert!(agent.goal_condition().is_none(), "重建后目标应只在历史里");
+    let mut event_rx = agent.subscribe().unwrap();
+
+    let _ = agent.run_turn("继续".to_string()).await;
+
+    assert_eq!(agent.root_goal(), Some("修复主循环缺陷"));
+    let mut snapshot = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentStreamEvent::GoalUpdated {
+            condition,
+            criteria_evaluations,
+        } = event
+        {
+            snapshot = Some((condition, criteria_evaluations));
+        }
+    }
+    let (condition, evaluations) = snapshot.expect("run_turn 应发布 GoalUpdated 快照");
+    let condition = condition.expect("恢复后快照应携带目标");
+    assert_eq!(condition.description, "修复主循环缺陷");
+    assert_eq!(condition.success_criteria, vec!["测试通过".to_string()]);
+    assert!(evaluations.is_empty(), "恢复的目标尚未评估，不得带假达成态");
+}
+
 #[tokio::test]
 async fn test_root_goal_survives_complaint() {
     let provider = MockProvider::new_with_text_response("好的");
@@ -5807,6 +5863,49 @@ async fn test_goal_gate_stop_arbitration_allows_when_judge_confirms() {
     assert_eq!(verdict, GoalGateVerdict::Completed);
     assert_eq!(agent.state.goal_gate_react_count, 0);
     assert_eq!(provider.responses.lock().unwrap().len(), 0);
+}
+
+/// judge prompt 的 criteria index 从 1 起；存入 last_goal_evaluations 前必须
+/// 归一成 0 基（越界项丢弃），并随 GoalUpdated 发布——前端逐条对照
+/// success_criteria 用的是 0 基下标，错位一格达成态就全部对不上。
+#[tokio::test]
+async fn test_goal_judge_evaluations_normalized_to_zero_based_and_emitted() {
+    let response = MockQueueProvider::text_response(
+        r#"{"criteria_evaluations":[{"index":1,"met":true,"reason":"测试已跑通"},{"index":2,"met":false,"reason":"仍有告警"},{"index":9,"met":true,"reason":"越界应丢弃"}],"all_satisfied":false,"confidence":0.9,"summary":"部分达成"}"#,
+    );
+    let (mut agent, _provider) = agent_with_queue_provider(vec![response]);
+    agent.set_goal_condition(crate::goal_evaluator::GoalCondition::custom(
+        "修复主循环",
+        vec!["测试通过".to_string(), "回归无告警".to_string()],
+    ));
+    let mut event_rx = agent.subscribe().unwrap();
+
+    let verdict = agent.goal_gate_check(ARBITRATION_DELIBERATION).await;
+    assert!(matches!(verdict, GoalGateVerdict::NeedsMoreWork(_)));
+
+    let evaluations = agent.last_goal_evaluations();
+    assert_eq!(evaluations.len(), 2, "越界 index 必须丢弃: {evaluations:?}");
+    assert_eq!(evaluations[0].index, 0);
+    assert!(evaluations[0].met);
+    assert_eq!(evaluations[0].reason, "测试已跑通");
+    assert_eq!(evaluations[1].index, 1);
+    assert!(!evaluations[1].met);
+
+    let mut snapshot = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentStreamEvent::GoalUpdated {
+            condition,
+            criteria_evaluations,
+        } = event
+        {
+            snapshot = Some((condition, criteria_evaluations));
+        }
+    }
+    let (condition, evaluations) = snapshot.expect("judge 结论应发布 GoalUpdated");
+    assert_eq!(condition.unwrap().description, "修复主循环");
+    assert_eq!(evaluations.len(), 2);
+    assert_eq!(evaluations[0].index, 0);
+    assert!(evaluations[0].met);
 }
 
 /// 开关关闭 / 收尾本身是规范总结时，不得产生额外模型调用。

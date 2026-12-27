@@ -3387,6 +3387,75 @@ fn task_overlay_clamps_cursor_when_snapshot_shrinks() {
     assert!(!joined.contains("旧三"), "旧清单不应残留: {joined}");
 }
 
+/// 目标区固定在任务清单最下方（用户要求）：与步骤间有一条分隔线，
+/// 🎯 目标行 + criteria 逐条达成态常显（终端无 hover）；空 evaluations
+/// 必须画「未评估」而不是假勾选。
+#[test]
+fn task_overlay_renders_goal_row_below_steps_with_criteria() {
+    let mut a = app();
+    a.handle_app_event(AppEvent::TaskSteps {
+        steps: vec!["步骤一".to_string(), "步骤二".to_string()],
+        current: 1,
+    });
+    a.handle_app_event(AppEvent::GoalUpdated {
+        condition: Some(sinocode_core::goal_evaluator::GoalCondition::custom(
+            "修复主循环",
+            vec!["测试通过".to_string(), "回归无告警".to_string()],
+        )),
+        criteria_evaluations: vec![sinocode_core::goal_evaluator::JudgeCriterionEval {
+            index: 0,
+            met: true,
+            reason: "已验证".to_string(),
+        }],
+    });
+    a.open_task_overlay();
+    let (lines, _) = render(&mut a, 80, 28);
+    let joined = squeezed(&lines.join("\n"));
+    assert!(joined.contains("🎯修复主循环"), "目标行: {joined}");
+    assert!(joined.contains("✓测试通过（已验证）"), "达成态: {joined}");
+    assert!(
+        joined.contains("·回归无告警（未评估）"),
+        "空 evaluations 不得显示假勾选: {joined}"
+    );
+
+    let row_of = |needle: &str| -> usize {
+        lines
+            .iter()
+            .position(|l| squeezed(l).contains(needle))
+            .unwrap_or_else(|| panic!("渲染结果里找不到「{needle}」: {joined}"))
+    };
+    let step_row = row_of("步骤二");
+    // 框顶边框也含 ─：分隔线取步骤行之后第一条含 ─ 的行
+    let sep_row = lines
+        .iter()
+        .enumerate()
+        .skip(step_row + 1)
+        .find(|(_, l)| l.contains('─'))
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| panic!("步骤行之后找不到分隔线: {joined}"));
+    let goal_row = row_of("🎯修复主循环");
+    assert!(
+        step_row < sep_row && sep_row < goal_row,
+        "分隔线应在步骤之后、目标行之前: step={step_row} sep={sep_row} goal={goal_row}"
+    );
+
+    // 空清单 + 有目标：跳过空态文案，直接画目标区（无分隔线）
+    a.handle_app_event(AppEvent::TaskSteps {
+        steps: Vec::new(),
+        current: 0,
+    });
+    let (lines2, _) = render(&mut a, 80, 28);
+    let joined2 = squeezed(&lines2.join("\n"));
+    assert!(
+        joined2.contains("🎯修复主循环"),
+        "空清单仍应画目标: {joined2}"
+    );
+    assert!(
+        !joined2.contains("当前没有任务清单"),
+        "有目标时不应画空态文案: {joined2}"
+    );
+}
+
 #[test]
 fn task_overlay_empty_state_explains_where_todos_come_from() {
     let mut a = app();

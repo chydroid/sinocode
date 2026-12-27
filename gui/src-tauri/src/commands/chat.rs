@@ -36,6 +36,24 @@ fn slash_handled(session_id: &str) -> String {
     format!("slash:{session_id}")
 }
 
+/// `/goal set|clear` 的目标快照广播：与模型工具路径共用 GoalUpdated 事件，
+/// 前端 TODO 底部目标行同源更新；同时写入当前事件流（should_persist=true），
+/// 会话恢复取最后一条即可还原目标行。达成态由 judge 运行期补充，这里置空。
+async fn emit_goal_updated_event(
+    app_handle: &tauri::AppHandle,
+    session_id: &str,
+    state: &Arc<AppState>,
+    condition: Option<sinocode_core::goal_evaluator::GoalCondition>,
+) {
+    let event = AgentStreamEvent::GoalUpdated {
+        condition,
+        criteria_evaluations: Vec::new(),
+    };
+    let data = build_agent_event_data(session_id, &event);
+    let _ = app_handle.emit("agent-event", &data);
+    state.current_events.write().await.push(event);
+}
+
 /// DSH 插件命令兼容层：`dsh plugin …`（含 `/dsh plugin …`）在 GUI 聊天里
 /// 本地执行，绝不发给模型。返回 Some 表示已按本地命令处理（调用方必须
 /// return slash_handled）；None 表示不是 dsh 命令，继续普通聊天/斜杠流程。
@@ -1161,7 +1179,9 @@ async fn send_message_impl(
                                 body.clone(),
                                 vec![],
                             );
-                            *state.goal_condition.write().await = Some(goal);
+                            *state.goal_condition.write().await = Some(goal.clone());
+                            emit_goal_updated_event(&app_handle, &session_id, &state, Some(goal))
+                                .await;
                             format!(
                                 "🎯 已注册目标条件：{body}\n任务收尾时 Goal Gate 将对照该条件仲裁，未达成会被要求继续。"
                             )
@@ -1169,6 +1189,7 @@ async fn send_message_impl(
                         "set" => "用法: /goal set <目标条件描述>".to_string(),
                         "clear" => {
                             *state.goal_condition.write().await = None;
+                            emit_goal_updated_event(&app_handle, &session_id, &state, None).await;
                             "已清除目标条件。".to_string()
                         }
                         _ => match state.goal_condition.read().await.as_ref() {
@@ -1866,6 +1887,14 @@ async fn send_message_impl(
                                                 Some((*current, total, *current, 0usize));
                                         }
                                     }
+                                    // 目标快照回写：模型 create_goal/update_goal 与
+                                    // Goal Judge 的结论经 GoalUpdated 事件同步进
+                                    // AppState——下一轮重建 AgentLoop 时注入，
+                                    // /goal status 也能看到模型创建的目标（此前
+                                    // 只认 /goal set，模型创建的目标跨轮即丢）。
+                                    if let AgentStreamEvent::GoalUpdated { condition, .. } = &event {
+                                        *ec_state.goal_condition.write().await = condition.clone();
+                                    }
                                 }
                                 None => {
                                     // 通道关闭前冲刷残留思考/参数片段，避免最后一段丢片
@@ -1917,6 +1946,11 @@ async fn send_message_impl(
                                             if let Err(e) = event_app_handle.emit("agent-event", &event_data) {
                                                 tracing::warn!("排空模式推送事件失败: {}", e);
                                             }
+                                        }
+                                        // 排空窗口与主循环同口径回写目标快照，
+                                        // 收尾仲裁在 Done 前后发出的结论不漏。
+                                        if let AgentStreamEvent::GoalUpdated { condition, .. } = &event {
+                                            *ec_state.goal_condition.write().await = condition.clone();
                                         }
                                         if event.should_persist() {
                                             consume_events.write().await.push(event);
