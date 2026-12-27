@@ -5889,6 +5889,36 @@ fn update_installed_sets_and_guards_same_version() {
     );
 }
 
+/// 装好 692 后远端又发 693：更高版本 Installed 必须覆盖底栏快照并再提示一次；
+/// 同版本重报（周期任务每轮都会发）不得重复刷 toast。
+#[test]
+fn update_installed_higher_version_overrides_and_same_version_is_deduped() {
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::UpdateInstalled {
+        version: "9.9.8".to_string(),
+    });
+    let after_first = app.messages.len();
+    assert_eq!(after_first, 1, "首次装好应推一条可见提示");
+
+    app.handle_app_event(AppEvent::UpdateInstalled {
+        version: "9.9.8".to_string(),
+    });
+    assert_eq!(app.messages.len(), after_first, "同版本重报不应重复刷提示");
+
+    app.handle_app_event(AppEvent::UpdateInstalled {
+        version: "9.9.9".to_string(),
+    });
+    assert_eq!(
+        app.update_installed.as_deref(),
+        Some("9.9.9"),
+        "更高版本应覆盖底栏「已装」快照（apply 取 staging 最高版）"
+    );
+    assert!(
+        app.messages.len() > after_first,
+        "更高版本装好应再推一条可见提示"
+    );
+}
+
 /// 打开期间自动安装失败：写底栏「可用」提示，不置「已装」
 #[test]
 fn update_install_failed_sets_available_notice() {

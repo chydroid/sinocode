@@ -334,3 +334,205 @@ describe("已下载安装包失效处理", () => {
     expect(mod.getDownloadState().phase).toBe("idle");
   });
 });
+
+describe("已就绪安装包过期（远端已发更高版本）", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    invokeMock().mockClear();
+    setAutoUpdateEnabled(true);
+  });
+
+  afterEach(() => {
+    stopPeriodicUpdateCheck();
+    localStorage.clear();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    invokeMock().mockClear();
+  });
+
+  /** 后端返回：远端最新 9.9.9，带可下载的 GUI 安装包 */
+  const newerResult = () => ({
+    ...newVersionResult("9.9.9"),
+    exe_url: "https://example.com/999-setup.exe",
+    exe_size: 100,
+  });
+
+  it("isNewerVersion 按数字段比较且容忍 v 前缀", async () => {
+    vi.resetModules();
+    const mod = await import("./update");
+    expect(mod.isNewerVersion("1.0.693", "1.0.692")).toBe(true);
+    expect(mod.isNewerVersion("v1.0.693", "1.0.692")).toBe(true);
+    expect(mod.isNewerVersion("1.0.692", "1.0.693")).toBe(false);
+    expect(mod.isNewerVersion("1.0.692", "1.0.692")).toBe(false);
+    expect(mod.isNewerVersion("1.0.700", "1.0.99")).toBe(true);
+  });
+
+  it("checkUpdate 发现就绪版本落后于远端最新时作废就绪记录", async () => {
+    vi.resetModules();
+    const mod = await import("./update");
+    mod.saveReadyDownload({
+      version: "9.9.8",
+      exePath: "/tmp/998-setup.exe",
+      exeSize: 100,
+    });
+    mockInvoke((cmd) =>
+      cmd === "update_check"
+        ? Promise.resolve(newerResult())
+        : cmd === "update_verify_download"
+          ? Promise.resolve(true)
+          : Promise.resolve(undefined),
+    );
+
+    await mod.checkUpdate("1.0.0");
+    expect(mod.getReadyDownload()).toBeNull();
+    expect(mod.getDownloadState().phase).toBe("idle");
+    expect(mod.getDownloadState().latestVersion).toBe("9.9.9");
+    expect(mod.getDownloadState().updateAvailable).toBe(true);
+  });
+
+  it("就绪后周期检查发现更高版本会自动改下最新包", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const eventMod = await import("@tauri-apps/api/event");
+    vi.mocked(eventMod.listen).mockResolvedValue(() => Promise.resolve());
+    const mod = await import("./update");
+    mockInvoke((cmd) =>
+      cmd === "update_check"
+        ? Promise.resolve(newerResult())
+        : cmd === "update_verify_download"
+          ? Promise.resolve(true)
+          : cmd === "update_download"
+            ? Promise.resolve("/tmp/998-setup.exe")
+            : Promise.resolve(undefined),
+    );
+    // 先真实下载一次旧版，让内存态与持久化记录都进入 ready；
+    // 随后远端「发布」9.9.9，周期检查应作废旧包改下最新。
+    await mod.downloadUpdate("https://example.com/998-setup.exe", 100, "9.9.8");
+    expect(mod.getDownloadState().phase).toBe("ready");
+    mockInvoke((cmd) =>
+      cmd === "update_check"
+        ? Promise.resolve(newerResult())
+        : cmd === "update_verify_download"
+          ? Promise.resolve(true)
+          : cmd === "update_download"
+            ? Promise.resolve("/tmp/999-setup.exe")
+            : Promise.resolve(undefined),
+    );
+    invokeMock().mockClear();
+
+    const stop = mod.startPeriodicUpdateCheck();
+    await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS);
+    stop();
+
+    const calls = invokeMock().mock.calls as unknown[][];
+    const downloads = calls.filter((c) => c[0] === "update_download");
+    expect(downloads.length).toBe(1);
+    expect((downloads[0][1] as { url: string }).url).toBe(
+      "https://example.com/999-setup.exe",
+    );
+    expect(mod.getReadyDownload()?.version).toBe("9.9.9");
+    expect(mod.getDownloadState().phase).toBe("ready");
+  });
+
+  it("installUpdate 发现更高版本时不安装旧包，改下最新版并提示", async () => {
+    vi.resetModules();
+    const eventMod = await import("@tauri-apps/api/event");
+    vi.mocked(eventMod.listen).mockResolvedValue(() => Promise.resolve());
+    const mod = await import("./update");
+    mod.saveReadyDownload({
+      version: "9.9.8",
+      exePath: "/tmp/998-setup.exe",
+      exeSize: 100,
+    });
+    mockInvoke((cmd) =>
+      cmd === "update_verify_download"
+        ? Promise.resolve(true)
+        : cmd === "update_check"
+          ? Promise.resolve(newerResult())
+          : cmd === "update_download"
+            ? Promise.resolve("/tmp/999-setup.exe")
+            : Promise.resolve(undefined),
+    );
+
+    await expect(
+      mod.installUpdate("9.9.8", "/tmp/998-setup.exe", 100),
+    ).rejects.toThrow(/发现更高版本/);
+    const calls = invokeMock().mock.calls as unknown[][];
+    expect(calls.some((c) => c[0] === "update_install")).toBe(false);
+    const downloads = calls.filter((c) => c[0] === "update_download");
+    expect(downloads.length).toBe(1);
+    expect((downloads[0][1] as { url: string }).url).toBe(
+      "https://example.com/999-setup.exe",
+    );
+  });
+
+  it("安装前检查失败（离线）不阻塞按已就绪包安装", async () => {
+    vi.resetModules();
+    const mod = await import("./update");
+    mod.saveReadyDownload({
+      version: "9.9.8",
+      exePath: "/tmp/998-setup.exe",
+      exeSize: 100,
+    });
+    mockInvoke((cmd) =>
+      cmd === "update_verify_download"
+        ? Promise.resolve(true)
+        : cmd === "update_check"
+          ? Promise.reject(new Error("network down"))
+          : Promise.resolve(undefined),
+    );
+
+    await mod.installUpdate("9.9.8", "/tmp/998-setup.exe", 100);
+    const calls = invokeMock().mock.calls as unknown[][];
+    expect(calls.some((c) => c[0] === "update_install")).toBe(true);
+  });
+
+  it("过期包作废后新包下载失败：回到 idle，下一周期仍会重试", async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    const eventMod = await import("@tauri-apps/api/event");
+    vi.mocked(eventMod.listen).mockResolvedValue(() => Promise.resolve());
+    const mod = await import("./update");
+    mockInvoke((cmd) =>
+      cmd === "update_verify_download"
+        ? Promise.resolve(true)
+        : cmd === "update_download"
+          ? Promise.resolve("/tmp/998-setup.exe")
+          : Promise.resolve(undefined),
+    );
+    await mod.downloadUpdate("https://example.com/998-setup.exe", 100, "9.9.8");
+    expect(mod.getDownloadState().phase).toBe("ready");
+    // 远端发布 9.9.9，但新包下载失败
+    mockInvoke((cmd) =>
+      cmd === "update_check"
+        ? Promise.resolve(newerResult())
+        : cmd === "update_verify_download"
+          ? Promise.resolve(true)
+          : cmd === "update_download"
+            ? Promise.reject(new Error("network down"))
+            : Promise.resolve(undefined),
+    );
+    invokeMock().mockClear();
+
+    const stop = mod.startPeriodicUpdateCheck();
+    await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS);
+    // 不能停在 error：否则 checkAndMaybeDownload 永远不再发起检查
+    expect(mod.getDownloadState().phase).toBe("idle");
+    expect(mod.getReadyDownload()).toBeNull();
+
+    // 网络恢复后下一周期自动重试并下载成功
+    mockInvoke((cmd) =>
+      cmd === "update_check"
+        ? Promise.resolve(newerResult())
+        : cmd === "update_verify_download"
+          ? Promise.resolve(true)
+          : cmd === "update_download"
+            ? Promise.resolve("/tmp/999-setup.exe")
+            : Promise.resolve(undefined),
+    );
+    await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS);
+    stop();
+    expect(mod.getReadyDownload()?.version).toBe("9.9.9");
+    expect(mod.getDownloadState().phase).toBe("ready");
+  });
+});

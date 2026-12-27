@@ -1289,6 +1289,47 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
 fn case_insensitive_eq(_a: &Path, _b: &Path) -> bool {
     false
 }
+
+/// 启动兜底应用 pending 后，再联网确认远端是否有比 staged 更高版本，有则补下。
+///
+/// 场景：上次会话被强杀没走退出钩子，pending 残留到启动兜底——那条路径应用后
+/// 当前进程仍是旧映像（需再启动一次才生效）。若此时远端已发布更高版本，直接
+/// 把最新包也 staged（apply 取最高），让「再次启动」直达最新版而不是残留的旧
+/// staging 版本。正常退出路径的「装好后继续周期检查」由 TUI/REPL 周期任务保证。
+/// 仅交互式入口调用（与启动兜底 apply 同口径）；无 pending / 离线 / 失败静默。
+pub async fn refresh_staged_update_after_crash_apply(current_version: &str, applied_version: &str) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return;
+    };
+    // 只在兜底路径（pending 残留）后刷新：正常退出钩子已清理 staging。
+    if !exe_dir.join(PENDING_DIR_NAME).is_dir() {
+        return;
+    }
+    let latest = match tokio::time::timeout(
+        Duration::from_secs(10),
+        check_for_updates(current_version, false),
+    )
+    .await
+    {
+        Ok(Ok(Some(release))) => release,
+        _ => return,
+    };
+    if !is_newer_version(&latest.version, applied_version) {
+        return;
+    }
+    match stage_pending_update(&latest).await {
+        Ok(version) => {
+            println!("✅ 检测到更新版本 v{version}，已一并暂存，下次启动直达最新版");
+        }
+        Err(e) => {
+            tracing::warn!("兜底升级刷新失败（保留已应用版本）: {e}");
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn case_insensitive_eq(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
@@ -3107,6 +3148,32 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&exe).expect("read exe"),
             "NEWEST-BYTES"
+        );
+    }
+
+    /// 残留旧 staging（692）后远端又发了 693：兜底 apply 之后补下的新 staging
+    /// 必须让下一次 apply 直达 693，而不是再让用户重启一次。
+    #[test]
+    fn test_apply_pending_update_reaches_newest_after_restaging() {
+        let (_dir, exe) = make_fake_exe_dir();
+        let exe_dir = exe.parent().unwrap();
+        let source = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        stage_version(exe_dir, "1.0.692", Some(&source));
+        assert_eq!(apply_pending_update_at(&exe), Some("1.0.692".to_string()));
+
+        stage_version(exe_dir, "1.0.693", Some(&source));
+        std::fs::write(
+            exe_dir
+                .join(PENDING_DIR_NAME)
+                .join("1.0.693")
+                .join("sinocode.exe"),
+            "NEWEST-693-BYTES",
+        )
+        .expect("overwrite staged 693");
+        assert_eq!(apply_pending_update_at(&exe), Some("1.0.693".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(&exe).expect("read exe"),
+            "NEWEST-693-BYTES"
         );
     }
 

@@ -1,3 +1,44 @@
+## [1.0.695] — 2026-12-27
+
+修复「升级要重启两次」：691 自动下载了 692 之后远端又发布 693，用户重启只能
+到 692，还要再等一轮检查+再重启才能到 693（用户报告）。根因是三端都在
+「拿到第一个新版」后停止追踪远端：
+
+### 根因与修复
+
+- **CLI TUI/REPL 周期任务装好即 `break`**（`tui.rs` / `interactive.rs`）：
+  首次 staging 成功后周期检查任务直接退出，远端后续发布不再感知。改为
+  装好后继续每 25 分钟检查；更高版本到达时补下最新包（staging 多版本并存，
+  `apply_pending_update` 本就取最高），一次重启直达最新版。同版本重报
+  Installed 去重，不再每轮刷「已装」提示（TUI 按 `update_installed` 快照
+  判变化，REPL 用 `installed_version` 局部去重）。
+- **GUI 周期检查在 `phase === "ready"` 时直接跳过**（`services/update.ts`
+  `checkAndMaybeDownload`）：692 安装包就绪后永不再查远端。改为 ready 态
+  仍周期核对：`checkUpdate`（`runCheckRequest`）发现「就绪版本落后于远端
+  最新」时作废就绪记录（新增 `isNewerVersion` 数字段比较，容忍 v 前缀），
+  本轮自动改下最新包；无更新/检查失败保持就绪不动。
+- **GUI 安装前最后核对**（`installUpdate`）：点「立即安装」时先查远端，
+  已就绪包过期则不退出进程装旧版——作废并开始下载最新版，提示完成后
+  再点安装；离线/限流检查失败不阻塞按已就绪包安装。
+- **CLI 崩溃兜底路径补刷新**（`updater.rs::refresh_staged_update_after_crash_apply`
+  + `main.rs` 启动兜底接线）：上次强杀遗留的旧 staging 在启动兜底被应用后
+  （该路径需再启动一次生效），限时 10s 查一次远端，有更高版本就一并
+  staged，让「再次启动」直达最新版而不是残留旧版。正常退出路径由上面的
+  周期任务保证。新增接线契约 `update-crash-apply-refresh`（minFiles=2）。
+- **过期包替换下载失败的自愈**：作废后新包下载失败时回到 idle（不停在
+  error），下一周期自动重试，避免更新流程卡死。
+
+### 验证
+
+- 新增回归：CLI `test_apply_pending_update_reaches_newest_after_restaging`
+  （692 应用后再 staged 693 → 下次 apply 直达 693）、
+  `update_installed_higher_version_overrides_and_same_version_is_deduped`；
+  GUI update.test.ts 新增 6 例（版本比较、就绪过期作废、周期改下最新包、
+  安装前拦截、离线不阻塞、替换失败自愈），22 passed。
+- `cargo test -p sinocode-cli --bin sinocode` 846 passed；vitest 全量
+  959 passed（+6）；Playwright e2e 15 passed；`preflight.ps1` 12 项全绿
+  （含 WSL Linux cfg clippy）；接线契约 226 条 + 发布链 13 条全过。
+
 ## [1.0.694] — 2026-12-27
 
 两条线修复：「正在压缩上下文」动画在 GUI/TUI 播放不出来（用户报告）；

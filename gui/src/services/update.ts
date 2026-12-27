@@ -182,6 +182,25 @@ export function invalidateReadyDownload(): void {
   });
 }
 
+/** 版本号比较：remote 是否比 local 新（容忍 v 前缀；按数字段逐段比较） */
+export function isNewerVersion(remote: string, local: string): boolean {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, "")
+      .split(".")
+      .map((s) => parseInt(s, 10) || 0);
+  const remoteParts = parse(remote);
+  const localParts = parse(local);
+  const len = Math.max(remoteParts.length, localParts.length);
+  for (let idx = 0; idx < len; idx++) {
+    const remotePart = remoteParts[idx] ?? 0;
+    const localPart = localParts[idx] ?? 0;
+    if (remotePart !== localPart) return remotePart > localPart;
+  }
+  return false;
+}
+
 // =============================================================================
 // 后端命令调用
 // =============================================================================
@@ -245,6 +264,15 @@ async function runCheckRequest(
         clearReadyDownload();
         ready = null;
       }
+    } else if (
+      ready &&
+      result.update_available &&
+      isNewerVersion(result.latest_version, ready.version)
+    ) {
+      // 已就绪的是旧版安装包（691 时下了 692，远端又发了 693）：
+      // 作废它，让本次检查后自动改下最新包，一次安装直达最新版。
+      clearReadyDownload();
+      ready = null;
     }
 
     setState({
@@ -352,6 +380,34 @@ export async function installUpdate(
     invalidateReadyDownload();
     throw new Error("安装包不存在或已被系统清理，请重新下载更新");
   }
+  // 安装前最后核对远端：已就绪包可能已过期（下载后远端又发了更高版本）。
+  // 过期时作废并改下最新包，不退出进程安装旧版；网络失败不阻塞安装。
+  try {
+    const latest = await checkUpdate(getCurrentVersion());
+    if (
+      latest.update_available &&
+      isNewerVersion(latest.latest_version, version) &&
+      latest.exe_url
+    ) {
+      clearReadyDownload();
+      downloadUpdate(
+        latest.exe_url,
+        latest.exe_size,
+        latest.latest_version,
+      ).catch((e) => {
+        console.warn("[Update] Refresh download failed:", e);
+        // 旧包已作废、新包又没下成：回到 idle，让周期检查下一轮自动重试；
+        // 停在 error 会让 checkAndMaybeDownload 永远不再发起检查。
+        setState({ phase: "idle", error: "" });
+      });
+      throw new Error(
+        `发现更高版本 ${latest.latest_version}，已作废过期安装包并开始下载最新版，完成后请再点安装`,
+      );
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.includes("发现更高版本")) throw e;
+    // 检查失败（离线/限流）→ 不阻塞，按已就绪包安装
+  }
   // 安装已发起：一并清掉「可用」标记，否则标题栏徽章会在退出前闪回「可下载」
   setState({ phase: "idle", updateAvailable: false });
   clearReadyDownload(); // 安装已发起，清除就绪标记
@@ -439,8 +495,29 @@ async function checkAndMaybeDownload(): Promise<boolean> {
 
   // 安装包已就绪或正在下载：本周期无事可做。重复检查会把「下载中 45%」
   // 打回 checking，进度条直接消失。
-  if (_downloadState.phase === "ready" || _downloadState.phase === "downloading") {
+  if (_downloadState.phase === "downloading") {
     return false;
+  }
+  if (_downloadState.phase === "ready") {
+    const ready = getReadyDownload();
+    // 已就绪也要周期核对远端：就绪后远端可能又发了更高版本（692 就绪、
+    // 693 已发布），作废旧包改下最新版，一次安装直达最新。仅在确认有
+    // 更高版本时作废；无更新/检查失败保持就绪不动。
+    if (!ready) return false;
+    const result = await checkUpdate(getCurrentVersion());
+    // checkUpdate 内部已把「就绪版本落后于远端最新」的记录作废；
+    // 仍是最新就绪包则保持不动（文件被清理时它也已回落到可下载态）。
+    if (getReadyDownload()) return result.update_available;
+    if (!result.update_available || !result.exe_url) {
+      return result.update_available;
+    }
+    downloadUpdate(result.exe_url, result.exe_size, result.latest_version).catch(
+      (e) => {
+        console.warn("[Update] Refresh download failed:", e);
+        setState({ phase: "idle", error: "" });
+      },
+    );
+    return true;
   }
 
   const result = await checkUpdate(getCurrentVersion());

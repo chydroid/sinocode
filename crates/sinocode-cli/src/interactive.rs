@@ -292,13 +292,19 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             interval.tick().await;
             // 首次失败一次性提示；后续失败只落日志（25 分钟一条会刷屏）
             let mut check_failure_notified = false;
+            // 已提示过的「已装」版本（同版本重报去重；更高版本到达时重新提示）
+            let mut installed_version: Option<String> = None;
             loop {
                 match check_and_auto_install(&current_version).await {
                     Ok(Some(AutoInstallOutcome::Installed { version })) => {
-                        if let Ok(mut v) = notes.lock() {
-                            v.push(format!("✅ SinoCode v{version} 已装，重启可应用"));
+                        // staging 多版本并存，apply 取最高：装好后继续周期检查，
+                        // 远端再发新版时补下最新包，一次重启直达最新版。
+                        if installed_version.as_deref() != Some(version.as_str()) {
+                            installed_version = Some(version.clone());
+                            if let Ok(mut v) = notes.lock() {
+                                v.push(format!("✅ SinoCode v{version} 已装，重启可应用"));
+                            }
                         }
-                        break; // 装好了，同版本不再重复检查；重启应用新版
                     }
                     Ok(Some(AutoInstallOutcome::InstallFailed { version, reason })) => {
                         if let Ok(mut v) = notes.lock() {

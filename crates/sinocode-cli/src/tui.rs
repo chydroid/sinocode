@@ -6948,9 +6948,15 @@ impl App {
                 // 重启可应用」，并推一次 toast——用户此刻在操作，必须有一次性
                 // 可见确认，不能只改底栏（底栏在窄终端可能让位不可见）。
                 if version.trim_start_matches('v') != env!("CARGO_PKG_VERSION") {
+                    // 周期任务每轮重报同版本 Installed：不再重复刷 toast；
+                    // 更高版本到达时覆盖旧快照（staging 多版本并存，apply 取最高）。
+                    let version_changed =
+                        self.update_installed.as_deref() != Some(version.as_str());
                     self.update_installed = Some(version.clone());
                     self.update_notice = None; // 已装就不再提示「仅可用」
-                    self.push_notice(&format!("SinoCode v{version} 已装，重启可应用"));
+                    if version_changed {
+                        self.push_notice(&format!("SinoCode v{version} 已装，重启可应用"));
+                    }
                 }
             }
             AppEvent::UpdateInstallFailed { version, reason } => {
@@ -8661,7 +8667,6 @@ pub async fn run_tui(
                 match check_and_auto_install(&current_version).await {
                     Ok(Some(crate::updater::AutoInstallOutcome::Installed { version })) => {
                         let _ = update_tx.send(AppEvent::UpdateInstalled { version });
-                        break; // 装好了，同版本不再重复 staging；重启应用新版
                     }
                     Ok(Some(crate::updater::AutoInstallOutcome::InstallFailed {
                         version,

@@ -601,6 +601,8 @@ async fn main_inner() -> anyhow::Result<()> {
     if interactive_entry_for_update(&cli) {
         if let Some(applied) = updater::apply_pending_update() {
             println!("✅ SinoCode 已自动更新到 v{applied}（上次异常退出遗留，请再次启动生效）");
+            updater::refresh_staged_update_after_crash_apply(env!("CARGO_PKG_VERSION"), &applied)
+                .await;
         }
     }
 

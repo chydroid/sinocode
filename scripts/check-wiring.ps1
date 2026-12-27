@@ -419,6 +419,12 @@ $contracts = @(
         note = 'updater.rs 定义 + TUI 周期任务 + REPL 周期任务；两侧接线任一被删，那个前端就不再自动发现/安装新版本'
     },
     @{
+        # 崩溃兜底 apply 后再查一次远端（2026-12-27）：残留旧 staging 被应用时，
+        # 远端可能已有更高版本；不刷新则用户要再重启一次才能到最新版
+        id = 'update-crash-apply-refresh'; needle = 'refresh_staged_update_after_crash_apply('; minFiles = 2
+        note = 'updater.rs 定义 + main.rs 启动兜底调用；删掉调用点 = 崩溃遗留场景回到「691→692→693 要重启两次」'
+    },
+    @{
         # 自动安装的落点：exe 同目录 staging + 启动时应用
         id = 'update-stage-pending'; needle = 'stage_pending_update('; minFiles = 1
         note = '下载/校验/解包必须落到 exe 同目录 .sinocode-update-pending（apply 依赖该相对布局）；退回写系统临时目录会让重启应用找不到 staging'
