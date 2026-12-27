@@ -237,6 +237,55 @@ pub(super) fn get_optional_u64_arg(args: &serde_json::Value, key: &str) -> Optio
     args.get(key).and_then(|v| v.as_u64())
 }
 
+/// 文件名 glob 的**前缀目录**不存在时，给出最近的已存在祖先及其子目录。
+///
+/// 2026-12-21 会话实证：模型按推测拼出 `crates/sinocode-tui/src/**/*.rs`
+/// （仓库里没有该 crate），只拿到一句 `no files match`，随后原样重试一次。
+/// 前缀目录不存在属于「路径拼错」而非「真的没有匹配」；直接指出真实目录
+/// 可省掉一轮试错（`ensure_search_path_exists` 只覆盖 path 参数不存在的情况）。
+pub(super) fn missing_glob_prefix_hint(pattern: &str, root: &Path) -> Option<String> {
+    let normalized = pattern.replace('\\', "/");
+    let first_glob = normalized.find(['*', '?', '[']).unwrap_or(normalized.len());
+    let prefix = normalized[..first_glob].trim_end_matches('/');
+    // 只处理带目录段的 pattern；纯文件名找不到不算路径拼错。
+    let dir_part = prefix
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .filter(|d| !d.is_empty())?;
+    // 绝对路径 / 盘符 pattern 已被上游拒绝，这里不再兜底。
+    if dir_part.starts_with('/') || dir_part.contains(':') {
+        return None;
+    }
+    let candidate = root.join(dir_part);
+    if candidate.exists() {
+        return None;
+    }
+    let mut ancestor = candidate.as_path();
+    while !ancestor.exists() {
+        ancestor = ancestor.parent()?;
+    }
+    let mut dirs: Vec<String> = std::fs::read_dir(ancestor)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .take(12)
+        .collect();
+    dirs.sort();
+    let list = if dirs.is_empty() {
+        "（无子目录）".to_string()
+    } else {
+        dirs.join(", ")
+    };
+    Some(format!(
+        "\n[路径提示] pattern 的前缀目录 '{}' 不存在。'{}' 下实际存在的目录: {}\n\
+         请用真实目录重试：path 指向该目录，pattern 只写相对它的 glob。",
+        dir_part,
+        ancestor.display(),
+        list
+    ))
+}
+
 /// 兼容别名与数字/数字字符串的行号参数提取
 ///
 /// `read_file_lines` 等工具既接受 `start_line`/`end_line`（推荐命名），也接受模型

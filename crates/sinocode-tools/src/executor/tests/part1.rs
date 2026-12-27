@@ -2837,6 +2837,45 @@ async fn test_search_files() {
     assert!(!content.contains("b.txt"));
 }
 
+/// 2026-12-21：pattern 的前缀目录不存在时（如 `crates/sinocode-tui/src/**/*.rs`
+/// 而仓库里没有该 crate），除 `no files match` 外必须指出真实存在的目录。
+///
+/// 会话实证：模型按推测拼出路径，只拿到一句 no files match，随后原样重试一次；
+/// 前缀目录不存在属于「路径拼错」，与「真的没有匹配」是两回事。
+#[tokio::test]
+async fn test_search_files_missing_prefix_dir_lists_real_dirs() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    tokio::fs::create_dir_all(temp_dir.path().join("crates/sinocode-cli/src"))
+        .await
+        .unwrap();
+    tokio::fs::write(temp_dir.path().join("crates/sinocode-cli/src/tui.rs"), "")
+        .await
+        .unwrap();
+
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp_dir.path()));
+
+    let result = executor
+        .execute(
+            "search_files",
+            &serde_json::json!({"pattern": "crates/sinocode-tui/src/**/*.rs"}),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.success);
+    let content = result.content.unwrap();
+    assert!(content.contains("no files match"), "{content}");
+    assert!(
+        content.contains("路径提示"),
+        "前缀目录不存在时必须给出路径提示: {content}"
+    );
+    assert!(
+        content.contains("sinocode-cli"),
+        "必须列出真实存在的同级目录: {content}"
+    );
+}
+
 /// v1.0.462：只给 file_pattern（无 content/pattern）时应直接按文件名 glob 成功，
 /// 而不是用「缺少 pattern」挡下首次调用。
 ///

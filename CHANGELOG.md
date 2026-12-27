@@ -1,4 +1,25 @@
-## [Unreleased]
+## [1.0.697] — 2026-12-27
+
+### 修复：TUI 自动压缩期间「正在压缩上下文...」仍是静止行（无 spinner）
+
+- **根因**（2026-12-27 用户反馈「还是静止的」）：core 在压缩开始发
+  `Warning("正在压缩上下文...")`，TUI 把它当**一次性完成通知**
+  （`AppEvent::CommandNotice` → `push_notice`）落成一条 `[系统]` 行。自动压缩
+  发生在轮内，这条警告从未进入 `live_status_row` 的动画状态；v1.0.694 补的
+  `compact_inflight` 只覆盖空闲手动 `/compact`，轮内路径完全没接。
+- **修复**：新增 `App.compaction_inflight`（与挡输入的 `compact_inflight` 分开）：
+  `CommandNotice` 命中压缩前缀时只置位、不再落静态行；`live_status_badge`
+  优先报「⟳ 压缩上下文中」，`live_status_row` 出 braille spinner，
+  `live_status_meta` 报「模型摘要压缩中」，并把该位纳入 `ChatCacheKey` 与
+  80ms 动画 tick。清零点覆盖 CompactionNotice / InferenceStarted /
+  MessagesSynced / InferenceError / ManualCompactFinished / ManualCompactDone /
+  stop_generation / clear_screen / SessionLoaded——缺一个就会留下永久转圈。
+- **验证**：新增渲染测试 `mid_turn_compaction_shows_animated_status_row`
+  （徽标 + ⠋→⠙ + 缓存键变化）与事件测试
+  `compaction_warning_turns_into_live_status_not_static_notice`、
+  `inference_started_clears_compaction_inflight`；`tui::` 524 项通过。
+  GUI 侧核对：`compaction-text-slide` 仍在 `vite build` 产物 CSS 中，
+  `prefers-reduced-motion` 下按设计退回静态（系统开启「减少动画」时无动效）。
 
 ### 修复：确定性折叠摘要被渲染成「用户输入的任务总结」
 

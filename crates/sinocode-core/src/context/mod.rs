@@ -2830,6 +2830,62 @@ impl ContextManager {
         folded_subagent_ids
             .retain(|id| sinocode_tools::tool_result_store::get_result(id).is_some());
 
+        // ── 折叠区间的「已落盘改动」：只认 tool_calls，不依赖助手可见正文 ─────
+        // 2026-12-21 会话实证：整轮 71 步全是「思考 + 工具调用」，70 条助手消息
+        // 正文为空（content=null）；10:09–10:14 的 12 次 edit_file 在折叠后一条
+        // 不剩，摘要只落下「折叠点之后主要是工具调用与只读探查，没有产生新的
+        // 实质结论」的兜底句——模型据此重建状态、重复推导十余分钟。
+        // 参照 DSH `compaction-basic/src/recent-messages.ts`：工具调用与结果按
+        // 文本记账（`[Tool call]`/`[Tool result]`），不依赖助手正文。这里只取
+        // 「写工具 + 目标文件」，正文细节仍以原文为准。
+        // 写工具统一按别名表归一（`write_file`/`Write`/`apply_patch` 等都已收编为
+        // `edit_file`，见 `sinocode_tools::types::resolve_tool_name`）。
+        const WRITE_TOOL: &str = "edit_file";
+        let failed_call_ids: std::collections::HashSet<&str> = middle_msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter(|m| {
+                let t = m.content.as_text();
+                t.starts_with("编辑失败") || t.contains("执行失败")
+            })
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        // (工具名, 路径, 是否曾有失败)；保持首次出现顺序，对固定折叠区间字节稳定。
+        let mut applied_changes: Vec<(String, String, bool)> = Vec::new();
+        let mut applied_index: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        for m in &middle_msgs {
+            let Some(tcs) = m.tool_calls.as_ref() else {
+                continue;
+            };
+            for tc in tcs {
+                let name = sinocode_tools::types::resolve_tool_name(&tc.function.name);
+                if name != WRITE_TOOL {
+                    continue;
+                }
+                let path = serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("file_path")
+                            .or_else(|| v.get("path"))
+                            .and_then(|p| p.as_str())
+                            .map(|p| p.replace('\\', "/"))
+                    })
+                    .unwrap_or_else(|| "（未解析到路径）".to_string());
+                let key = (name.to_string(), path);
+                let failed = failed_call_ids.contains(tc.id.as_str());
+                match applied_index.get(&key) {
+                    Some(&i) => {
+                        applied_changes[i].2 |= failed;
+                    }
+                    None => {
+                        applied_index.insert(key.clone(), applied_changes.len());
+                        applied_changes.push((key.0, key.1, failed));
+                    }
+                }
+            }
+        }
+
         for msg in middle_msgs {
             match msg.role.as_str() {
                 "user" => {
@@ -3128,6 +3184,26 @@ impl ContextManager {
             // （原文就在下文）最近一条实质消息，并明确标注它已在原文里；仍无则
             // 明确说明"折叠点之后是工具调用与只读探查，无新的实质结论"，
             // 而不是沉默或输出空标签。
+            // 已落盘改动：助手正文为空时，这是**唯一**能证明「本区间确实改过文件」
+            // 的证据（2026-12-21 会话：12 次 edit_file 曾被折叠成「没有实质结论」）。
+            // 【前缀缓存】刻意不写「共 N 次 / M 个文件」这类计数：它随折叠区间增长
+            // 每轮递增，而摘要位于历史前部，数字一变其后前缀缓存全部作废。改为只列
+            // 去重后的「工具: 路径」（按首次出现顺序，对固定区间字节稳定）。
+            if !applied_changes.is_empty() {
+                let mut listing = String::from("来源是工具调用；助手正文为空也照样记账。\n");
+                for (tool, path, failed) in applied_changes.iter().take(12) {
+                    if *failed {
+                        listing.push_str(&format!("- {tool}: {path}（曾有调用失败）\n"));
+                    } else {
+                        listing.push_str(&format!("- {tool}: {path}\n"));
+                    }
+                }
+                if applied_changes.len() > 12 {
+                    // 不写具体条数：计数随折叠区间增长而变，会击穿其后前缀缓存。
+                    listing.push_str("- …其余写操作未列出\n");
+                }
+                pushed_cap("[本区间已落盘改动]", &listing);
+            }
             let mut recent_progress_written = false;
             if let Some(ref a) = last_assistant_text {
                 if Some(a) != first_assistant_text.as_ref() {
@@ -3156,11 +3232,23 @@ impl ContextManager {
                     }
                     None => {
                         // 折叠点之后没有实质结论：显式说明，避免模型把旧方案当最新状态。
-                        pushed_cap(
-                            "[折叠点之后的进展]",
-                            "折叠点之后主要是工具调用与只读探查，没有产生新的实质结论；\
-                             如需了解细节请阅读下方原文，不要回到重新推导已完成的结论。",
-                        );
+                        // 但**确有写操作**时不能说「没有实质结论」：那会把已落盘的改动
+                        // 抹掉（2026-12-21 会话：12 次 edit_file 被折叠成这句，模型随后
+                        // 重建状态、重复推导十余分钟）。
+                        if applied_changes.is_empty() {
+                            pushed_cap(
+                                "[折叠点之后的进展]",
+                                "折叠点之后主要是工具调用与只读探查，没有产生新的实质结论；\
+                                 如需了解细节请阅读下方原文，不要回到重新推导已完成的结论。",
+                            );
+                        } else {
+                            pushed_cap(
+                                "[本区间末尾进展]",
+                                "本区间没有助手正文，但确有写操作（清单见上方\
+                                 「本区间已落盘改动」）；这些改动已经落盘，\
+                                 不要当成「还没开始改」重新推导。",
+                            );
+                        }
                     }
                 }
             }

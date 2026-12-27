@@ -282,6 +282,33 @@ fn test_system_prompt_requires_complete_final_message() {
     );
 }
 
+/// 进展播报契约（对标 DSH `context/progress-updates`）：开始前与自然检查点各给
+/// 1–2 句「刚发现/刚完成什么、下一步做什么」。
+///
+/// 2026-12-21 会话实证：整轮 71 步助手消息正文全空（content=null），折叠摘要
+/// 拿不到任何可见进展，只能写「没有产生新的实质结论」。播报要求让中间过程
+/// 变成可见正文，同时要求挂在下一个工具调用上，避免多花一轮。
+#[test]
+fn test_system_prompt_requires_progress_narration() {
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("Narrate progress"),
+        "系统提示词应要求边做边给用户进展"
+    );
+    assert!(
+        DEFAULT_SYSTEM_PROMPT
+            .contains("one or two sentences when you start and at each phase change"),
+        "播报应限定在「开始前 + 每个阶段变化」各 1–2 句，避免变成流水账"
+    );
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("rather than spending a turn on them alone"),
+        "播报必须挂在下一个工具调用上，不得单独占一轮（多一轮就多一次请求）"
+    );
+    assert!(
+        DEFAULT_SYSTEM_PROMPT.contains("final summary stays separate"),
+        "中间播报与最终总结必须区分，避免模型用播报代替总结"
+    );
+}
+
 /// 任务明确时不得以「要不要我…」等待确认（对标 ZCode 的自主执行契约）。
 #[test]
 fn test_system_prompt_forbids_permission_seeking() {
@@ -481,6 +508,32 @@ fn test_few_shot_messages_are_language_neutral() {
         "应包含语言中立的文档编辑示例"
     );
     assert!(joined.contains("config.ini"), "应包含通用配置文件搜索示例");
+}
+
+/// few-shot 必须演示「进展播报 + 工具调用同一条消息」。
+///
+/// 只发工具调用、正文留空的示例会把默认提示词的播报契约教反：2026-12-21 会话
+/// 71 步助手消息正文全空（content=null），折叠摘要因此拿不到任何可见进展。
+/// 示例是比指令更强的信号，两者必须同口径。
+#[test]
+fn test_few_shot_demonstrates_progress_narration_with_tool_calls() {
+    let builder = PromptBuilder::new(TokenBudget::default(), 150_000);
+    let messages = builder.build_few_shot_messages();
+    let narrated: Vec<String> = messages
+        .iter()
+        .filter(|m| {
+            m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty())
+        })
+        .map(|m| m.content.as_text())
+        .collect();
+    assert!(
+        !narrated.is_empty(),
+        "few-shot 应含带工具调用的助手消息（否则示例不成立）"
+    );
+    assert!(
+        narrated.iter().any(|t| !t.trim().is_empty()),
+        "至少一条带工具调用的示例必须同时给出进展播报，否则示例在教模型正文留空"
+    );
 }
 
 /// v1.0.389 回归（会话污染根治）：few-shot 块必须自带"虚构示例"框架，
@@ -5197,5 +5250,96 @@ fn test_builder_threshold_override_can_be_reset_to_global() {
         ctx.builder().compaction_threshold(),
         100_000,
         "阈值必须能回退到全局值，不能粘在策略值上"
+    );
+}
+
+/// 回归：折叠区间里助手正文全为空、只有工具调用时，摘要必须记账已落盘改动。
+///
+/// 会话实证（2026-12-21，session_202612210938279400000）：整轮 71 步全是
+/// 「思考 + 工具调用」，70 条助手消息正文为空（content=null）；10:09–10:14 的
+/// 12 次 edit_file 在折叠后一条不剩，摘要只落下「折叠点之后主要是工具调用与
+/// 只读探查，没有产生新的实质结论」——模型据此重建状态、重复推导十余分钟。
+/// 修法对标 DSH `compaction-basic/src/recent-messages.ts`：工具调用按文本记账，
+/// 不依赖助手正文。
+#[test]
+fn test_collapse_records_applied_edits_without_assistant_text() {
+    fn tool_call(id: &str, name: &str, args: &str) -> sinocode_models::types::ToolCall {
+        sinocode_models::types::ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    msgs.push(ChatMessage::user(
+        "把插话气泡钉在插入位置，不要固定停在最后",
+    ));
+    // 12 次 edit_file：助手正文为空，只有 tool_calls 与成功结果。
+    for i in 0..12 {
+        msgs.push(ChatMessage::assistant_with_tools(
+            "",
+            vec![tool_call(
+                &format!("call_e{i}"),
+                "edit_file",
+                r#"{"file_path":"crates/sinocode-cli/src/tui.rs","old_str":"a","new_str":"b"}"#,
+            )],
+        ));
+        msgs.push(ChatMessage::tool_result(
+            format!("call_e{i}"),
+            "替换: 1 处（行 240）",
+        ));
+    }
+    // 只读填充：同样没有助手正文，确保「最近进展」只能回落到工具事实。
+    for i in 0..10 {
+        msgs.push(ChatMessage::assistant_with_tools(
+            "",
+            vec![tool_call(
+                &format!("call_r{i}"),
+                "read_file",
+                r#"{"file_path":"crates/sinocode-cli/src/tui/chat_doc.rs"}"#,
+            )],
+        ));
+        msgs.push(ChatMessage::tool_result(
+            format!("call_r{i}"),
+            "读到 120 行",
+        ));
+    }
+
+    assert!(
+        ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1),
+        "前置：消息数应超过 max_messages 触发折叠"
+    );
+    let summary = msgs
+        .iter()
+        .find(|m| m.content.as_text().starts_with(COLLAPSED_SUMMARY_MARKER))
+        .map(|m| m.content.as_text().to_string())
+        .expect("应产生折叠摘要");
+
+    assert!(
+        summary.contains("[本区间已落盘改动]"),
+        "正文为空时也必须从 tool_calls 记账已落盘改动: {summary}"
+    );
+    assert!(
+        summary.contains("- edit_file: crates/sinocode-cli/src/tui.rs"),
+        "改动清单必须含写工具与路径: {summary}"
+    );
+    assert_eq!(
+        summary
+            .matches("edit_file: crates/sinocode-cli/src/tui.rs")
+            .count(),
+        1,
+        "同一文件的多次编辑必须去重（计数会随折叠区间增长击穿前缀缓存）: {summary}"
+    );
+    assert!(
+        !summary.contains("没有产生新的实质结论"),
+        "确有 12 次写操作时不得断言「没有实质结论」: {summary}"
+    );
+    assert!(
+        summary.contains("[本区间末尾进展]") && summary.contains("已经落盘"),
+        "无正文但有写操作时，进展标签必须指向已落盘改动: {summary}"
     );
 }

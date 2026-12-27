@@ -341,7 +341,11 @@ pub(super) fn build_live_tail(app: &App, width: usize) -> Vec<CachedRow> {
     // 渲染当前思考（推理）内容——用灰色/斜体区分于 AI 正文，实时展示模型在工作。
     // 生成中即使 `current_thinking` 为空也要给这一行：不发 thinking token 的模型
     // 恰恰是「用户干等」的场景，把 spinner 只挂在 thinking 块内会漏掉它。
-    if app.is_generating || app.compact_inflight || !app.current_thinking.is_empty() {
+    if app.is_generating
+        || app.compact_inflight
+        || app.compaction_inflight
+        || !app.current_thinking.is_empty()
+    {
         lines.push(live_status_row(app));
         // Ctrl+T 隐藏思考块：状态行保留（它报告「在干什么」），只收起正文，
         // 屏幕留给输出与工具卡片。思考仍随消息持久化，重新显示即回来。
@@ -439,6 +443,13 @@ fn active_tool_name(app: &App) -> Option<&str> {
 /// 实时状态行的左侧徽标：按当前阶段区分「思考中」与工具/命令执行、等待确认、
 /// 等待子代理、生成回答，避免命令执行期间仍显示「思考中」误导用户。
 fn live_status_badge(app: &App) -> &'static str {
+    // 上下文压缩在途：自动压缩发生在轮内（`is_generating` 为真），必须**先**报
+    // 压缩——否则状态行仍是「思考中 ⠋」，而对话区只剩一条静态的
+    // 「[系统] 正在压缩上下文...」，用户看到的压缩进度没有任何动效
+    // （2026-12-21 用户反馈「还是静止的」）。
+    if app.compaction_inflight {
+        return " ⟳ 压缩上下文中 ";
+    }
     // 空闲态手动压缩在途：本轮没有推理在跑，状态行报告的是压缩本身。
     // 运行中排队的压缩仍走 step_compact（is_generating 路径），不进这里。
     if app.compact_inflight && !app.is_generating {
@@ -477,7 +488,7 @@ fn live_status_row(app: &App) -> CachedRow {
             .add_modifier(Modifier::BOLD),
         live_status_badge(app).to_string(),
     )];
-    if app.is_generating || app.compact_inflight {
+    if app.is_generating || app.compact_inflight || app.compaction_inflight {
         // spinner 帧随 animation_frame 选取：帧号变化 → 签名变化 →
         // sync_chat_cache 重建实时段 → 重绘，动画就转起来了。
         // 用 braille 帧（⠋⠙⠹…），与 spinner.rs 同源；帧表在 tui 模块根部
@@ -501,7 +512,7 @@ fn live_status_row(app: &App) -> CachedRow {
 fn live_status_meta(app: &App) -> Option<String> {
     // 空闲态压缩：turn_started_at 是上一轮的旧值、token 也是旧账，
     // 不能拿来冒充压缩耗时/用量；只给阶段文案。
-    if app.compact_inflight && !app.is_generating {
+    if (app.compact_inflight || app.compaction_inflight) && !app.is_generating {
         return Some("(模型摘要压缩中…)".to_string());
     }
     if !(app.is_generating || app.pending_approval.is_some()) {
@@ -521,7 +532,11 @@ fn live_status_meta(app: &App) -> Option<String> {
         parts.push(format!("缓存{:.0}%", rate * 100.0));
     }
     parts.push(
-        if !app.async_inflight.is_empty() {
+        if app.compaction_inflight {
+            // 轮内压缩：括号段必须同口径报告压缩，否则徽标写「压缩上下文中」
+            // 而括号仍写「深度思考中」，两个信号互相打架。
+            "模型摘要压缩中"
+        } else if !app.async_inflight.is_empty() {
             "等待子代理返回结果…"
         } else {
             match app.status {

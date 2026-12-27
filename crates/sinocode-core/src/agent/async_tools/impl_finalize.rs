@@ -21,6 +21,29 @@ fn md_table_cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
+/// 从 edit_file 的「不唯一 / 无法确定目标」诊断里解析候选行号。
+///
+/// 诊断形如 `old_str 匹配 2 处（行: 2925, 2961）不唯一。…` 或
+/// `…匹配所在行: 2925, 2961`。解析失败返回空 Vec（调用方退回纯文字提示）。
+fn ambiguity_candidate_lines(msg: &str) -> Vec<usize> {
+    const MAX: usize = 10;
+    let Some(tail) = msg
+        .split("（行: ")
+        .nth(1)
+        .or_else(|| msg.split("匹配所在行: ").nth(1))
+    else {
+        return Vec::new();
+    };
+    // 行号清单以右括号收尾；没有括号时取到行尾。
+    let end = tail.find(['）', ')']).unwrap_or(tail.len());
+    tail[..end]
+        .split([',', '，'])
+        .filter_map(|s| s.trim().trim_end_matches('.').trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .take(MAX)
+        .collect()
+}
+
 /// 台账类型的中文标签（保留原始 kind，便于对回分类器）。
 fn runbook_kind_label(kind: &str) -> &'static str {
     match kind {
@@ -794,6 +817,51 @@ impl AgentLoop {
             );
         }
 
+        // edit_file 的「old_str 匹配 N 处（行: a, b）不唯一 / 无法确定目标」同样是
+        // 自足诊断：候选行号已全部列出，整文件回读（默认 2000 行）只会把候选行埋进
+        // 无关内容。2026-12-21 会话实证：一次锚点歧义触发 2000 行回读，模型随后还要
+        // 再 search 一次才拿到可消歧的上下文。这里改为只回读候选行附近的小窗口。
+        if tool_name == "edit_file"
+            && (error_msg.contains("不唯一") || error_msg.contains("无法确定目标"))
+        {
+            let mut hints = String::new();
+            for line in ambiguity_candidate_lines(error_msg) {
+                let offset = line.saturating_sub(2).max(1);
+                let read = self
+                    .executor
+                    .execute(
+                        "read_file",
+                        &serde_json::json!({
+                            "path": &file_path,
+                            "offset": offset,
+                            "limit": 5
+                        }),
+                    )
+                    .await;
+                if let Ok(exec) = read {
+                    if exec.success {
+                        if let Some(content) = exec.content {
+                            hints.push_str(&format!("\n--- 候选行 {line} 附近 ---\n{content}"));
+                        }
+                    }
+                }
+                if hints.chars().count() >= 2_000 {
+                    break;
+                }
+            }
+            return if hints.is_empty() {
+                format!(
+                    "编辑失败: {error_msg}\n\n提示: 上面已列出全部候选行号，请直接挑一行作为 \
+                     start_line 重试，不要整文件重读后再猜。"
+                )
+            } else {
+                format!(
+                    "编辑失败: {error_msg}\n\n只回读了候选行附近（未整文件重读）：{hints}\n\n\
+                     请用 start_line=<候选行号> 重试。"
+                )
+            };
+        }
+
         let read_result = self
             .executor
             .execute("read_file", &serde_json::json!({"path": &file_path}))
@@ -1464,5 +1532,60 @@ mod tests {
             )
             .await;
         assert!(again.contains("未产生任何变更"), "{again}");
+    }
+
+    /// 歧义诊断的行号必须能被解析出来，供「只回读候选行附近」使用。
+    ///
+    /// 两种形态都来自 write_edit.rs：`（行: a, b）不唯一` 与
+    /// `…无法确定目标。匹配所在行: a, b`。解析失败会退回纯文字提示（不整文件重读），
+    /// 但那样模型仍需自己找上下文，所以这里锁死解析结果。
+    #[test]
+    fn ambiguity_candidate_lines_parses_both_diagnostics() {
+        let ambiguous = "old_str 匹配 2 处（行: 2925, 2961）不唯一。请用更长的上下文、\
+                         传 start_line=<行号> 消歧，或 replace_all=true 全部替换。";
+        assert_eq!(ambiguity_candidate_lines(ambiguous), vec![2925, 2961]);
+
+        let tied = "old_str 全文件匹配 5 处，start_line=10 附近（±5 行）找到 3 处，\
+                    其中 2 处与 start_line 距离相同（4 行），无法确定目标。\
+                    请用更长的上下文或 replace_all=true。匹配所在行: 6, 14, 30";
+        assert_eq!(ambiguity_candidate_lines(tied), vec![6, 14, 30]);
+
+        assert!(
+            ambiguity_candidate_lines("old_str 未找到，最接近位置见下").is_empty(),
+            "无候选行号时必须返回空，让调用方退回文字提示"
+        );
+    }
+
+    /// 歧义失败**不得**整文件回读：只给候选行附近的窗口（读不到时给纯文字提示）。
+    ///
+    /// 2026-12-21 会话实证：一次 `old_str 匹配 2 处` 触发 2000 行回读，候选行
+    /// 被无关内容埋掉，模型随后还要再 search 一次才拿到可消歧的上下文。
+    #[tokio::test]
+    async fn edit_ambiguity_failure_does_not_reread_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tui.rs");
+        std::fs::write(&file, "let a = 1;\nlet a = 1;\n").unwrap();
+
+        let mut agent = create_default_test_agent();
+        let args = serde_json::json!({
+            "file_path": file.to_string_lossy(),
+            "old_str": "let a = 1;",
+            "new_str": "let a = 2;"
+        });
+        let err = "old_str 匹配 2 处（行: 1, 2）不唯一。请用更长的上下文、\
+                   传 start_line=<行号> 消歧，或 replace_all=true 全部替换。";
+
+        let out = agent
+            .build_tool_failure_content("edit_file", &args, err)
+            .await;
+        assert!(
+            !out.contains("已自动读取最新文件内容"),
+            "歧义诊断已带候选行号，不得整文件回读: {out}"
+        );
+        assert!(
+            out.contains("start_line"),
+            "必须把模型引向 start_line 消歧: {out}"
+        );
+        assert!(out.contains("1, 2"), "诊断原文必须保留候选行号: {out}");
     }
 }

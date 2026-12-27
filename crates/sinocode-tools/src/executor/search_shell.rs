@@ -2,6 +2,7 @@
 // SinoCode Tools - 工具执行器：search_files 与危险命令检测
 // =============================================================================
 
+use super::args_truncate::missing_glob_prefix_hint;
 use super::*;
 use crate::types::ShellKind;
 
@@ -195,7 +196,13 @@ pub(super) async fn execute_search_files(
     // 全量 join 会撑爆上下文。最多展示 500 条并说明总数。
     const MAX_SHOWN: usize = 500;
     let result = if matched_files.is_empty() {
-        format!("no files match '{}'{}", pattern, engine_note)
+        let mut msg = format!("no files match '{}'{}", pattern, engine_note);
+        // 前缀目录拼错（如 `crates/sinocode-tui/src/**` 里没有该 crate）时，
+        // 直接指出真实目录，省掉「原样重试一次」的往返。
+        if let Some(hint) = missing_glob_prefix_hint(&pattern, &search_dir) {
+            msg.push_str(&hint);
+        }
+        msg
     } else if count > MAX_SHOWN {
         // 展示上限（500 条）不变；完整文件名列表落盘供分页取回。
         let spill_note = super::output_spool::spill_list(

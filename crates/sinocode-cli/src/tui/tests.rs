@@ -3258,6 +3258,38 @@ fn manual_compact_done_clears_inflight() {
     );
 }
 
+/// 2026-12-21 用户反馈「正在压缩上下文...还是静止的」：
+/// core 的压缩进度 Warning 必须转成**在途状态**（⟳ 压缩上下文中 + braille
+/// spinner），不得落成一条永远静止的「[系统] 正在压缩上下文...」。
+#[test]
+fn compaction_warning_turns_into_live_status_not_static_notice() {
+    let mut app = test_app();
+    let before = app.messages.len();
+
+    app.handle_app_event(AppEvent::CommandNotice("正在压缩上下文...".to_string()));
+    assert!(app.compaction_inflight, "压缩警告必须置在途状态位");
+    assert_eq!(app.messages.len(), before, "不得落成静态系统通知行");
+
+    // 压缩完成：状态行必须撤掉，否则压缩后没有下一轮推理时会永久转圈
+    app.handle_app_event(AppEvent::CompactionNotice("上下文已压缩".to_string()));
+    assert!(!app.compaction_inflight, "压缩完成必须撤掉在途状态位");
+    assert_eq!(app.compaction_notices.len(), 1, "压缩提示仍要留在对话流里");
+
+    // 非压缩警告仍走系统通知（不被这条特判吞掉）
+    app.handle_app_event(AppEvent::CommandNotice("已保存会话".to_string()));
+    assert_eq!(app.messages.len(), before + 1);
+}
+
+/// 压缩后紧接着进入下一轮推理：`InferenceStarted` 必须兜底撤掉压缩状态行
+/// （`CompactionNotice` 丢失时也不能留下永久转圈）。
+#[test]
+fn inference_started_clears_compaction_inflight() {
+    let mut app = test_app();
+    app.compaction_inflight = true;
+    app.handle_app_event(AppEvent::InferenceStarted);
+    assert!(!app.compaction_inflight, "下一轮推理开始即压缩已结束");
+}
+
 /// 空输入时 Esc 先把排队的那条取回来，而不是直接退出编辑
 #[tokio::test]
 async fn steer_injects_queued_message_at_tool_boundary() {

@@ -597,9 +597,16 @@ button {
 }
 @media (prefers-reduced-motion: reduce) {
   .compaction-progress-slide {
-    animation: none;
+    /* 减少动效偏好：不做位移（避免晕动），但保留一条缓慢的透明度呼吸——
+       完全静止会让用户以为压缩卡死（2026-12-27 反馈「还是静止的」）。
+       位移版仍留给未开启该偏好的用户。 */
+    animation: compaction-text-breathe 1.8s ease-in-out infinite;
     color: var(--warning);
   }
+}
+@keyframes compaction-text-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 
 /* 资源管理器「当前文件」高亮：与编辑器当前标签 / LLM 正在编辑的文件联动。

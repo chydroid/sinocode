@@ -93,6 +93,9 @@ session-context 信封都是此类回归）。
    行为约定，但安全与如实汇报不可覆盖；该声明必须与 `<project_instructions>` 同段出现。
 4. **few-shot 确定性**：`build_few_shot_messages` 每轮生成字节相同的消息；压缩前会被
    剥离，压缩后重新注入，避免示例文本进入摘要或被当成真实任务。
+   示例必须演示「进展播报 + 工具调用同一条消息」：带 `tool_calls` 的助手消息不得
+   留空正文，否则示例会教模型只发调用、不说话，与默认提示词的播报契约相反
+   （2026-12-21 会话 71 步助手正文全空，折叠摘要因此拿不到任何可见进展）。
 5. **段落在 `prompt_sections.rs`**：所有面向模型的成段文案集中在该文件；构建代码只做
    选择与分层，不再内联长文案。新增段落必须同时更新本文与回归用例。
 6. **不写项目专属构建/打包规则**：此类约定写入项目记忆或 Skill，避免被模型原文复述。
@@ -122,6 +125,8 @@ rustfmt --edition 2021 --check crates/sinocode-core/src/context/prompt.rs \
 | 契约点 | 用例 |
 |--------|------|
 | 默认提示词关键约束 | `context::tests::test_system_prompt_*` |
+| 进展播报：开始前/检查点各 1–2 句，挂在下一个工具调用上，不单独占一轮 | `context::tests::test_system_prompt_requires_progress_narration` |
+| few-shot 演示播报 + 工具调用同一条消息（正文不得留空） | `context::tests::test_few_shot_demonstrates_progress_narration_with_tool_calls` |
 | 想好即做：禁 echo 占位、延迟工具按名直调、探索有界（v1.0.646） | `context::tests::test_system_prompt_forbids_placeholder_and_requires_same_turn_action` |
 | 并行子代理段与自动分批同口径（一次调用，禁手工拆批，v1.0.646） | `context::tests::test_subagent_section_matches_auto_batching_semantics` |
 | 总结内容三要素（逐项作答/具体建议/终端精简） | `context::tests::test_system_prompt_summary_answers_questions_and_suggests_next_steps` |

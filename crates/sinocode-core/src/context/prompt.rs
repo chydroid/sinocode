@@ -833,7 +833,10 @@ impl PromptBuilder {
         let ex1_user =
             ChatMessage::user("【示例·虚构】把 docs/guide.md 里的 \"旧标题\" 改成 \"新标题\"。");
         let ex1_assistant_1 = ChatMessage::assistant_with_tools(
-            "",
+            // 示例必须同时演示「进展播报 + 工具调用同一条消息」：只发工具调用、
+            // 正文为空的示例会把默认提示词的播报要求教反（2026-12-21 会话
+            // 71 步助手正文全空，折叠摘要因此拿不到任何可见进展）。
+            "先读一下 docs/guide.md，确认原文再改。",
             vec![ToolCall {
                 id: "fs1".to_string(),
                 call_type: "function".to_string(),
@@ -845,7 +848,7 @@ impl PromptBuilder {
         );
         let ex1_tool_1 = ChatMessage::tool_result("fs1", "# 旧标题\n\n这是项目使用说明文档。");
         let ex1_assistant_2 = ChatMessage::assistant_with_tools(
-            "",
+            "原文确认了，现在把标题改成「新标题」。",
             vec![ToolCall {
                 id: "fs2".to_string(),
                 call_type: "function".to_string(),

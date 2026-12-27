@@ -715,6 +715,50 @@ fn compact_inflight_shows_animated_status_row_until_done() {
     );
 }
 
+/// 轮内自动压缩（`is_generating = true`）同样必须走动画状态行：
+/// 徽标改报「压缩上下文中」，帧号推进 → 缓存键变化 → 下一帧 spinner 前进。
+///
+/// 2026-12-21 用户反馈「正在压缩上下文...还是静止的」：旧实现只把这条
+/// Warning 落成静态 `[系统]` 行，轮内压缩从未进入状态行，自然没有动效。
+#[test]
+fn mid_turn_compaction_shows_animated_status_row() {
+    let mut a = app();
+    let width = render::chat_area_width(80, a.side_panel);
+    a.is_generating = true;
+    a.compaction_inflight = true;
+    a.sync_chat_cache(width);
+
+    let first: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert!(
+        first.contains("压缩上下文中"),
+        "轮内压缩必须改报压缩状态，而不是「思考中」: {first:?}"
+    );
+    assert!(first.contains('⠋'), "压缩状态行必须带 spinner: {first:?}");
+    assert!(
+        !first.contains("思考中"),
+        "压缩期间不得显示思考中: {first:?}"
+    );
+
+    let key0 = a.chat_cache_key(width);
+    a.animation_frame = a.animation_frame.wrapping_add(1);
+    assert_ne!(
+        key0,
+        a.chat_cache_key(width),
+        "压缩在途时帧号变化必须触发重建"
+    );
+    a.sync_chat_cache(width);
+    let next: String = a.chat_cache.doc.rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_ref())
+        .collect();
+    assert!(next.contains('⠙'), "spinner 应随帧号推进: {next:?}");
+}
+
 /// 回归：一轮内工具调用后 status 停在 ToolCalling，下一次推理开始必须复位为 Generating，
 /// 否则实时状态行/底栏会一直误报「工具执行中」，直到本轮结束才恢复。
 #[test]

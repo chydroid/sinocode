@@ -35,9 +35,23 @@ describe("压缩进度文字滑动动效", () => {
     expect(css).toContain("100% { transform: translateX(0); }");
   });
 
-  it("文字保持主题金色，减弱动效偏好下退回静态警告色", () => {
+  it("文字保持主题金色；减弱动效偏好下不做位移，改为透明度呼吸", () => {
     expect(css).toContain("color: var(--compaction-text-gold);");
-    expect(css).toContain("animation: none;");
+    expect(css).toContain("@keyframes compaction-text-breathe {");
+    expect(css).toContain(
+      "animation: compaction-text-breathe 1.8s ease-in-out infinite;"
+    );
     expect(css).toContain("color: var(--warning);");
+    // 减少动效块里不得出现位移（位移会让晕动用户不适）；只保留透明度呼吸，
+    // 否则整行完全静止，用户会以为压缩卡死（2026-12-27 反馈）。
+    const reduce = css.slice(
+      css.indexOf(
+        "@media (prefers-reduced-motion: reduce) {\n  .compaction-progress-slide"
+      )
+    );
+    expect(reduce).not.toBe("");
+    const block = reduce.slice(0, reduce.indexOf("}\n}") + 3);
+    expect(block).not.toContain("translateX");
+    expect(block).toContain("compaction-text-breathe");
   });
 });

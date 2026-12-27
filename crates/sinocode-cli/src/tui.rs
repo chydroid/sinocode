@@ -479,6 +479,10 @@ struct ChatCacheKey {
     /// 空闲态手动压缩在途：压缩状态行/spinner 由它决定，漏列会让
     /// `/compact` 后对话区不出现「压缩上下文中」动画行。
     compact_inflight: bool,
+    /// 上下文压缩在途（自动压缩 / 手动摘要都算）：状态行徽标改报
+    /// 「压缩上下文中」并让 spinner 继续转，漏列会让压缩期间的状态行
+    /// 冻结在上一帧（用户看到「静止」的根因之一）。
+    compaction_inflight: bool,
     status: AppStatus,
     /// 本轮定格摘要：(耗时秒, 输入, 输出, 是否成功, 文案, 工具数, 失败数,
     /// 改动文件数, 新增行, 删除行, 待办完成, 待办总数)。
@@ -929,6 +933,16 @@ pub struct App {
     /// 因此压缩在途时按「生成中」处理——新输入进 follow-up 队列，等压缩结果
     /// 落地（成功/无需压缩/失败）后再由 `drain_follow_up` 提交。
     compact_inflight: bool,
+    /// 上下文压缩在途（自动压缩 / 手动摘要都算）——**在途状态**，不是完成通知。
+    ///
+    /// 自动压缩发生在轮内（`is_generating` 为真），不能复用 `compact_inflight`
+    /// （后者会挡新输入）。它只驱动状态行：徽标改报「压缩上下文中」+ braille
+    /// spinner，并进 `ChatCacheKey`，帧号推进才能转起来。
+    /// 清零点：CompactionNotice / InferenceStarted / MessagesSynced /
+    /// InferenceError / ManualCompactDone / ManualCompactFinished /
+    /// stop_generation / clear_screen / SessionLoaded——缺一个就会留下永久
+    /// 转圈（压缩后没有下一轮推理时尤其明显）。
+    compaction_inflight: bool,
     /// 是否 Plan 模式
     plan_mode: bool,
     /// 右侧面板
@@ -1732,6 +1746,7 @@ impl App {
             pending_auto_title: None,
             auto_title_inflight: false,
             compact_inflight: false,
+            compaction_inflight: false,
             plan_mode,
             side_panel: SidePanel::Hidden,
             session_id: None,
@@ -1824,6 +1839,7 @@ impl App {
                     output_len: 0,
                     is_generating: false,
                     compact_inflight: false,
+                    compaction_inflight: false,
                     status: AppStatus::Idle,
                     turn_summary: None,
                     queued: (0, 0),
@@ -3052,6 +3068,8 @@ impl App {
         self.abort_inference_task();
         self.is_generating = false;
         self.reply_in_flight = false;
+        // 用户中止本轮：压缩已随任务一起取消，状态行不能继续转。
+        self.compaction_inflight = false;
         self.status = AppStatus::Idle;
         // 取消后引擎不会再回投任何异步结果，在飞清单必须一并清空，否则下一轮
         // InferenceComplete 仍按「在飞」挂起，界面再次卡在 WaitingAsync。
@@ -4645,6 +4663,7 @@ impl App {
             output_len: self.current_output.len(),
             is_generating: self.is_generating,
             compact_inflight: self.compact_inflight,
+            compaction_inflight: self.compaction_inflight,
             status: self.status,
             turn_summary: self.turn_summary.as_ref().map(|s| {
                 (
@@ -6416,6 +6435,8 @@ impl App {
         // 插话回显属于本端展示，清屏后不该继续挂在新对话上
         self.interjections.clear();
         self.reply_in_flight = false;
+        // 清屏/换会话：压缩状态行属于旧对话的进行中状态，必须一起撤。
+        self.compaction_inflight = false;
         self.current_output.clear();
         self.tool_calls.clear();
         self.focused_card = None;
@@ -6450,6 +6471,8 @@ impl App {
         match event {
             AppEvent::InferenceStarted => {
                 self.reply_in_flight = true;
+                // 压缩已结束（core 压缩完紧接着进入下一轮推理）：撤掉压缩状态行。
+                self.compaction_inflight = false;
                 // 一轮内出现工具调用后，status 会停在 ToolCalling；下一次推理
                 // 开始（模型继续生成 token）时必须复位回 Generating，否则实时
                 // 状态行与底栏会一直误报「工具执行中」。子代理批次仍在飞时
@@ -6810,6 +6833,8 @@ impl App {
             }
             AppEvent::MessagesSynced(mut msgs) => {
                 self.reply_in_flight = false;
+                // 本轮引擎已收口：压缩不可能还在飞，兜底撤掉压缩状态行。
+                self.compaction_inflight = false;
                 // 权威历史就位＝本轮引擎已收口（`MessagesSynced` 只在 run_turn
                 // 返回后发一次，异步收尾/放弃都发生在这之前）。若在飞清单仍有
                 // 条目，只能是完成事件丢失或 call_id 失配：这里强制清空并收尾，
@@ -6882,10 +6907,23 @@ impl App {
             AppEvent::CompactionNotice(text) => {
                 // 压缩提示独立保存：MessagesSynced 会整体替换 messages，放那里
                 // 会被冲掉。渲染层把它插在归档段与实时段之间（压缩发生的时点）。
+                // 压缩已完成 → 撤掉「⟳ 压缩上下文中」状态行（否则压缩后没有
+                // 下一轮推理时会留下永久转圈）。
+                self.compaction_inflight = false;
                 self.compaction_notices.push(text);
             }
             AppEvent::CommandNotice(text) => {
-                self.push_notice(&text);
+                // 压缩进度是**在途状态**，不是完成通知：core 在压缩开始时发
+                // `Warning("正在压缩上下文...")`，旧实现把它当系统通知落进对话区，
+                // 得到一条永远静止的「[系统] 正在压缩上下文...」——压缩结束后还
+                // 留在历史里。这里只置状态位，交给 `live_status_row` 画成
+                // 「⟳ 压缩上下文中 ⠋」动画行（帧号推进即重绘）。
+                if text.starts_with("正在压缩上下文") {
+                    self.compaction_inflight = true;
+                    self.follow_to_bottom();
+                } else {
+                    self.push_notice(&text);
+                }
             }
             AppEvent::DshRuntimeReloaded {
                 notice,
@@ -6907,6 +6945,7 @@ impl App {
                 after,
                 snapshot,
             } => {
+                self.compaction_inflight = false;
                 // 手动压缩（空闲路径）收口：与引擎压缩 Keep 同一形状——
                 // 旧前缀进归档（上滚可见），权威历史整体替换，压缩提示落
                 // compaction_notices（不随 messages 替换丢失）。
@@ -6937,6 +6976,8 @@ impl App {
                 // 压缩未落地（无需压缩 / Hook 拒绝 / LLM 失败）：历史保持不变，
                 // 但必须解除在途标记，让排队的 follow-up 能继续提交。
                 self.compact_inflight = false;
+                // 手动压缩的进度警告同样置了压缩在途位，这里一并撤掉。
+                self.compaction_inflight = false;
                 if !text.is_empty() {
                     self.push_notice(&text);
                 }
@@ -7052,6 +7093,8 @@ impl App {
                 // 插话回显同理：跨会话残留会让用户在新会话里看到自己没说过的话
                 self.interjections.clear();
                 self.reply_in_flight = false;
+                // 压缩在途状态属于旧会话的进行中动作，不能带进新会话
+                self.compaction_inflight = false;
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
                 self.task_steps.clear();
                 self.task_current = 0;
@@ -7225,6 +7268,8 @@ impl App {
                 self.follow_to_bottom();
             }
             AppEvent::InferenceError(err) => {
+                // 推理出错＝本轮终止，压缩状态行必须一起撤（否则永久转圈）。
+                self.compaction_inflight = false;
                 // 推理出错＝本轮引擎已终止，后台异步任务不会再回填完成事件
                 // （apply_async_completion 随 AgentLoop 一起收尾）。在飞清单不清
                 // 会永久残留：WaitingAsync 状态与「等待子代理返回结果」提示卡住，
@@ -8893,7 +8938,9 @@ pub async fn run_tui(
         // 主循环会一直停在 `dirty=false` 的空转分支，spinner 帧永远不变——
         // 用户看到的仍是静止的「●」，误以为卡死。80ms 与 spinner.rs 同周期，
         // 既看得见动画又不至于每帧都重建对话文档（签名只在帧号变时才变）。
-        if app.is_generating || app.compact_inflight {
+        // `compaction_inflight` 必须同列：压缩在途（自动压缩结束到下一轮推理之间的
+        // 间隙、或手动摘要）若只靠 is_generating 推帧，状态行会停在同一帧上不动。
+        if app.is_generating || app.compact_inflight || app.compaction_inflight {
             let now = std::time::Instant::now();
             let elapsed_ms = now.duration_since(app.animation_clock).as_millis();
             if elapsed_ms >= 80 {
