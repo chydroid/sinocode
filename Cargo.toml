@@ -30,7 +30,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.698"
+version = "1.0.699"
 edition = "2021"
 authors = ["SinoCode Team"]
 license = "Apache-2.0"
@@ -218,10 +218,32 @@ sinocode-evals = { path = "crates/sinocode-evals" }
 # 补丁文件：third_party/wecom-aibot-rust-sdk-patched/SinoCode-PATCH.diff。
 # 摘除条件：上游发布使用 reqwest 0.12+（或可关闭 default features）的版本后，
 # 删除本条目与该目录。
+#
+# =============================================================================
+# 依赖补丁：tauri-plugin-notification 的 zbus 5 → 6.9（RUSTSEC-2026-0724）
+# =============================================================================
+# 审计根因：RUSTSEC-2026-0724（2026-12-26 披露，中危 5.5，D-Bus DoS）——zbus
+# ≤5.19.0 收到带未知 header field code 的消息即停止读连接，本机任意用户可让
+# 进程从总线掉线。修复版仅 zbus >= 6.9.0，5.x 无 backport release（上游
+# z-galaxy/zbus#2264 仍 open）。tauri-plugin-notification 2.8.1（crates.io 最新）
+# 固定 zbus ^5，notify-rust ^4.18 的可选 zbus ^6 feature 不可达（插件自身仍
+# 直接依赖 zbus ^5），无法用 cargo update 兼容升级消除。
+# 补丁内容：vendor 2.8.1 并整体套用上游未发布 PR tauri-apps/plugins-workspace#3792
+# （head b5658b33）：Linux/BSD 分支 desktop.rs 迁 zbus 6 async API（经
+# tauri::async_runtime::block_on 驱动），notify-rust 4.18→4.19（其 zbus ^6）。
+# 与上游 PR 的唯一差异：zbus 下限写 6.9（PR 写 6.2 早于 advisory 发布，6.2..6.8
+# 仍在漏洞范围内）。除 desktop.rs / Cargo.toml(.orig) 外全部文件与 2.8.1 逐字节
+# 一致（已哈希比对）。顺带消除 zvariant / zvariant_derive / zbus_names 3 条
+# unmaintained warning（RUSTSEC-2026-0370/0371/0372）。
+# 补丁文件：third_party/tauri-plugin-notification-patched/SinoCode-PATCH.diff。
+# 摘除条件：上游合并 #3792 并发布 zbus >= 6.9 的 tauri-plugin-notification
+# 版本后，删除本条目与 third_party/tauri-plugin-notification-patched，并把
+# gui/src-tauri/Cargo.toml 的依赖升回该版本。
 [patch.crates-io]
 tao = { path = "third_party/tao-patched" }
 dingtalk-stream = { path = "third_party/dingtalk-stream-patched" }
 wecom-aibot-rust-sdk = { path = "third_party/wecom-aibot-rust-sdk-patched" }
+tauri-plugin-notification = { path = "third_party/tauri-plugin-notification-patched" }
 
 # =============================================================================
 # 全局 Profile 配置

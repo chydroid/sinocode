@@ -1932,9 +1932,9 @@ pub(crate) async fn set_auto_select_models(
 /// 1) 本窗口已打开 → 返回 SAME_PROCESS，前端 toast "本项目已经在当前窗口打开"
 /// 2) 其他窗口已打开 → SetForegroundWindow 拉到前台，返回 FOCUSED
 /// 3) 没任何窗口打开 → spawn 新进程 --project-root PATH
-/// Windows verbatim 前缀剥离：`\\?\C:\…` → `C:\…`；UNC 形式 `\\?\UNC\…`
-/// 必须还原成 `\\…`，直接剥 `\\?\` 会得到畸形的 `\UNC\…`（落盘/传参会失败）。
-/// 纯函数便于回归测试（非 Windows 路径原样透传）。
+///    Windows verbatim 前缀剥离：`\\?\C:\…` → `C:\…`；UNC 形式 `\\?\UNC\…`
+///    必须还原成 `\\…`，直接剥 `\\?\` 会得到畸形的 `\UNC\…`（落盘/传参会失败）。
+///    纯函数便于回归测试（非 Windows 路径原样透传）。
 fn strip_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{}", rest)

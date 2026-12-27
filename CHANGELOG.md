@@ -1,3 +1,53 @@
+## [1.0.699] — 2026-12-28
+
+### 修复：RUSTSEC-2026-0724 供应链漏洞（v1.0.698 CI Security Audit 红的根因）
+
+- **根因**：RUSTSEC-2026-0724（2026-12-26 披露，CVSS 5.5 中危，D-Bus DoS）——
+  zbus ≤5.19.0 收到带未知 header field code 的消息即停止读连接，dbus-broker /
+  新版 dbus-daemon 会转发这类字段，本机任意用户可让进程从 D-Bus 掉线。
+  引入链 `sinocode-gui → tauri-plugin-notification 2.8.0 → zbus 5.19.0`
+  （Linux/BSD target-only）。修复版仅 zbus >=6.9.0，5.x 无 backport release；
+  上游插件 2.8.1（crates.io 最新）仍固定 `zbus ^5`，迁移 PR
+  tauri-apps/plugins-workspace#3792 open 未发版——`cargo update` 无法兼容消除。
+  与 v1.0.698 的代码改动无关（该版本未动依赖；advisory 披露晚于其 CI 基线）。
+- **修复**（按 SECURITY.md §4.1 既有 `third_party/` 补丁模式）：vendor
+  `tauri-plugin-notification 2.8.1` 至 `third_party/tauri-plugin-notification-patched/`，
+  整体套用上游 PR #3792（head b5658b33）：Linux/BSD 分支 desktop.rs 迁 zbus 6
+  async API（`tauri::async_runtime::block_on` 驱动、`MessageStream` 订阅、
+  `close()` 按运行时形态分派防 runtime-in-runtime panic），依赖 zbus 5→6.9
+  （default-rt）、notify-rust 4.18→4.19，新增 futures-util / tokio(rt-multi-thread)
+  （均 Linux/BSD target-only）。**与上游 PR 唯一差异**：zbus 下限收紧到 6.9
+  （PR 写 6.2 早于 advisory 发布，6.2..6.8 仍在漏洞范围）。其余文件与 crates.io
+  2.8.1 逐字节一致（哈希比对）。根 Cargo.toml `[patch.crates-io]` 接线并写明
+  摘除条件；gui 依赖声明 2.8→2.8.1 对齐补丁版本；锁文件收敛后移除
+  zvariant / zvariant_derive / zbus_names / async-io 家族等 17 个旧 crate。
+  `cargo audit`：**0 vulnerabilities / 10 warnings**（原 1 vulnerability /
+  13 warnings，顺带消除 RUSTSEC-2026-0370/0371/0372 三条 unmaintained）。
+- **附带**：修复 sinocode-gui 4 处既有 clippy 告警（`unwrap_or_default` 化
+  match、doc 列表缩进、`format!("{e}")`→`e.to_string()`、测试里
+  `&[x.clone()]`→`std::slice::from_ref`）。CI clippy job 排除 sinocode-gui，
+  这些告警只在本地全 workspace `-D warnings` 口径下暴露；均为等价改写，
+  无行为变化。
+- **附带**：修复 `publish.ps1` rustfmt 门禁两处假阳性（`scripts/publish.ps1`）：
+  ① 硬编码 `--edition 2021` 会把 edition 2024 crate（本次 vendor 的
+  tauri-plugin-notification、既有 dingtalk-stream）的 let chains 报成解析错误，
+  改为从该文件所属 crate 的 `Cargo.toml` 读取 edition；② `third_party/` vendor
+  目录按先例保持上游源码逐字节一致（tao/dingtalk/wecom 均如此，CI `cargo fmt`
+  只走 workspace 成员、不遍历 patch.crates-io vendor），从「本次改动行」检查
+  中排除，避免门禁逼迫改写 vendor 代码破坏与上游的可比对性。
+- **验证**：Windows `cargo check -p sinocode-gui` / `cargo test -p sinocode-gui`
+  （199 通过）；WSL Ubuntu Linux cfg（改动主战场，CI clippy 排除 GUI 故必须
+  本机 Linux 验证）`cargo clippy -p tauri-plugin-notification --locked --
+  -D warnings` 零告警、补丁 crate 内嵌单测 6/6 通过（含 zbus 6 信号路径两例；
+  doctest 1 例失败系上游发布包 exclude `test/tauri.conf.json` 的固有情况，
+  与补丁无关）。完整序列全绿：`preflight.ps1` 12 项（含 Linux cfg clippy /
+  extension-wasm / 接线契约 / 文档链接 / 体积棘轮）、`cargo fmt --all --check`、
+  `cargo check --workspace --all-targets`、`cargo clippy --workspace
+  --all-targets -- -D warnings`、extension-wasm clippy、`cargo test --workspace`、
+  extension-wasm 测试、`mcp_conformance`、`check-wiring.ps1`、
+  `cargo metadata --locked`、GUI typecheck + vitest + Playwright e2e。
+  SECURITY.md §4.1 基线同步更新（13→10 warnings）。
+
 ## [1.0.698] — 2026-12-27
 
 ### 修复：引擎自愈/后台任务提醒类 user 消息被渲染成用户输入（v1.0.697 同根因残留面）

@@ -749,7 +749,7 @@ mod tests {
 
         // 移出环境变量与项目级作用域后，读取值应还原
         drop(_env);
-        let restored = SinoCodeConfig::try_load_merged_from_paths(&[user_path.clone()])
+        let restored = SinoCodeConfig::try_load_merged_from_paths(std::slice::from_ref(&user_path))
             .expect("移出作用域后读取用户级");
         assert_eq!(
             restored.general.default_model,

@@ -968,12 +968,12 @@ fn rewind_truncate_len(
         .filter(|m| m.role != "system")
         .collect();
     let keep_len = if before_round_user {
-        match cleaned.iter().rposition(|m| {
-            m.role == "user" && !sinocode_core::agent::is_agent_injected_user_message(m)
-        }) {
-            Some(pos) => pos,
-            None => 0,
-        }
+        cleaned
+            .iter()
+            .rposition(|m| {
+                m.role == "user" && !sinocode_core::agent::is_agent_injected_user_message(m)
+            })
+            .unwrap_or_default()
     } else {
         cleaned.len()
     };

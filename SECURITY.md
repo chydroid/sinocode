@@ -51,7 +51,7 @@
 - `unmaintained` / `unsound` / `yanked` 属于 warning，`audit-check` 不会因它们
   失败，但维护者仍需逐条确认并在本节留档。
 
-截至本仓库当前锁文件：vulnerabilities = 0，warning = 13。能通过兼容升级消除的问题一律
+截至本仓库当前锁文件：vulnerabilities = 0，warning = 10。能通过兼容升级消除的问题一律
 升级（该版本：rusqlite 0.32→0.43 修 SQLite CVE、tract 0.21→0.22 修整数溢出、
 锁定 h2 0.4.21；serde/serde_core/serde_derive 1.0.229→1.0.230 消除 3 条 yanked
 warning，即 v1.0.681 CI「16 warnings」与本文档基线 13 的差值）；上游固定旧依赖且
@@ -59,13 +59,20 @@ warning，即 v1.0.681 CI「16 warnings」与本文档基线 13 的差值）；�
 写明摘除条件（如
 `wecom-aibot-rust-sdk` 的 reqwest 0.11→0.12，消除无修复版本的 h2 0.3）。
 
-剩余 13 条 warning 来自直接/间接依赖，暂不阻塞发布：
+v1.0.699：RUSTSEC-2026-0724（zbus ≤5.19.0 D-Bus DoS，修复版仅 >=6.9.0，5.x 无
+backport release）经 tauri-plugin-notification 2.8.x 的 `zbus ^5` 引入。上游迁移
+PR（plugins-workspace#3792）未发版，按同一模式 vendor
+`third_party/tauri-plugin-notification-patched`（套用该 PR，zbus 下限收紧到 6.9、
+notify-rust 4.18→4.19），顺带消除 zvariant / zvariant_derive / zbus_names 3 条
+unmaintained warning（RUSTSEC-2026-0370/0371/0372），基线 13 → 10。
+
+剩余 10 条 warning 来自直接/间接依赖，暂不阻塞发布：
 
 | 依赖 | 来源 | 现状 |
 | --- | --- | --- |
 | `lru 0.12.5`（2 条 unsound） | ratatui 0.29 → lru | 修复需 ratatui 0.30 大版本升级，影响 CLI 渲染层，另行立项 |
 | `glib 0.18.5`（unsound） | Linux GTK 栈（tauri） | 仅 Linux 构建；修复需 GTK 0.20 链整体升级 |
-| `chrono`、`paste`、`proc-macro-error`、`rustls-pemfile`、`unsafe-libyaml`、`anymap2`、`number_prefix`、`zbus_names`、`zvariant`、`zvariant_derive` | 各直接/间接依赖 | unmaintained，暂无可用替代版本；无已知可利用路径 |
+| `chrono`、`paste`、`proc-macro-error`、`rustls-pemfile`、`unsafe-libyaml`、`anymap2`、`number_prefix` | 各直接/间接依赖 | unmaintained，暂无可用替代版本；无已知可利用路径 |
 
 ## 5. 已知限制（不构成承诺）
 

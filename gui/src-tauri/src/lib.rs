@@ -1177,7 +1177,7 @@ Start-Sleep -Milliseconds 300
                                                 tracing::warn!("渠道定时任务执行失败: {e}");
                                                 (
                                                     sinocode_core::scheduler::DeliveryOutcome::Failed,
-                                                    Some(format!("{e}")),
+                                                    Some(e.to_string()),
                                                 )
                                             }
                                         };

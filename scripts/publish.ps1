@@ -191,15 +191,31 @@ if ($SkipChecks) {
   # rustfmt 对不存在的路径会报错，但删除本身没有「未格式化代码」可言。
   # Test-OwnPath：指定 -OnlyPaths 时不去检别人未提交的 .rs（那是对方的格式问题，
   # 不该让本次发布背锅，也不要在别人的文件上动格式）。
+  # third_party/ vendor 目录保持上游源码逐字节一致（本地补丁最小化、可对照上游
+  # 哈希核验），不按本仓 rustfmt 口径改写；CI 的 cargo fmt 只走 workspace 成员，
+  # 不遍历 patch.crates-io 的 vendor 目录（tao/dingtalk/wecom 三个先例同此）。
   $changedRs = @(Get-ChangedPaths | Where-Object {
-      (Test-OwnPath $_) -and $_ -like '*.rs' -and (Test-Path -LiteralPath $_ -PathType Leaf)
+      (Test-OwnPath $_) -and $_ -like '*.rs' -and $_ -notmatch '^third_party/' -and (Test-Path -LiteralPath $_ -PathType Leaf)
     })
   if ($changedRs.Count -eq 0) {
     Ok "无改动的 .rs 文件，跳过 rustfmt 检查"
   } else {
     $fmtIssues = @()
     foreach ($f in $changedRs) {
-      $out = & rustfmt --edition 2021 --check $f 2>&1
+      # edition 必须取该文件所属 crate 的 Cargo.toml：edition 2024 的 vendor/成员
+      # 用 let chains，硬编码 --edition 2021 会把合法代码报成解析错误（假阳性）。
+      $edition = '2021'
+      $dir = Split-Path -Parent (Resolve-Path -LiteralPath $f)
+      while ($dir -and -not (Test-Path (Join-Path $dir 'Cargo.toml'))) {
+        $parent = Split-Path -Parent $dir
+        if ($parent -eq $dir) { break }
+        $dir = $parent
+      }
+      if ($dir -and (Test-Path (Join-Path $dir 'Cargo.toml'))) {
+        $m = Select-String -LiteralPath (Join-Path $dir 'Cargo.toml') -Pattern '^\s*edition\s*=\s*"(\d+)"' | Select-Object -First 1
+        if ($m) { $edition = $m.Matches[0].Groups[1].Value }
+      }
+      $out = & rustfmt --edition $edition --check $f 2>&1
       if ($LASTEXITCODE -eq 0) { continue }
 
       # 未跟踪的新文件：整份都必须合规
