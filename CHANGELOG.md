@@ -1,3 +1,43 @@
+## [1.0.696] — 2026-12-27
+
+修复 TUI 用户报告的「v1.0.695 自动安装失败（下载失败（已尝试 4 次）:
+error sending request …exe.zip），退出重进后又成功」。
+
+### 根因
+
+- **下载重试退避过短，一次 CDN 瞬断烧完全部预算**：CLI `updater.rs` 与
+  GUI `update.rs` 的下载循环 4 次尝试仅 0.5s/1s/1.5s 线性退避，约 3 秒内
+  用完重试预算。GitHub release 下载走 CDN 重定向，代理切换/DNS 抖动/CDN
+  节点短暂 RST 往往持续数秒到数十秒，于是首周期直接报「已尝试 4 次」。
+  用户重进成功是因为断点续传缓存仍在 + 网络已恢复——不是安装逻辑坏了。
+- **失败提示无去重会刷屏**：TUI `UpdateInstallFailed` 与 REPL
+  `InstallFailed` 每个 25 分钟周期都推同一条失败 toast；持续断网时用户
+  每周期看到一条一模一样的报错（`UpdateCheckFailed` 有首次去重，
+  InstallFailed 没有）。
+
+### 修复
+
+- **两端统一指数退避**：新增 `download_retry_backoff(attempt)`（2s → 4s →
+  8s，封顶 30s），CLI/GUI 下载循环共用同一口径。重试窗口拉长到约 14s +
+  各次建连耗时（建连超时 30s），覆盖常见瞬断；封顶避免慢网下无限等。
+- **失败提示按 (版本, 原因) 去重**：TUI 新增 `update_install_failure`
+  快照、REPL 新增 `install_failure_notified` 局部快照——同版本同原因
+  重报不再刷 toast；版本或原因变化仍重新提示；`UpdateInstalled` /
+  `Installed` 到达时快照作废（装好后再次失败要重新可见）。底栏
+  「可用」提示每次重报仍刷新，不受去重影响。
+
+### 验证
+
+- 新增测试：CLI/GUI 退避函数单测（2s/4s/8s/16s/封顶 30s、u32::MAX 不溢出）；
+  TUI `update_install_failed_same_version_reason_is_deduped`（重报去重、
+  原因/版本变化重新提示、装好后快照作废）。
+- `cargo test -p sinocode-cli --bin sinocode` 848 passed（基线 846+2）；
+  `cargo test -p sinocode-gui --lib` 199 passed（基线 198+1）；
+  `cargo test --workspace`、`-p sinocode-plugins --features extension-wasm`、
+  `-p sinocode-tools --test mcp_conformance` 全绿；
+  `cargo fmt --all -- --check`、`check-wiring.ps1`（226 条契约 + 零引用
+  棘轮 28/28）、`preflight.ps1` 12 项全绿（含 WSL Linux cfg clippy）。
+
 ## [1.0.695] — 2026-12-27
 
 修复「升级要重启两次」：691 自动下载了 692 之后远端又发布 693，用户重启只能

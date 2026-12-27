@@ -1056,6 +1056,9 @@ pub struct App {
     /// 「已装 · 重启可应用」。优先级高于 `update_notice`（装好了就不再提示
     /// 仅「可用」）。`UpdateInstalled` 事件置位，一次安装后常驻到重启。
     update_installed: Option<String>,
+    /// 最近一次已提示过的安装失败 (版本, 原因)：同版本同原因的重报不再刷
+    /// toast（持续断网时每个周期都失败）；版本或原因变化时重新提示。
+    update_install_failure: Option<(String, String)>,
 
     // ── 任务清单（todo_write）展示快照 ──
     /// 由 core 的 `AgentStreamEvent::TaskSteps` 回灌的只读快照：
@@ -1777,6 +1780,7 @@ impl App {
             status_flash_expires_at: None,
             update_notice: None,
             update_installed: None,
+            update_install_failure: None,
             task_steps: Vec::new(),
             task_current: 0,
             goal_condition: None,
@@ -6954,6 +6958,7 @@ impl App {
                         self.update_installed.as_deref() != Some(version.as_str());
                     self.update_installed = Some(version.clone());
                     self.update_notice = None; // 已装就不再提示「仅可用」
+                    self.update_install_failure = None; // 装好后失败快照作废
                     if version_changed {
                         self.push_notice(&format!("SinoCode v{version} 已装，重启可应用"));
                     }
@@ -6963,10 +6968,18 @@ impl App {
                 // 自动安装失败：底栏保留「可用」提示，toast 给失败原因 + 手动更新入口。
                 // 下个周期（25 分钟）自动重试；用户也可自行从 release 页下载安装。
                 if version.trim_start_matches('v') != env!("CARGO_PKG_VERSION") {
+                    // 同版本+同原因的重报去重：持续断网时每个周期都会失败，
+                    // 不能每 25 分钟刷一条一模一样的失败提示（口径对齐
+                    // UpdateCheckFailed 的首次一次性提示）；原因变化仍要可见。
+                    let failure_changed = self.update_install_failure.as_ref()
+                        != Some(&(version.clone(), reason.clone()));
                     self.update_notice = Some(version.clone());
-                    self.push_notice(&format!(
-                        "SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://github.com/chydroid/sinocode/releases"
-                    ));
+                    self.update_install_failure = Some((version.clone(), reason.clone()));
+                    if failure_changed {
+                        self.push_notice(&format!(
+                            "SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://github.com/chydroid/sinocode/releases"
+                        ));
+                    }
                 }
             }
             AppEvent::UpdateCheckFailed { reason } => {

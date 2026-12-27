@@ -294,11 +294,15 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
             let mut check_failure_notified = false;
             // 已提示过的「已装」版本（同版本重报去重；更高版本到达时重新提示）
             let mut installed_version: Option<String> = None;
+            // 已提示过的安装失败 (版本, 原因)：持续断网时每个周期都失败，
+            // 同版本同原因不再重复刷屏；原因/版本变化仍要可见。
+            let mut install_failure_notified: Option<(String, String)> = None;
             loop {
                 match check_and_auto_install(&current_version).await {
                     Ok(Some(AutoInstallOutcome::Installed { version })) => {
                         // staging 多版本并存，apply 取最高：装好后继续周期检查，
                         // 远端再发新版时补下最新包，一次重启直达最新版。
+                        install_failure_notified = None;
                         if installed_version.as_deref() != Some(version.as_str()) {
                             installed_version = Some(version.clone());
                             if let Ok(mut v) = notes.lock() {
@@ -307,10 +311,15 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                         }
                     }
                     Ok(Some(AutoInstallOutcome::InstallFailed { version, reason })) => {
-                        if let Ok(mut v) = notes.lock() {
-                            v.push(format!(
-                                "⚠ SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://github.com/chydroid/sinocode/releases"
-                            ));
+                        if install_failure_notified.as_ref()
+                            != Some(&(version.clone(), reason.clone()))
+                        {
+                            install_failure_notified = Some((version.clone(), reason.clone()));
+                            if let Ok(mut v) = notes.lock() {
+                                v.push(format!(
+                                    "⚠ SinoCode v{version} 自动安装失败（{reason}）。可手动更新：https://github.com/chydroid/sinocode/releases"
+                                ));
+                            }
                         }
                         // 安装失败下个周期（25 分钟）自动重试
                     }

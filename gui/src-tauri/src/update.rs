@@ -622,6 +622,18 @@ async fn verify_downloaded_sha256(
 
 /// 单次下载最多尝试次数（断点续传 + 断流/瞬时网络错误自动重试）
 const DOWNLOAD_MAX_ATTEMPTS: u32 = 4;
+
+/// 重试退避：指数增长（2s → 4s → 8s），封顶 30s，与 CLI updater 口径一致。
+///
+/// 旧实现 0.5s/1s/1.5s 线性退避：GitHub release 下载走 CDN 重定向，网络瞬断
+/// （代理切换、DNS 抖动、CDN 节点短暂 RST）往往持续数秒到数十秒，4 次尝试
+/// 在约 3 秒内烧完全部预算，一次瞬断就报「已尝试 4 次」失败。指数退避把
+/// 重试窗口拉长到约 14s + 各次建连耗时，覆盖常见瞬断；封顶避免慢网下无限等。
+fn download_retry_backoff(attempt: u32) -> Duration {
+    let exp = attempt.saturating_sub(2).min(5);
+    Duration::from_secs((2u64 << exp).min(30))
+}
+
 /// 建连超时（不限制整个请求总时长：旧实现 `.timeout(30s)` 覆盖响应体读取，
 /// 安装包 15MB+ 稍慢就会被中途掐断，表现为 `error decoding response body`）
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -669,8 +681,7 @@ pub async fn download_to_file(
 
     for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
         if attempt > 1 {
-            // 线性退避：给瞬时断网/限流一点恢复时间
-            tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt - 1))).await;
+            tokio::time::sleep(download_retry_backoff(attempt)).await;
         }
 
         // .part 已存在：上次中断留下的部分数据，尝试 Range 续传。
@@ -1552,6 +1563,19 @@ pub fn update_clear_failed() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归（2026-12-27）：与 CLI updater 同口径的指数退避（2s→4s→8s，
+    /// 封顶 30s）。旧线性退避 0.5s/1s/1.5s 约 3s 烧完 4 次预算，CDN 一次
+    /// 数秒级瞬断就报「已尝试 4 次」下载失败。
+    #[test]
+    fn test_download_retry_backoff_exponential_with_cap() {
+        assert_eq!(download_retry_backoff(2), Duration::from_secs(2));
+        assert_eq!(download_retry_backoff(3), Duration::from_secs(4));
+        assert_eq!(download_retry_backoff(4), Duration::from_secs(8));
+        assert_eq!(download_retry_backoff(5), Duration::from_secs(16));
+        assert_eq!(download_retry_backoff(6), Duration::from_secs(30));
+        assert_eq!(download_retry_backoff(u32::MAX), Duration::from_secs(30));
+    }
 
     fn sample_pending() -> UpdatePending {
         UpdatePending {

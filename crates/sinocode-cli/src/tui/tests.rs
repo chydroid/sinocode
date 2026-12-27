@@ -5935,6 +5935,62 @@ fn update_install_failed_sets_available_notice() {
     assert!(app.update_installed.is_none(), "安装失败不应置「已装」");
 }
 
+/// 回归（2026-12-27）：持续断网时每个 25 分钟周期都会 InstallFailed，
+/// 同版本同原因不得每周期刷一条一样的失败 toast；原因/版本变化仍要可见；
+/// 装好后失败快照作废，之后同版本失败重新可见。
+#[test]
+fn update_install_failed_same_version_reason_is_deduped() {
+    let mut app = test_app();
+    app.handle_app_event(AppEvent::UpdateInstallFailed {
+        version: "9.9.9".to_string(),
+        reason: "下载失败（已尝试 4 次）".to_string(),
+    });
+    let after_first = app.messages.len();
+    assert_eq!(after_first, 1, "首次安装失败应推一条可见提示");
+
+    app.handle_app_event(AppEvent::UpdateInstallFailed {
+        version: "9.9.9".to_string(),
+        reason: "下载失败（已尝试 4 次）".to_string(),
+    });
+    assert_eq!(app.messages.len(), after_first, "同版本同原因重报不得刷屏");
+    assert_eq!(
+        app.update_notice.as_deref(),
+        Some("9.9.9"),
+        "重报仍应维持底栏「可用」提示"
+    );
+
+    app.handle_app_event(AppEvent::UpdateInstallFailed {
+        version: "9.9.9".to_string(),
+        reason: "SHA256 校验失败".to_string(),
+    });
+    assert!(app.messages.len() > after_first, "失败原因变化应重新提示");
+    let after_reason_change = app.messages.len();
+
+    app.handle_app_event(AppEvent::UpdateInstallFailed {
+        version: "9.9.10".to_string(),
+        reason: "SHA256 校验失败".to_string(),
+    });
+    assert!(
+        app.messages.len() > after_reason_change,
+        "失败版本变化应重新提示"
+    );
+
+    // 装好后失败快照作废：之后再失败（同版本同原因）也要重新可见
+    app.handle_app_event(AppEvent::UpdateInstalled {
+        version: "9.9.10".to_string(),
+    });
+    assert!(app.update_install_failure.is_none(), "装好后失败快照应清空");
+    let after_installed = app.messages.len();
+    app.handle_app_event(AppEvent::UpdateInstallFailed {
+        version: "9.9.10".to_string(),
+        reason: "SHA256 校验失败".to_string(),
+    });
+    assert!(
+        app.messages.len() > after_installed,
+        "装好后再次失败应重新提示（快照已作废）"
+    );
+}
+
 /// v1.0.685：检查失败（拿不到 release 列表）必须可见——推一条系统通知，
 /// 不置底栏版本号（没有可用版本，不能谎称「有新版」）。
 #[test]
