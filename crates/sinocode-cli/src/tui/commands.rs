@@ -411,6 +411,38 @@ impl App {
         self.push_notice("已开始新会话：下次 /save 会生成新的会话 ID。");
     }
 
+    /// `/rewind` 恢复检查点对话：整体换历史并失效所有按旧历史记账的状态。
+    ///
+    /// 旧压缩摘要/水位描述的是被回滚掉的对话，不清则下一轮把已回滚内容
+    /// 的摘要灌回引擎（模型「记得」已被撤销的对话）；与 /clear 同口径。
+    /// 单条思考展开/工具卡片按展示下标记账，整体换历史后全部失效。
+    pub(super) fn restore_conversation(&mut self, messages: Vec<ChatMessage>) {
+        self.messages = messages;
+        self.sig_memo.borrow_mut().valid = false;
+        self.archived_messages.clear();
+        self.pending_archived.clear();
+        self.compaction_notices.clear();
+        self.context_snapshot = None;
+        if let Ok(mut guard) = self.context_snapshot_store.try_write() {
+            *guard = None;
+        }
+        self.compaction_inflight = false;
+        self.compact_inflight = false;
+        self.expanded_thinking.clear();
+        self.local_commands.clear();
+        self.interjections.clear();
+        self.reply_in_flight = false;
+        self.task_steps.clear();
+        self.task_current = 0;
+        self.goal_condition = None;
+        self.goal_evaluations.clear();
+        self.rebuild_tool_cards_from_messages();
+        self.stream_tool_preview.clear();
+        self.current_output.clear();
+        self.current_thinking.clear();
+        self.follow_to_bottom();
+    }
+
     pub(super) fn reset_conversation_state(&mut self) {
         self.messages.clear();
         self.archived_messages.clear();
@@ -1061,17 +1093,28 @@ impl App {
 
     fn cmd_checkpoints(&mut self, tx: &mpsc::UnboundedSender<AppEvent>) {
         let root = self.executor.context().working_dir.clone();
+        let session_id = self.session_id.clone();
         spawn_notice(tx, async move {
             match sinocode_core::checkpoint::CheckpointManager::default_path(PathBuf::from(root)) {
-                Ok(manager) => format_checkpoints(&manager.list_checkpoints()),
+                Ok(manager) => {
+                    let all = manager.list_checkpoints();
+                    format_checkpoints(&session_scoped_checkpoints(&all, session_id.as_deref()))
+                }
                 Err(e) => format!("无法读取检查点：{e}"),
             }
         });
     }
 
     fn cmd_rewind(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
+        // 生成/压缩在途时拒绝：本轮收尾的 MessagesSynced / ManualCompactDone
+        // 会整体替换 messages，把刚恢复的历史覆盖回去（与 /clear 同口径）。
+        if self.is_generating || self.compact_inflight {
+            self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /rewind。");
+            return;
+        }
         let root = self.executor.context().working_dir.clone();
         let target = args.trim().to_string();
+        let session_id = self.session_id.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
             let manager = match sinocode_core::checkpoint::CheckpointManager::default_path(
@@ -1083,45 +1126,7 @@ impl App {
                     return;
                 }
             };
-            if target == "list" {
-                let _ = tx.send(AppEvent::CommandNotice(format_checkpoints(
-                    &manager.list_checkpoints(),
-                )));
-                return;
-            }
-            let result = if target.is_empty() || target == "last" {
-                manager.rewind_last().await
-            } else {
-                manager.rewind(&target).await
-            };
-            match result {
-                Ok(result) => {
-                    let mut notice = format!(
-                        "已回滚到检查点 {}：恢复 {} 个文件，删除 {} 个文件。",
-                        result.checkpoint_id,
-                        result.restored_files.len(),
-                        result.deleted_files.len()
-                    );
-                    if let Ok(checkpoint) = manager.get_checkpoint(&result.checkpoint_id).await {
-                        let restored: Vec<ChatMessage> = checkpoint
-                            .conversation_snapshot
-                            .iter()
-                            .filter_map(|value| {
-                                serde_json::from_value::<ChatMessage>(value.clone()).ok()
-                            })
-                            .collect();
-                        if !restored.is_empty() {
-                            notice
-                                .push_str(&format!("\n对话历史已恢复 {} 条消息。", restored.len()));
-                            let _ = tx.send(AppEvent::ConversationRestored { messages: restored });
-                        }
-                    }
-                    let _ = tx.send(AppEvent::CommandNotice(notice));
-                }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::CommandNotice(format!("回滚失败：{e}")));
-                }
-            }
+            rewind_in_session(&manager, &target, session_id.as_deref(), &tx).await;
         });
     }
 
@@ -3537,12 +3542,99 @@ fn render_tree_node(
     }
 }
 
-fn format_checkpoints(checkpoints: &[sinocode_core::checkpoint::CheckpointMeta]) -> String {
+/// `/rewind` 主体：只在本会话的检查点里解析目标，文件回滚成功后
+/// 用与引擎 MessagesSynced 相同的清洗口径恢复对话（system/fewshot/
+/// 注入包装不进展示与持久化域），快照损坏则只回滚文件不动对话。
+pub(super) async fn rewind_in_session(
+    manager: &sinocode_core::checkpoint::CheckpointManager,
+    target: &str,
+    session_id: Option<&str>,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) {
+    let all = manager.list_checkpoints();
+    let scoped = session_scoped_checkpoints(&all, session_id);
+    if target == "list" {
+        let _ = tx.send(AppEvent::CommandNotice(format_checkpoints(&scoped)));
+        return;
+    }
+    let target_id = if target.is_empty() || target == "last" {
+        scoped.last().map(|meta| meta.id.clone())
+    } else {
+        scoped
+            .iter()
+            .rev()
+            .find(|meta| meta.id == target || meta.id.starts_with(target))
+            .map(|meta| meta.id.clone())
+    };
+    let Some(target_id) = target_id else {
+        let message = if scoped.is_empty() {
+            "本会话暂无检查点可回滚（发送消息或执行写操作后会自动创建）。".to_string()
+        } else {
+            format!("未找到本会话的检查点「{target}」。用 /rewind list 查看可用检查点。")
+        };
+        let _ = tx.send(AppEvent::CommandNotice(message));
+        return;
+    };
+    match manager.rewind(&target_id).await {
+        Ok(result) => {
+            let mut notice = format!(
+                "已回滚到检查点 {}：恢复 {} 个文件，删除 {} 个文件。",
+                short_id(&result.checkpoint_id),
+                result.restored_files.len(),
+                result.deleted_files.len()
+            );
+            if let Ok(checkpoint) = manager.get_checkpoint(&result.checkpoint_id).await {
+                match sinocode_core::session_store::messages_from_persisted_values(
+                    checkpoint.conversation_snapshot.clone(),
+                ) {
+                    Ok(messages) => {
+                        let restored = super::engine_adapter::clean_engine_history(&messages);
+                        if !restored.is_empty() {
+                            notice
+                                .push_str(&format!("\n对话历史已恢复 {} 条消息。", restored.len()));
+                            let _ = tx.send(AppEvent::ConversationRestored { messages: restored });
+                        }
+                    }
+                    Err(e) => {
+                        notice.push_str(&format!(
+                            "\n检查点对话快照损坏（{e}），仅回滚文件、保留当前对话。"
+                        ));
+                    }
+                }
+            }
+            let _ = tx.send(AppEvent::CommandNotice(notice));
+        }
+        Err(e) => {
+            let _ = tx.send(AppEvent::CommandNotice(format!("回滚失败：{e}")));
+        }
+    }
+}
+
+/// 检查点按会话过滤（/checkpoints 与 /rewind 共用）。
+///
+/// 存储目录按项目 hash 共享，REPL/GUI/headless 的检查点都落在同一目录：
+/// 只认 meta.session_id 等于本会话的条目；当前无会话 ID（/new 之后尚未
+/// 保存）时退回 legacy（session_id=None）条目，与 core 轮次注册表的
+/// 会话过滤口径一致。返回保持索引序（最旧在前），rewind last 取尾项。
+pub(super) fn session_scoped_checkpoints(
+    checkpoints: &[sinocode_core::checkpoint::CheckpointMeta],
+    session_id: Option<&str>,
+) -> Vec<sinocode_core::checkpoint::CheckpointMeta> {
+    checkpoints
+        .iter()
+        .filter(|meta| meta.session_id.as_deref() == session_id)
+        .cloned()
+        .collect()
+}
+
+pub(super) fn format_checkpoints(
+    checkpoints: &[sinocode_core::checkpoint::CheckpointMeta],
+) -> String {
     if checkpoints.is_empty() {
-        return "暂无检查点（TUI 尚未启用自动检查点；CLI 的写操作会创建）。".to_string();
+        return "本会话暂无检查点（发送消息或执行写操作后会自动创建）。".to_string();
     }
     let mut s = format!("检查点（共 {} 个，最新在前）：\n", checkpoints.len());
-    for checkpoint in checkpoints.iter().take(20) {
+    for checkpoint in checkpoints.iter().rev().take(20) {
         let files = if checkpoint.affected_files.is_empty() {
             String::new()
         } else {

@@ -1,3 +1,73 @@
+## [1.0.701] — 2026-12-28
+
+### 修复：TUI 检查点生产端未接线 + /rewind 恢复污染与跨会话误回滚（第 35 轮全面审计）
+
+- **根因**（全面审计发现，详见 `docs/bug-audit-2026-12-28-r2.md`）：
+  - **BUG-A（高）TUI 从不创建检查点**：main.rs 的 TUI 分支（:969）在
+    `al.set_checkpoint_manager`（:1210）之前 return，TUI 的 executor
+    `checkpoint_callback` 恒 None（写前检查点失效）；TUI 每轮重建引擎，
+    `EngineTurnConfig` 无 checkpoint 字段、装配后不注入 callback，
+    `run_loop`/`impl_step` 的轮次/写前检查点同样恒不触发。但 `/rewind`、
+    `/checkpoints` 照读共享目录 `~/.sinocode/checkpoints/{project_hash}/`
+    （REPL/GUI/headless/TUI 共用）——用户以为回滚「TUI 本轮之前」，实际
+    回滚到**别端会话**的检查点：跨会话误恢复文件 + 整段替换对话历史。
+    `/checkpoints` 空列表文案「TUI 尚未启用自动检查点」把缺陷当成了特性。
+  - **BUG-B（中）/rewind 恢复不清洗装配层**：`cmd_rewind` 把快照裸
+    `from_value::<ChatMessage>` 逐条 `.ok()` 后直接塞进展示/持久化域。
+    写前检查点快照在 step_build_prompt **之后**创建，含 system/fewshot/
+    引擎注入/插话协议包装：fewshot 虚构示例渲染成真实对话、随 /save 落盘、
+    下一轮重复注入膨胀；插话包装显示成用户从未输入过的指令文本。GUI 同场景
+    已修（changes.rs `rewind_truncate_len`），TUI MessagesSynced 路径也有
+    同款过滤，cmd_rewind 是漏网之鱼。逐条 `.ok()` 还会在快照混入坏条目时
+    静默丢消息、拆散 assistant tool_calls 与 tool 结果的配对（下一轮 400）。
+- **修复**：
+  - 新增 `tui/checkpoint_setup.rs`：`create_checkpoint_callback`（初始化
+    失败 warn 降级，不阻断启动）+ `install_executor_checkpoint`。run_tui
+    装配 executor 写前回调 + App 引擎回调；`EngineTurnConfig` 新增
+    `checkpoint_callback`，`spawn_engine_turn` 在 build_engine 后
+    `agent.set_checkpoint_callback`；`switch_project_root` 切根重建
+    manager（存储按项目 hash 分目录，不重建会写进旧项目目录）。
+  - `/rewind` 主体收敛为 `rewind_in_session`：快照解析改
+    `messages_from_persisted_values`（全量 Result 保稳定 id，任一条损坏
+    → 只回滚文件、明确告知、不动当前对话）；恢复前经
+    `clean_engine_history`（从 MessagesSynced 分支抽出的单一实现，两路
+    共用：滤 system/fewshot/引擎注入，插话还原用户原话）。
+  - `/rewind` 与 `/checkpoints` 按 `meta.session_id` 过滤共享目录
+    （`session_scoped_checkpoints`，无会话 ID 退回 legacy 条目，与 core
+    轮次注册表口径一致）；`last`/前缀 ID 只在本会话条目里解析，显式指定
+    别端 ID 拒绝；生成/压缩在途时拒绝 `/rewind`（与 /clear 同口径，防
+    收尾事件覆盖刚恢复的历史）。
+  - `ConversationRestored` 收敛为 `restore_conversation`：补清
+    `context_snapshot`/回写槽/`compaction_inflight`/`compact_inflight`
+    （旧摘要描述的是被回滚掉的对话，不清则下一轮灌回引擎）。
+  - `/checkpoints` 列表改真正实现「最新在前」（原文案与 `.take(20)` 实现
+    相反）；空列表文案不再宣称未启用。
+  - 体积棘轮：装配代码使 tui.rs 超 9000 行上限，按既有子模块模式抽出
+    checkpoint_setup.rs 与 restore_conversation（commands.rs），降到
+    8998 行，未动基线。
+- **回归测试**（新增 7 条，负向验证 4 项全部按预期红后还原）：真实
+  CheckpointManager + ScriptedProvider 端到端断言 submit_message 创建带
+  round_index/session_id 的轮次检查点；混存两会话时 /rewind last 只中本
+  会话、装配层不进恢复域、插话还原原话、稳定 id 保留；损坏快照只回滚
+  文件不发 ConversationRestored；生成/压缩在途拒绝；ConversationRestored
+  清压缩状态；会话过滤保序 + legacy 退回；/checkpoints 只显示本会话。
+- **接线契约**：新增 5 条（tui-engine-checkpoint-callback /
+  tui-checkpoint-callback-config / tui-checkpoint-callback-assembly /
+  tui-history-clean-shared / tui-rewind-session-scope），共 231 条。
+- **证伪不修**：候选「/rewind 丢消息 id」（快照走 persisted_message_value
+  带 id，既有测试绿）；core REPL rewind_checkpoint 恢复到内部历史域属
+  可接受语义；executor 写前检查点不带对话、headless 只设 executor 回调
+  均为有意设计。
+- **验证**：分层递进全绿——`cargo check -p sinocode-cli --all-targets`、
+  靶向 `tui::`（531）、crate 全量（858）；收尾完整序列：
+  `preflight.ps1` 12 项（含 WSL Linux cfg clippy ×2 / extension-wasm /
+  接线契约 231 条 + 发布链 16 条 / 零引用棘轮 28=28 / 文档链接 / 体积
+  棘轮）、`cargo fmt --all --check`、`cargo check --workspace
+  --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  extension-wasm clippy + 测试、`cargo test --workspace` 全 ok、
+  `mcp_conformance`、`cargo metadata --locked`、GUI typecheck +
+  vitest（963 通过）+ Playwright e2e（15 通过）。
+
 ## [1.0.700] — 2026-12-28
 
 ### 修复：注入 user 消息三层口径一致性残留 + edit_file 歧义回读窗口 off-by-one（第 34 轮全面审计）

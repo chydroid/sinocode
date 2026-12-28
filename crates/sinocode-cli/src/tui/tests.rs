@@ -9513,3 +9513,391 @@ fn dib_to_bmp_output_decodes_and_converts_to_png() {
         .expect("转 PNG");
     assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
 }
+
+// ── v1.0.701：TUI 检查点接线与 /rewind 会话隔离 ──
+//
+// BUG-A：TUI 分支在 main.rs 的 al.set_checkpoint_manager 之前 return，
+// 引擎每轮重建又不带 callback → TUI 从不创建轮次/写前检查点，/rewind
+// 只能回滚别端（REPL/GUI/headless）落在共享目录里的检查点。
+// BUG-B：cmd_rewind 把快照裸 from_value 逐条 .ok() 后直接塞进展示域：
+// 写前检查点快照含 system/fewshot/注入装配层 → 虚构示例渲染成真实对话、
+// 落盘、下一轮重复注入膨胀；逐条 skip 还会拆散 tool_calls 配对。
+
+fn checkpoint_meta_for_test(session_id: Option<&str>) -> sinocode_core::checkpoint::CheckpointMeta {
+    sinocode_core::checkpoint::CheckpointMeta {
+        id: uuid::Uuid::new_v4().to_string(),
+        created_at: chrono::Utc::now(),
+        trigger: sinocode_core::checkpoint::CheckpointTrigger::Manual,
+        description: "测试检查点".to_string(),
+        affected_files: vec![],
+        message_count: 0,
+        subagent_id: None,
+        round_index: Some(0),
+        session_id: session_id.map(str::to_string),
+    }
+}
+
+fn persisted_snapshot_for_test(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|m| sinocode_core::session_store::persisted_message_value(m).unwrap())
+        .collect()
+}
+
+/// 会话过滤：只认 meta.session_id 等于本会话的条目，保持索引序；
+/// 无会话 ID 时退回 legacy（None）条目，与 core 轮次注册表口径一致。
+#[test]
+fn session_scoped_checkpoints_filters_by_session_and_keeps_order() {
+    let metas = vec![
+        checkpoint_meta_for_test(Some("sess-a")),
+        checkpoint_meta_for_test(None),
+        checkpoint_meta_for_test(Some("sess-b")),
+        checkpoint_meta_for_test(Some("sess-a")),
+    ];
+    let scoped = commands::session_scoped_checkpoints(&metas, Some("sess-a"));
+    assert_eq!(scoped.len(), 2, "别端会话与 legacy 条目不得混入");
+    assert_eq!(scoped[0].id, metas[0].id, "必须保持索引序（最旧在前）");
+    assert_eq!(scoped[1].id, metas[3].id);
+    let legacy = commands::session_scoped_checkpoints(&metas, None);
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].id, metas[1].id);
+}
+
+/// BUG-A 端到端：submit_message → EngineTurnConfig.checkpoint_callback →
+/// AgentLoop.run_loop 必须真的创建带 round_index / session_id 的轮次检查点。
+#[tokio::test]
+async fn submit_message_creates_session_round_checkpoint() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let manager = sinocode_core::checkpoint::CheckpointManager::new(
+        project.path().to_path_buf(),
+        storage.path().to_path_buf(),
+        50,
+    )
+    .unwrap();
+    let wrapper = Arc::new(sinocode_core::checkpoint::CheckpointCallbackWrapper::new(
+        manager,
+    ));
+
+    let registry = Arc::new(sinocode_tools::registry::ToolRegistry::default());
+    let context = sinocode_tools::types::ToolContext {
+        working_dir: project.path().to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let executor = Arc::new(ToolExecutor::new(registry, context));
+    let provider = Arc::new(ScriptedProvider::new(vec![ScriptedProvider::response(
+        ChatMessage::assistant("收到"),
+    )]));
+    let mut app = App::new(provider, executor, "fake-model".to_string(), false, 200_000);
+    app.history.clear();
+    app.history_persist = false;
+    app.session_persist = false;
+    app.draft_path = None;
+    app.draft_saved_text.clear();
+    app.project_dir = project.path().to_path_buf();
+    app.session_id = Some("sess-round".to_string());
+    app.checkpoint_callback = Some(wrapper);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.submit_message("开始一轮".to_string(), false, tx);
+    let mut synced = false;
+    for _ in 0..200 {
+        match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(AppEvent::MessagesSynced(_))) => {
+                synced = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+    app.abort_inference_task();
+    assert!(synced, "应收到权威历史同步事件");
+
+    let reader = sinocode_core::checkpoint::CheckpointManager::new(
+        project.path().to_path_buf(),
+        storage.path().to_path_buf(),
+        50,
+    )
+    .unwrap();
+    let metas = reader.list_checkpoints();
+    assert!(
+        metas.iter().any(|meta| {
+            meta.round_index == Some(0) && meta.session_id.as_deref() == Some("sess-round")
+        }),
+        "TUI 每轮必须创建带轮次号与会话 ID 的检查点（callback 未注入引擎时恒为空），实际: {:?}",
+        metas
+            .iter()
+            .map(|m| (&m.id, m.round_index, &m.session_id))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// BUG-B 端到端：/rewind 恢复的快照必须走 clean_engine_history 清洗——
+/// system/fewshot/引擎注入不进展示域，插话还原原话，消息稳定 id 保留；
+/// 且 /rewind last 只命中本会话的检查点（共享目录里混有别端条目）。
+#[tokio::test]
+async fn rewind_restores_clean_history_scoped_to_session() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let manager = sinocode_core::checkpoint::CheckpointManager::new(
+        project.path().to_path_buf(),
+        storage.path().to_path_buf(),
+        50,
+    )
+    .unwrap();
+
+    let mut fewshot = ChatMessage::user("示例问题（few-shot 装配层）");
+    fewshot.name = Some("fewshot".to_string());
+    let interjection = sinocode_core::soft_interrupt::SoftInterrupt {
+        content: "补充一句真实插话".to_string(),
+        urgent: false,
+        source: sinocode_core::soft_interrupt::SoftInterruptSource::UserMessage,
+        enqueued_at: chrono::Utc::now(),
+    };
+    let wrapped = sinocode_core::soft_interrupt::format_injected_message(&[interjection]).unwrap();
+    let snapshot_messages = vec![
+        ChatMessage::system("系统层装配"),
+        fewshot,
+        ChatMessage::user("第一问"),
+        ChatMessage::assistant("第一答"),
+        ChatMessage::user_injected("守卫提示（引擎注入）"),
+        ChatMessage::user(wrapped),
+    ];
+    let first_id = snapshot_messages[2].id.clone().unwrap();
+    let snapshot = persisted_snapshot_for_test(&snapshot_messages);
+    let ours = manager
+        .create_round_checkpoint(
+            0,
+            Some("sess-mine".to_string()),
+            "本会话轮次".to_string(),
+            vec![],
+            &snapshot,
+        )
+        .await
+        .unwrap();
+    // 别端会话的检查点更新：/rewind last 若不过滤会话就会命中它。
+    let foreign = manager
+        .create_round_checkpoint(
+            0,
+            Some("sess-other".to_string()),
+            "别端轮次".to_string(),
+            vec![],
+            &persisted_snapshot_for_test(&[ChatMessage::user("别端的问题")]),
+        )
+        .await
+        .unwrap();
+    assert_ne!(ours, foreign);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    commands::rewind_in_session(&manager, "last", Some("sess-mine"), &tx).await;
+    drop(tx);
+    let mut restored: Option<Vec<ChatMessage>> = None;
+    let mut notices = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::ConversationRestored { messages } => restored = Some(messages),
+            AppEvent::CommandNotice(text) => notices.push(text),
+            _ => panic!("意外事件（预期只有 ConversationRestored / CommandNotice）"),
+        }
+    }
+    let restored = restored.expect("必须发出 ConversationRestored");
+    assert!(
+        restored.iter().all(|m| m.role != "system"
+            && m.name.as_deref() != Some("fewshot")
+            && !sinocode_core::agent::is_agent_injected_user_message(m)),
+        "装配层（system/fewshot/引擎注入）不得进入展示与持久化域: {:?}",
+        restored
+            .iter()
+            .map(|m| (&m.role, &m.name))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(restored.len(), 3, "第一问 + 第一答 + 还原后的插话");
+    assert_eq!(restored[0].content.as_text(), "第一问");
+    assert_eq!(
+        restored[0].id.as_deref(),
+        Some(first_id.as_str()),
+        "稳定 id 必须保留"
+    );
+    assert_eq!(
+        restored[2].content.as_text(),
+        "补充一句真实插话",
+        "插话必须还原成用户原话"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("已回滚到检查点")),
+        "应报告文件回滚结果: {notices:?}"
+    );
+    // last 命中的必须是本会话检查点，别端的对话不得混入
+    assert!(
+        restored
+            .iter()
+            .all(|m| !m.content.as_text().contains("别端")),
+        "/rewind last 不得回滚别端会话的检查点"
+    );
+
+    // 显式指定别端检查点 ID：同样必须拒绝
+    let (tx2, mut rx2) = mpsc::unbounded_channel::<AppEvent>();
+    commands::rewind_in_session(&manager, &foreign, Some("sess-mine"), &tx2).await;
+    drop(tx2);
+    while let Ok(event) = rx2.try_recv() {
+        match event {
+            AppEvent::ConversationRestored { .. } => {
+                panic!("不得回滚别端会话的检查点");
+            }
+            AppEvent::CommandNotice(text) => {
+                assert!(text.contains("未找到本会话的检查点"), "实际: {text}");
+            }
+            _ => panic!("意外事件（预期只有 CommandNotice）"),
+        }
+    }
+}
+
+/// 快照损坏（混入非法 JSON 值）：整体不恢复对话、只回滚文件，
+/// 不得像旧实现那样逐条 .ok() 静默丢消息拆散 tool_calls 配对。
+#[tokio::test]
+async fn rewind_with_corrupted_snapshot_keeps_current_conversation() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let manager = sinocode_core::checkpoint::CheckpointManager::new(
+        project.path().to_path_buf(),
+        storage.path().to_path_buf(),
+        50,
+    )
+    .unwrap();
+    let mut snapshot = persisted_snapshot_for_test(&[ChatMessage::user("完好的消息")]);
+    snapshot.push(serde_json::json!({"content": "缺 role 字段的坏条目"}));
+    manager
+        .create_round_checkpoint(
+            0,
+            Some("sess-x".to_string()),
+            "损坏快照".to_string(),
+            vec![],
+            &snapshot,
+        )
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    commands::rewind_in_session(&manager, "last", Some("sess-x"), &tx).await;
+    drop(tx);
+    let mut notices = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::ConversationRestored { .. } => {
+                panic!("快照损坏时不得部分恢复对话（拆散 tool_calls 配对）");
+            }
+            AppEvent::CommandNotice(text) => notices.push(text),
+            _ => panic!("意外事件（预期只有 CommandNotice）"),
+        }
+    }
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("快照损坏") && n.contains("保留当前对话")),
+        "必须如实告知快照损坏: {notices:?}"
+    );
+}
+
+/// /rewind 在生成/压缩在途时必须拒绝：本轮收尾的 MessagesSynced /
+/// ManualCompactDone 会整体替换 messages，把刚恢复的历史覆盖回去。
+#[tokio::test]
+async fn rewind_rejected_while_generation_or_compaction_in_flight() {
+    let mut app = test_app();
+    app.is_generating = true;
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert!(app.handle_tui_slash("/rewind last", &tx));
+    assert!(
+        rx.try_recv().is_err(),
+        "拒绝须同步本地回显，不得启动回滚任务"
+    );
+    assert!(
+        app.messages
+            .iter()
+            .any(|m| m.content.as_text().contains("生成/压缩")),
+        "必须给出等待本轮结束的提示"
+    );
+
+    let mut app = test_app();
+    app.compact_inflight = true;
+    assert!(app.handle_tui_slash("/rewind last", &tx));
+    assert!(rx.try_recv().is_err());
+    assert!(app
+        .messages
+        .iter()
+        .any(|m| m.content.as_text().contains("生成/压缩")));
+}
+
+/// ConversationRestored 必须清掉旧压缩状态：旧摘要/水位描述的是被回滚掉的
+/// 对话，不清则下一轮把已回滚内容的摘要灌回引擎（模型「记得」已撤销的对话）。
+#[test]
+fn conversation_restored_resets_compaction_state() {
+    let mut app = test_app();
+    app.context_snapshot = Some(sinocode_core::context::ContextSnapshot {
+        compacted_summary: Some("被回滚对话的摘要".to_string()),
+        compaction_count: 3,
+        ..Default::default()
+    });
+    *app.context_snapshot_store.blocking_write() = app.context_snapshot.clone();
+    app.compaction_inflight = true;
+    app.compact_inflight = true;
+
+    app.handle_app_event(AppEvent::ConversationRestored {
+        messages: vec![ChatMessage::user("回滚后的历史")],
+    });
+
+    assert!(app.context_snapshot.is_none(), "旧压缩摘要必须清除");
+    assert!(
+        app.context_snapshot_store.blocking_read().is_none(),
+        "回写槽同样必须清空，否则下一轮引擎又拿到旧摘要"
+    );
+    assert!(!app.compaction_inflight);
+    assert!(!app.compact_inflight);
+    assert_eq!(app.messages.len(), 1);
+    assert_eq!(app.messages[0].content.as_text(), "回滚后的历史");
+}
+
+/// /checkpoints 与 /rewind list 只展示本会话条目；空列表文案不得再宣称
+/// 「TUI 尚未启用自动检查点」（BUG-A 修复后每轮自动创建）。
+#[tokio::test]
+async fn checkpoints_command_lists_only_current_session() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let manager = sinocode_core::checkpoint::CheckpointManager::new(
+        project.path().to_path_buf(),
+        storage.path().to_path_buf(),
+        50,
+    )
+    .unwrap();
+    manager
+        .create_round_checkpoint(
+            0,
+            Some("sess-mine".to_string()),
+            "我的轮次".to_string(),
+            vec![],
+            &[],
+        )
+        .await
+        .unwrap();
+    manager
+        .create_round_checkpoint(
+            0,
+            Some("sess-other".to_string()),
+            "别端轮次".to_string(),
+            vec![],
+            &[],
+        )
+        .await
+        .unwrap();
+    let all = manager.list_checkpoints();
+    let scoped = commands::session_scoped_checkpoints(&all, Some("sess-mine"));
+    let text = commands::format_checkpoints(&scoped);
+    assert!(text.contains("我的轮次"));
+    assert!(
+        !text.contains("别端轮次"),
+        "共享目录里别端会话的检查点不得展示"
+    );
+    let empty = commands::format_checkpoints(&[]);
+    assert!(empty.contains("本会话暂无检查点"));
+}

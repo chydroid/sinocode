@@ -352,6 +352,29 @@ $contracts = @(
         note = '自动写前检查点与轮次检查点都必须走共用快照形状（含稳定 id）；各自 to_value(m) 会让 /rewind 恢复出的历史丢光 id'
     },
     @{
+        # v1.0.701 BUG-A：TUI 每轮重建引擎，callback 不注入则轮次/写前检查点恒不创建
+        id = 'tui-engine-checkpoint-callback'; needle = 'agent.set_checkpoint_callback(callback)'; minFiles = 1
+        note = 'engine_adapter 装配引擎后必须注入检查点回调；删掉 = TUI 从不创建检查点，/rewind 只能回滚别端留下的旧检查点'
+    },
+    @{
+        id = 'tui-checkpoint-callback-config'; needle = 'checkpoint_callback: self.checkpoint_callback.clone()'; minFiles = 1
+        note = 'submit_message 必须把 App 持有的检查点回调经 EngineTurnConfig 传给每轮新引擎；删掉 = 装配了也到不了 AgentLoop'
+    },
+    @{
+        # run_tui 装配 + switch_project_root 切根两处调用 + 定义，按命中行数计
+        id = 'tui-checkpoint-callback-assembly'; needle = 'create_checkpoint_callback('; minHits = 4
+        note = 'run_tui（executor 写前 + 引擎轮次）与切根必须重建检查点 manager；缺任一处该路径检查点写进错误项目目录或恒不创建'
+    },
+    @{
+        # v1.0.701 BUG-B：MessagesSynced 与 /rewind 共用同一清洗实现
+        id = 'tui-history-clean-shared'; needle = 'clean_engine_history('; minFiles = 2
+        note = 'engine_adapter（定义 + MessagesSynced）与 commands（/rewind 恢复）必须共用清洗；/rewind 漏清洗 = system/fewshot/注入装配层进展示与持久化域、下一轮重复注入膨胀'
+    },
+    @{
+        id = 'tui-rewind-session-scope'; needle = 'session_scoped_checkpoints('; minHits = 3
+        note = '/checkpoints 与 /rewind 都必须按会话过滤共享目录里的检查点（定义 + cmd_checkpoints + rewind_in_session）；漏过滤 = 跨会话误回滚别端文件与历史'
+    },
+    @{
         # P4：四个请求构造点（step_infer 路由/直连 + tool_execution 续写 +
         # run_single 子代理单轮）都必须挂 `request_messages()`（内部先走
         # project_for_request，再做空转推理瘦身）；缺任一路该路径上的请求就带着

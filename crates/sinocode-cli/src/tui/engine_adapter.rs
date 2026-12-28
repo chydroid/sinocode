@@ -89,6 +89,10 @@ pub(crate) struct EngineTurnConfig {
     /// build_engine 之后经 `set_goal_condition` 注入实现跨轮持久；
     /// core `run_turn` 入口还会按历史恢复模型 create_goal 的目标。
     pub goal_condition: Option<sinocode_core::goal_evaluator::GoalCondition>,
+    /// 检查点回调（run_tui 装配的共享 wrapper）：每轮 build_engine 后注入
+    /// AgentLoop，轮次检查点与写前检查点才会创建。None = 检查点不可用
+    /// （初始化失败降级），行为退化为不建检查点，不阻断推理。
+    pub checkpoint_callback: Option<Arc<sinocode_core::checkpoint::CheckpointCallbackWrapper>>,
 }
 
 /// 一轮推理的句柄（替代旧的 `JoinHandle::abort()`）。
@@ -218,6 +222,26 @@ fn unwrap_injected_interjections(messages: &mut [ChatMessage]) {
             *message = ChatMessage::user(first);
         }
     }
+}
+
+/// 引擎内部历史 → TUI 展示/持久化域的清洗（MessagesSynced 与 /rewind 共用）。
+///
+/// core 的权威历史含系统层、few-shot 示例（name=="fewshot"）与引擎注入
+/// user 消息；这些是给模型看的装配层，不能进 App.messages（否则虚构示例
+/// 渲染成真实对话、落盘进会话文件、下一轮重复注入无限膨胀）。插话是用户
+/// 真实说过的话：协议包装还原成原话保留。
+pub(super) fn clean_engine_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut clean: Vec<ChatMessage> = messages
+        .iter()
+        .filter(|m| {
+            m.role != "system"
+                && m.name.as_deref() != Some("fewshot")
+                && !is_tui_engine_injected_user_message(m)
+        })
+        .cloned()
+        .collect();
+    unwrap_injected_interjections(&mut clean);
+    clean
 }
 
 #[allow(dead_code)]
@@ -453,23 +477,13 @@ async fn handle_event(
             // 压缩摘要也在此过滤：它由 ContextManager 的字段 + builder 承载，
             // 跨轮由 `set_messages` 的 `rehydrate` 自动重建；留在 App.messages
             // 只会让展示层多一条 system、并造成下一轮重复注入。
-            let mut clean: Vec<ChatMessage> = new_history
-                .iter()
-                .filter(|m| {
-                    m.role != "system"
-                        && m.name.as_deref() != Some("fewshot")
-                        && !is_tui_engine_injected_user_message(m)
-                })
-                .cloned()
-                .collect();
+            // 清洗口径与 /rewind 恢复共用 clean_engine_history（单一实现）。
+            let clean = clean_engine_history(&new_history);
             // legacy 兼容：老 core 或测试若只在 MessagesSynced 里带 archived，
             // 这里照单全收；新 core 的完整归档由 CompactionPerformed 直接下发。
             if !archived.is_empty() {
                 let _ = tx.send(AppEvent::MessagesArchived(archived));
             }
-            // 插话是用户真实说过的话：core 注入的协议包装只用于模型 prompt，
-            // 回灌到 App 时还原原话，否则下一轮会把它当成引擎提示反复发送。
-            unwrap_injected_interjections(&mut clean);
             let _ = tx.send(AppEvent::MessagesSynced(clean.clone()));
             *last_history = clean;
         }
@@ -604,6 +618,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         context_snapshot_store,
         initial_images,
         goal_condition,
+        checkpoint_callback,
     } = cfg;
 
     // ── 1. 装配引擎（B0 唯一装配口：router + hook_manager 强制注入）──
@@ -664,6 +679,12 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         spec = spec.with_context_snapshot_store(store);
     }
     let (mut agent, mirror) = sinocode_core::build_engine(spec);
+
+    // 检查点接线：TUI 每轮重建引擎，callback 不注入则 run_loop 的轮次检查点
+    // 与 impl_step 的写前检查点恒不创建（/rewind 只剩别端留下的旧检查点）。
+    if let Some(callback) = checkpoint_callback {
+        agent.set_checkpoint_callback(callback);
+    }
 
     // 多模态输入：run_turn 注入当轮 user 消息时消费（run_loop.rs）。
     if !initial_images.is_empty() {
@@ -932,6 +953,7 @@ pub(crate) async fn run_agent_loop(
         context_snapshot_store: None,
         initial_images: Vec::new(),
         goal_condition: None,
+        checkpoint_callback: None,
     };
     let handle = spawn_engine_turn(cfg);
     let _ = handle.run.await;

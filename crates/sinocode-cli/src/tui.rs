@@ -56,6 +56,7 @@ use crate::tui_edit;
 
 /// 渲染层（见文件头：只画不改）
 mod chat_doc;
+mod checkpoint_setup;
 mod commands;
 mod complete;
 mod component;
@@ -777,6 +778,11 @@ pub struct App {
     /// 压缩状态回写槽：引擎本轮结束发布最新状态，`MessagesSynced` 收口时取回。
     context_snapshot_store:
         std::sync::Arc<tokio::sync::RwLock<Option<sinocode_core::context::ContextSnapshot>>>,
+    /// 检查点回调（run_tui 装配）：每轮经 EngineTurnConfig 注入新引擎，
+    /// 轮次检查点 / 写前检查点才会创建；/rewind 据此只回滚本会话的检查点。
+    /// None = 初始化失败降级（不建检查点，不阻断推理）。
+    checkpoint_callback:
+        Option<std::sync::Arc<sinocode_core::checkpoint::CheckpointCallbackWrapper>>,
     /// 上下文压缩归档：被 [`Self::messages`] 替换掉的旧消息（只增不减）
     ///
     /// 压缩只该影响发给模型的上下文，不该让用户上滚时“失忆”。压缩每次
@@ -1752,6 +1758,7 @@ impl App {
             session_id: None,
             context_snapshot: None,
             context_snapshot_store: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+            checkpoint_callback: None,
             continuation_candidate: None,
             pending_continuation: None,
             task_consume: None,
@@ -2706,6 +2713,7 @@ impl App {
             // 的目标在下一轮丢失（模型 create_goal 的目标由 core 按历史恢复，
             // 快照可能比这里新——以 GoalUpdated 回灌为准）。
             goal_condition: self.goal_condition.clone(),
+            checkpoint_callback: self.checkpoint_callback.clone(),
         };
         let handle = engine_adapter::spawn_engine_turn(cfg);
         // 保存取消令牌供 stop_generation 优雅取消（替代 JoinHandle::abort()）。
@@ -3876,6 +3884,10 @@ impl App {
             ));
         }
         self.keymap = keymap::Keymap::load(dirs::home_dir().as_deref(), &root);
+
+        // 检查点存储按项目根 hash 分目录：切根必须换 manager，否则新项目的
+        // 写操作会把检查点写进旧项目的目录（回滚时找不到、还污染旧项目）。
+        self.checkpoint_callback = checkpoint_setup::create_checkpoint_callback(&root);
 
         // 这些状态都绑定旧项目：续跑候选是旧项目的历史、补全池是旧目录树、
         // 待概括标题属于旧会话。
@@ -7247,25 +7259,7 @@ impl App {
                 }
             }
             AppEvent::ConversationRestored { messages } => {
-                self.messages = messages;
-                self.sig_memo.borrow_mut().valid = false;
-                self.archived_messages.clear();
-                self.pending_archived.clear();
-                self.compaction_notices.clear();
-                // 回滚换了整套历史：单条思考展开按展示下标记账，整体失效
-                self.expanded_thinking.clear();
-                self.local_commands.clear();
-                self.interjections.clear();
-                self.reply_in_flight = false;
-                self.task_steps.clear();
-                self.task_current = 0;
-                self.goal_condition = None;
-                self.goal_evaluations.clear();
-                self.rebuild_tool_cards_from_messages();
-                self.stream_tool_preview.clear();
-                self.current_output.clear();
-                self.current_thinking.clear();
-                self.follow_to_bottom();
+                self.restore_conversation(messages);
             }
             AppEvent::InferenceError(err) => {
                 // 推理出错＝本轮终止，压缩状态行必须一起撤（否则永久转圈）。
@@ -8532,6 +8526,9 @@ pub async fn run_tui(
         }
     }
 
+    // 检查点装配同样必须发生在这里（详见 tui/checkpoint_setup.rs）。
+    checkpoint_setup::install_executor_checkpoint(&executor);
+
     // 键位表（§9.2 #4）：用户级 ~/.sinocode/keybindings.json +
     // 项目级 .sinocode/keybindings.json，项目覆盖用户。必须在 executor
     // 被 App 接管之前取项目根。
@@ -8638,6 +8635,10 @@ pub async fn run_tui(
     for d in &keymap_diagnostics {
         tracing::warn!("键位配置: {}", d);
     }
+
+    // 引擎侧检查点回调：每轮经 EngineTurnConfig 注入新引擎，否则 TUI
+    // 会话从不创建轮次检查点（详见 tui/checkpoint_setup.rs）。
+    app.checkpoint_callback = checkpoint_setup::create_checkpoint_callback(&project_dir);
 
     // 恢复上次没发送出去的输入：任务还没执行就关闭/更新重启时，输入框里的
     // 半句话必须还在（用户反馈的问题 1，与 GUI 侧同一语义）。
