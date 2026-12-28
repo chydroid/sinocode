@@ -16,6 +16,7 @@
 // 只清 GoalCondition，保留 root_goal 作为会话上下文。
 // =============================================================================
 
+use super::goal_lifecycle::{apply_goal_operation, GoalAuthority, GoalOperation};
 use super::*;
 use sinocode_tools::error::ToolResult;
 use sinocode_tools::types::ToolExecutionResult;
@@ -35,23 +36,31 @@ impl AgentLoop {
         // GUI 每轮重建引擎时 GoalEvaluator 不随会话恢复；在目标工具入口按
         // 历史里的 create_goal 成功记录恢复一次，避免 update_goal 误报
         // 「当前没有目标」。无历史目标时保持原行为。
-        self.restore_goal_condition_from_history();
+        self.ensure_goal_state_restored();
+        // 本轮权威按驱动消息判定：goal-round 注入前缀 → GoalRound（受限），
+        // 其余（用户真实输入）→ DirectHuman。REPL 复用同一实例跨轮，
+        // 不能只在续轮驱动里置位而不清位。
+        // 从尾部找最近的「实质驱动」user 消息：跳过 Goal Gate 等 hint 注入
+        // （它们不改变本轮权威），goal-round 驱动文本 → GoalRound（受限），
+        // 真实用户输入 → DirectHuman。REPL 复用同一实例跨轮，权威必须逐次判定。
+        self.goal_turn_authority = GoalAuthority::DirectHuman;
+        for message in self.messages.iter().rev() {
+            if message.role != "user" {
+                continue;
+            }
+            let text = message.content.as_text();
+            let text = text.trim_start();
+            if text.starts_with(super::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX) {
+                self.goal_turn_authority = GoalAuthority::GoalRound;
+                break;
+            }
+            if text.is_empty() || Self::is_agent_hint(text) {
+                continue;
+            }
+            break;
+        }
         let normalized_args = sinocode_tools::normalize_goal_tool_args(args);
         let args = normalized_args.as_ref().unwrap_or(args);
-        let description = args
-            .get("description")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let criteria: Option<Vec<String>> = args
-            .get("criteria")
-            .and_then(|value| value.as_array())
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_string))
-                    .collect()
-            });
 
         match tool_name {
             "get_goal" => {
@@ -76,6 +85,26 @@ impl AgentLoop {
                         "类型：{:?}，已完成：{}，评估次数：{}\n",
                         goal.goal_type, goal.completed, goal.evaluation_count
                     ));
+                    text.push_str(&format!(
+                        "goal_id：{}，revision：{}，相位：{:?}\n",
+                        goal.id, goal.revision, goal.phase
+                    ));
+                    if let Some(reason) = &goal.blocked_reason {
+                        text.push_str(&format!(
+                            "受阻原因：{}（{}）\n",
+                            reason.message, reason.code
+                        ));
+                    }
+                    if goal.auto_continue || goal.rounds_started > 0 {
+                        text.push_str(&format!(
+                            "自动续轮：{}，已续 {}/{} 轮\n",
+                            if goal.auto_continue { "开" } else { "关" },
+                            goal.rounds_started,
+                            goal.max_goal_rounds
+                                .map(|cap| cap.to_string())
+                                .unwrap_or_else(|| "未设上限".to_string())
+                        ));
+                    }
                 }
                 Ok(
                     ToolExecutionResult::success(tool_name, text)
@@ -84,63 +113,118 @@ impl AgentLoop {
                             "description": condition.as_ref().map(|g| g.description.clone()),
                             "success_criteria": condition.as_ref().map(|g| g.success_criteria.clone()),
                             "completed": condition.as_ref().map(|g| g.completed),
+                            "goal_id": condition.as_ref().map(|g| g.id.clone()),
+                            "revision": condition.as_ref().map(|g| g.revision),
+                            "phase": condition.as_ref().map(|g| g.phase),
+                            "blocked_reason": condition.as_ref().and_then(|g| g.blocked_reason.clone()),
+                            "rounds_started": condition.as_ref().map(|g| g.rounds_started),
+                            "max_goal_rounds": condition.as_ref().and_then(|g| g.max_goal_rounds),
+                            "auto_continue": condition.as_ref().map(|g| g.auto_continue),
                         })),
                 )
             }
             "create_goal" => {
-                if self.goal_condition().is_some() {
-                    return Ok(ToolExecutionResult::failure(
-                        tool_name,
-                        "已有显式目标条件；请用 update_goal 修改，避免静默覆盖用户设置",
-                    ));
-                }
-                let Some(description) = description else {
+                let Some(operation) = super::goal_lifecycle::operation_from_args(tool_name, args)
+                else {
                     return Ok(ToolExecutionResult::failure(
                         tool_name,
                         "create_goal 需要非空 description",
                     ));
                 };
-                let goal = crate::goal_evaluator::GoalCondition::custom(
-                    description,
-                    criteria.unwrap_or_default(),
-                );
-                self.set_root_goal(description);
-                self.set_goal_condition(goal);
-                self.emit_goal_updated();
-                Ok(ToolExecutionResult::success(
-                    tool_name,
-                    format!("已创建目标：{description}"),
-                ))
+                self.apply_goal_tool_operation(tool_name, &operation)
             }
             "update_goal" => {
-                if args.get("clear").and_then(|v| v.as_bool()) == Some(true) {
-                    self.clear_goal_condition();
-                    self.emit_goal_updated();
-                    return Ok(ToolExecutionResult::success(tool_name, "已清除目标条件。"));
-                }
-                let Some(existing) = self.goal_condition().cloned() else {
+                let Some(mut operation) =
+                    super::goal_lifecycle::operation_from_args(tool_name, args)
+                else {
                     return Ok(ToolExecutionResult::failure(
                         tool_name,
-                        "当前没有目标；请先用 create_goal 创建",
+                        "update_goal 参数不合法",
                     ));
                 };
-                let description = description
-                    .map(str::to_string)
-                    .unwrap_or_else(|| existing.description.clone());
-                let criteria = criteria.unwrap_or_else(|| existing.success_criteria.clone());
-                let goal = crate::goal_evaluator::GoalCondition::custom(&description, criteria);
-                self.set_root_goal(&description);
-                self.set_goal_condition(goal);
-                self.emit_goal_updated();
-                Ok(ToolExecutionResult::success(
-                    tool_name,
-                    format!("已更新目标：{description}"),
-                ))
+                if let GoalOperation::Update { authority, .. } = &mut operation {
+                    *authority = self.goal_turn_authority;
+                }
+                self.apply_goal_tool_operation(tool_name, &operation)
             }
             other => Ok(ToolExecutionResult::failure(
                 other,
                 format!("未知的目标工具: {other}"),
             )),
         }
+    }
+
+    /// 应用一次目标操作：与历史重放共用同一折叠语义（goal_lifecycle）。
+    /// 成功 = durable 变更 + 快照事件 + 回执；失败 = 状态不变 + 拒绝原因。
+    fn apply_goal_tool_operation(
+        &mut self,
+        tool_name: &str,
+        operation: &GoalOperation,
+    ) -> ToolResult<ToolExecutionResult> {
+        let mut state = self.goal_condition().cloned();
+        match apply_goal_operation(&mut state, operation) {
+            Ok(receipt) => {
+                match state {
+                    Some(goal) => {
+                        self.set_root_goal(goal.description.clone());
+                        self.set_goal_condition(goal);
+                    }
+                    None => self.clear_goal_condition(),
+                }
+                self.emit_goal_updated();
+                Ok(ToolExecutionResult::success(tool_name, receipt))
+            }
+            Err(reason) => Ok(ToolExecutionResult::failure(tool_name, reason)),
+        }
+    }
+
+    /// 宿主命令入口（/goal pause|resume|edit）：权威最高，可解除持久暂停。
+    /// 返回执行为成功时的回执文本；失败返回拒绝原因（宿主原样展示）。
+    pub fn apply_host_goal_action(
+        &mut self,
+        action: &str,
+        description: Option<String>,
+        criteria: Option<Vec<String>>,
+        max_goal_rounds: Option<usize>,
+    ) -> Result<String, String> {
+        self.ensure_goal_state_restored();
+        let action = super::goal_lifecycle::GoalAction::parse(action)
+            .ok_or_else(|| format!("未知的目标动作: {action}"))?;
+        let operation = GoalOperation::Update {
+            action: Some(action),
+            description,
+            criteria,
+            clear: false,
+            blocked_reason: None,
+            max_goal_rounds,
+            auto_continue: None,
+            goal_id: None,
+            revision: None,
+            authority: GoalAuthority::Host,
+        };
+        let mut state = self.goal_condition().cloned();
+        let receipt = apply_goal_operation(&mut state, &operation)?;
+        match state {
+            Some(goal) => {
+                self.set_root_goal(goal.description.clone());
+                self.set_goal_condition(goal);
+            }
+            None => self.clear_goal_condition(),
+        }
+        self.emit_goal_updated();
+        Ok(receipt)
+    }
+
+    /// 确保目标状态已恢复（历史折叠）。已有显式状态时不覆盖。
+    /// 宿主快照（GUI 恢复 / TUI 跨轮注入）优先于历史重放：它携带真实的
+    /// id/revision 与续轮计数（宿主命令的 durable 变更不在工具历史里）。
+    pub(crate) fn ensure_goal_state_restored(&mut self) {
+        self.restore_goal_condition_from_history();
+    }
+
+    /// 宿主注入持久化目标快照（GUI state.goal_condition / TUI 跨轮快照）。
+    /// 仅在引擎尚无显式目标时生效；下一次目标操作/轮开头据此恢复。
+    pub fn set_restored_goal_snapshot(&mut self, goal: crate::goal_evaluator::GoalCondition) {
+        self.restored_goal_snapshot = Some(goal);
     }
 }

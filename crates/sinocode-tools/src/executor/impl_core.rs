@@ -55,6 +55,7 @@ impl ToolExecutor {
             redo_stack: Arc::new(Mutex::new(Vec::new())),
             background_processes: Arc::new(Mutex::new(HashMap::new())),
             background_process_counter: Arc::new(AtomicU64::new(1)),
+            job_persistence: Arc::new(tokio::sync::Mutex::new(None)),
             recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
             doom_loop_threshold: 3,
             permission_rules,
@@ -109,6 +110,8 @@ impl ToolExecutor {
             redo_stack: Arc::new(Mutex::new(Vec::new())),
             background_processes: Arc::new(Mutex::new(HashMap::new())),
             background_process_counter: Arc::new(AtomicU64::new(1)),
+            // 隔离克隆不继承作业持久化：批量子任务不应写主会话的 jobs.json
+            job_persistence: Arc::new(tokio::sync::Mutex::new(None)),
             recent_calls: Arc::new(Mutex::new(VecDeque::with_capacity(12))),
             doom_loop_threshold: self.doom_loop_threshold,
             // 权限规则：跨任务共享（/permissions 命令的修改应即时生效）
@@ -160,6 +163,7 @@ impl ToolExecutor {
             redo_stack: Arc::clone(&self.redo_stack),
             background_processes: Arc::clone(&self.background_processes),
             background_process_counter: Arc::clone(&self.background_process_counter),
+            job_persistence: Arc::clone(&self.job_persistence),
             recent_calls: Arc::clone(&self.recent_calls),
             doom_loop_threshold: self.doom_loop_threshold,
             permission_rules: Arc::clone(&self.permission_rules),

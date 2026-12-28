@@ -22,6 +22,15 @@ impl AgentLoop {
         let Some(sid) = self.session_id.as_deref() else {
             return;
         };
+        // goal-round 续轮不消费用户插话：用户输入优先于目标驱动，队列
+        // 留给下一用户轮次注入（权威也随真实用户输入恢复 DirectHuman）。
+        // 不取走条目（不进 in-flight），崩溃恢复语义不变。
+        if self.goal_turn_authority == super::goal_lifecycle::GoalAuthority::GoalRound {
+            if crate::soft_interrupt::pending_count(sid) > 0 {
+                info!("goal-round 让路：用户插话留待下一用户轮次注入");
+            }
+            return;
+        }
         let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
         self.inject_soft_interrupts(interrupts);
     }
@@ -176,6 +185,11 @@ impl AgentLoop {
         let Some(sid) = self.session_id.as_deref() else {
             return Vec::new();
         };
+        // goal-round 续轮让路：用户补充消息不注入续轮，留待下一用户轮次
+        //（与 drain_steering_queue 同一让路语义；外层驱动据此停止续轮）。
+        if self.goal_turn_authority == super::goal_lifecycle::GoalAuthority::GoalRound {
+            return Vec::new();
+        }
         let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(sid);
         let user_follow_ups: Vec<crate::soft_interrupt::SoftInterrupt> = interrupts
             .iter()
@@ -253,6 +267,11 @@ impl AgentLoop {
     /// 当作最近一条用户指令注入「真正的用户目标任务」段。
     pub(super) fn is_agent_hint(text: &str) -> bool {
         let t = text.trim();
+        // goal-round 驱动文本是本轮的权威来源（GoalRound），不是可跳过的
+        // hint：is_agent_hint 必须返回 false，目标回溯才会停在续轮消息上。
+        if t.starts_with(super::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX) {
+            return false;
+        }
         t.starts_with("（系统提示）")
             || t.starts_with("(系统提示)")
             || t.starts_with("[系统提示")
@@ -451,14 +470,14 @@ impl AgentLoop {
     /// `run()` 保留消费式签名给 GUI/evals，二者共用下面的任务图/事件收口。
     pub async fn run_turn(
         &mut self,
-        user_message: String,
+        mut user_message: String,
     ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         // 跨轮目标恢复：GUI/TUI 每轮重建 AgentLoop，上一轮 create_goal 注册的
         // GoalCondition 只存在于历史里。此前只在目标工具入口恢复，导致下一轮
         // Goal Gate 收尾仲裁看不到目标（should_judge_stop 按 has_goal 判定）。
         // 在轮开头统一恢复一次（不覆盖宿主显式注册的状态），并把快照发给前端
         // ——GUI/TUI 的目标展示位据此在重建后立即恢复显示。
-        self.restore_goal_condition_from_history();
+        self.ensure_goal_state_restored();
         if self.goal_condition().is_some() {
             self.emit_goal_updated();
         }
@@ -528,7 +547,59 @@ impl AgentLoop {
             .emit_messages_synced
             .then(|| self.event_tx.clone());
 
-        let result = self.run_inner(user_message).await;
+        // goal-round 自动续轮驱动（对标 DSH goal driver）：一轮正常收尾后，
+        // 若显式目标仍 Active 且宿主开启了 auto_continue，注入续轮消息再跑
+        // 一轮。收口放在最外层：run_inner 的十余条退出路径不必逐条感知续轮，
+        // 三端（GUI run / REPL·TUI·headless run_turn）共用同一驱动。
+        let mut result;
+        loop {
+            result = self.run_inner(user_message).await;
+            let finished_normally = !self.cancellation_token.is_cancelled()
+                && matches!(&result, Ok((AgentOutput::Text(_), _)));
+            if !finished_normally {
+                break;
+            }
+            // 用户在飞行中排队的补充消息优先于目标驱动：让出本次续轮，
+            // 队列留给下一用户轮次由宿主正常投递（不丢消息、不抢权威）。
+            // 续轮的收尾兜底不消费插话（见 Responding 分支），队列在此仍非空。
+            if self
+                .session_id
+                .as_deref()
+                .is_some_and(|sid| crate::soft_interrupt::pending_count(sid) > 0)
+            {
+                info!("goal-round 让路：存在待处理的用户补充消息，停止续轮");
+                break;
+            }
+            match super::goal_lifecycle::plan_goal_round(
+                self.goal_condition(),
+                self.cancellation_token.is_cancelled(),
+            ) {
+                super::goal_lifecycle::GoalRoundDecision::Continue { updated, message } => {
+                    info!(
+                        "goal-round 自动续轮 {}/{}（目标：{}）",
+                        updated.rounds_started,
+                        updated
+                            .max_goal_rounds
+                            .unwrap_or(super::goal_lifecycle::DEFAULT_MAX_GOAL_ROUNDS),
+                        updated.description
+                    );
+                    self.set_goal_condition(updated);
+                    self.emit_goal_updated();
+                    self.goal_turn_authority = super::goal_lifecycle::GoalAuthority::GoalRound;
+                    user_message = message;
+                }
+                super::goal_lifecycle::GoalRoundDecision::LimitReached(blocked) => {
+                    warn!(
+                        "goal-round 达到续轮上限，目标置 Blocked(round-limit)：{}",
+                        blocked.description
+                    );
+                    self.set_goal_condition(blocked);
+                    self.emit_goal_updated();
+                    break;
+                }
+                super::goal_lifecycle::GoalRoundDecision::Stop => break,
+            }
+        }
 
         if let (Some(tx), Ok((_, messages))) = (sync_tx.as_ref(), &result) {
             // 压缩归档由 core 在 CompactionPerformed 事件里直接透传；这里
@@ -618,7 +689,14 @@ impl AgentLoop {
         // objective。首轮任务完成后，模型仍被逐轮提醒它，出现
         // 「使命提醒指向旧任务（早已完成）……当前实际工作是……」的反复干扰。
         // 现在每个用户轮次都同步目标：新任务替换、纯"继续"保留。
-        self.sync_mission_for_turn(&user_message);
+        // goal-round 续轮不是新任务：使命目标保持原样（续跑语义）。
+        if user_message.starts_with(super::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX) {
+            if let Some(sid) = &self.session_id {
+                crate::mission::ensure_active(sid);
+            }
+        } else {
+            self.sync_mission_for_turn(&user_message);
+        }
 
         // 注册当前 turn 的取消令牌
         //
@@ -688,7 +766,11 @@ impl AgentLoop {
         //      后续 5 项全部完成后进度条仍是 1/6）。
         // 因此续跑轮次保留计划，让 todo_write / 收尾补发继续刷新真实进度。
         // 真正的「新任务」仍然清空，并显式通知前端，避免留下僵尸进度条。
-        if !crate::session_store::is_continuation_prompt(&user_message) {
+        // goal-round 是同一目标的续跑而非新任务：保留 todo 计划与进度
+        //（与「继续」同语义），否则每续一轮就清空前端进度条。
+        if !crate::session_store::is_continuation_prompt(&user_message)
+            && !user_message.starts_with(super::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX)
+        {
             let had_task_steps = !self.state.task_steps.is_empty();
             self.state.task_steps.clear();
             self.state.task_step_statuses.clear();
@@ -776,7 +858,8 @@ impl AgentLoop {
         // GUI 每轮都会重建 AgentLoop，元反馈/继续消息到来时 root_goal 可能为空，
         // 此时从历史回溯恢复（resolve_root_task_goal 已跳过元反馈）。
         let is_meta = super::heuristics::is_meta_feedback_message(&user_message);
-        let is_continue = Self::is_bare_continue_message(&user_message);
+        let is_continue = Self::is_bare_continue_message(&user_message)
+            || user_message.starts_with(super::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX);
         if !is_meta && !is_continue {
             self.root_goal = Some(crate::task::types::truncate_task_goal(&user_message));
         } else if self.root_goal.is_none() {
@@ -831,7 +914,12 @@ impl AgentLoop {
         // 若本轮携带了多模态图片，构造带图片块的 user 消息，否则使用纯文本
         let user_msg = {
             let images = std::mem::take(&mut self.initial_images);
-            if images.is_empty() {
+            if user_message.starts_with(super::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX) {
+                // goal-round 是引擎注入的协议文本而非用户真实输入：
+                // 带 agent-injected 标记，前端不渲染成用户消息，
+                // 会话标题/根目标回溯也据此跳过。
+                ChatMessage::user_injected(effective_message.clone())
+            } else if images.is_empty() {
                 ChatMessage::user(effective_message.clone())
             } else {
                 ChatMessage::user_multimodal(&effective_message, images)
@@ -2053,9 +2141,20 @@ impl AgentLoop {
                     // 重新进入主循环（drain 后下一轮推理即把插话作为用户指令注入）。
                     if let Some(sid) = self.session_id.as_deref() {
                         if crate::soft_interrupt::pending_count(sid) > 0 {
-                            info!("收尾前发现未消费的插话软中断，重新进入主循环以执行用户指令");
-                            self.drain_steering_queue().await;
-                            continue;
+                            // goal-round 续轮让路：用户插话优先于目标驱动，
+                            // 本次续轮干净收口，队列留给下一用户轮次消费
+                            //（不丢消息；外层驱动同样会因队列非空而停止续轮）。
+                            if self.goal_turn_authority
+                                == super::goal_lifecycle::GoalAuthority::GoalRound
+                            {
+                                info!(
+                                    "goal-round 收尾发现用户插话，让出控制权（不注入、不再续轮）"
+                                );
+                            } else {
+                                info!("收尾前发现未消费的插话软中断，重新进入主循环以执行用户指令");
+                                self.drain_steering_queue().await;
+                                continue;
+                            }
                         }
                     }
 

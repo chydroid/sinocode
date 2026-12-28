@@ -693,7 +693,9 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
     // 宿主注册的目标（/goal set）：跨轮注入。core run_turn 入口会再按历史
     // 恢复模型 create_goal 的目标（已显式注册时不覆盖）并广播 GoalUpdated。
     if let Some(goal) = goal_condition {
-        agent.set_goal_condition(goal);
+        // 快照注入（非直接置值）：保留真实 id/revision/续轮数，且 run_turn
+        // 入口的历史折叠可在快照缺失时兜底（DSH 对标批1）。
+        agent.set_restored_goal_snapshot(goal);
     }
 
     // 历史里的摘要信封 → `compacted_summary` 回填 + builder 重建。

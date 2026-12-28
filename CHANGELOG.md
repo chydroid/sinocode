@@ -1,3 +1,60 @@
+## [未发布] — 2026-12-28
+
+### 对标 DSH：Goal 生命周期全套 + goal-round 自动续轮 + @session 引用 + 后台 job 持久化
+
+依据 `docs/dsh-goal-alignment-plan-2026-12-28.md`（8 项双侧源码核实的
+「它强我弱/我无」差距，参考 `deepseek-harness` 只借设计不抄代码），分 5 批实施：
+
+- **Goal 相位生命周期（批 1/2）**：`GoalCondition` 新增
+  `phase(active|paused|blocked|complete)` / `blocked_reason{code,message}` /
+  `revision`（CAS 乐观并发：update_goal 携带 goal_id/revision 即强校验）/
+  `rounds_started` / `max_goal_rounds` / `auto_continue`，全部
+  `#[serde(default)]`+`skip_serializing_if`，`persistence_fingerprint` 实测
+  不变（旧快照兼容）。新 `agent/goal_lifecycle.rs`：live 执行与历史重放共用
+  `apply_goal_operation` 纯函数折叠（revision 确定性重放），权威区分
+  DirectHuman / GoalRound——create/edit/pause/resume 仅人类轮，complete/blocked
+  允许续轮（blocked 需 rounds_started>=3 防过早放弃），模型不得 resume 持久
+  暂停（宿主可以）。终态回执携带收尾指令（以会话事实为准、不再调工具）。
+  Goal Gate 对 Paused/Blocked 放行收尾；Active 相位行为完全不变。
+  `update_goal` registry schema 加 action enum；executor 层 goal 工具给子代理
+  明确「仅主代理可用」拒绝（替换误导性「尚未实现执行逻辑」）。
+- **三端 /goal 宿主命令扩展（批 3）**：REPL/TUI/GUI 补
+  `pause|resume|edit`（含 maxrounds），全部走 core 权威入口
+  （`apply_host_goal_action` / `apply_host_action_to_snapshot`），宿主 resume
+  可解除持久暂停；GUI 目标展示带 phase/rounds。跨轮恢复统一为
+  `ensure_goal_state_restored`：宿主快照（携带真实 id/revision/rounds）优先，
+  否则历史折叠。
+- **goal-round 自动续轮 driver（批 4）**：run_turn 外层按
+  `plan_goal_round` 纯函数决策（Active+armed+rounds<cap+无待处理用户输入+
+  非取消/错误）自动注入权威前缀 `【Goal Round】` 续轮消息；轮上限→
+  Blocked(round-limit)；用户插话让路（drain_steering_queue/drain_follow_up/
+  Responding 兜底三处守卫，用户轮内插话仍由既有 Responding 语义正常消费）。
+  **安全收口**：模型 create_goal 默认 auto_continue=false，仅宿主
+  `/goal set|resume` 显式开启（比 DSH armed 语义更保守，有意差异）。
+- **@session 跨会话引用（批 5）**：`context_reference.rs` 新增
+  `@session:<id前缀>`——session_store 只读加载、精确/前缀匹配（歧义拒绝并列
+  候选）、≤3 个引用、24KB 总预算、单条 4KB 尾部截断、只取 user/assistant、
+  untrusted 包装（历史指令不得当本轮新指令执行）。展开复用 run_loop /
+  run_single 既有管线，两路自动覆盖。
+- **后台 job 元数据持久化（批 5）**：新 `executor/job_snapshot.rs`——
+  `.sinocode/background/jobs.json` 快照（原子写、200 条上限），4 个应用入口
+  （CLI runtime/headless、server、GUI state）`enable_job_persistence()` 开启
+  （与 script store 同口径：库构造/测试不默认落盘）。启动/转后台登记、
+  check/list 轮询与 kill 两分支共四路终态回写（释放活表锁后回写，锁序
+  background→persistence）。重启后非终态作业标 `missing`（不猜活死），
+  job_list 合并历史条目、job_output 回退读 `bg-<id>.log`（stdout/stderr 交错
+  如实声明），job_kill 仍只作用活表；id 计数器从快照最大 id 续起，杜绝
+  复用旧 id 覆盖旧日志（2026-10-23 事故同款根因）。
+- **接线契约**：check-wiring 新增 8 条（goal-round driver/权威前缀、
+  @session 展开、job 持久化入口×4/登记×2/终态回写×4/历史输出回退），
+  `goal-condition-restore` needle 升级为 `ensure_goal_state_restored`；
+  243 条契约 + 发布链 16 条全绿，零引用棘轮无新增。
+- **验证**：goal 系列 113/113、context_reference 46/46、job 17/17（含重启
+  存活/missing 标记/kill 终态回写三个端到端）、persistence_fingerprint 2/2、
+  gui typecheck + 965 tests 全绿；workspace check/clippy(-D warnings)/
+  extension-wasm clippy 全绿。docs/sdk.md §7 补生命周期字段契约，README
+  双语补 @session。
+
 ## [1.0.701] — 2026-12-28
 
 ### 修复：TUI 检查点生产端未接线 + /rewind 恢复污染与跨会话误回滚（第 35 轮全面审计）

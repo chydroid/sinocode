@@ -2540,7 +2540,7 @@ impl ToolRegistry {
             self,
             Tool::new(
                 "get_goal",
-                "读取当前会话的根目标与成功条件。",
+                "读取当前会话的根目标、成功条件与生命周期状态（goal_id/revision/相位/续轮数）。",
                 ToolCategory::System,
                 RiskLevel::Low,
             )
@@ -2591,7 +2591,7 @@ impl ToolRegistry {
             self,
             Tool::new(
                 "update_goal",
-                "更新当前目标描述/成功条件，或 clear=true 清除。",
+                "更新目标：action=edit 改描述/条件，pause/resume 暂停/恢复，complete/blocked 声明终态；clear=true 清除。",
                 ToolCategory::System,
                 RiskLevel::Low,
             )
@@ -2599,17 +2599,33 @@ impl ToolRegistry {
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["edit", "pause", "resume", "complete", "blocked"],
+                        "description": "生命周期动作（缺省 edit）。edit/resume 仅用户直接驱动的顶层轮可用；complete/blocked/pause 在自动续轮内也可用",
+                        "default": "edit"
+                    },
                     "description": {"type": "string", "description": "新的目标描述（省略则保留原描述）"},
                     "criteria": {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "新的成功条件（省略则保留原条件）"
                     },
+                    "blocked_reason": {"type": "string", "description": "action=blocked 必填：无法推进的具体原因"},
+                    "goal_id": {"type": "string", "description": "可选 CAS：目标 id（来自 get_goal），不匹配即拒绝"},
+                    "revision": {"type": "integer", "description": "可选 CAS：目标版本（来自 get_goal），不匹配说明目标已被更新，需先 get_goal"},
                     "clear": {"type": "boolean", "description": "true = 清除目标（与 /goal clear 同义）", "default": false}
                 },
                 "required": []
             }))
             .with_system_prompt_snippet("更新/清除会话目标（用户改变验收标准时用）")
+            .with_usage_guidelines([
+                "目标真正达成并验证后用 action=complete 标记完成，再输出最终总结",
+                "确认无法推进时用 action=blocked 并写明 blocked_reason；自动续轮内至少推进 3 轮才允许",
+                "携带 goal_id/revision 可防陈旧覆盖：不匹配时先 get_goal 取最新值再重试",
+                "目标处于持久暂停时不要自行 resume；等待用户指示",
+                "自动续轮内需要用户决策时用 action=pause 让出控制权，说明在等待什么"
+            ])
             .with_deferred(),
         )?;
 

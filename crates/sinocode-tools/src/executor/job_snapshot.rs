@@ -1,0 +1,274 @@
+// =============================================================================
+// SinoCode Tools - 后台作业元数据快照（跨进程持久化，对标 DSH durable job 表）
+// =============================================================================
+//
+// 背景：作业表原先只在 `ToolExecutor` 内存里，进程退出即失效——重启后
+// `job_list` 为空，模型无法追踪上一进程启动的作业（日志其实已落盘
+// `.sinocode/background/bg-<id>.log`，但没有元数据可定位）。
+//
+// 设计：
+// - 快照文件 `.sinocode/background/jobs.json`：每作业的 id/pid/命令/cwd/
+//   启动时间/终态；启动、转后台、结束、被杀时 best-effort 落盘。
+// - 应用入口显式调用 `enable_job_persistence()` 开启（与 script store 同
+//   口径：落盘是应用层决策，测试构造的临时 executor 不写真实工作区）。
+// - 重启加载时，上一进程遗留的「非终态」作业一律标记 `missing`（进程已
+//   不在本表内，不猜活死）；历史日志仍可用 `job_output` 读取。
+// - id 计数器从快照最大 id 续起，避免新作业复用旧 id 覆盖旧日志。
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// 快照格式版本（未来字段演进时区分）
+const SNAPSHOT_VERSION: u32 = 1;
+/// 快照保留的作业条数上限（防无限增长；按 id 保留最新）
+const MAX_SNAPSHOT_JOBS: usize = 200;
+
+/// 单个作业的持久化元数据
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct PersistedJob {
+    /// 内部递增 ID
+    pub id: u64,
+    /// OS 进程 ID
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// 命令字符串
+    pub command: String,
+    /// 工作目录
+    pub cwd: String,
+    /// 启动时间（RFC3339）
+    pub started_at: String,
+    /// 是否已结束（落盘时刻的已知状态）
+    #[serde(default)]
+    pub finished: bool,
+    /// 退出码（已结束且可知时）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// 上一进程遗留且未确认终态：进程已不在，仅历史日志可读
+    #[serde(default)]
+    pub missing: bool,
+}
+
+/// 作业快照文件整体
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobSnapshotFile {
+    version: u32,
+    jobs: Vec<PersistedJob>,
+}
+
+/// 作业元数据持久化状态（挂在 ToolExecutor 上，跨 Clone 共享）
+pub(super) struct JobPersistence {
+    /// 快照文件路径（`.sinocode/background/jobs.json`）
+    path: PathBuf,
+    /// 元数据表（含 missing 历史作业）
+    jobs: HashMap<u64, PersistedJob>,
+    /// 串行化「读-改-写」，防并发覆盖
+    write_lock: std::sync::Mutex<()>,
+}
+
+impl JobPersistence {
+    /// 从工作目录构造并加载既有快照。
+    ///
+    /// 加载语义：非终态作业标记 `missing`（上一进程已退出，句柄不在）；
+    /// 返回快照中的最大 id（供计数器续起，0 表示无历史）。
+    pub fn load(working_dir: &str) -> (Self, u64) {
+        let dir = PathBuf::from(working_dir)
+            .join(".sinocode")
+            .join("background");
+        let path = dir.join("jobs.json");
+        let mut jobs = HashMap::new();
+        let mut max_id = 0u64;
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(file) = serde_json::from_str::<JobSnapshotFile>(&text) {
+                if file.version == SNAPSHOT_VERSION {
+                    for mut job in file.jobs {
+                        if !job.finished {
+                            job.missing = true;
+                        }
+                        max_id = max_id.max(job.id);
+                        jobs.insert(job.id, job);
+                    }
+                }
+            }
+        }
+        (
+            Self {
+                path,
+                jobs,
+                write_lock: std::sync::Mutex::new(()),
+            },
+            max_id,
+        )
+    }
+
+    /// 登记（或覆盖）一个作业的元数据并落盘
+    pub fn record(&mut self, job: PersistedJob) {
+        self.jobs.insert(job.id, job);
+        self.prune();
+        self.persist();
+    }
+
+    /// 更新作业终态并落盘；作业不在表中时忽略（未开启持久化前启动的作业）
+    pub fn mark_finished(&mut self, id: u64, exit_code: Option<i32>) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            if job.finished && job.exit_code == exit_code && !job.missing {
+                return;
+            }
+            job.finished = true;
+            job.exit_code = exit_code;
+            job.missing = false;
+            self.persist();
+        }
+    }
+
+    /// 历史作业快照（按 id 升序；调用方自行与活表合并）
+    pub fn history(&self) -> Vec<PersistedJob> {
+        let mut jobs: Vec<PersistedJob> = self.jobs.values().cloned().collect();
+        jobs.sort_by_key(|j| j.id);
+        jobs
+    }
+
+    /// 查单个作业的持久化元数据
+    pub fn get(&self, id: u64) -> Option<PersistedJob> {
+        self.jobs.get(&id).cloned()
+    }
+
+    /// 该作业的日志文件路径（与 impl_background::background_log_path 同口径）
+    pub fn log_path(&self, id: u64) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(format!("bg-{}.log", id))
+    }
+
+    /// 读历史作业日志（带字节上限，防超大日志灌爆上下文）。
+    ///
+    /// 返回 `(内容, 总字节数, 是否被截断)`；文件不存在返回 None。
+    /// stdout/stderr 在日志里是交错的，无法分离——调用方须如实声明。
+    pub fn read_log(&self, id: u64, max_bytes: usize) -> Option<(String, usize, bool)> {
+        let path = self.log_path(id);
+        let bytes = std::fs::read(&path).ok()?;
+        let total = bytes.len();
+        let mut end = max_bytes.min(total);
+        // 截断点落在 UTF-8 字符中间时回退到字符边界（GBK 等非 UTF-8 日志
+        // 由 from_utf8_lossy 兜底替换，不丢整段）
+        while end > 0 && !bytes[..end].is_empty() {
+            match std::str::from_utf8(&bytes[..end]) {
+                Ok(_) => break,
+                Err(e) if e.error_len().is_none() => end = e.valid_up_to(),
+                Err(_) => break,
+            }
+        }
+        Some((
+            String::from_utf8_lossy(&bytes[..end]).to_string(),
+            total,
+            end < total,
+        ))
+    }
+
+    fn prune(&mut self) {
+        if self.jobs.len() <= MAX_SNAPSHOT_JOBS {
+            return;
+        }
+        let mut ids: Vec<u64> = self.jobs.keys().copied().collect();
+        ids.sort_unstable();
+        let drop_count = self.jobs.len() - MAX_SNAPSHOT_JOBS;
+        for id in ids.into_iter().take(drop_count) {
+            self.jobs.remove(&id);
+        }
+    }
+
+    fn persist(&self) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs: Vec<PersistedJob> = self.jobs.values().cloned().collect();
+        jobs.sort_by_key(|j| j.id);
+        let file = JobSnapshotFile {
+            version: SNAPSHOT_VERSION,
+            jobs,
+        };
+        let Ok(text) = serde_json::to_string_pretty(&file) else {
+            return;
+        };
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // 原子写：先写临时文件再 rename，防半截 JSON 让下次启动读不到历史
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: u64, finished: bool) -> PersistedJob {
+        PersistedJob {
+            id,
+            pid: Some(1000 + id as u32),
+            command: format!("echo job-{id}"),
+            cwd: "C:/proj".to_string(),
+            started_at: "2026-12-28T00:00:00+08:00".to_string(),
+            finished,
+            exit_code: if finished { Some(0) } else { None },
+            missing: false,
+        }
+    }
+
+    #[test]
+    fn record_and_reload_marks_running_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = dir.path().to_string_lossy().to_string();
+        let (mut persistence, max_id) = JobPersistence::load(&working);
+        assert_eq!(max_id, 0);
+        persistence.record(job(1, true));
+        persistence.record(job(2, false));
+
+        let (reloaded, max_id) = JobPersistence::load(&working);
+        assert_eq!(max_id, 2, "计数器应从快照最大 id 续起");
+        let done = reloaded.get(1).unwrap();
+        assert!(done.finished && !done.missing);
+        let orphan = reloaded.get(2).unwrap();
+        assert!(orphan.missing, "上一进程的非终态作业必须标记 missing");
+    }
+
+    #[test]
+    fn mark_finished_updates_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = dir.path().to_string_lossy().to_string();
+        let (mut persistence, _) = JobPersistence::load(&working);
+        persistence.record(job(7, false));
+        persistence.mark_finished(7, Some(3));
+        let (reloaded, _) = JobPersistence::load(&working);
+        let done = reloaded.get(7).unwrap();
+        assert!(done.finished);
+        assert_eq!(done.exit_code, Some(3));
+        assert!(!done.missing);
+    }
+
+    #[test]
+    fn prune_keeps_latest_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = dir.path().to_string_lossy().to_string();
+        let (mut persistence, _) = JobPersistence::load(&working);
+        for id in 1..=(MAX_SNAPSHOT_JOBS as u64 + 10) {
+            persistence.record(job(id, true));
+        }
+        let history = persistence.history();
+        assert_eq!(history.len(), MAX_SNAPSHOT_JOBS);
+        assert_eq!(history[0].id, 11, "应淘汰最旧的作业");
+    }
+
+    #[test]
+    fn corrupted_snapshot_degrades_to_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let bg = dir.path().join(".sinocode").join("background");
+        std::fs::create_dir_all(&bg).unwrap();
+        std::fs::write(bg.join("jobs.json"), "{ not json").unwrap();
+        let (persistence, max_id) = JobPersistence::load(&dir.path().to_string_lossy());
+        assert_eq!(max_id, 0);
+        assert!(persistence.history().is_empty());
+    }
+}

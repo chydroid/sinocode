@@ -927,6 +927,37 @@ async fn test_read_file_not_found_suggests_similar() {
     );
 }
 
+/// edit_file：顶层 old_str/new_str 与 edits[0] 完全相同时容错执行；内容冲突时才拒绝
+#[tokio::test]
+async fn test_edit_file_redundant_identical_top_level_args_accepted() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let f = temp_dir.path().join("a.txt");
+    std::fs::write(&f, "hello world").unwrap();
+    let context = test_context(temp_dir.path());
+
+    // 1. 完全一致：忽略冗余顶层字段，正常应用 edits[0]
+    let args = serde_json::json!({
+        "file_path": "a.txt",
+        "old_str": "hello",
+        "new_str": "hi",
+        "edits": [{"old_str": "hello", "new_str": "hi"}]
+    });
+    execute_edit_file(&args, &context)
+        .await
+        .expect("顶层参数与 edits[0] 逐字一致时应容错执行");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "hi world");
+
+    // 2. 内容不同：语义确有歧义，仍然拒绝
+    let conflict = serde_json::json!({
+        "file_path": "a.txt",
+        "old_str": "hi",
+        "new_str": "hey",
+        "edits": [{"old_str": "world", "new_str": "earth"}]
+    });
+    let err = execute_edit_file(&conflict, &context).await;
+    assert!(err.is_err(), "顶层与 edits[0] 不一致时应拒绝");
+}
+
 /// edit_file：old_str 与 new_str 相同时拒绝
 #[tokio::test]
 async fn test_edit_file_same_old_new_rejected() {
@@ -2907,6 +2938,27 @@ fn normalize_tool_args_recovers_session_create_goal_call() {
             .map(Vec::len),
         Some(2)
     );
+}
+
+/// 子代理/脚本路径调用目标工具必须得到明确的「仅主代理」拒绝，
+/// 而不是误导性的「尚未实现执行逻辑」（后者会让模型反复重试或误判工具坏了）。
+#[tokio::test]
+async fn goal_tools_rejected_with_clear_main_agent_only_message() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    registry.register_goal_tools().unwrap();
+    let executor = ToolExecutor::new(registry, test_context(temp.path()));
+    for (name, args) in [
+        ("create_goal", serde_json::json!({"description": "x"})),
+        ("get_goal", serde_json::json!({})),
+        ("update_goal", serde_json::json!({"action": "pause"})),
+    ] {
+        let result = executor.execute(name, &args).await.unwrap();
+        assert!(!result.success, "{name} 在 executor 层必须被拒");
+        let message = result.error.unwrap_or_default();
+        assert!(message.contains("仅主代理"), "{name}: {message}");
+        assert!(!message.contains("尚未实现"), "{name}: {message}");
+    }
 }
 
 /// 无从归一时的失败信息必须带「正确形态」示例

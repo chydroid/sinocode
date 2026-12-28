@@ -698,6 +698,7 @@ fn create_headless_executor(
     // 与交互模式（runtime.rs）同口径：script store 落盘到项目级文件。
     // 本函数也是 rpc 模式的执行器来源（`AgentCore::assemble`），故一处接线两处生效。
     executor.enable_script_store_persistence();
+    executor.enable_job_persistence();
     Arc::new(executor)
 }
 

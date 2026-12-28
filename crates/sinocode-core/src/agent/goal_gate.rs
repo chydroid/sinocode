@@ -415,6 +415,17 @@ impl AgentLoop {
     ///   LLM 调用失败或响应解析失败时降级：NeedMoreWork 路径保持原提示，
     ///   收尾仲裁路径保持放行，保证不会因 judge 故障而阻塞或拖住 Agent Loop。
     pub(super) async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
+        // 相位语义（DSH 对标批2）：目标处于暂停/受阻时不再强制续写——
+        // 用户/模型显式声明的暂停或受阻，继续注入「请继续工作」违背意图，
+        // 且会与模型的受阻声明互相打架形成空转。Active 相位行为完全不变；
+        // 终态（complete/blocked）回执已携带收尾指令（goal_lifecycle wrap-up）。
+        if self
+            .goal_condition()
+            .is_some_and(crate::goal_evaluator::GoalCondition::is_paused_or_blocked)
+        {
+            info!("Goal Gate：目标处于暂停/受阻相位，放行收尾");
+            return GoalGateVerdict::Completed;
+        }
         // 确定性门禁：有未回读的系统变更时先补验证，不进入 LLM judge。
         // 达到反应上限后放行，避免回读命令不可用时无限循环。
         if self.state.goal_gate_react_count < MAX_GOAL_REACT {
@@ -585,7 +596,7 @@ impl AgentLoop {
     }
 
     /// 启发式判定"可停止"后，是否应让 LLM judge 复核一次。
-    fn should_judge_stop(&self, content: &str) -> bool {
+    pub(super) fn should_judge_stop(&self, content: &str) -> bool {
         // 用户通过 /goal set 显式注册了目标条件 = 明确要求 gate 把关，
         // 本身就是仲裁的启用条件（不依赖 goal_judge_before_stop 配置）
         let user_goal_registered = self.goal_evaluator.as_ref().is_some_and(|e| e.has_goal());
@@ -593,6 +604,14 @@ impl AgentLoop {
             return false;
         }
         if self.goal_evaluator.is_none() {
+            return false;
+        }
+        // 终态目标（模型已按验收标准声明 complete 并进入 wrap-up）不再仲裁：
+        // 收尾总结正是终态回执要求的产物，judge 再拦一次只会逼模型重复总结。
+        if self
+            .goal_condition()
+            .is_some_and(|goal| goal.phase == crate::goal_evaluator::GoalPhase::Complete)
+        {
             return false;
         }
         // 单轮问答是问答模式，不做仲裁

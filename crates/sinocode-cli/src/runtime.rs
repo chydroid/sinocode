@@ -159,6 +159,7 @@ pub(crate) fn create_executor(
         },
     );
     executor.enable_script_store_persistence();
+    executor.enable_job_persistence();
     Arc::new(executor)
 }
 

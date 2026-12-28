@@ -9174,9 +9174,461 @@ async fn goal_tools_restore_ignores_failed_update() {
     assert_eq!(goal.description, "有效目标", "失败 update 不得改写恢复值");
 }
 
+/// 生命周期动作全链路：create → pause → 模型 resume 被拒 → 宿主 resume →
+/// complete。相位/revision/auto_continue 与 goal_lifecycle 折叠语义一致。
+#[tokio::test]
+async fn goal_tools_lifecycle_actions_and_authority() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let created = agent
+        .execute_goal_tool(
+            "create_goal",
+            &serde_json::json!({"description": "长程重构", "criteria": ["测试通过"]}),
+        )
+        .await
+        .unwrap();
+    assert!(created.success);
+    let goal_id = agent.goal_condition().unwrap().id.clone();
+
+    let paused = agent
+        .execute_goal_tool("update_goal", &serde_json::json!({"action": "pause"}))
+        .await
+        .unwrap();
+    assert!(paused.success, "{paused:?}");
+    assert!(paused.content.unwrap().starts_with("已暂停目标"));
+    assert_eq!(
+        agent.goal_condition().unwrap().phase,
+        crate::goal_evaluator::GoalPhase::Paused
+    );
+    assert_eq!(agent.goal_condition().unwrap().id, goal_id);
+    assert_eq!(agent.goal_condition().unwrap().revision, 2);
+
+    // 模型不得 resume 持久暂停
+    let denied = agent
+        .execute_goal_tool("update_goal", &serde_json::json!({"action": "resume"}))
+        .await
+        .unwrap();
+    assert!(!denied.success);
+    assert!(denied.error.unwrap().contains("持久暂停"));
+
+    // 宿主可以恢复，且重新开启自动续轮
+    let receipt = agent
+        .apply_host_goal_action("resume", None, None, None)
+        .expect("宿主 resume 应成功");
+    assert!(receipt.starts_with("已恢复目标"));
+    let goal = agent.goal_condition().unwrap();
+    assert_eq!(goal.phase, crate::goal_evaluator::GoalPhase::Active);
+    assert!(goal.auto_continue);
+
+    // complete 携带收尾指令并置终态
+    let done = agent
+        .execute_goal_tool("update_goal", &serde_json::json!({"action": "complete"}))
+        .await
+        .unwrap();
+    assert!(done.success);
+    let text = done.content.unwrap();
+    assert!(text.starts_with("已完成目标"));
+    assert!(text.contains("不要再调用工具"));
+    let goal = agent.goal_condition().unwrap();
+    assert!(goal.completed);
+    assert_eq!(goal.phase, crate::goal_evaluator::GoalPhase::Complete);
+    assert!(!goal.auto_continue);
+}
+
+/// goal-round 权威：生命周期管理动作被拒，终态声明合法；
+/// 拒绝不改状态、不推进 revision。
+#[tokio::test]
+async fn goal_tools_goal_round_authority_restrictions() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage::user(format!(
+        "{} 测试续轮",
+        crate::agent::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX
+    )));
+    agent
+        .execute_goal_tool(
+            "create_goal",
+            &serde_json::json!({"description": "长程任务"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.goal_turn_authority,
+        crate::agent::goal_lifecycle::GoalAuthority::GoalRound,
+        "权威应按驱动消息前缀判定"
+    );
+
+    let denied = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"action": "edit", "description": "偷改目标"}),
+        )
+        .await
+        .unwrap();
+    assert!(!denied.success);
+    assert!(denied.error.unwrap().contains("goal-round"));
+    assert_eq!(agent.goal_condition().unwrap().description, "长程任务");
+    assert_eq!(agent.goal_condition().unwrap().revision, 1);
+
+    // goal-round 内 blocked 需 ≥3 续轮
+    let early = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"action": "blocked", "blocked_reason": "卡住了"}),
+        )
+        .await
+        .unwrap();
+    assert!(!early.success);
+    assert!(early.error.unwrap().contains("过早"));
+}
+
+/// CAS：携带陈旧 revision / 错误 goal_id 的 update 必须被拒且状态不变；
+/// get_goal 返回 goal_id/revision/phase 供模型对照。
+#[tokio::test]
+async fn goal_tools_revision_cas_and_get_goal_snapshot() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent
+        .execute_goal_tool("create_goal", &serde_json::json!({"description": "目标A"}))
+        .await
+        .unwrap();
+    let snapshot = agent
+        .execute_goal_tool("get_goal", &serde_json::json!({}))
+        .await
+        .unwrap();
+    let structured = snapshot
+        .structured_content
+        .expect("get_goal 应有结构化结果");
+    let goal_id = structured["goal_id"].as_str().unwrap().to_string();
+    assert_eq!(structured["revision"].as_u64(), Some(1));
+    assert_eq!(structured["phase"].as_str(), Some("active"));
+
+    // 第一次 update 携带 revision=1 成功 → revision=2
+    let ok = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"description": "目标B", "goal_id": goal_id, "revision": 1}),
+        )
+        .await
+        .unwrap();
+    assert!(ok.success, "{ok:?}");
+    assert_eq!(agent.goal_condition().unwrap().revision, 2);
+
+    // 陈旧 revision=1 被拒
+    let stale = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"description": "陈旧覆盖", "goal_id": goal_id, "revision": 1}),
+        )
+        .await
+        .unwrap();
+    assert!(!stale.success);
+    assert!(stale.error.unwrap().contains("revision 不匹配"));
+    assert_eq!(agent.goal_condition().unwrap().description, "目标B");
+
+    // 错误 goal_id 被拒
+    let wrong = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"description": "错id", "goal_id": "no-such-id"}),
+        )
+        .await
+        .unwrap();
+    assert!(!wrong.success);
+    assert!(wrong.error.unwrap().contains("goal_id 不匹配"));
+}
+
+/// 历史重放包含生命周期动作：create → pause → complete 折叠出终态相位与
+/// 确定性 revision（GUI 每轮重建后状态不丢）。
+#[tokio::test]
+async fn goal_tools_restore_folds_lifecycle_actions() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let steps: &[(&str, &str, serde_json::Value, &str)] = &[
+        (
+            "c1",
+            "create_goal",
+            serde_json::json!({"description": "长程任务", "criteria": ["测试通过"]}),
+            "已创建目标：长程任务",
+        ),
+        (
+            "c2",
+            "update_goal",
+            serde_json::json!({"action": "pause"}),
+            "已暂停目标：长程任务",
+        ),
+        (
+            "c3",
+            "update_goal",
+            serde_json::json!({"action": "complete"}),
+            "已完成目标：长程任务",
+        ),
+    ];
+    for (id, name, args, receipt) in steps {
+        agent.messages.push(ChatMessage {
+            id: None,
+            role: "assistant".to_string(),
+            content: MessageContent::text(""),
+            tool_calls: Some(vec![ToolCall {
+                id: id.to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            thinking_signature: None,
+            timestamp_secs: None,
+        });
+        agent.messages.push(ChatMessage::tool_result(*id, *receipt));
+    }
+    agent.restore_goal_condition_from_history();
+    let goal = agent.goal_condition().expect("折叠应恢复目标");
+    assert_eq!(goal.phase, crate::goal_evaluator::GoalPhase::Complete);
+    assert!(goal.completed);
+    assert_eq!(goal.revision, 3, "create=1，pause/complete 各 +1");
+    assert_eq!(goal.success_criteria, vec!["测试通过".to_string()]);
+}
+
+/// 宿主快照注入优先于历史重放：携带真实 id/revision/续轮数
+/// （宿主命令的 durable 变更不在工具历史里）。
+#[tokio::test]
+async fn goal_tools_host_snapshot_takes_precedence_over_replay() {
+    let mut agent = create_test_agent(MockProvider::new());
+    let mut snapshot = crate::goal_evaluator::GoalCondition::custom("宿主目标", vec![]);
+    snapshot.revision = 7;
+    snapshot.rounds_started = 4;
+    snapshot.auto_continue = true;
+    snapshot.max_goal_rounds = Some(32);
+    let snapshot_id = snapshot.id.clone();
+    agent.set_restored_goal_snapshot(snapshot);
+
+    let result = agent
+        .execute_goal_tool("get_goal", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(result.success);
+    let goal = agent.goal_condition().expect("应从宿主快照恢复");
+    assert_eq!(goal.id, snapshot_id);
+    assert_eq!(goal.revision, 7);
+    assert_eq!(goal.rounds_started, 4);
+    assert!(goal.auto_continue);
+}
+
 // =============================================================================
 // schedule_* 工具（对标 DSH schedule_create/edit/list/view）
 // =============================================================================
+
+/// goal-round 驱动集成：宿主开启 auto_continue 后，run_turn 正常收尾即
+/// 注入续轮消息继续推进；续轮内 edit/resume 被拒（GoalRound 权威）、
+/// complete 合法并终止驱动；轮数持久于 GoalCondition。
+#[tokio::test]
+async fn goal_round_driver_continues_until_model_completes() {
+    let provider = MockQueueProvider::new(vec![
+        MockQueueProvider::text_response("## 总结\n第一阶段已完成，剩余工作继续推进。"),
+        // 续轮 1：edit 被拒（goal-round 权威），随后声明 complete
+        MockQueueProvider::tool_call_response_with_id(
+            "call_goal_edit",
+            "update_goal",
+            r#"{"action": "edit", "description": "续轮偷改目标"}"#,
+        ),
+        MockQueueProvider::tool_call_response_with_id(
+            "call_goal_complete",
+            "update_goal",
+            r#"{"action": "complete"}"#,
+        ),
+        MockQueueProvider::text_response("## 总结\n目标已全部完成，测试通过。"),
+    ]);
+    let mut agent = create_test_agent(provider);
+    let _event_rx = agent.subscribe().unwrap();
+    let mut goal = crate::goal_evaluator::GoalCondition::custom("完成长程重构", vec![]);
+    goal.auto_continue = true;
+    agent.set_goal_condition(goal);
+
+    let (output, messages) = agent
+        .run_turn("开始长程重构".to_string())
+        .await
+        .expect("run_turn 不应 Err");
+    assert!(matches!(output, AgentOutput::Text(_)), "{output:?}");
+
+    let goal = agent.goal_condition().expect("目标应保留");
+    assert_eq!(goal.phase, crate::goal_evaluator::GoalPhase::Complete);
+    assert!(goal.completed);
+    assert!(!goal.auto_continue);
+    assert_eq!(goal.rounds_started, 1, "应恰好续一轮");
+    assert_eq!(goal.description, "完成长程重构", "续轮内 edit 不得生效");
+
+    // 驱动消息带 agent-injected 标记入史（前端不渲染成用户输入）
+    let round_message = messages
+        .iter()
+        .find(|m| {
+            m.role == "user"
+                && m.content
+                    .as_text()
+                    .trim_start()
+                    .starts_with(crate::agent::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX)
+        })
+        .expect("续轮驱动消息应入史");
+    assert!(round_message.is_user_injected());
+
+    // edit 拒绝回执 + complete 成功回执都在历史里
+    let tool_texts: Vec<String> = messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.as_text())
+        .collect();
+    assert!(
+        tool_texts.iter().any(|t| t.contains("goal-round")),
+        "续轮内 edit 应被拒: {tool_texts:?}"
+    );
+    assert!(tool_texts.iter().any(|t| t.starts_with("已完成目标")));
+}
+
+/// goal-round 上限：耗尽 max_goal_rounds 后置 Blocked(round-limit)，
+/// 不再续轮；快照 revision +1、auto_continue 关闭。
+#[tokio::test]
+async fn goal_round_driver_blocks_at_round_limit() {
+    let provider = MockQueueProvider::new(vec![MockQueueProvider::text_response(
+        "## 总结\n本轮工作已完成，继续推进。",
+    )]);
+    let mut agent = create_test_agent(provider);
+    let _event_rx = agent.subscribe().unwrap();
+    let mut goal = crate::goal_evaluator::GoalCondition::custom("长程任务", vec![]);
+    goal.auto_continue = true;
+    goal.max_goal_rounds = Some(1);
+    goal.rounds_started = 1;
+    let old_revision = goal.revision;
+    agent.set_goal_condition(goal);
+
+    let (output, _) = agent.run_turn("继续推进".to_string()).await.unwrap();
+    assert!(matches!(output, AgentOutput::Text(_)));
+    let goal = agent.goal_condition().unwrap();
+    assert_eq!(goal.phase, crate::goal_evaluator::GoalPhase::Blocked);
+    assert_eq!(goal.blocked_reason.as_ref().unwrap().code, "round-limit");
+    assert!(!goal.auto_continue);
+    assert_eq!(goal.revision, old_revision + 1);
+    assert_eq!(goal.rounds_started, 1, "上限耗尽不得再消耗轮数");
+}
+
+/// goal-round 让出控制权：续轮内 pause 合法（模型等待用户决策），
+/// 驱动即停；未开启 auto_continue 的目标不驱动续轮。
+#[tokio::test]
+async fn goal_round_driver_stops_on_pause_and_disarmed_goal() {
+    let provider = MockQueueProvider::new(vec![
+        MockQueueProvider::text_response("## 总结\n首轮完成，等待推进。"),
+        MockQueueProvider::tool_call_response_with_id(
+            "call_goal_pause",
+            "update_goal",
+            r#"{"action": "pause"}"#,
+        ),
+        MockQueueProvider::text_response("## 总结\n已暂停目标，等待用户决策。"),
+    ]);
+    let mut agent = create_test_agent(provider);
+    let _event_rx = agent.subscribe().unwrap();
+    let mut goal = crate::goal_evaluator::GoalCondition::custom("需要用户决策的任务", vec![]);
+    goal.auto_continue = true;
+    agent.set_goal_condition(goal);
+    let (output, _) = agent.run_turn("开始任务".to_string()).await.unwrap();
+    assert!(matches!(output, AgentOutput::Text(_)));
+    let goal = agent.goal_condition().unwrap();
+    assert_eq!(goal.phase, crate::goal_evaluator::GoalPhase::Paused);
+    assert!(!goal.auto_continue);
+    assert_eq!(goal.rounds_started, 1);
+
+    // 未开启 auto_continue：正常收尾即停，不注入续轮
+    let provider = MockQueueProvider::new(vec![MockQueueProvider::text_response(
+        "## 总结\n任务完成。",
+    )]);
+    let mut agent = create_test_agent(provider);
+    let _event_rx = agent.subscribe().unwrap();
+    agent.set_goal_condition(crate::goal_evaluator::GoalCondition::custom(
+        "模型自建目标",
+        vec![],
+    ));
+    let (_, messages) = agent.run_turn("做个小任务".to_string()).await.unwrap();
+    assert_eq!(agent.goal_condition().unwrap().rounds_started, 0);
+    assert!(!messages.iter().any(|m| m
+        .content
+        .as_text()
+        .contains(crate::agent::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX)));
+}
+
+/// 用户飞行中排队的补充消息优先于目标驱动：让出续轮，不丢消息。
+///
+/// 生产语义：用户轮次内的插话由既有 Responding 收尾兜底重入主循环消费
+/// （R-插话-001，不得因 auto_continue 丢弃）；只有 **goal-round 续轮**期间
+/// 到达的插话才让驱动让路。这里用 chat 钩子在续轮推理产出后入队，
+/// 模拟用户在续轮飞行中排队的真实时序。
+#[tokio::test]
+async fn goal_round_driver_yields_to_pending_user_steering() {
+    let session_id = "goal-round-steering-test";
+    struct QueueOnChatProvider {
+        inner: MockQueueProvider,
+        session_id: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for QueueOnChatProvider {
+        async fn chat(
+            &self,
+            request: sinocode_models::types::ChatRequest,
+        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
+            let response = self.inner.chat(request).await?;
+            // 第 1 次推理是用户轮次；第 2 次是 goal-round 续轮，
+            // 此刻入队才触发「续轮让路」守卫。
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                crate::soft_interrupt::queue_soft_interrupt(
+                    self.session_id,
+                    "补充要求：优先处理登录模块".to_string(),
+                    false,
+                    crate::soft_interrupt::SoftInterruptSource::UserMessage,
+                );
+            }
+            Ok(response)
+        }
+        fn provider_type(&self) -> ProviderType {
+            self.inner.provider_type()
+        }
+        fn config(&self) -> &ProviderConfig {
+            self.inner.config()
+        }
+    }
+    let provider = QueueOnChatProvider {
+        inner: MockQueueProvider::new(vec![
+            MockQueueProvider::text_response("## 总结\n第一阶段完成。"),
+            MockQueueProvider::text_response("## 总结\n续轮阶段完成。"),
+        ]),
+        session_id,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut agent = create_test_agent(provider);
+    let _event_rx = agent.subscribe().unwrap();
+    agent.set_session_id(session_id);
+    let mut goal = crate::goal_evaluator::GoalCondition::custom("长程任务", vec![]);
+    goal.auto_continue = true;
+    agent.set_goal_condition(goal);
+    let result = agent.run_turn("开始任务".to_string()).await;
+    assert_eq!(
+        crate::soft_interrupt::pending_count(session_id),
+        1,
+        "插话必须留在队列等待下一用户轮次，不得被续轮消费或丢弃"
+    );
+    let (output, messages) = result.unwrap();
+    assert!(matches!(output, AgentOutput::Text(_)), "{output:?}");
+    let goal = agent.goal_condition().unwrap();
+    assert_eq!(goal.rounds_started, 1, "只续一轮，随后为插话让路");
+    assert_eq!(goal.phase, crate::goal_evaluator::GoalPhase::Active);
+    assert!(messages.iter().any(|m| m
+        .content
+        .as_text()
+        .contains(crate::agent::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX)));
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.content.as_text().contains("补充要求：优先处理登录模块")),
+        "续轮不得注入用户插话"
+    );
+    crate::soft_interrupt::clear_session(session_id);
+}
 
 fn schedule_test_agent() -> (AgentLoop, crate::scheduler::SharedTaskScheduler) {
     let mut agent = create_test_agent(MockProvider::new());

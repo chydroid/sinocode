@@ -174,6 +174,8 @@ function sameGoal(a: GoalSnapshot | null, b: GoalSnapshot | null): boolean {
   if (
     a.description !== b.description ||
     a.completed !== b.completed ||
+    a.phase !== b.phase ||
+    (a.blockedReason?.message ?? null) !== (b.blockedReason?.message ?? null) ||
     a.criteria.length !== b.criteria.length
   ) {
     return false;
@@ -539,7 +541,7 @@ export const ToastContainer: React.FC = () => {
   const progressKey = progress
     ? `${progress.current}|${progress.steps.join('\u0001')}|${
         progress.goal
-          ? `${progress.goal.description}\u0002${progress.goal.completed}\u0002${progress.goal.evaluations
+          ? `${progress.goal.description}\u0002${progress.goal.completed}\u0002${progress.goal.phase}\u0002${progress.goal.evaluations
               .map((evaluation) =>
                 evaluation ? `${evaluation.index}:${evaluation.met}` : "-",
               )

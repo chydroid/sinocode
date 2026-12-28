@@ -522,6 +522,7 @@ impl AppState {
         // 库层 `ToolExecutor::new` 有 100+ 调用点（含全部单元测试），
         // 默认落盘会污染开发者真实数据，故必须由应用层决定。
         executor.enable_script_store_persistence();
+        executor.enable_job_persistence();
         let executor = Arc::new(executor);
         // set_mcp_clients 使用 &self（内部可变性），无需 Arc::get_mut
         executor.set_mcp_clients(mcp_clients.clone());

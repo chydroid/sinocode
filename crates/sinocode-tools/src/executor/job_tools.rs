@@ -13,7 +13,10 @@
 //   因此不会跨会话杀别人的进程；
 // - 同进程子代理若共享父 executor，可以看到/管理父作业（有意为之：
 //   委派的工作要能被父代理收尾）；
-// - 不做跨进程/跨会话发现，也不持久化作业表（进程退出即失效）。
+// - 不做跨进程/跨会话发现；应用入口调用 `enable_job_persistence` 后，
+//   作业元数据落盘 `.sinocode/background/jobs.json`，重启后 `job_list`
+//   仍列出历史作业（上一进程遗留且未确认终态的标记 missing）、
+//   `job_output` 可读历史日志 `bg-<id>.log`；`job_kill` 只作用于活表。
 
 use super::*;
 use crate::types::BackgroundProcessInfo;
@@ -57,7 +60,23 @@ fn byte_window(text: &str, offset: usize, max_bytes: usize) -> (String, bool, Op
 /// `job_list`：列出当前 executor 下的后台作业
 pub(super) async fn execute_job_list(executor: &ToolExecutor) -> ToolResult<ToolExecutionResult> {
     let jobs = executor.list_background_processes().await;
-    if jobs.is_empty() {
+    // 持久化开启时合并历史作业（活表没有的 id 才列出；missing 表示
+    // 上一进程遗留且未确认终态，只有历史日志可读，不能 kill）。
+    let history: Vec<super::job_snapshot::PersistedJob> = {
+        let guard = executor.job_persistence.lock().await;
+        match guard.as_ref() {
+            Some(persistence) => {
+                let live: std::collections::HashSet<u64> = jobs.iter().map(|j| j.id).collect();
+                persistence
+                    .history()
+                    .into_iter()
+                    .filter(|job| !live.contains(&job.id))
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    if jobs.is_empty() && history.is_empty() {
         return Ok(ToolExecutionResult::success(
             "job_list",
             "当前没有后台作业。用 run_command 的 run_in_background=true 启动。",
@@ -67,7 +86,7 @@ pub(super) async fn execute_job_list(executor: &ToolExecutor) -> ToolResult<Tool
 
     let mut text = format!(
         "后台作业 {} 个（id / pid / 状态 / 退出码 / 命令）：\n",
-        jobs.len()
+        jobs.len() + history.len()
     );
     for job in &jobs {
         let state = if job.running {
@@ -85,14 +104,46 @@ pub(super) async fn execute_job_list(executor: &ToolExecutor) -> ToolResult<Tool
             job.command
         ));
     }
+    for job in &history {
+        let state = if job.missing {
+            "missing(上一进程，仅日志可读)".to_string()
+        } else {
+            format!("exited({:?})", job.exit_code)
+        };
+        text.push_str(&format!(
+            "- #{} pid={} [历史] {} {}\n",
+            job.id,
+            job.pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            state,
+            job.command
+        ));
+    }
     text.push_str("\n查看输出用 job_output(id=...)，终止用 job_kill(id=...)。");
 
     // 只回传元数据：`BackgroundProcessInfo` 自带完整 stdout/stderr，
     // 直接序列化会让一次 job_list 把每个作业的全部输出灌进上下文。
-    let summaries: Vec<serde_json::Value> = jobs.iter().map(job_summary).collect();
+    let mut summaries: Vec<serde_json::Value> = jobs.iter().map(job_summary).collect();
+    summaries.extend(history.iter().map(persisted_job_summary));
 
     Ok(ToolExecutionResult::success("job_list", text)
         .with_structured_content(serde_json::json!({ "jobs": summaries })))
+}
+
+/// 历史作业的元数据摘要（与活表摘要同字段集，另加 missing/history 标记）
+fn persisted_job_summary(job: &super::job_snapshot::PersistedJob) -> serde_json::Value {
+    serde_json::json!({
+        "id": job.id,
+        "pid": job.pid,
+        "running": false,
+        "missing": job.missing,
+        "history": true,
+        "exit_code": job.exit_code,
+        "command": job.command,
+        "cwd": job.cwd,
+        "started_at": job.started_at,
+    })
 }
 
 /// 作业的元数据摘要（**刻意不含** stdout/stderr 内容）
@@ -121,7 +172,16 @@ pub(super) async fn execute_job_output(
         .unwrap_or(DEFAULT_JOB_OUTPUT_BYTES)
         .clamp(1, 1024 * 1024);
 
-    let job = executor.check_background_process(id).await?;
+    let job = match executor.check_background_process(id).await {
+        Ok(job) => job,
+        Err(err) => {
+            // 活表查不到：回退读持久化的历史作业日志（重启后仍可追溯）
+            if let Some(result) = historical_job_output(executor, id, offset, max_bytes).await? {
+                return Ok(result);
+            }
+            return Err(err);
+        }
+    };
 
     let (stdout, out_more, next_offset) = byte_window(&job.stdout, offset, max_bytes);
     let (stderr, err_more, stderr_next_offset) = byte_window(&job.stderr, offset, max_bytes);
@@ -193,6 +253,84 @@ pub(super) async fn execute_job_kill(
     let id = job_id(args)?;
     let message = executor.kill_background_process(id).await?;
     Ok(ToolExecutionResult::success("job_kill", message))
+}
+
+/// 历史作业输出：从持久化元数据 + `bg-<id>.log` 读取（活表查不到时的回退）。
+///
+/// 日志是 stdout/stderr 交错落盘的单一文件，无法分离两条流——如实声明，
+/// 不伪造分流。返回 None 表示持久化里也没有该作业（调用方回传原始错误）。
+async fn historical_job_output(
+    executor: &ToolExecutor,
+    id: u64,
+    offset: usize,
+    max_bytes: usize,
+) -> ToolResult<Option<ToolExecutionResult>> {
+    let guard = executor.job_persistence.lock().await;
+    let Some(persistence) = guard.as_ref() else {
+        return Ok(None);
+    };
+    let Some(job) = persistence.get(id) else {
+        return Ok(None);
+    };
+    let state = if job.missing {
+        "missing(上一进程遗留，未确认终态)"
+    } else {
+        "exited"
+    };
+    let mut text = format!(
+        "作业 #{}（历史）pid={} 状态={} 退出码={:?}\n启动时间: {}\n命令: {}\ncwd: {}\n",
+        job.id,
+        job.pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        state,
+        job.exit_code,
+        job.started_at,
+        job.command,
+        job.cwd
+    );
+    let (log_text, has_more, next_offset, total) =
+        match persistence.read_log(id, offset.saturating_add(max_bytes)) {
+            Some((full, total, _)) => {
+                let (chunk, more, next) = byte_window(&full, offset, max_bytes);
+                (chunk, more, next, total)
+            }
+            None => (String::new(), false, None, 0),
+        };
+    text.push_str(&format!(
+        "\n--- 历史日志 bg-{}.log（stdout/stderr 交错，offset {}，共 {} 字节）---\n{}",
+        id,
+        offset,
+        total,
+        if log_text.is_empty() {
+            "(日志不存在或为空)"
+        } else {
+            &log_text
+        }
+    ));
+    if has_more {
+        text.push_str(&format!(
+            "\n[日志未读完，下一次用 offset={} 继续]",
+            next_offset.unwrap_or(offset)
+        ));
+    }
+    Ok(Some(
+        ToolExecutionResult::success("job_output", text).with_structured_content(
+            serde_json::json!({
+                "id": job.id,
+                "pid": job.pid,
+                "running": false,
+                "missing": job.missing,
+                "history": true,
+                "exit_code": job.exit_code,
+                "command": job.command,
+                "cwd": job.cwd,
+                "log_total_bytes": total,
+                "log_has_more": has_more,
+                "next_offset": next_offset,
+            }),
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -301,5 +439,137 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// 带临时工作目录的 executor（持久化测试不能写真实工作区）
+    fn executor_in(dir: &std::path::Path) -> ToolExecutor {
+        let context = ToolContext {
+            working_dir: dir.to_string_lossy().to_string(),
+            ..ToolContext::default()
+        };
+        ToolExecutor::new(
+            std::sync::Arc::new(crate::registry::ToolRegistry::new()),
+            context,
+        )
+    }
+
+    /// 端到端：开启持久化 → 启动并完成作业 → 快照落盘；
+    /// 「重启」（新 executor 重新 enable）后 job_list 仍列出历史作业、
+    /// job_output 回退读 bg-<id>.log；id 计数器从历史最大 id 续起。
+    #[tokio::test]
+    async fn job_persistence_survives_restart_and_resumes_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut first = executor_in(temp.path());
+        first.enable_job_persistence();
+        let launch = first
+            .spawn_background_process("echo persist-probe", temp.path())
+            .await
+            .expect("启动后台命令应成功");
+        let id = launch.id;
+        // 轮询到终态：check 路径会把终态回写进快照
+        let mut finished = false;
+        for _ in 0..100 {
+            let info = first.check_background_process(id).await.unwrap();
+            if !info.running {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(finished, "echo 应在 10s 内结束");
+        let snapshot = temp
+            .path()
+            .join(".sinocode")
+            .join("background")
+            .join("jobs.json");
+        assert!(snapshot.exists(), "作业快照应已落盘");
+        drop(first);
+
+        // 模拟重启：全新 executor + enable（活表为空，只有持久化历史）
+        let mut second = executor_in(temp.path());
+        second.enable_job_persistence();
+        let list = execute_job_list(&second).await.unwrap();
+        let text = list.content.clone().unwrap();
+        assert!(text.contains("[历史]"), "重启后应列出历史作业: {text}");
+        assert!(text.contains("persist-probe"), "历史作业应带命令: {text}");
+        let structured = list.structured_content.unwrap();
+        assert_eq!(structured["jobs"][0]["history"], true);
+        assert_eq!(structured["jobs"][0]["exit_code"], 0);
+
+        // job_output 回退读历史日志（活表查不到该 id）
+        let output = execute_job_output(&serde_json::json!({"id": id}), &second)
+            .await
+            .expect("历史作业输出应可读");
+        let out_text = output.content.unwrap();
+        assert!(out_text.contains("历史"), "应声明是历史日志: {out_text}");
+        assert!(
+            out_text.contains("persist-probe"),
+            "历史日志应含作业输出: {out_text}"
+        );
+
+        // id 续起：新作业不得复用旧 id 覆盖旧日志
+        let next = second
+            .spawn_background_process("echo next-job", temp.path())
+            .await
+            .unwrap();
+        assert!(next.id > id, "新作业 id 应从历史最大 id 之后续起");
+    }
+
+    /// 上一进程遗留的运行中作业：重启后标记 missing（不猜活死），
+    /// job_kill 不得对历史作业假装成功。
+    #[tokio::test]
+    async fn orphaned_running_job_is_marked_missing_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut first = executor_in(temp.path());
+        first.enable_job_persistence();
+        let launch = first
+            .spawn_background_process("sleep 30", temp.path())
+            .await
+            .unwrap();
+        let id = launch.id;
+        drop(first); // kill_on_drop 终止子进程，但快照仍是非终态
+
+        let mut second = executor_in(temp.path());
+        second.enable_job_persistence();
+        let list = execute_job_list(&second).await.unwrap();
+        let text = list.content.clone().unwrap();
+        assert!(text.contains("missing"), "遗留作业应标记 missing: {text}");
+        let structured = list.structured_content.unwrap();
+        assert_eq!(structured["jobs"][0]["missing"], true);
+        assert_eq!(structured["jobs"][0]["running"], false);
+
+        // kill 只作用于活表：历史作业必须报错而不是谎报已终止
+        assert!(
+            execute_job_kill(&serde_json::json!({"id": id}), &second)
+                .await
+                .is_err(),
+            "job_kill 不得对不在活表的历史作业返回成功"
+        );
+    }
+
+    /// kill 成功终止后终态必须回写快照（否则重启后误标 missing）
+    #[tokio::test]
+    async fn kill_writes_terminal_state_to_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ex = executor_in(temp.path());
+        ex.enable_job_persistence();
+        let launch = ex
+            .spawn_background_process("sleep 30", temp.path())
+            .await
+            .unwrap();
+        ex.kill_background_process(launch.id)
+            .await
+            .expect("kill 应成功");
+        drop(ex);
+
+        let mut reloaded = executor_in(temp.path());
+        reloaded.enable_job_persistence();
+        let list = execute_job_list(&reloaded).await.unwrap();
+        let structured = list.structured_content.unwrap();
+        assert_eq!(
+            structured["jobs"][0]["missing"], false,
+            "被 kill 的作业已有终态，不应标 missing"
+        );
+        assert!(list.content.unwrap().contains("exited"));
     }
 }

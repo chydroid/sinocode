@@ -651,7 +651,9 @@ async fn send_message_impl(
     {
         let stored_goal = state.goal_condition.read().await.clone();
         if let Some(goal) = stored_goal {
-            agent.set_goal_condition(goal);
+            // 快照注入（非直接置值）：保留真实 id/revision/续轮数（宿主命令
+            // 的 durable 变更不在工具历史里）；缺失时 run_turn 历史折叠兜底。
+            agent.set_restored_goal_snapshot(goal);
         }
     }
 
@@ -1198,10 +1200,13 @@ async fn send_message_impl(
                     let body = parts.next().unwrap_or("").trim().to_string();
                     let text = match sub.as_str() {
                         "set" if !body.is_empty() => {
-                            let goal = sinocode_core::goal_evaluator::GoalCondition::custom(
+                            let mut goal = sinocode_core::goal_evaluator::GoalCondition::custom(
                                 body.clone(),
                                 vec![],
                             );
+                            // 用户显式注册 = 授权自动续轮（仅宿主命令开启；
+                            // 模型 create_goal 默认不开，防自建目标无限自转）。
+                            goal.auto_continue = true;
                             *state.goal_condition.write().await = Some(goal.clone());
                             emit_goal_updated_event(&app_handle, &session_id, &state, Some(goal))
                                 .await;
@@ -1215,12 +1220,64 @@ async fn send_message_impl(
                             emit_goal_updated_event(&app_handle, &session_id, &state, None).await;
                             "已清除目标条件。".to_string()
                         }
+                        "pause" | "resume" | "edit" => {
+                            let current = state.goal_condition.read().await.clone();
+                            let description =
+                                (sub == "edit" && !body.is_empty()).then(|| body.clone());
+                            if sub == "edit" && description.is_none() {
+                                "用法: /goal edit <新目标描述>".to_string()
+                            } else {
+                                match sinocode_core::agent::goal_lifecycle::apply_host_action_to_snapshot(
+                                    current,
+                                    &sub,
+                                    description,
+                                    None,
+                                    None,
+                                ) {
+                                    Ok((goal, receipt)) => {
+                                        *state.goal_condition.write().await = goal.clone();
+                                        emit_goal_updated_event(
+                                            &app_handle,
+                                            &session_id,
+                                            &state,
+                                            goal,
+                                        )
+                                        .await;
+                                        format!(
+                                            "🎯 {}",
+                                            receipt.lines().next().unwrap_or("")
+                                        )
+                                    }
+                                    Err(reason) => format!("[目标] {reason}"),
+                                }
+                            }
+                        }
                         _ => match state.goal_condition.read().await.as_ref() {
-                            Some(goal) => format!(
-                                "🎯 当前目标条件（{}）: {}",
-                                format!("{:?}", goal.goal_type).to_lowercase(),
-                                goal.description
-                            ),
+                            Some(goal) => {
+                                let phase_label = match goal.phase {
+                                    sinocode_core::goal_evaluator::GoalPhase::Active => "进行中",
+                                    sinocode_core::goal_evaluator::GoalPhase::Paused => "已暂停",
+                                    sinocode_core::goal_evaluator::GoalPhase::Blocked => "受阻",
+                                    sinocode_core::goal_evaluator::GoalPhase::Complete => "已完成",
+                                };
+                                let mut text = format!(
+                                    "🎯 当前目标条件（{}）: {}\n相位：{phase_label}（revision {}）",
+                                    format!("{:?}", goal.goal_type).to_lowercase(),
+                                    goal.description,
+                                    goal.revision
+                                );
+                                if let Some(reason) = &goal.blocked_reason {
+                                    text.push_str(&format!("\n受阻原因：{}", reason.message));
+                                }
+                                if goal.auto_continue || goal.rounds_started > 0 {
+                                    text.push_str(&format!(
+                                        "\n自动续轮：{}（已续 {} 轮）",
+                                        if goal.auto_continue { "开" } else { "关" },
+                                        goal.rounds_started
+                                    ));
+                                }
+                                text
+                            }
                             None => "当前未注册目标条件。用 /goal set <描述> 注册。".to_string(),
                         },
                     };

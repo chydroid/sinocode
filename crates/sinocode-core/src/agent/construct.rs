@@ -309,6 +309,8 @@ impl AgentLoop {
             watched_backgrounds: std::collections::HashSet::new(),
             goal_evaluator,
             last_goal_evaluations: Vec::new(),
+            goal_turn_authority: super::goal_lifecycle::GoalAuthority::DirectHuman,
+            restored_goal_snapshot: None,
             mcp_watchdog_handles: Vec::new(),
             async_tools: crate::async_tool::AsyncToolRegistry::new(),
             async_nudges: Vec::new(),
@@ -742,93 +744,19 @@ impl AgentLoop {
         if self.goal_condition().is_some() {
             return;
         }
-        // 只采信真正成功的调用：失败 create/update 的参数不能被当成已注册
-        // 目标。成功回执前缀与 `goal_tools.rs` 的返回文案一一对应。
-        let mut successful_goal_ids: std::collections::HashSet<&str> =
-            std::collections::HashSet::new();
-        for message in &self.messages {
-            if message.role != "tool" {
-                continue;
-            }
-            let Some(id) = message.tool_call_id.as_deref() else {
-                continue;
-            };
-            let text = message.content.as_text();
-            if text.starts_with("已创建目标")
-                || text.starts_with("已更新目标")
-                || text.starts_with("已清除目标条件")
-            {
-                successful_goal_ids.insert(id);
-            }
+        // 宿主快照优先：携带真实 id/revision 与续轮计数（宿主命令的
+        // durable 变更不在工具历史里，重放无法得出）。
+        if let Some(snapshot) = self.restored_goal_snapshot.take() {
+            self.set_root_goal(snapshot.description.clone());
+            self.set_goal_condition(snapshot);
+            return;
         }
-        // 折叠终态：(description, criteria)。None = 无目标（初始或已 clear）。
-        let mut folded: Option<(String, Vec<String>)> = None;
-        for message in &self.messages {
-            let Some(tool_calls) = &message.tool_calls else {
-                continue;
-            };
-            for tool_call in tool_calls {
-                let name = tool_call.function.name.as_str();
-                if name != "create_goal" && name != "update_goal" {
-                    continue;
-                }
-                if !successful_goal_ids.contains(tool_call.id.as_str()) {
-                    continue;
-                }
-                let Ok(raw_args) =
-                    serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments)
-                else {
-                    continue;
-                };
-                let normalized = sinocode_tools::normalize_goal_tool_args(&raw_args);
-                let args = normalized.as_ref().unwrap_or(&raw_args);
-                if name == "update_goal"
-                    && args.get("clear").and_then(|value| value.as_bool()) == Some(true)
-                {
-                    folded = None;
-                    continue;
-                }
-                let Some(description) = args
-                    .get("description")
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        // update 缺省 description 沿用现有值；create 必须有描述
-                        // （成功回执意味着执行时已有合法描述，此处仅防御）。
-                        match (name, folded.as_ref()) {
-                            ("update_goal", Some((existing, _))) => Some(existing.clone()),
-                            _ => None,
-                        }
-                    })
-                else {
-                    continue;
-                };
-                let criteria = args
-                    .get("criteria")
-                    .and_then(|value| value.as_array())
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(|value| value.as_str().map(str::to_string))
-                            .collect::<Vec<_>>()
-                    })
-                    .or_else(|| {
-                        // update 缺省 criteria 沿用现有条件（与执行语义一致）
-                        if name == "update_goal" {
-                            folded.as_ref().map(|(_, existing)| existing.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-                folded = Some((description, criteria));
-            }
-        }
-        if let Some((description, criteria)) = folded {
-            let goal = crate::goal_evaluator::GoalCondition::custom(&description, criteria);
-            self.set_root_goal(description);
+        // 折叠语义与 live 执行共用 goal_lifecycle（相位/revision/CAS 同一套
+        // 规则）：只采信成功回执对应的调用，失败/被拒操作不改折叠终态。
+        let operations = super::goal_lifecycle::goal_operations_from_messages(&self.messages);
+        let folded = super::goal_lifecycle::fold_goal_operations(&operations);
+        if let Some(goal) = folded.condition {
+            self.set_root_goal(goal.description.clone());
             self.set_goal_condition(goal);
         }
     }

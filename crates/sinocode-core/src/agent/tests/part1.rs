@@ -5157,6 +5157,79 @@ async fn test_goal_gate_blocks_unverified_system_mutation() {
     assert_eq!(verdict, GoalGateVerdict::Completed);
 }
 
+/// 相位语义（DSH 对标批2）：目标暂停/受阻时 Gate 放行收尾——
+/// 即使还有未回读的系统变更也不强制续写（显式声明的暂停/受阻优先）。
+/// Active 相位下同一场景必须仍被拦截（原有门禁不削弱）。
+#[tokio::test]
+async fn test_goal_gate_paused_or_blocked_goal_allows_stop() {
+    for phase in [
+        crate::goal_evaluator::GoalPhase::Paused,
+        crate::goal_evaluator::GoalPhase::Blocked,
+    ] {
+        let mut agent = create_test_agent(MockProvider::new());
+        agent.config.max_iterations = 50;
+        agent.state.iteration = 2;
+        let mut goal = crate::goal_evaluator::GoalCondition::custom("长程任务", vec![]);
+        goal.phase = phase;
+        agent.set_goal_condition(goal);
+        agent.system_mutation_seq = 1;
+        agent.system_mutations.push(SystemMutation {
+            seq: 1,
+            kind: "file".to_string(),
+            target: "a.rs".to_string(),
+            expect: None,
+            verified: false,
+            needs_reboot: false,
+            command: "edit_file a.rs".to_string(),
+        });
+        let verdict = agent.goal_gate_check("任务暂停，先停在这里。").await;
+        assert_eq!(verdict, GoalGateVerdict::Completed, "相位 {phase:?} 应放行");
+    }
+
+    // Active 相位：同一未回读变更必须仍被拦截（不削弱既有门禁）
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.config.max_iterations = 50;
+    agent.state.iteration = 2;
+    agent.set_goal_condition(crate::goal_evaluator::GoalCondition::custom(
+        "长程任务",
+        vec![],
+    ));
+    agent.system_mutation_seq = 1;
+    agent.system_mutations.push(SystemMutation {
+        seq: 1,
+        kind: "file".to_string(),
+        target: "a.rs".to_string(),
+        expect: None,
+        verified: false,
+        needs_reboot: false,
+        command: "edit_file a.rs".to_string(),
+    });
+    let verdict = agent.goal_gate_check("已完成全部修改。").await;
+    assert!(
+        matches!(verdict, GoalGateVerdict::NeedsMoreWork(_)),
+        "Active 相位不得放行未回读变更: {verdict:?}"
+    );
+}
+
+/// Complete 相位（模型已声明完成并进入 wrap-up）不再触发收尾仲裁：
+/// 终态回执要求的最终总结不应被 judge 再拦一次。
+#[test]
+fn test_goal_gate_complete_phase_skips_stop_arbitration() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.config.max_iterations = 50;
+    agent.config.goal_judge_before_stop = true;
+    let mut goal = crate::goal_evaluator::GoalCondition::custom("长程任务", vec![]);
+    goal.phase = crate::goal_evaluator::GoalPhase::Complete;
+    goal.completed = true;
+    agent.set_goal_condition(goal);
+    // 长而无规范总结块的收尾：Active 相位下会仲裁，Complete 相位必须跳过
+    let long_wrapup = "目标已完成。".repeat(200);
+    assert!(
+        !agent.should_judge_stop(&long_wrapup),
+        "Complete 相位不得再仲裁收尾"
+    );
+}
+
 #[test]
 fn test_render_runbook_empty_ledger_has_explanation() {
     let agent = create_test_agent(MockProvider::new());

@@ -3726,6 +3726,17 @@ pub struct AgentLoop {
     /// `clear_goal_condition` 会重置它（新条件的旧达成态不可信）。
     last_goal_evaluations: Vec<crate::goal_evaluator::JudgeCriterionEval>,
 
+    /// 本轮目标工具的权威来源（goal_lifecycle 权威检查）。
+    ///
+    /// `run_turn` 入口按用户消息是否为 goal-round 注入设置：真实用户输入 =
+    /// DirectHuman；自动续轮 = GoalRound（生命周期管理动作被拒，终态声明合法）。
+    /// 宿主命令走 `apply_host_goal_action`，不受本字段影响。
+    pub(crate) goal_turn_authority: goal_lifecycle::GoalAuthority,
+
+    /// 宿主注入的持久化目标快照（GUI/TUI 会话恢复携带真实 id/revision/续轮数）。
+    /// 一次性：`ensure_goal_state_restored` 消费后清空；不覆盖已有显式目标。
+    restored_goal_snapshot: Option<crate::goal_evaluator::GoalCondition>,
+
     /// MCP 后台健康监控 watchdog 任务句柄
     ///
     /// 每次 `set_mcp_clients` / `set_mcp_clients_shared` 时重建。
@@ -3972,6 +3983,7 @@ mod entry_tree;
 mod failure_guard;
 mod git_snapshot;
 mod goal_gate;
+pub mod goal_lifecycle;
 mod goal_tools;
 pub(crate) mod heuristics;
 mod hooks_sandbox;

@@ -29,5 +29,7 @@ export function snapshotFromGoalEvent(
     criteria,
     evaluations,
     completed: condition.completed === true,
+    phase: condition.phase ?? "active",
+    blockedReason: condition.blocked_reason ?? null,
   };
 }

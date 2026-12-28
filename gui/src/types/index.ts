@@ -405,6 +405,18 @@ export interface GoalConditionSnapshot {
   completed: boolean;
   goal_type?: string;
   evaluation_count?: number;
+  /** 目标相位（后端 snake_case：active/paused/blocked/complete；缺省即 active） */
+  phase?: "active" | "paused" | "blocked" | "complete";
+  /** 受阻原因（仅 phase=blocked 时有值） */
+  blocked_reason?: { code: string; message: string } | null;
+  /** 目标版本号（乐观并发控制；初版缺省不序列化） */
+  revision?: number;
+  /** 已消耗的自动续轮数 */
+  rounds_started?: number;
+  /** 自动续轮上限 */
+  max_goal_rounds?: number;
+  /** 是否允许空闲自动续轮（仅宿主 set/resume 开启） */
+  auto_continue?: boolean;
 }
 
 /** Goal Judge 对单条成功条件的达成态（index 为 success_criteria 的 0 基下标） */
@@ -421,6 +433,10 @@ export interface GoalSnapshot {
   /** 与 criteria 等长；未评估的条目为 null（不得显示假勾选） */
   evaluations: Array<GoalCriterionEval | null>;
   completed: boolean;
+  /** 目标相位；旧事件缺省视为 active */
+  phase: "active" | "paused" | "blocked" | "complete";
+  /** 受阻原因（仅 phase=blocked 时非空） */
+  blockedReason: { code: string; message: string } | null;
 }
 
 export interface AgentStreamEvent {

@@ -38,7 +38,7 @@
 - **Agent Loop 状态机**：分层上下文压缩、检查点/回退、超时熔断、自动重试与指数退避；工具完成后的检查/审计/封顶统一走单一共享实现（`finalize_tool_call`），串行与并行路径不再有两套逻辑
 - **`script` 沙箱脚本**：在受限沙箱内**批量调用其他工具并自行过滤结果**，只有摘要进入模型上下文——N 次调用的模型可见 token 从 O(N × 输出大小) 降为 O(1)，大输出不再先灌满上下文再被截断
 - **工具系统**：6 个核心内置工具（`read_file` / `edit_file` / `search_files` / `run_command` / `run_subagents_parallel` / `todo_write`）每轮携带完整 schema；另有 32 个**低频按需加载**工具（`script` / `web_search` / `web_fetch` / `read_tool_result` / `list_directory` / 会话历史 / 记忆 / 子代理控制 / `goal_*` 目标 / `job_*` 后台作业 / `terminal_*` 终端 / `worktree_*` 工作树 / `ask_user` / `read_attachment` / MCP 资源）—— 平时只在系统提示词留一行索引，模型按名字调用时当场装载，不占每轮输入 token；`edit_file` 已收编为 `edit_file` 的别名（全文覆盖用 `content` 参数；`edit_file` 调用经 `resolve_tool_name` 自动归一到 `edit_file`）；`sinocode tools` 列出常驻工具集
-- **@ 引用上下文**：`@file:path` / `@folder:dir` / `@symbol:name` / `@docs:keyword` / `@url:url` / `@skill:name`，进入上下文前自动展开
+- **@ 引用上下文**：`@file:path` / `@folder:dir` / `@symbol:name` / `@docs:keyword` / `@url:url` / `@skill:name` / `@session:id前缀`，进入上下文前自动展开（会话引用有字节预算、只读、按不可信历史包装）
 - **精确 Token 计数**：词级别 BPE 模拟，ASCII 按词分组、CJK 每字符 1.5 token
 - **图片卸载**：请求只内联最近 4 张 / 2MB 图片，旧图自动移出上下文并存入内容寻址附件仓库（占位符带 id，可用 `read_attachment` 取回原图），含图长会话不再被旧图撑爆 token
 - **安全沙箱**：域名白名单（防 SSRF）、路径防穿越、命令白名单、文件系统隔离与审计日志；**沙箱工具调用回调与模型直调同一套权限判定入口**，不存在旁路（需用户审批的工具在脚本内直接拒绝，不静默执行）

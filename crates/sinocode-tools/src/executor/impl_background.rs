@@ -5,6 +5,64 @@
 use super::*;
 
 impl ToolExecutor {
+    /// 启用后台作业元数据的**跨进程持久化**（对标 DSH durable job 表）。
+    ///
+    /// 开启后作业元数据落盘 `.sinocode/background/jobs.json`：启动/转后台
+    /// 登记、终态回写；重启加载时上一进程的非终态作业标记 `missing`，
+    /// `job_list` 仍列出、`job_output` 仍可读历史日志（`bg-<id>.log`）。
+    /// id 计数器从快照最大 id 续起，避免新作业覆盖旧日志。
+    ///
+    /// 与 `enable_script_store_persistence` 同口径：落盘是应用层决策，
+    /// 由应用入口（CLI / GUI / server / headless）显式调用一次；
+    /// 库构造函数与测试不默认开启。同步接口：加载是一次性小文件读，
+    /// 且 CLI 的 executor 工厂是同步函数（与 script store 同点位）。
+    pub fn enable_job_persistence(&mut self) {
+        let (persistence, max_id) =
+            super::job_snapshot::JobPersistence::load(&self.context.working_dir);
+        if max_id > 0 {
+            // 从历史最大 id 之后续起（fetch_add 语义：下一个返回值 > max_id）
+            let counter = Arc::new(AtomicU64::new(max_id + 1));
+            self.background_process_counter = counter;
+        }
+        // 只在装配期（executor 尚未 Clone/Arc 共享）调用，Arc 独占可免锁写入；
+        // 共享后调用属于装配错误，直接 panic 而非静默丢失持久化。
+        let slot = Arc::get_mut(&mut self.job_persistence)
+            .expect("enable_job_persistence 必须在 executor 被共享前调用")
+            .get_mut();
+        *slot = Some(persistence);
+    }
+
+    /// 登记作业元数据（best-effort，未开启持久化时为空操作）
+    pub(super) async fn record_job_metadata(
+        &self,
+        id: u64,
+        pid: Option<u32>,
+        command: &str,
+        cwd: &str,
+    ) {
+        let mut guard = self.job_persistence.lock().await;
+        if let Some(persistence) = guard.as_mut() {
+            persistence.record(super::job_snapshot::PersistedJob {
+                id,
+                pid,
+                command: command.to_string(),
+                cwd: cwd.to_string(),
+                started_at: chrono::Local::now().to_rfc3339(),
+                finished: false,
+                exit_code: None,
+                missing: false,
+            });
+        }
+    }
+
+    /// 回写作业终态（best-effort，未开启持久化时为空操作）
+    pub(super) async fn record_job_finished(&self, id: u64, exit_code: Option<i32>) {
+        let mut guard = self.job_persistence.lock().await;
+        if let Some(persistence) = guard.as_mut() {
+            persistence.mark_finished(id, exit_code);
+        }
+    }
+
     /// 超时转后台执行 run_command
     ///
     /// 启动命令为后台进程，在超时时间内轮询检查是否完成：
@@ -459,6 +517,9 @@ impl ToolExecutor {
         };
 
         self.background_processes.lock().await.insert(id, handle);
+        // 元数据落盘（对标 DSH durable job 表；未开启持久化时为空操作）
+        self.record_job_metadata(id, pid, command, &cwd.to_string_lossy())
+            .await;
         Ok(BackgroundLaunch { id, pid, log_path })
     }
 
@@ -637,8 +698,8 @@ impl ToolExecutor {
         let handle = BackgroundProcessHandle {
             child,
             pid,
-            command,
-            cwd,
+            command: command.clone(),
+            cwd: cwd.clone(),
             started_at: Instant::now(),
             stdout: stdout_buf,
             stderr: stderr_buf,
@@ -648,6 +709,8 @@ impl ToolExecutor {
             exit_code: None,
         };
         self.background_processes.lock().await.insert(id, handle);
+        // 超时转后台同样登记元数据（与 spawn_background_process 一致）
+        self.record_job_metadata(id, pid, &command, &cwd).await;
         BackgroundLaunch { id, pid, log_path }
     }
 
@@ -751,6 +814,9 @@ impl ToolExecutor {
                 .wait_drained(std::time::Duration::from_secs(1))
                 .await;
         }
+        if !snap.running {
+            self.record_job_finished(id, snap.exit_code).await;
+        }
         let stdout_content = snap.stdout.lock().await.clone();
         let stderr_content = snap.stderr.lock().await.clone();
 
@@ -852,6 +918,9 @@ impl ToolExecutor {
                     .wait_drained(std::time::Duration::from_millis(200))
                     .await;
             }
+            if !snap.running {
+                self.record_job_finished(id, snap.exit_code).await;
+            }
             let stdout_content = snap.stdout.lock().await.clone();
             let stderr_content = snap.stderr.lock().await.clone();
             result.push(BackgroundProcessInfo {
@@ -923,6 +992,7 @@ impl ToolExecutor {
         };
 
         if already_finished {
+            self.record_job_finished(id, exit_code).await;
             return Ok(format!(
                 "进程 {} 已结束（退出码: {:?}），作业记录与输出仍保留，可用 job_output 读取。",
                 id, exit_code
@@ -947,6 +1017,7 @@ impl ToolExecutor {
                 handle.finished_at = Some(Instant::now());
                 handle.exit_code = status.code();
                 self.background_processes.lock().await.insert(id, handle);
+                self.record_job_finished(id, status.code()).await;
                 Ok(format!("已终止后台进程 {}", id))
             }
             Ok(Err(e)) => {

@@ -359,6 +359,13 @@ pub(super) fn match_tool_and_execute_inner<'a>(
             "read_session_history" => execute_read_session_history(args, context).await,
             "list_sessions" => execute_list_sessions(args, context).await,
             "lsp" => crate::lsp::execute_lsp(args, context).await,
+            // 目标工具由主代理 AgentLoop 拦截分派（会话级状态）；子代理/脚本
+            // 路径到达这里说明越权调用，给出明确拒绝而非「尚未实现」误导。
+            "create_goal" | "get_goal" | "update_goal" => Ok(ToolExecutionResult::failure(
+                tool_name,
+                "目标工具仅主代理可用（目标是会话级状态，由主对话管理）；\
+                 子代理请把目标相关结论写进任务结果，由主代理决定目标变更。",
+            )),
             _ => Err(ToolError::ExecutionFailed {
                 tool: tool_name.to_string(),
                 message: format!("工具 '{}' 尚未实现执行逻辑", tool_name),

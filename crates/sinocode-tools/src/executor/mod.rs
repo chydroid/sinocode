@@ -585,6 +585,10 @@ pub struct ToolExecutor {
     /// 后台进程 ID 计数器（共享，跨 Clone 实例）
     background_process_counter: Arc<AtomicU64>,
 
+    /// 后台作业元数据持久化（可选，应用入口 `enable_job_persistence` 开启；
+    /// 共享跨 Clone 实例）。重启后 job_list/job_output 仍可追踪历史作业。
+    job_persistence: Arc<tokio::sync::Mutex<Option<job_snapshot::JobPersistence>>>,
+
     /// Doom Loop 检测：最近工具调用记录
     ///
     /// 当相同工具以相同参数重复调用达到阈值时
@@ -936,6 +940,7 @@ mod impl_cache;
 mod impl_core;
 mod impl_mcp_undo;
 mod impl_terminal;
+mod job_snapshot;
 mod job_tools;
 mod list_grep;
 mod misc_tools;

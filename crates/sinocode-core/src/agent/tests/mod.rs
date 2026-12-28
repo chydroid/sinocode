@@ -217,6 +217,10 @@ impl MockQueueProvider {
     }
 
     fn tool_call_response(tool_name: &str, args: &str) -> ChatResponse {
+        Self::tool_call_response_with_id("call_tool_1", tool_name, args)
+    }
+
+    fn tool_call_response_with_id(call_id: &str, tool_name: &str, args: &str) -> ChatResponse {
         ChatResponse {
             capture: Default::default(),
             id: "mock-id".to_string(),
@@ -226,7 +230,7 @@ impl MockQueueProvider {
                 message: ChatMessage::assistant_with_tools(
                     "",
                     vec![ToolCall {
-                        id: "call_tool_1".to_string(),
+                        id: call_id.to_string(),
                         call_type: "function".to_string(),
                         function: FunctionCall {
                             name: tool_name.to_string(),

@@ -138,9 +138,21 @@ export const TaskStepsList = memo(function TaskStepsList({
             <span className="break-words text-white/90" data-testid="task-goal-text">
               <InlineMarkdown text={goal.description} />
             </span>
-            {goal.completed && (
+            {goal.phase === "paused" ? (
+              <span className="shrink-0 ml-auto text-2xs text-yellow-400" data-testid="task-goal-phase">
+                已暂停
+              </span>
+            ) : goal.phase === "blocked" ? (
+              <span
+                className="shrink-0 ml-auto text-2xs text-red-400"
+                data-testid="task-goal-phase"
+                title={goal.blockedReason?.message ?? undefined}
+              >
+                受阻
+              </span>
+            ) : goal.completed ? (
               <span className="shrink-0 ml-auto text-2xs text-emerald-400">已完成</span>
-            )}
+            ) : null}
           </div>
           <GoalCriteria goal={goal} />
         </div>

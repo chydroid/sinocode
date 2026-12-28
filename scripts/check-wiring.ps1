@@ -1117,8 +1117,8 @@ $contracts = @(
     @{
         # needle 带 self. 前缀：裸函数名会命中 tui.rs / goal_evaluator.rs 的
         # 注释与 construct.rs 定义，删掉真实调用点仍能假通过
-        id = 'goal-condition-restore'; needle = '.restore_goal_condition_from_history()'; minFiles = 2
-        note = '跨轮目标恢复：goal_tools 入口 + run_turn 入口两处调用；删 run_turn 调用点 = GUI/TUI 重建引擎后 Goal Gate 与展示位都看不到上一轮目标（session_202611292108397500000 回归）'
+        id = 'goal-condition-restore'; needle = '.ensure_goal_state_restored()'; minFiles = 2
+        note = '跨轮目标恢复：goal_tools 入口 + run_turn 入口两处调用（2026-12-28 批1 起统一走 ensure_goal_state_restored：宿主快照优先 + 历史折叠）；删 run_turn 调用点 = GUI/TUI 重建引擎后 Goal Gate 与展示位都看不到上一轮目标（session_202611292108397500000 回归）'
     },
     @{
         # 泛用 `AgentStreamEvent::GoalUpdated` 会命中 lib.rs 内嵌测试样例与
@@ -1139,12 +1139,66 @@ $contracts = @(
         note = 'GUI 主事件循环与排空循环都必须把 GoalUpdated 回写 state.goal_condition；缺一路 /goal status 与下一轮注入看不到模型创建的目标'
     },
     @{
-        id = 'goal-tui-host-inject'; needle = 'goal_condition: self.goal_condition.clone()'; minFiles = 1
-        note = 'TUI /goal set 的目标必须经 EngineTurnConfig 注入下一轮 build_engine；删掉 = 用户注册的目标只在本地快照里，Goal Gate 从未收到'
+        id = 'goal-tui-host-inject'; needle = 'agent.set_restored_goal_snapshot(goal)'; minFiles = 2
+        note = 'TUI engine_adapter 与 GUI chat.rs 都必须把宿主目标快照注入下一轮引擎（保留 id/revision/续轮数）；删掉 = 用户注册的目标只在本地快照里，Goal Gate 从未收到'
     },
     @{
         id = 'goal-tui-command'; needle = 'self.cmd_goal('; minFiles = 1
         note = 'TUI /goal 必须在目录分发前拦截为本地命令（set/clear/status）；删掉 = /goal 文本被当 Prompt 发给模型'
+    },
+    @{
+        id = 'goal-host-action-entry'; needle = 'apply_host_goal_action('; minFiles = 2
+        note = 'REPL /goal pause|resume|edit 必须走 core 权威入口（Host 可解除持久暂停）；缺调用 = 命令只是本地文案'
+    },
+    @{
+        id = 'goal-host-snapshot-action'; needle = 'apply_host_action_to_snapshot('; minFiles = 2
+        note = 'TUI 与 GUI /goal 生命周期动作必须走 core 共享折叠（快照态无常驻引擎）；本地手改相位会与执行语义漂移'
+    },
+    @{
+        # 2026-12-28 DSH 对标批1：live 执行与历史重放必须共用同一折叠语义，
+        # 否则 GUI 每轮重建后相位/revision 与执行路径漂移
+        id = 'goal-lifecycle-shared-fold'; needle = 'apply_goal_operation('; minFiles = 2
+        note = 'goal 生命周期折叠：goal_lifecycle 纯函数 + goal_tools live 分派 + construct 历史重放（fold_goal_operations 内部调用）；缺任一路径 = 执行与恢复语义分叉'
+    },
+    @{
+        id = 'goal-lifecycle-replay-wired'; needle = 'goal_operations_from_messages('; minFiles = 2
+        note = '历史重放必须经 goal_lifecycle 提取操作序列（construct.rs 恢复调用点）；删掉 = 生命周期动作不随会话恢复'
+    },
+    @{
+        id = 'goal-subagent-clear-rejection'; needle = '目标工具仅主代理可用'; minFiles = 1
+        note = 'executor 层 goal 工具必须给明确「仅主代理」拒绝；退回「尚未实现」误导报错会让子代理反复重试'
+    },
+    @{
+        # 2026-12-28 DSH 对标批4：goal-round driver 的决策纯函数必须被
+        # run_turn 外层真实调用；只留定义 = auto_continue 仍是摆设
+        id = 'goal-round-driver-wired'; needle = 'plan_goal_round('; minFiles = 2
+        note = 'goal 续轮决策：goal_lifecycle 纯函数 + run_loop 外层 driver 调用；删调用 = 目标达成前不再自动续轮'
+    },
+    @{
+        id = 'goal-round-authority-prefix'; needle = 'GOAL_ROUND_MESSAGE_PREFIX'; minFiles = 2
+        note = '续轮消息前缀契约：goal_lifecycle 定义 + run_loop 注入/让路守卫引用；改前缀 = 权威判定与让路守卫同时失效'
+    },
+    @{
+        # 2026-12-28 DSH 对标批5：@session 引用展开（run_loop 与 run_single
+        # 经 expand_references_in_text 自动覆盖，此处锁 session 分支本体）
+        id = 'session-reference-expand'; needle = 'expand_session_with_store('; minHits = 2
+        note = '@session 引用：expand_session 委托 + with_store 实现（含前缀匹配/预算/untrusted 包装）；删掉 = @session 退回未识别文本'
+    },
+    @{
+        id = 'job-persistence-app-entry'; needle = 'enable_job_persistence()'; minFiles = 4
+        note = '作业持久化必须由全部应用入口开启（CLI runtime/headless + server + GUI state）；缺任一入口该形态重启后 job_list 又变空'
+    },
+    @{
+        id = 'job-persistence-record-launch'; needle = 'self.record_job_metadata('; minHits = 2
+        note = '两条后台启动路径（spawn_background_process + register_converted_to_background）都要登记元数据；漏一条该类作业重启后不可追溯'
+    },
+    @{
+        id = 'job-persistence-terminal-writeback'; needle = 'self.record_job_finished('; minHits = 4
+        note = '终态回写四路：check/list 轮询发现结束 + kill 已结束分支 + kill 成功终止；漏任一路重启后已终态作业被误标 missing'
+    },
+    @{
+        id = 'job-history-output-fallback'; needle = 'historical_job_output('; minHits = 2
+        note = 'job_output 活表查不到必须回退历史日志（定义 + execute_job_output 调用）；删掉 = 重启后 bg-<id>.log 有日志却读不到'
     }
 )
 

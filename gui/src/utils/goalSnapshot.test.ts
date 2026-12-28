@@ -19,6 +19,8 @@ describe("snapshotFromGoalEvent", () => {
     expect(snapshot!.criteria).toHaveLength(2);
     expect(snapshot!.evaluations).toEqual([null, null]);
     expect(snapshot!.completed).toBe(false);
+    expect(snapshot!.phase).toBe("active");
+    expect(snapshot!.blockedReason).toBeNull();
   });
 
   it("judge 结果按 0 基 index 对位，缺项保持 null", () => {
@@ -67,5 +69,33 @@ describe("snapshotFromGoalEvent", () => {
     });
     expect(snapshot!.criteria).toEqual([]);
     expect(snapshot!.evaluations).toEqual([]);
+  });
+
+  it("透传 phase 与 blocked_reason（paused/blocked 快照）", () => {
+    const paused = snapshotFromGoalEvent({
+      condition: {
+        description: "g",
+        success_criteria: ["a"],
+        completed: false,
+        phase: "paused",
+      },
+    });
+    expect(paused!.phase).toBe("paused");
+    expect(paused!.blockedReason).toBeNull();
+
+    const blocked = snapshotFromGoalEvent({
+      condition: {
+        description: "g",
+        success_criteria: ["a"],
+        completed: false,
+        phase: "blocked",
+        blocked_reason: { code: "round-limit", message: "自动续轮达到上限" },
+      },
+    });
+    expect(blocked!.phase).toBe("blocked");
+    expect(blocked!.blockedReason).toEqual({
+      code: "round-limit",
+      message: "自动续轮达到上限",
+    });
   });
 });

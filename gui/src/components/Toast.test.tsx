@@ -547,6 +547,8 @@ describe("Toast", () => {
       null,
     ] as Array<{ index: number; met: boolean; reason: string } | null>,
     completed: false,
+    phase: "active" as const,
+    blockedReason: null,
   };
 
   it("目标固定显示在清单最下一行，与正常步骤用分隔线分开", () => {
@@ -658,5 +660,38 @@ describe("Toast", () => {
       });
     });
     expect(screen.getByTestId("toast-task-progress")).toHaveTextContent("已完成");
+  });
+
+  it("paused/blocked 相位显示对应徽标，受阻原因进 title", () => {
+    render(<ToastContainer />);
+    act(() => {
+      setToastTaskProgress({
+        steps: [],
+        current: 0,
+        running: false,
+        goal: { ...goalSnapshot, phase: "paused" },
+      });
+    });
+    fireEvent.mouseEnter(screen.getByTestId("toast-task-progress-region"));
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(screen.getByTestId("task-goal-phase")).toHaveTextContent("已暂停");
+    act(() => {
+      setToastTaskProgress({
+        steps: [],
+        current: 0,
+        running: false,
+        goal: {
+          ...goalSnapshot,
+          phase: "blocked",
+          blockedReason: { code: "round-limit", message: "自动续轮达到上限" },
+        },
+      });
+    });
+    const badge = screen.getByTestId("task-goal-phase");
+    expect(badge).toHaveTextContent("受阻");
+    expect(badge.getAttribute("title")).toBe("自动续轮达到上限");
+    expect(screen.getByTestId("toast-task-progress")).not.toHaveTextContent("已完成");
   });
 });

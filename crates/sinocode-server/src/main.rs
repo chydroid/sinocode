@@ -417,6 +417,7 @@ async fn main() -> anyhow::Result<()> {
     // 与 CLI / GUI 同口径：script store 落盘到项目级文件，
     // 否则 server 每次重启都丢掉脚本上一轮写入的中间结果。
     executor.enable_script_store_persistence();
+    executor.enable_job_persistence();
     let executor = Arc::new(executor);
     tracing::info!("工具执行器已初始化");
 

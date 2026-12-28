@@ -186,16 +186,35 @@ criteria_evaluations: Vec<JudgeCriterionEval> }` 是「当前自动创建/注册
 **生产发布点**（`emit_goal_updated`，`agent/construct.rs`）：
 
 - 目标工具 `create_goal` / `update_goal`（含 clear）成功后（`goal_tools.rs`）；
-- `run_turn` 开头：`restore_goal_condition_from_history` 恢复上一轮 `create_goal`
-  注册的目标后发布——GUI/TUI 每轮重建 `AgentLoop`，展示位据此立即恢复显示。
-  恢复口径（v1.0.694）：按时间序折叠历史里**成功**的目标工具调用——create 置值、
-  update 合并（缺省 description/criteria 沿用现有值）、clear 清空，取折叠终态；
-  参数先经 `normalize_goal_tool_args` 归一（stringified criteria、goal/task/name/title
+- `run_turn` 开头：`ensure_goal_state_restored` 恢复上一轮注册的目标后发布——
+  GUI/TUI 每轮重建 `AgentLoop`，展示位据此立即恢复显示。
+  恢复口径（2026-12-28 生命周期批）：宿主注入的持久化快照
+  （`set_restored_goal_snapshot`，携带真实 id/revision/rounds_started）优先；
+  否则按时间序折叠历史里**成功**的目标工具调用——create 置值、update 按
+  action 折叠（edit 合并 / pause / resume / complete / blocked / clear），
+  取折叠终态；live 执行与历史重放共用 `agent/goal_lifecycle.rs` 的同一套
+  纯函数（`apply_goal_operation`），revision 由确定性重放得出。参数先经
+  `normalize_goal_tool_args` 归一（stringified criteria、goal/task/name/title
   别名），与执行路径同一套规则。失败的调用不参与折叠，clear 后无新 create/update
   时不复活旧目标；
 - Goal Judge 得出逐条结论后（`goal_gate.rs::judge_all_satisfied`）。judge prompt
   的 criteria index 从 1 起，事件里的 `index` 已归一为 **0 基**（越界项丢弃），
   与 `GoalCondition.success_criteria` 逐条对齐。
+
+**GoalCondition 生命周期字段**（2026-12-28 起，全部 `#[serde(default)]`，旧快照兼容）：
+
+- `phase`: `active|paused|blocked|complete`（default=active）。Paused/Blocked 下
+  Goal Gate 放行收尾（显式声明的暂停/受阻不再强制 NeedsMoreWork）；Active 语义不变。
+- `blocked_reason`: `{code,message}`（仅 blocked 相位）。轮上限自动转
+  `blocked(round-limit)`。
+- `revision`: durable 变更单调递增（default=1）。`update_goal` 可携带
+  `goal_id`/`revision` 做 CAS 强校验，不匹配拒绝（陈旧轮次不得覆盖新目标）。
+- `rounds_started` / `max_goal_rounds` / `auto_continue`: goal-round 自动续轮
+  计数与护栏。**默认关**：模型 `create_goal` 不开自动续轮，仅宿主
+  `/goal set|resume` 显式开启；续轮消息带权威前缀 `【Goal Round】`，用户插话优先。
+- 权威：create/edit/pause/resume 仅 DirectHuman 轮可用；complete/blocked 允许
+  GoalRound（blocked 需 `rounds_started>=3`）；模型不得 resume 持久暂停，
+  宿主可以（`apply_host_goal_action` / `apply_host_action_to_snapshot`）。
 
 **消费口径**：
 
@@ -205,9 +224,10 @@ criteria_evaluations: Vec<JudgeCriterionEval> }` 是「当前自动创建/注册
   事件流里最后一条 `goal_updated`。`new_session` / `resume_session` /
   `switch_session` / `/clear` 同步重置或恢复后端 `state.goal_condition`
   （窗口级状态不跨会话残留；/clear 发 None 快照并落盘）。
-- TUI：`/goal set|clear|status` 本地管理；目标行 + criteria 达成态常显在
+- TUI：`/goal set|pause|resume|edit|clear|status` 本地管理；目标行 + criteria 达成态常显在
   `/tasks` 弹窗最下方（终端无 hover），状态栏另有 🎯 摘要格。
-- REPL：轮末总结行追加 `🎯 目标「…」条件 m/n 达成`；`/goal status` 逐条达成态。
+- REPL：轮末总结行追加 `🎯 目标「…」条件 m/n 达成`；`/goal status` 逐条达成态
+  （含 phase/blocked_reason/rounds）。
 - **wire 边界**：headless JSONL（`HeadlessEvent`）与 RPC 出站刻意不新增变体，
   `goal_updated` 只进 GUI 事件流与会话持久化；[json.md](json.md) / [rpc.md](rpc.md)
   的 stdout 契约无变更。

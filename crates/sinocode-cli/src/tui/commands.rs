@@ -1183,7 +1183,7 @@ impl App {
     // 数据源仍是 `App.task_steps` / `task_current`（core 的 TaskSteps 事件回灌），
     // 但改为模态弹窗而不是 `push_notice`——查看清单不进会话历史、不提交消息。
 
-    /// `/goal set|clear|status`：本地目标条件管理（与 REPL `/goal` 同口径）。
+    /// `/goal set|clear|pause|resume|edit|status`：本地目标条件管理（与 REPL `/goal` 同口径）。
     ///
     /// set/clear 只改 App 快照；目标经 `EngineTurnConfig.goal_condition`
     /// 在下一轮 build_engine 后注入（跨轮持久），Goal Gate 收尾仲裁对照它
@@ -1201,10 +1201,12 @@ impl App {
                     );
                     return;
                 }
-                let goal = sinocode_core::goal_evaluator::GoalCondition::custom(
+                let mut goal = sinocode_core::goal_evaluator::GoalCondition::custom(
                     body.to_string(),
                     Vec::new(),
                 );
+                // 用户显式注册 = 授权自动续轮（仅宿主命令开启；模型创建默认不开）。
+                goal.auto_continue = true;
                 self.goal_condition = Some(goal);
                 self.goal_evaluations.clear();
                 self.push_notice(&format!(
@@ -1216,6 +1218,47 @@ impl App {
                 self.goal_evaluations.clear();
                 self.push_notice("已清除目标条件");
             }
+            "pause" | "resume" => {
+                match sinocode_core::agent::goal_lifecycle::apply_host_action_to_snapshot(
+                    self.goal_condition.clone(),
+                    &sub,
+                    None,
+                    None,
+                    None,
+                ) {
+                    Ok((goal, receipt)) => {
+                        self.goal_condition = goal;
+                        self.push_notice(&format!(
+                            "🎯 {}",
+                            receipt.lines().next().unwrap_or("")
+                        ));
+                    }
+                    Err(reason) => self.push_notice(&format!("[目标] {reason}")),
+                }
+            }
+            "edit" => {
+                if body.is_empty() {
+                    self.push_notice("用法: /goal edit <新目标描述>");
+                    return;
+                }
+                match sinocode_core::agent::goal_lifecycle::apply_host_action_to_snapshot(
+                    self.goal_condition.clone(),
+                    "edit",
+                    Some(body.to_string()),
+                    None,
+                    None,
+                ) {
+                    Ok((goal, receipt)) => {
+                        self.goal_condition = goal;
+                        self.goal_evaluations.clear();
+                        self.push_notice(&format!(
+                            "🎯 {}",
+                            receipt.lines().next().unwrap_or("")
+                        ));
+                    }
+                    Err(reason) => self.push_notice(&format!("[目标] {reason}")),
+                }
+            }
             _ => match &self.goal_condition {
                 Some(goal) => {
                     let mut text = format!(
@@ -1223,6 +1266,23 @@ impl App {
                         format!("{:?}", goal.goal_type).to_lowercase(),
                         goal.description
                     );
+                    let phase_label = match goal.phase {
+                        sinocode_core::goal_evaluator::GoalPhase::Active => "进行中",
+                        sinocode_core::goal_evaluator::GoalPhase::Paused => "已暂停",
+                        sinocode_core::goal_evaluator::GoalPhase::Blocked => "受阻",
+                        sinocode_core::goal_evaluator::GoalPhase::Complete => "已完成",
+                    };
+                    text.push_str(&format!("\n  相位：{phase_label}（revision {}）", goal.revision));
+                    if let Some(reason) = &goal.blocked_reason {
+                        text.push_str(&format!("\n  受阻原因：{}", reason.message));
+                    }
+                    if goal.auto_continue || goal.rounds_started > 0 {
+                        text.push_str(&format!(
+                            "\n  自动续轮：{}（已续 {} 轮）",
+                            if goal.auto_continue { "开" } else { "关" },
+                            goal.rounds_started
+                        ));
+                    }
                     for (i, criterion) in goal.success_criteria.iter().enumerate() {
                         let mark = match self.goal_evaluations.iter().find(|e| e.index == i) {
                             Some(e) if e.met => "✓ 已达成",

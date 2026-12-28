@@ -29,6 +29,62 @@ pub enum GoalType {
     Custom,
 }
 
+/// 目标相位（对标 DSH goal phase 生命周期）。
+///
+/// `completed: bool` 只能表达「完成与否」；相位补充「暂停」「受阻」两种
+/// durable 状态：暂停/受阻的目标不驱动自动续轮，Goal Gate 收尾仲裁对其放行
+/// （用户/模型显式声明的暂停或受阻，继续强制推进反而违背意图）。
+/// 旧快照没有该字段，serde default = Active，语义与旧行为完全一致。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalPhase {
+    /// 进行中（默认；与旧版无相位时的行为一致）
+    #[default]
+    Active,
+    /// 已暂停（宿主 pause / 模型在 direct-human 轮 pause；不驱动续轮）
+    Paused,
+    /// 受阻（模型声明无法推进 / 续轮达到上限；携带 blocked_reason）
+    Blocked,
+    /// 已完成（与 completed=true 同步置位）
+    Complete,
+}
+
+impl GoalPhase {
+    /// 是否为终态（完成或受阻）：终态目标不再驱动自动续轮。
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Blocked)
+    }
+
+    /// serde default 判等辅助（skip_serializing_if 用，保旧快照字节形状）。
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// 受阻原因（对标 DSH blockedReason{code,message}）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalBlockedReason {
+    /// 机器可读的原因码（如 round-limit / model-declared）
+    pub code: String,
+    /// 人类可读的说明
+    pub message: String,
+}
+
+/// revision 的 serde default（旧快照无此字段时视为初版）。
+fn default_goal_revision() -> u64 {
+    1
+}
+
+/// revision==1 时不序列化（保旧快照字节形状）。
+fn revision_is_initial(value: &u64) -> bool {
+    *value <= 1
+}
+
+/// rounds_started==0 时不序列化（保旧快照字节形状）。
+fn is_zero_rounds(value: &usize) -> bool {
+    *value == 0
+}
+
 /// 停止条件评估结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoalEvaluationResult {
@@ -122,6 +178,30 @@ pub struct GoalCondition {
     /// 只能从模型工具参数重建目标，而验收刻意不进入模型可见 schema。
     #[serde(default)]
     pub acceptance: Option<AcceptanceSpec>,
+    /// 目标相位（默认 Active；旧快照缺省即 Active，行为不变）。
+    #[serde(default, skip_serializing_if = "GoalPhase::is_active")]
+    pub phase: GoalPhase,
+    /// 受阻原因（仅 phase=Blocked 时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<GoalBlockedReason>,
+    /// 目标版本号（乐观并发控制）：每次 durable 变更 +1。
+    /// 模型 update_goal 携带 revision 时强校验，防陈旧轮次静默覆盖新目标。
+    #[serde(
+        default = "default_goal_revision",
+        skip_serializing_if = "revision_is_initial"
+    )]
+    pub revision: u64,
+    /// 已消耗的自动续轮数（goal-round driver 推进；跨引擎重建由快照回写携带）。
+    #[serde(default, skip_serializing_if = "is_zero_rounds")]
+    pub rounds_started: usize,
+    /// 自动续轮上限（达到即 Blocked(round-limit)，对标 DSH maxGoalRounds）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_goal_rounds: Option<usize>,
+    /// 是否允许空闲自动续轮。**默认 false**：模型 create_goal 不开启
+    /// （防模型自建目标后无限自转）；仅宿主 `/goal set`/`resume` 显式开启。
+    /// 这是比 DSH armed 语义更保守的有意差异。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_continue: bool,
 }
 
 impl GoalCondition {
@@ -136,6 +216,12 @@ impl GoalCondition {
             evaluation_count: 0,
             completed: false,
             acceptance: None,
+            phase: GoalPhase::Active,
+            blocked_reason: None,
+            revision: 1,
+            rounds_started: 0,
+            max_goal_rounds: None,
+            auto_continue: false,
         }
     }
 
@@ -154,6 +240,12 @@ impl GoalCondition {
             evaluation_count: 0,
             completed: false,
             acceptance: None,
+            phase: GoalPhase::Active,
+            blocked_reason: None,
+            revision: 1,
+            rounds_started: 0,
+            max_goal_rounds: None,
+            auto_continue: false,
         }
     }
 
@@ -169,6 +261,12 @@ impl GoalCondition {
             evaluation_count: 0,
             completed: false,
             acceptance: None,
+            phase: GoalPhase::Active,
+            blocked_reason: None,
+            revision: 1,
+            rounds_started: 0,
+            max_goal_rounds: None,
+            auto_continue: false,
         }
     }
 
@@ -183,6 +281,12 @@ impl GoalCondition {
             evaluation_count: 0,
             completed: false,
             acceptance: None,
+            phase: GoalPhase::Active,
+            blocked_reason: None,
+            revision: 1,
+            rounds_started: 0,
+            max_goal_rounds: None,
+            auto_continue: false,
         }
     }
 
@@ -190,6 +294,16 @@ impl GoalCondition {
     pub fn with_max_iterations(mut self, max: usize) -> Self {
         self.max_iterations = max;
         self
+    }
+
+    /// 相位感知的「已完成」判定：completed 布尔或 Complete 相位皆算。
+    pub fn is_finished(&self) -> bool {
+        self.completed || self.phase == GoalPhase::Complete
+    }
+
+    /// 是否处于暂停/受阻（这两种相位不驱动续轮，Goal Gate 收尾放行）。
+    pub fn is_paused_or_blocked(&self) -> bool {
+        matches!(self.phase, GoalPhase::Paused | GoalPhase::Blocked)
     }
 }
 
@@ -332,6 +446,7 @@ impl GoalEvaluator {
 
         if satisfied || at_max_iterations {
             goal.completed = true;
+            goal.phase = GoalPhase::Complete;
         }
 
         let mut summary = format!(

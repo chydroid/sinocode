@@ -1149,8 +1149,11 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 "用法: /goal set <目标条件描述>（收尾仲裁将对照它判定任务完成）"
                             );
                         } else {
-                            agent_loop
-                                .set_goal_condition(GoalCondition::custom(body.clone(), vec![]));
+                            let mut goal = GoalCondition::custom(body.clone(), vec![]);
+                            // 用户显式注册 = 授权自动续轮（DSH 对标：armed 语义，
+                            // 但仅宿主命令开启；模型 create_goal 默认不开）。
+                            goal.auto_continue = true;
+                            agent_loop.set_goal_condition(goal);
                             println!("🎯 已注册目标条件：{body}");
                             println!(
                                 "   任务收尾时 Goal Gate 将对照该条件仲裁，未达成会被要求继续"
@@ -1161,6 +1164,25 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         agent_loop.clear_goal_condition();
                         println!("已清除目标条件");
                     }
+                    "pause" | "resume" => {
+                        match agent_loop.apply_host_goal_action(&sub, None, None, None) {
+                            Ok(receipt) => println!("🎯 {}", receipt.lines().next().unwrap_or("")),
+                            Err(reason) => println!("[目标] {reason}"),
+                        }
+                    }
+                    "edit" => {
+                        if body.is_empty() {
+                            println!("用法: /goal edit <新目标描述>");
+                        } else {
+                            match agent_loop.apply_host_goal_action("edit", Some(body), None, None)
+                            {
+                                Ok(receipt) => {
+                                    println!("🎯 {}", receipt.lines().next().unwrap_or(""))
+                                }
+                                Err(reason) => println!("[目标] {reason}"),
+                            }
+                        }
+                    }
                     _ => match agent_loop.goal_condition() {
                         Some(goal) => {
                             println!(
@@ -1168,6 +1190,23 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 format!("{:?}", goal.goal_type).to_lowercase(),
                                 goal.description
                             );
+                            let phase_label = match goal.phase {
+                                sinocode_core::goal_evaluator::GoalPhase::Active => "进行中",
+                                sinocode_core::goal_evaluator::GoalPhase::Paused => "已暂停",
+                                sinocode_core::goal_evaluator::GoalPhase::Blocked => "受阻",
+                                sinocode_core::goal_evaluator::GoalPhase::Complete => "已完成",
+                            };
+                            println!("  相位：{phase_label}（revision {}）", goal.revision);
+                            if let Some(reason) = &goal.blocked_reason {
+                                println!("  受阻原因：{}", reason.message);
+                            }
+                            if goal.auto_continue || goal.rounds_started > 0 {
+                                println!(
+                                    "  自动续轮：{}（已续 {} 轮）",
+                                    if goal.auto_continue { "开" } else { "关" },
+                                    goal.rounds_started
+                                );
+                            }
                             // criteria 逐条达成态：权威 = Goal Judge，
                             // 空 evaluations = 尚未评估（不显示假勾选）
                             let evaluations = agent_loop.last_goal_evaluations();
