@@ -450,7 +450,9 @@ impl AgentLoop {
                 // 穿插的其它成功若也走这个判定，会重复推同一条终止提示，并把一次健康
                 // 调用当成停止信号。
                 if !success && self.tool_failure_limit_reached() {
-                    self.push_tool_failure_limit_notice();
+                    if !self.defer_failure_limit_notice {
+                        self.push_tool_failure_limit_notice();
+                    }
                     return FinalizeOutcome::LimitReached;
                 }
                 // 工具声明终止（如提问/提交计划）：不再执行本批次剩余调用
@@ -539,7 +541,9 @@ impl AgentLoop {
                 .await;
 
                 if self.tool_failure_limit_reached() {
-                    self.push_tool_failure_limit_notice();
+                    if !self.defer_failure_limit_notice {
+                        self.push_tool_failure_limit_notice();
+                    }
                     return FinalizeOutcome::LimitReached;
                 }
                 FinalizeOutcome::Continue

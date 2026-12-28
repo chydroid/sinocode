@@ -149,6 +149,81 @@ async fn test_mirror_replaces_updated_last_message() {
     assert_eq!(audit.replace_records, 1);
 }
 
+/// 中间插入消息（如 repair 为缺失的 tool_call 补占位 tool_result）后再追加：
+/// 镜像必须发 reset 保持完整一致，不能只 replace 旧末尾导致中间插入项丢失、尾部重复。
+#[tokio::test]
+async fn test_mirror_sync_middle_insertion_keeps_exact_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let id = "mirror-middle-insert";
+    let msg = |id: &str, text: &str| {
+        let mut m = ChatMessage::assistant(text);
+        m.id = Some(id.to_string());
+        m
+    };
+    // 复刻 2026-12-28 12:50 会话结构：assistant(tool_calls: 1..=5) 后只落了 1,2,4,5 结果
+    let tc: Vec<sinocode_models::types::ToolCall> = (1..=5)
+        .map(|n| sinocode_models::types::ToolCall {
+            id: format!("call_{n}"),
+            call_type: "function".to_string(),
+            function: sinocode_models::types::FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        })
+        .collect();
+    let first = test_data(
+        id,
+        vec![
+            msg("u1", "开始"),
+            ChatMessage::assistant_with_tools("t", tc),
+            msg("r1", "res1"),
+            msg("r2", "res2"),
+            msg("r4", "res4"),
+            msg("r5", "res5"),
+        ],
+    );
+    store.save_data(&first).await.unwrap();
+
+    let mut second = first.clone();
+    // repair 在下标 4（即 r2 之后）插入 2 条占位结果，再追加新的 user 消息
+    second.messages.insert(4, msg("r3a", "missing3"));
+    second.messages.insert(5, msg("r3b", "res3-real"));
+    second.messages.push(msg("u2", "下一轮"));
+    store.save_data(&second).await.unwrap();
+
+    let rebuilt = store.load_from_mirror(id).await.unwrap();
+    let shape = |msgs: &[ChatMessage]| -> Vec<(String, Option<String>, String)> {
+        msgs.iter()
+            .map(|m| {
+                (
+                    m.role.clone(),
+                    m.tool_call_id.clone(),
+                    m.content.as_text().to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        shape(&rebuilt.messages),
+        shape(&second.messages),
+        "中间插入后镜像重建必须与内存逐条一致（不丢 r3、不重复 r4/r5）"
+    );
+    let expected_ids = [
+        Some("u1".to_string()),
+        second.messages[1].id.clone(),
+        Some("r1".to_string()),
+        Some("r2".to_string()),
+        Some("r3a".to_string()),
+        Some("r3b".to_string()),
+        Some("r4".to_string()),
+        Some("r5".to_string()),
+        Some("u2".to_string()),
+    ];
+    let ids: Vec<Option<String>> = rebuilt.messages.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(ids, expected_ids.to_vec());
+}
+
 /// 消息数减少（rewind / 压缩回退）→ reset 记录，重建以 reset 后为准
 #[tokio::test]
 async fn test_mirror_reset_on_message_shrink() {

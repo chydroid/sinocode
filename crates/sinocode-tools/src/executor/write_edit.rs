@@ -628,15 +628,33 @@ fn parse_edit_requests(args: &serde_json::Value) -> ToolResult<Vec<EditRequest>>
         return Ok(vec![request]);
     };
 
-    // 两种形态混用语义不明（是追加一条还是忽略顶层？），明确报错而不是静默取其一。
-    if ["old_str", "old_string", "new_str", "new_string"]
-        .iter()
-        .any(|k| args.get(*k).is_some())
-    {
-        return Err(ToolError::InvalidArguments {
-            tool: "edit_file".to_string(),
-            message: "不要同时传 edits[] 和 old_str/new_str：多编辑只填 edits[]，单编辑只填 old_str + new_str。".to_string(),
-        });
+    // 两种形态混用时，若顶层 old_str/new_str 与 edits[0] **逐字一致**，属于模型把
+    // 同一条单编辑重复写了两遍（2026-12-28 17:14 会话实证），语义毫无歧义，直接
+    // 忽略冗余顶层字段执行 edits；若内容不一致（真有歧义）才明确报错。
+    let top_old = args
+        .get("old_str")
+        .or_else(|| args.get("old_string"))
+        .and_then(|v| v.as_str());
+    let top_new = args
+        .get("new_str")
+        .or_else(|| args.get("new_string"))
+        .and_then(|v| v.as_str());
+    if top_old.is_some() || top_new.is_some() {
+        let first = edits_val.as_array().and_then(|arr| arr.first());
+        let first_old = first
+            .and_then(|item| item.get("old_str").or_else(|| item.get("old_string")))
+            .and_then(|v| v.as_str());
+        let first_new = first
+            .and_then(|item| item.get("new_str").or_else(|| item.get("new_string")))
+            .and_then(|v| v.as_str());
+        let old_matches = top_old.is_none_or(|o| first_old == Some(o));
+        let new_matches = top_new.is_none_or(|n| first_new == Some(n));
+        if !(old_matches && new_matches) {
+            return Err(ToolError::InvalidArguments {
+                tool: "edit_file".to_string(),
+                message: "不要同时传不同的 edits[] 和 old_str/new_str：多编辑只填 edits[]，单编辑只填 old_str + new_str。".to_string(),
+            });
+        }
     }
 
     // v1.0.555：模型偶发把 edits 数组**二次序列化**成 JSON 字符串

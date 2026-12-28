@@ -261,6 +261,7 @@ impl AgentLoop {
             pending_rejected_ids: HashSet::new(),
             pre_tool_use_checked: HashMap::new(),
             pending_permission_denied: Vec::new(),
+            defer_failure_limit_notice: false,
             pending_sandbox_requests: Vec::new(),
             pending_doom_loop: false,
             approval_grants: Vec::new(),

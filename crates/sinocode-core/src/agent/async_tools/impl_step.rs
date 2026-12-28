@@ -91,6 +91,10 @@ impl AgentLoop {
             return Ok(());
         }
 
+        // 本批执行期间暂缓注入「失败上限」system 提示，统一在补齐所有剩余
+        // tool_result 之后再 push，避免 system 夹在 tool 消息中间打断配对。
+        self.defer_failure_limit_notice = true;
+
         let mut tool_calls = valid_tool_calls;
 
         // 防御性工具名归一：step_execute 直接读取最后一条 assistant 消息里的
@@ -227,6 +231,7 @@ impl AgentLoop {
                 self.pending_timed_question = None;
                 self.pending_user_input = Some(ask_tc.id.clone());
                 self.transition_to(AgentState::WaitingApproval, None);
+                self.settle_unanswered_tool_calls(&tool_calls, false).await;
                 return Ok(());
             }
         }
@@ -283,21 +288,27 @@ impl AgentLoop {
         // 沙箱 Ask 的「待回记一次性授权」按轮生命周期：批准的已经交给守卫，
         // 剩下的（用户拒绝/审批通道关闭）不该留到下一轮再自动生效。
         self.pending_sandbox_requests.clear();
-        // 空转计数的**本批基线**：`identical_failure.count` 刻意跨轮保持（模型换个
-        // 批次重发同一个坏调用应立刻再被判停），因此不能直接拿它当层顶守护——那样
-        // 一次判停会永久跳过此后每一个健康批次的所有层。只有在本批内**新增**的重发
-        // （count 高于基线）才说明这批已经判过停。
-        let stall_baseline = self.state.identical_failure.count;
+        // 本批内是否已触发失败上限（循环结束后统一补齐未执行项并注入终止提示）。
+        let mut failure_limit_notice_pending = false;
+        let mut halted_for_limit = false;
 
-        for layer in &layers {
-            // 连续失败上限守护：内层 break 后此处再次判断并退出外层循环。
-            // 除 `consecutive_tool_failures` 外还要认本批新增的空转重发：否则同批次
-            // 后续层会把已经判停的坏调用再跑一遍。
+        'layers: for layer in &layers {
+            // 一旦本批已因失败上限终止，后续层一律不再执行（缺失的 tool_result
+            // 在循环结束后统一补齐）。
+            if halted_for_limit {
+                break 'layers;
+            }
+            // 连续失败上限守护：判据必须是真正的硬停阈值（tool_failure_limit_reached），
+            // 不能拿「identical_failure.count 高于本批基线」当判停——count 在第 1 次
+            // 失败（远低于阈值 5）就会 +1，旧条件因此把正常批次误判为判停，直接跳过
+            // 后续层的 edit_file 且不写任何结果（2026-12-28 12:50 会话实证
+            // edit_file_44/45 因此凭空消失）。
             if self.state.consecutive_tool_failures >= MAX_CONSECUTIVE_TOOL_FAILURES
-                || self.state.identical_failure.count > stall_baseline
+                || self.tool_failure_limit_reached()
             {
                 warn!("工具失败已达上限，跳过剩余层的工具执行");
-                break;
+                failure_limit_notice_pending = true;
+                break 'layers;
             }
             // 分离当前层的工具调用为并发组和串行组：
             // - 并发组：注册的可并行工具（非 task），可通过 execute_concurrent 并发执行
@@ -629,6 +640,7 @@ impl AgentLoop {
                     // 记账 / 审计 / 事件 / 记录 / 限流判定等工具完成后的每项检查
                     // 全部委托给共享的 `finalize_tool_call`（v1.0.422），
                     // 串行与并发两条路径共用同一实现，不再手工同步。
+                    let mut concurrent_limit_reached = false;
                     for ((tc, (_, args)), result) in
                         filtered_concurrent.iter().zip(concurrent_results)
                     {
@@ -648,12 +660,18 @@ impl AgentLoop {
                             FinalizeOutcome::Continue => {}
                             // 权限被拒：已汇入审批队列且不产出 tool_result，等用户决定
                             FinalizeOutcome::PermissionDeferred => continue,
-                            // 连续失败达上限：终止本批
-                            FinalizeOutcome::LimitReached => break,
+                            // 并发批内所有工具此时均已真实执行完毕：继续把剩余结果
+                            // 交付给模型（不能丢弃已执行的结果改写成「未执行」），
+                            // 但标记失败上限，本层后续串行调用与后续层不再执行。
+                            FinalizeOutcome::LimitReached => concurrent_limit_reached = true,
                             // 工具声明终止：并发批次已全部执行完，结果照常交付；
                             // 此处中断会丢弃同批已执行的结果、留下悬空调用
                             FinalizeOutcome::Terminate => {}
                         }
+                    }
+                    if concurrent_limit_reached {
+                        failure_limit_notice_pending = true;
+                        halted_for_limit = true;
                     }
                 }
             }
@@ -928,8 +946,12 @@ impl AgentLoop {
                     FinalizeOutcome::Continue => {}
                     // 权限被拒：已汇入审批队列且不产出 tool_result，等用户决定后重跑
                     FinalizeOutcome::PermissionDeferred => continue,
-                    // 连续失败达上限：终止本层，剩余层由外层守护检查一并跳过
-                    FinalizeOutcome::LimitReached => break,
+                    // 连续失败达上限：终止本层并标记后续层一并跳过
+                    FinalizeOutcome::LimitReached => {
+                        failure_limit_notice_pending = true;
+                        halted_for_limit = true;
+                        break;
+                    }
                     // 工具声明终止：剩余调用不再执行，但必须补齐 tool_result，
                     // 否则下一轮请求会因悬空 tool_call 被 400 拒绝
                     FinalizeOutcome::Terminate => {
@@ -1011,6 +1033,8 @@ impl AgentLoop {
                         .await;
                 }
                 self.pending_rejected_ids.clear();
+                self.settle_unanswered_tool_calls(&tool_calls, failure_limit_notice_pending)
+                    .await;
                 self.handle_event(AgentEvent::ToolExecutionComplete).await?;
                 return Ok(());
             }
@@ -1074,6 +1098,8 @@ impl AgentLoop {
                 .await;
 
             self.transition_to(AgentState::WaitingApproval, None);
+            self.settle_unanswered_tool_calls(&tool_calls, failure_limit_notice_pending)
+                .await;
             return Ok(());
         }
 
@@ -1105,6 +1131,12 @@ impl AgentLoop {
             self.approval_grants.clear();
             debug!("已清理 {} 个「本次允许」的授权守卫", revoked);
         }
+
+        // 统一补齐本轮所有「尚无 tool_result 且非待审批挂起」的工具调用：
+        // 确保离开 step_execute 时，除明确等待用户审批/输入的调用外，每个
+        // tool_call 都有且仅有一条 tool 结果（2026-12-28 事故根因修复）。
+        self.settle_unanswered_tool_calls(&tool_calls, failure_limit_notice_pending)
+            .await;
 
         // v1.0.474 配对安全网：本轮已执行的 tool_calls 若在消息历史中缺失配对
         // tool 结果，但 tool_result_store 中已有（finalize 存了却 push 丢失/被删），
@@ -1159,6 +1191,91 @@ impl AgentLoop {
 
         self.handle_event(AgentEvent::ToolExecutionComplete).await?;
         Ok(())
+    }
+
+    /// 补齐本轮尚未产出 `tool_result` 的工具调用，并恢复失败提示延迟开关。
+    ///
+    /// 跳过两类明确处于「挂起等待外部输入」的调用：
+    /// - `pending_permission_denied`：等待用户在权限对话框决策后重跑；
+    /// - `pending_user_input`：ask_user 分支已自行写入占位。
+    ///
+    /// 其余缺失结果的调用（被失败上限 / 终止 / 其它分支跳过的）：
+    /// - 若 `tool_result_store` 里已有真实结果（例如已执行完但 finalize 中途未落地），
+    ///   优先无损回填真实结果，绝不把已成功的写入谎报成「未执行」；
+    /// - 否则写入明确的「未执行」结果，避免留到下一轮由 `repair_unpaired_tool_calls`
+    ///   以「结果未知（可能已执行成功）」插入中间并触发持久化错位。
+    ///
+    /// 若 `flush_failure_notice` 为真（本批触发了失败上限），在所有补齐的 tool
+    /// 消息之后追加系统终止提示，保证 system 不插入 tool 批次中间。
+    pub(crate) async fn settle_unanswered_tool_calls(
+        &mut self,
+        tool_calls: &[ToolCall],
+        flush_failure_notice: bool,
+    ) {
+        self.defer_failure_limit_notice = false;
+        let existing_ids: HashSet<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool" && m.name.as_deref() != Some("fewshot"))
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        let deferred_ids: HashSet<&str> = self
+            .pending_permission_denied
+            .iter()
+            .map(|(tc, _)| tc.id.as_str())
+            .collect();
+        let ask_id = self.pending_user_input.as_deref();
+
+        let mut missing_count = 0usize;
+        for tc in tool_calls {
+            if existing_ids.contains(&tc.id)
+                || deferred_ids.contains(tc.id.as_str())
+                || ask_id == Some(tc.id.as_str())
+            {
+                continue;
+            }
+            let content = match sinocode_tools::tool_result_store::read_result(&tc.id) {
+                Some(saved) => format!(
+                    "{}\n[系统说明：该结果已从本地完整结果存储补齐，可直接使用。]",
+                    saved
+                ),
+                None => {
+                    missing_count += 1;
+                    format!(
+                        "[工具调用未执行：{}，该调用未被执行。请根据已返回的结果决定下一步是否需要重新发起。]",
+                        if flush_failure_notice {
+                            "前序工具连续失败或重复失败已达上限，本轮提前停止"
+                        } else {
+                            "前序工具声明终止本轮或执行被中断"
+                        }
+                    )
+                }
+            };
+            self.messages
+                .push(ChatMessage::tool_result(&tc.id, &content));
+            // 并发组已在批首发送过 ToolCallStarted；若它有挂起审批同组关系或超时，
+            // 统一补一条失败/未执行配对事件（前端按 call_id 幂等忽略已关闭卡片）。
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::ToolCallFinished {
+                    call_id: tc.id.clone(),
+                    tool_name: tc.function.name.clone(),
+                    success: false,
+                    duration_ms: 0,
+                    error_message: Some("本轮工具未产出结果，已补齐未执行占位".to_string()),
+                    recoverable: true,
+                })
+                .await;
+        }
+        if missing_count > 0 {
+            warn!(
+                "step_execute 补齐 {} 个未执行工具的结果，避免悬空 tool_calls",
+                missing_count
+            );
+        }
+        if flush_failure_notice {
+            self.push_tool_failure_limit_notice();
+        }
     }
 
     /// 强制压缩上下文（不依赖状态机，用于推理超时等紧急场景）

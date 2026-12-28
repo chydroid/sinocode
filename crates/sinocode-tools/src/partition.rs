@@ -57,6 +57,11 @@ pub fn partition_tool_names(tool_names: &[&str], registry: &ToolRegistry) -> Too
 /// 1. write_file/edit_file/apply_patch 依赖于之前的 read_file（同一文件）
 /// 2. edit_file 依赖于之前的 write_file（同一文件）
 /// 3. 同一目标的写操作按顺序执行
+/// 4. run_command 是**执行屏障**：命令可能通过重定向/格式化器创建或改写任意文件
+///    （如 `python ... > out.txt`、`cargo fmt`），与文件目标字符串永远对不上。
+///    因此 run_command 依赖其之前的全部工具，且其后的全部工具依赖最近的
+///    run_command——防止 `run_command > a.txt` 与 `read_file(a.txt)` 同批时
+///    read_file 在并发组抢先运行报「文件不存在」，或 `cargo fmt` 与 edit_file 踩踏。
 ///
 /// 返回分层结果，每层内的工具可并发执行，层间需顺序执行。
 pub fn infer_dependencies(tool_calls: &[(String, serde_json::Value)]) -> Vec<Vec<usize>> {
@@ -66,10 +71,24 @@ pub fn infer_dependencies(tool_calls: &[(String, serde_json::Value)]) -> Vec<Vec
 
     // 构建依赖图
     let mut deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    let mut last_command_idx: Option<usize> = None;
 
     for i in 0..n {
         let (name_i, args_i) = &tool_calls[i];
         let target_i = get_tool_target(name_i, args_i);
+        let is_cmd_i = name_i == "run_command";
+
+        if is_cmd_i {
+            // 命令屏障：等前面所有已声明的工具完成（含不同文件的写与读）
+            deps[i].extend(
+                (0..i)
+                    .filter(|&j| tool_calls[j].0 != "run_command")
+                    .collect::<HashSet<_>>(),
+            );
+        } else if let Some(cmd_idx) = last_command_idx {
+            // 屏障之后的调用必须等屏障命令执行完毕（命令在串行组，放同层也会被并发组抢先）
+            deps[i].insert(cmd_idx);
+        }
 
         for (j, (name_j, args_j)) in tool_calls.iter().enumerate().take(i) {
             let target_j = get_tool_target(name_j, args_j);
@@ -93,6 +112,10 @@ pub fn infer_dependencies(tool_calls: &[(String, serde_json::Value)]) -> Vec<Vec
                     }
                 }
             }
+        }
+
+        if is_cmd_i {
+            last_command_idx = Some(i);
         }
     }
 
@@ -302,5 +325,51 @@ mod tests {
         let layers = infer_dependencies(&tool_calls);
         assert_eq!(layers.len(), 1); // 同一层
         assert_eq!(layers[0].len(), 2);
+    }
+
+    #[test]
+    fn test_infer_dependencies_run_command_is_barrier_for_reads() {
+        let tool_calls = vec![
+            (
+                "run_command".to_string(),
+                serde_json::json!({"command": "python gen.py > w1_detail.txt"}),
+            ),
+            (
+                "read_file".to_string(),
+                serde_json::json!({"file_path": "w1_detail.txt"}),
+            ),
+        ];
+        let layers = infer_dependencies(&tool_calls);
+        assert_eq!(
+            layers.len(),
+            2,
+            "read_file 必须排到 run_command 生成文件之后"
+        );
+        assert_eq!(layers[0], vec![0]);
+        assert_eq!(layers[1], vec![1]);
+    }
+
+    #[test]
+    fn test_infer_dependencies_run_command_waits_for_edits() {
+        let tool_calls = vec![
+            (
+                "edit_file".to_string(),
+                serde_json::json!({"file_path": "a.rs", "old_str": "a", "new_str": "b"}),
+            ),
+            (
+                "edit_file".to_string(),
+                serde_json::json!({"file_path": "a.rs", "old_str": "c", "new_str": "d"}),
+            ),
+            (
+                "run_command".to_string(),
+                serde_json::json!({"command": "cargo fmt --all && cargo test"}),
+            ),
+        ];
+        let layers = infer_dependencies(&tool_calls);
+        assert_eq!(
+            layers,
+            vec![vec![0], vec![1], vec![2]],
+            "cargo fmt 等命令不得插到同文件串行编辑之间并发执行"
+        );
     }
 }

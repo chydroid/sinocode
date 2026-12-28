@@ -3451,6 +3451,10 @@ pub struct AgentLoop {
     /// （拒绝/加入白名单/允许），用户选择后继续执行。
     pending_permission_denied: Vec<(ToolCall, String)>,
 
+    /// step_execute 执行期间暂存失败上限系统提示，待补齐全部剩余 tool_result 后再注入，
+    /// 避免 system 提示夹在 tool 消息中间破坏 assistant→tool 连续配对。
+    defer_failure_limit_notice: bool,
+
     /// 本轮被沙箱判为「可询问」（Ask）的工具调用对应的沙箱操作请求
     ///
     /// 用户批准审批条后（`run_loop` 的 Approved / ApprovedWithPath / ApprovedAll

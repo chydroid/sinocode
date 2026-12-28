@@ -9564,3 +9564,230 @@ fn test_placeholder_round_blocks_reasoning_progress() {
         "整批占位的轮次不得据「新推理」认定推进"
     );
 }
+
+/// 2026-12-28 12:50 会话事故回归：同批内首个工具失败使 `identical_failure.count`
+/// 从 0 变成 1（远未达硬停阈值 5）时，后续不同参数的 edit_file 必须照常执行，
+/// 不得被「count > stall_baseline」误判为已判停而跳过并留下缺失结果。
+#[tokio::test]
+async fn step_execute_does_not_skip_later_layers_on_first_identical_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("layered.txt");
+    std::fs::write(&target, "alpha").unwrap();
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    *executor.context().permission_mode.write().unwrap() = "full".to_string();
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(MockProvider::new()),
+        executor,
+    );
+    agent
+        .set_mcp_clients_shared(Arc::new(tokio::sync::Mutex::new(Vec::new())))
+        .await;
+    agent.state.state = AgentState::Executing;
+
+    let path_str = target.to_string_lossy().to_string();
+    let tcs = vec![
+        ToolCall {
+            id: "layer_edit_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "file_path": path_str,
+                    "old_str": "NOT_PRESENT",
+                    "new_str": "x"
+                })
+                .to_string(),
+            },
+        },
+        ToolCall {
+            id: "layer_edit_2".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "file_path": path_str,
+                    "old_str": "alpha",
+                    "new_str": "beta"
+                })
+                .to_string(),
+            },
+        },
+        ToolCall {
+            id: "layer_edit_3".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "file_path": path_str,
+                    "old_str": "beta",
+                    "new_str": "gamma"
+                })
+                .to_string(),
+            },
+        },
+    ];
+    agent
+        .messages
+        .push(ChatMessage::assistant_with_tools("", tcs.clone()));
+
+    agent.step_execute().await.expect("step_execute 应正常返回");
+
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "gamma",
+        "后续层的编辑不得在首次失败后就被误判停跳过"
+    );
+    for tc in &tcs {
+        let matches: Vec<_> = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(tc.id.as_str()))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "每个 tool_call 必须有且仅有一条配对 tool_result: {}",
+            tc.id
+        );
+    }
+    assert!(
+        !agent
+            .messages
+            .iter()
+            .any(|m| m.role == "system" && m.content.as_text_cow().contains("已自动停止本轮")),
+        "未达硬停阈值不得注入终止系统提示"
+    );
+}
+
+/// 真正达到硬停阈值时：剩余层所有未执行的调用必须立即补齐 tool_result（不留给
+/// 下一轮 repair 往中间插入），且失败终止 system 提示排在全部 tool 消息之后。
+#[tokio::test]
+async fn step_execute_hard_stop_backfills_remaining_tools_before_system_notice() {
+    let _guard = crate::test_batch_lock().await;
+    sinocode_tools::tool_result_store::clear_results_and_history();
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("hard-stop.txt");
+    std::fs::write(&target, "alpha").unwrap();
+    let executor = Arc::new(ToolExecutor::new(
+        Arc::new(ToolRegistry::default()),
+        ToolContext {
+            working_dir: temp.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
+    ));
+    *executor.context().permission_mode.write().unwrap() = "full".to_string();
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(MockProvider::new()),
+        executor,
+    );
+    agent
+        .set_mcp_clients_shared(Arc::new(tokio::sync::Mutex::new(Vec::new())))
+        .await;
+    agent.state.state = AgentState::Executing;
+
+    let path_str = target.to_string_lossy().to_string();
+    let bad_args = serde_json::json!({
+        "file_path": path_str,
+        "old_str": "NEVER_MATCH",
+        "new_str": "z"
+    })
+    .to_string();
+    let tcs = vec![
+        ToolCall {
+            id: "hs_edit_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: bad_args.clone(),
+            },
+        },
+        ToolCall {
+            id: "hs_edit_2".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "file_path": path_str,
+                    "old_str": "alpha",
+                    "new_str": "beta"
+                })
+                .to_string(),
+            },
+        },
+        ToolCall {
+            id: "hs_edit_3".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "file_path": path_str,
+                    "old_str": "alpha",
+                    "new_str": "gamma"
+                })
+                .to_string(),
+            },
+        },
+    ];
+
+    // 通过 finalize_tool_call 预置同签名失败 HARD_STOP - 1 次（与生产路径同一份
+    // 签名计算逻辑），本批第 1 个调用将触发硬停。
+    let parsed_bad: serde_json::Value = serde_json::from_str(&bad_args).unwrap();
+    for i in 0..(IDENTICAL_FAILURE_HARD_STOP - 1) {
+        let tc = ToolCall {
+            id: format!("warmup_{i}"),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "edit_file".to_string(),
+                arguments: bad_args.clone(),
+            },
+        };
+        let outcome = agent
+            .finalize_tool_call(
+                &tc,
+                &parsed_bad,
+                Ok(sinocode_tools::types::ToolExecutionResult::failure(
+                    "edit_file",
+                    "未找到 old_str（0 处匹配）",
+                )),
+            )
+            .await;
+        let _ = i;
+        assert_eq!(outcome, FinalizeOutcome::Continue);
+    }
+    agent.messages = vec![ChatMessage::assistant_with_tools("", tcs.clone())];
+
+    agent.step_execute().await.expect("step_execute 应正常返回");
+
+    for tc in &tcs {
+        let count = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(tc.id.as_str()))
+            .count();
+        assert_eq!(count, 1, "硬停后 {} 也必须恰有 1 条 tool_result", tc.id);
+    }
+    // system 提示不得出现在任一 tool 消息之前（紧跟在本批 tool 结果之后或更后）。
+    let last_tool_idx = agent
+        .messages
+        .iter()
+        .rposition(|m| m.role == "tool")
+        .unwrap_or(0);
+    if let Some(sys_idx) = agent
+        .messages
+        .iter()
+        .position(|m| m.role == "system" && m.content.as_text_cow().contains("已自动停止本轮"))
+    {
+        assert!(
+            sys_idx > last_tool_idx,
+            "终止 system 提示必须排在所有 tool_result 之后: sys_idx={sys_idx}, last_tool_idx={last_tool_idx}"
+        );
+    }
+}

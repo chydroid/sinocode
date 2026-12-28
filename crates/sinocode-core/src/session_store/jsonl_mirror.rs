@@ -86,8 +86,8 @@ pub(crate) struct MirrorState {
     pub meta_present: bool,
     /// 已镜像的消息数
     pub count: usize,
-    /// 已镜像的最后一条消息的指纹
-    pub last_hash: Option<u64>,
+    /// 已镜像的全部消息指纹（用于检测中间插入 / 修改，而非只比末尾一条）
+    pub msg_hashes: Vec<u64>,
 }
 
 /// `SINOCODE_SESSION_MIRROR` 取值解析：缺省开启，`0/false/off/no` 关闭
@@ -147,7 +147,7 @@ struct MirrorScan {
     header_id: Option<String>,
     meta_present: bool,
     count: usize,
-    last_hash: Option<u64>,
+    msg_hashes: Vec<u64>,
     meta: Option<Value>,
     messages: Vec<Value>,
     records: usize,
@@ -218,9 +218,7 @@ fn scan_mirror(text: &str, collect: bool) -> CoreResult<MirrorScan> {
                 if collect {
                     scan.messages.extend(entries.iter().cloned());
                 }
-                if let Some(last) = entries.last() {
-                    scan.last_hash = Some(hash_value(last));
-                }
+                scan.msg_hashes.extend(entries.iter().map(hash_value));
                 scan.message_records += 1;
             }
             MirrorRecord::Replace { index, message } => {
@@ -233,9 +231,7 @@ fn scan_mirror(text: &str, collect: bool) -> CoreResult<MirrorScan> {
                 if collect {
                     scan.messages[index] = message.clone();
                 }
-                if index + 1 == scan.count {
-                    scan.last_hash = Some(hash_value(&message));
-                }
+                scan.msg_hashes[index] = hash_value(&message);
                 scan.replace_records += 1;
             }
             MirrorRecord::Reset { messages } => {
@@ -243,7 +239,7 @@ fn scan_mirror(text: &str, collect: bool) -> CoreResult<MirrorScan> {
                 if collect {
                     scan.messages = messages.clone();
                 }
-                scan.last_hash = messages.last().map(hash_value);
+                scan.msg_hashes = messages.iter().map(hash_value).collect();
                 scan.reset_records += 1;
             }
             MirrorRecord::Meta { data } => {
@@ -295,7 +291,7 @@ impl SessionStore {
             .map(super::persisted_message_value)
             .collect::<Result<_, _>>()
             .map_err(CoreError::SerializationError)?;
-        let last_hash = values.last().map(hash_value);
+        let current_hashes: Vec<u64> = values.iter().map(hash_value).collect();
         let meta = meta_value(data)?;
 
         // 无头 / 无 meta → 整体重写（原子替换）
@@ -310,21 +306,28 @@ impl SessionStore {
             out.push_str(&record_to_line(&MirrorRecord::Meta { data: meta })?);
             self.append_mirror(&path, &out).await?;
         } else {
-            // 关键：比较的是「旧边界那条消息」（下标 count-1）是否被改写，
-            // 而不是当前最后一条 —— 追加新消息时最后一条必然是新消息。
-            let boundary_changed = state.count > 0
-                && values
-                    .get(state.count - 1)
-                    .map(hash_value)
-                    .ne(&state.last_hash);
+            // 对比已镜像消息的全部指纹，定位第一个发生变化的旧下标。
+            // 只比 count-1 会把「中间插入 k 条新消息」误判成「原末尾消息被改写」，
+            // 从而对后移后的原末尾发 replace、再重复追加后续项，永久漏掉中间插入项
+            // （2026-12-28 会话实证：repair 补 2 条 tool_result 后 44/45 在 JSONL 中丢失）。
+            let first_diff = (0..state.count)
+                .find(|&i| state.msg_hashes.get(i).copied() != current_hashes.get(i).copied());
+            // 只有最后一条被改写（原地更新最后一条）时才发单条 replace；其它任何
+            // 前缀变化（中间插入、非末尾改写）统一走 reset，保证回放与内存逐条一致。
+            let only_last_changed =
+                first_diff == Some(values.len().saturating_sub(1)) && state.count == values.len();
+            let prefix_changed = first_diff.is_some() && !only_last_changed;
             let mut out = String::new();
-            if boundary_changed {
+            if prefix_changed {
+                out.push_str(&record_to_line(&MirrorRecord::Reset {
+                    messages: values.clone(),
+                })?);
+            } else if only_last_changed {
                 out.push_str(&record_to_line(&MirrorRecord::Replace {
                     index: state.count - 1,
                     message: values[state.count - 1].clone(),
                 })?);
-            }
-            if state.count < values.len() {
+            } else if state.count < values.len() {
                 out.push_str(&record_to_line(&MirrorRecord::Messages {
                     from: state.count,
                     entries: values[state.count..].to_vec(),
@@ -343,7 +346,7 @@ impl SessionStore {
                     header_present: true,
                     meta_present: true,
                     count: values.len(),
-                    last_hash,
+                    msg_hashes: current_hashes,
                 },
             );
         debug!("JSONL 镜像已同步: {}", data.id);
@@ -373,7 +376,7 @@ impl SessionStore {
                             header_present: true,
                             meta_present: scan.meta_present,
                             count: scan.count,
-                            last_hash: scan.last_hash,
+                            msg_hashes: scan.msg_hashes,
                         }
                     }
                     Ok(_) => MirrorState::default(),
