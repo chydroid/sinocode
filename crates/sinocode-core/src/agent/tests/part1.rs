@@ -6428,6 +6428,23 @@ fn test_effective_task_goal_skips_injected_user_messages() {
     assert!(AgentLoop::is_agent_hint("【Goal Gate】回复主要是提问。"));
 }
 
+/// v1.0.700 回归：无标记存量（JSONL 导入投影的 `[分支摘要]` 等）按
+/// is_agent_hint 前缀兜底，同样不得被 effective_task_goal 当成任务目标。
+#[test]
+fn test_effective_task_goal_skips_unmarked_injected_prefixes() {
+    let provider = MockProvider::new_with_text_response("测试");
+    let mut agent = create_test_agent(provider);
+    agent
+        .messages
+        .push(ChatMessage::user("[分支摘要]\n另一分支的结论"));
+    agent
+        .messages
+        .push(ChatMessage::user("[上下文压缩摘要]\n早前对话摘要"));
+    agent.messages.push(ChatMessage::user("修复导入投影标记"));
+
+    assert_eq!(agent.effective_task_goal(), "修复导入投影标记");
+}
+
 /// 测试 Goal Gate 反应次数超限后强制停止
 ///
 /// 当 goal_gate_react_count >= MAX_GOAL_REACT 时，应直接返回 Completed。

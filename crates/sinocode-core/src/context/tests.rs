@@ -1273,6 +1273,36 @@ fn test_generate_summary_skips_injected_compaction_reminder() {
     );
 }
 
+/// 回归（v1.0.700）：`<user_intents>` 判定必须与展示层同口径——无标记的
+/// `[分支摘要]`（JSONL 导入投影存量）等 is_agent_hint 前缀消息不是用户意图，
+/// 不得被复述进摘要（v1.0.617 连压死循环的同型残留：只认 name 标记、不认前缀）。
+#[test]
+fn test_generate_summary_skips_unmarked_injected_prefixes() {
+    let budget = TokenBudget::default();
+    let ctx = ContextManager::new(budget, 150_000);
+
+    let messages = vec![
+        ChatMessage::user("[分支摘要]\nBRANCH_LEAK_MARKER 另一分支的结论"),
+        ChatMessage::user("本轮真实任务：修复导入会话标题"),
+        ChatMessage::user("[上下文压缩摘要]\nCOMPACT_LEAK_MARKER 早前对话摘要"),
+    ];
+
+    let summary = ctx.generate_summary(&messages);
+
+    assert!(
+        !summary.contains("BRANCH_LEAK_MARKER"),
+        "无标记分支摘要（导入存量）不得被当作用户意图复述: {summary}"
+    );
+    assert!(
+        !summary.contains("COMPACT_LEAK_MARKER"),
+        "无标记压缩摘要（导入存量）不得被当作用户意图复述: {summary}"
+    );
+    assert!(
+        summary.contains("修复导入会话标题"),
+        "真实用户指令必须保留: {summary}"
+    );
+}
+
 /// 回归：规则压缩用户意图需剥离检索记忆并做有界保留，防单条巨型消息主导摘要。
 #[test]
 fn test_generate_summary_caps_user_text_and_strips_retrieved_context() {
@@ -1967,6 +1997,54 @@ fn test_collapse_summary_is_agent_injected_not_user_input() {
     assert!(
         !crate::agent::is_agent_injected_user_message(&real_user),
         "真实用户输入不得被误判为引擎注入"
+    );
+}
+
+/// 回归（v1.0.700）：折叠摘要的 first/last user 采集必须跳过引擎注入消息
+/// （标记或前缀兜底），不能只认 COLLAPSED/META 两种前缀——否则无标记的
+/// `[分支摘要]`（JSONL 导入投影存量）会被标成「根任务（最早用户指令）」，
+/// 扩展注入的任意文本会被标成「最近用户指令」，后续全程围绕错误目标推进。
+#[test]
+fn test_collapse_summary_skips_injected_branch_summary_and_custom() {
+    let mut msgs: Vec<ChatMessage> = vec![ChatMessage::system("系统指令")];
+    msgs.push(ChatMessage::user(
+        "[分支摘要]\nBRANCH_ROOT_LEAK 另一分支的结论".to_string(),
+    ));
+    msgs.push(ChatMessage::user("本轮真实任务：修复导入分支摘要"));
+    msgs.push(ChatMessage::user_injected(
+        "扩展注入的上下文 EXT_LAST_LEAK".to_string(),
+    ));
+    for i in 0..12 {
+        msgs.push(ChatMessage::assistant(format!(
+            "第{}轮分析：{}",
+            i,
+            "内容".repeat(40)
+        )));
+        msgs.push(ChatMessage::tool_result(
+            format!("call_{}", i),
+            format!("输出{}：{}", i, "数据".repeat(30)),
+        ));
+    }
+    msgs.push(ChatMessage::user("请继续补齐测试"));
+
+    assert!(ContextManager::snip_compact_if_needed(&mut msgs, 20, 4, 1));
+    let summary = msgs
+        .iter()
+        .find(|m| m.content.as_text().starts_with(COLLAPSED_SUMMARY_MARKER))
+        .expect("应产出折叠摘要")
+        .content
+        .as_text();
+    assert!(
+        !summary.contains("[根任务（最早用户指令）]:\n[分支摘要]"),
+        "无标记分支摘要不得被标成根任务: {summary}"
+    );
+    assert!(
+        !summary.contains("EXT_LAST_LEAK"),
+        "注入的扩展消息不得被标成最近用户指令: {summary}"
+    );
+    assert!(
+        summary.contains("本轮真实任务：修复导入分支摘要"),
+        "真实用户指令必须保留: {summary}"
     );
 }
 
@@ -4075,6 +4153,50 @@ fn test_enforce_context_ceiling_reaches_target() {
         .any(|m| m.content.as_text().contains("最后再确认一下")));
 }
 
+/// 回归（v1.0.700）：第 4 级「前 2 条用户消息（任务目标）不丢」的保护名额
+/// 不得被引擎注入消息占用——注入的续行提醒/分支摘要不是任务目标，若占掉
+/// 名额，真正的用户目标反而会被从最旧开始丢弃。
+#[test]
+fn test_enforce_context_ceiling_goal_protection_skips_injected() {
+    let big = "重".repeat(20_000);
+    let injected_reminder = format!(
+        "=== 原始用户任务目标 ===\n旧目标\n<system-reminder>\n{}\n</system-reminder>",
+        "提".repeat(20_000)
+    );
+    let mut messages = vec![
+        ChatMessage::system("系统指令"),
+        // 无标记存量（导入/旧会话）：按前缀兜底识别，不占保护名额
+        ChatMessage::user("[分支摘要]\n旧分支结论"),
+        // 新数据标记：同样不占保护名额
+        ChatMessage::user_injected(injected_reminder),
+        ChatMessage::user("真实目标：修复导入投影标记"),
+        ChatMessage::assistant(big.clone()),
+        ChatMessage::tool_result("call_1", big.clone()),
+        ChatMessage::tool_result("call_2", big),
+        ChatMessage::user("最后再确认一下"),
+    ];
+
+    let ctx = ContextManager::new(TokenBudget::default(), 200_000);
+    let _report = ContextManager::enforce_context_ceiling(&mut messages, 3_000);
+
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.content.as_text().contains("真实目标：修复导入投影标记")),
+        "真实任务目标不得因注入消息占用保护名额而被丢弃"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.content.as_text().contains("最后再确认一下")),
+        "最新用户消息必须保留"
+    );
+    assert!(
+        ctx.estimate_tokens_for(&messages) <= 3_000,
+        "裁剪后必须 ≤ 天花板"
+    );
+}
+
 /// 确定性天花板：丢弃配对 assistant 后，孤立 tool 消息必须被降级
 /// （不能留下会触发 API 400 的悬空 tool 消息）
 #[test]
@@ -4624,6 +4746,57 @@ async fn test_llm_compaction_preserves_tool_pairing() {
                     || m.content.as_text().starts_with("[早期工具结果"))
         }),
         "配对完整的工具结果不得被降级为 user 占位"
+    );
+}
+
+/// 回归（v1.0.700）：LLM 压缩收尾的 `<user-messages>` 原文摘录段不得复述
+/// 引擎注入消息（压缩续行提醒自带上一轮完整摘要，逐字摘录会让摘要逐轮
+/// 嵌套膨胀——v1.0.617 连压死循环的同型残留；无标记的导入存量按前缀兜底）。
+#[tokio::test]
+async fn test_llm_compaction_user_messages_section_skips_injected() {
+    let provider = std::sync::Arc::new(SummaryStubProvider);
+    let mut messages = pairing_messages();
+    let reminder = format!(
+        "=== 原始用户任务目标 ===\n旧目标\n<system-reminder>\n{}\n</system-reminder>",
+        "巨".repeat(2_000)
+    );
+    messages.insert(2, ChatMessage::user_injected(reminder));
+    messages.insert(
+        3,
+        ChatMessage::user("[分支摘要]\nUNMARKED_BRANCH_LEAK 另一分支的结论"),
+    );
+    let mut ctx = ContextManager::new(TokenBudget::default(), 150_000);
+    ctx.set_task_goal("摘录段不泄漏注入");
+
+    let (ok, _usage) = ctx
+        .compact_with_llm(&messages, provider.as_ref(), "test-model", "", None)
+        .await
+        .unwrap();
+    assert!(ok, "LLM 摘要压缩应成功");
+
+    let envelope = ctx
+        .compacted_messages()
+        .iter()
+        .find(|m| m.content.as_text().contains("[已压缩历史摘要]"))
+        .expect("应包含摘要信封")
+        .content
+        .as_text();
+    assert!(
+        !envelope.contains("UNMARKED_BRANCH_LEAK"),
+        "无标记分支摘要不得进入 <user-messages> 摘录段"
+    );
+    assert!(
+        !envelope.contains(&"巨".repeat(100)),
+        "注入的压缩续行提醒不得被逐字摘录: 长度 {}",
+        envelope.chars().count()
+    );
+    assert!(
+        envelope.contains("<user-messages>"),
+        "真实用户消息的摘录段仍应存在"
+    );
+    assert!(
+        envelope.contains("任务：读取并修改 src/main.rs"),
+        "真实用户消息必须保留摘录"
     );
 }
 

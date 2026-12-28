@@ -1025,7 +1025,11 @@ impl ContextManager {
                 if m.role == "system" {
                     continue;
                 }
-                if m.role == "user" && m.name.as_deref() != Some("fewshot") && user_goal_seen < 2 {
+                if m.role == "user"
+                    && m.name.as_deref() != Some("fewshot")
+                    && !crate::agent::is_agent_injected_user_message(m)
+                    && user_goal_seen < 2
+                {
                     user_goal_seen += 1;
                     continue;
                 }
@@ -1638,7 +1642,7 @@ impl ContextManager {
                     // 死循环（16:33–16:55 连压 21 次，用户看到多次"上下文已自动压缩"）。
                     // 现与 serialize_conversation_to_text / effective_task_goal 同口径：
                     // 跳过引擎注入与合成摘要，剥离 retrieved_context，真实输入有界保留。
-                    if msg.is_user_injected()
+                    if crate::agent::is_agent_injected_user_message(msg)
                         || matches!(msg.name.as_deref(), Some("memory") | Some("fewshot"))
                     {
                         continue;
@@ -2898,7 +2902,8 @@ impl ContextManager {
                         crate::session_store::strip_retrieved_context_blocks(&user_raw);
                     // 合成摘要不是用户意图：跳过采集，避免「摘要的摘要」递归。
                     // 头部合成消息已在前面钉住，这里防御的是不在最前部的残留。
-                    let is_synthetic = user_plain.starts_with(COLLAPSED_SUMMARY_MARKER)
+                    let is_synthetic = crate::agent::is_agent_injected_user_message(&msg)
+                        || user_plain.starts_with(COLLAPSED_SUMMARY_MARKER)
                         || user_plain.starts_with(META_SUMMARY_MARKER);
                     if !is_synthetic {
                         if first_user_text.is_none() {
@@ -4509,7 +4514,11 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 
             let mut user_msgs: Vec<String> = messages
                 .iter()
-                .filter(|m| m.role == "user" && m.name.as_deref() != Some("fewshot"))
+                .filter(|m| {
+                    m.role == "user"
+                        && m.name.as_deref() != Some("fewshot")
+                        && !crate::agent::is_agent_injected_user_message(m)
+                })
                 .map(|m| m.content.as_text())
                 .filter(|t| !t.trim().is_empty())
                 .collect();

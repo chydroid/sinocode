@@ -136,6 +136,7 @@ fn test_self_heal_nudge_prefixes_recognized_as_agent_hint() {
         "{\"pending\":true,\"callId\":\"c1\"}\n[ask_user 等待超时；问题仍可由用户稍后回答，模型应继续当前任务，不要重复提问。]",
         "[read_file 返回的图片（共 1 张），请直接查看]",
         "[read_file 返回了 1 张图片，但当前模型 test-model 不支持图像输入，图片未注入上下文。\n- image/png]",
+        "[上下文压缩摘要]\n早前对话的结构化摘要（JSONL 导入投影存量）",
     ];
     for text in legacy_texts {
         assert!(

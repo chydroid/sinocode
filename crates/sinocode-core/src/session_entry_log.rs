@@ -556,13 +556,16 @@ impl SessionEntryLog {
                             out.push(msg);
                         }
                     }
-                    out.push(ChatMessage::user(format!(
+                    // 合成摘要/扩展注入不是用户输入：必须带 agent-injected 标记，
+                    // 否则导入后 resume 会被 GUI 渲染成用户气泡、被压缩管线当成
+                    // 用户意图（与运行时 agent/entry_tree.rs 的产出同口径）。
+                    out.push(ChatMessage::user_injected(format!(
                         "[上下文压缩摘要]\n{}",
                         compaction.summary
                     )));
                 }
                 SessionEntry::BranchSummary(summary) if !summary.summary.is_empty() => {
-                    out.push(ChatMessage::user(format!(
+                    out.push(ChatMessage::user_injected(format!(
                         "[分支摘要]\n{}",
                         summary.summary
                     )));
@@ -570,7 +573,7 @@ impl SessionEntryLog {
                 SessionEntry::CustomMessage(custom) => {
                     let text = message_content_from_value(&custom.content).as_text();
                     if !text.is_empty() {
-                        out.push(ChatMessage::user(text));
+                        out.push(ChatMessage::user_injected(text));
                     }
                 }
                 // 旧压缩条目（idx > 0）与其它元数据条目不参与上下文
@@ -1378,6 +1381,10 @@ mod tests {
         assert!(texts[0].contains("上下文压缩摘要"));
         assert!(texts[1].contains("kept-1"));
         assert!(texts[2].contains("kept-2"));
+        assert!(
+            messages[0].is_user_injected(),
+            "导入投影的压缩摘要是引擎合成消息，必须带 agent-injected 标记"
+        );
 
         let data = log.to_session_data(None).unwrap();
         let snapshot = data.context_snapshot.expect("压缩应映射为 ContextSnapshot");
@@ -1385,6 +1392,66 @@ mod tests {
         assert_eq!(snapshot.compactions[0].first_kept_index, 2);
         assert_eq!(snapshot.compactions[0].tokens_before, Some(500));
         assert_eq!(snapshot.compacted_summary.as_deref(), Some("早起对话摘要"));
+    }
+
+    /// JSONL 导入投影的分支摘要 / 扩展注入消息都是引擎合成内容，不是用户输入：
+    /// 必须带 agent-injected 标记，否则 resume 后被 GUI 渲染成用户气泡、被压缩
+    /// 管线（generate_summary / 折叠 first_user_text / ceiling 保护名额）当成
+    /// 用户意图。与运行时 agent/entry_tree.rs 的 `[分支摘要]` 产出同口径。
+    #[test]
+    fn branch_summary_and_custom_message_projection_are_agent_injected() {
+        let log = SessionEntryLog::from_entries(
+            header(),
+            vec![
+                message_entry("u1", Some("s1"), "user", "真实任务"),
+                SessionEntry::BranchSummary(BranchSummaryEntry {
+                    base: EntryBase {
+                        id: "b1".into(),
+                        parent_id: Some("u1".into()),
+                        timestamp: String::new(),
+                    },
+                    from_id: "u1".into(),
+                    summary: "另一分支的结论".into(),
+                }),
+                SessionEntry::CustomMessage(CustomMessageEntry {
+                    base: EntryBase {
+                        id: "cm1".into(),
+                        parent_id: Some("b1".into()),
+                        timestamp: String::new(),
+                    },
+                    custom_type: "ext".into(),
+                    content: json!("扩展注入的上下文"),
+                    display: true,
+                }),
+                message_entry("u2", Some("cm1"), "user", "继续真实任务"),
+            ],
+        );
+
+        let data = log.to_session_data(None).unwrap();
+        let branch = data
+            .messages
+            .iter()
+            .find(|m| m.content.as_text().starts_with("[分支摘要]"))
+            .expect("导入投影应含分支摘要消息");
+        assert!(
+            branch.is_user_injected(),
+            "导入投影的分支摘要必须带 agent-injected 标记"
+        );
+        let custom = data
+            .messages
+            .iter()
+            .find(|m| m.content.as_text() == "扩展注入的上下文")
+            .expect("导入投影应含扩展注入消息");
+        assert!(
+            custom.is_user_injected(),
+            "导入投影的扩展注入消息必须带 agent-injected 标记"
+        );
+        let real = data
+            .messages
+            .iter()
+            .find(|m| m.content.as_text() == "真实任务")
+            .expect("真实用户消息应保留");
+        assert!(!real.is_user_injected(), "真实用户消息不得被误标为引擎注入");
     }
 
     #[test]

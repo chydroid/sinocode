@@ -1,3 +1,56 @@
+## [1.0.700] — 2026-12-28
+
+### 修复：注入 user 消息三层口径一致性残留 + edit_file 歧义回读窗口 off-by-one（第 34 轮全面审计）
+
+- **根因**（全面审计发现，详见 `docs/bug-audit-2026-12-28.md`）：v1.0.698 修齐了
+  引擎注入消息的**生成侧**标记，但仍有四类消费/生成残留：
+  ① JSONL 导入投影（`session_entry_log.rs::project_messages`）把压缩摘要 /
+  分支摘要 / 扩展注入消息构造成裸 `ChatMessage::user`——其中 `[分支摘要]` 与
+  CustomMessage 分支**生产可达**（CLI `session import` / TUI `/import` →
+  save_data → resume），导入后注入内容被 GUI 渲染成用户气泡、污染轮次编号；
+  ② 压缩管线四消费点只认 name 标记（或仅 COLLAPSED/META 前缀），不认
+  `is_agent_hint` 前缀兜底——无标记存量在 `generate_summary <user_intents>`、
+  折叠摘要 first/last user 采集（「根任务/最近用户指令」标签）、
+  `finalize_llm_compaction <user-messages>` 原文摘录段、
+  `enforce_context_ceiling` 任务目标保护名额四处被当成真实用户意图
+  （v1.0.617 连压死循环 / 2026-11-29 错误根任务的同型残留）；
+  ③ `title_from_messages` 不滤注入消息，导入会话自动标题可能取到
+  `[分支摘要]` 等注入文本；④ v1.0.697 新增的 edit_file 歧义候选行小窗口回读
+  `offset = line.saturating_sub(2).max(1)` 混淆了 read_file 0-based offset 与
+  1-based 候选行号：窗口整体后移一行（实读 line-1..line+3），line=1/2 时还
+  跳过第 1 行——消歧最需要的上文恰好缺失。
+- **修复**：
+  - 导入投影三处改 `ChatMessage::user_injected`（与运行时
+    `agent/entry_tree.rs` 的 `[分支摘要]` 产出同口径）；core `is_agent_hint`
+    与 GUI `isAgentInjectedMessage` **同表**补 `[上下文压缩摘要]` 前缀兜导入存量。
+  - 压缩管线四消费点 + `effective_task_goal` 统一改用
+    `crate::agent::is_agent_injected_user_message`（= 标记 || 前缀兜底），
+    折叠点保留 COLLAPSED/META 前缀双保险。
+  - `title_from_messages` 过滤注入消息（标记或前缀），文档同步。
+  - 歧义回读 `offset = line.saturating_sub(3)`（0-based，窗口恰为候选行 ±2 行，
+    文件头 saturate 到 0）。
+  - `serialize_conversation_to_text` 喂 LLM 摘要器的 [USER] 全量输入**有意
+    保留**（摘要器需要完整对话现场；膨胀由摘录段过滤 + 字符硬上限兜住），
+    已在审计文档排除项定性。
+- **回归测试**（删修复即失败，负向验证已做：还原旧 offset 公式两测试即红）：
+  导入投影三分支标记断言；`is_agent_hint`/GUI 同表 `[上下文压缩摘要]` 用例；
+  `generate_summary` 跳过无标记前缀；折叠 first/last user 不被注入污染；
+  `<user-messages>` 不复述注入（含巨型续行提醒）；ceiling 保护名额不被占用；
+  `effective_task_goal` 跳过无标记存量；标题跳过注入；歧义窗口内容锁定
+  （候选行 ±2 行 + 文件头首行）。测试基建补 `agent_with_workdir`（executor
+  working_dir + project_root 指向 tempdir），使回读窗口真实可执行——旧测试
+  默认 ToolContext 读不到 tempdir 文件，正是窗口断言此前缺失的原因。
+- **验证**：分层递进全绿——`cargo check -p sinocode-core`、靶向
+  `session_entry_log`(10)/`context::`(206)/`session_store::`(86)/
+  `agent::tests`(743)/`agent::async_tools`(7)；收尾完整序列：
+  `preflight.ps1` 12 项（含 WSL Linux cfg clippy ×2 / extension-wasm /
+  接线契约 226 条 + 发布链 16 条 / 零引用棘轮 28=28 / 文档链接 / 体积棘轮）、
+  `cargo fmt --all --check`、`cargo check --workspace --all-targets`、
+  `cargo clippy --workspace --all-targets -- -D warnings`、extension-wasm
+  clippy + 测试、`cargo test --workspace`（48 个测试目标全 ok）、
+  `mcp_conformance`、`cargo metadata --locked`、GUI typecheck +
+  vitest（963 通过）+ Playwright e2e（15 通过）。
+
 ## [1.0.699] — 2026-12-28
 
 ### 修复：RUSTSEC-2026-0724 供应链漏洞（v1.0.698 CI Security Audit 红的根因）

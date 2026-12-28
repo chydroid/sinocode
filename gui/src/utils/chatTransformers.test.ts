@@ -450,6 +450,21 @@ describe("displayItemsFromMessages", () => {
     expect(items[0].type).toBe("user");
   });
 
+  // v1.0.700：JSONL 导入投影的压缩摘要 / 分支摘要（新数据带标记，旧导入存量
+  // 无标记按前缀兜底，与 core is_agent_hint 同表）不得渲染成用户输入。
+  it("导入投影的压缩摘要 / 分支摘要不渲染成用户输入（新标记 + 旧文本前缀）", () => {
+    const items = displayItemsFromMessages([
+      makeUserMsg("[分支摘要]\n另一分支的结论"),
+      { ...makeUserMsg("[上下文压缩摘要]\n早前对话摘要"), name: "agent-injected" },
+      makeUserMsg("[上下文压缩摘要]\n早前对话摘要"),
+      makeUserMsg("真实任务"),
+      makeAssistantMsg("收到"),
+    ]);
+    expect(items.filter((it) => it.type === "user").map((it) => it.content)).toEqual([
+      "真实任务",
+    ]);
+  });
+
   // v1.0.698：自愈/后台任务/续写类引擎注入 user 消息（新数据带标记，旧会话
   // 存量按文本前缀兜底，与 core is_agent_hint 同表）不得渲染成用户气泡。
   it("自愈与后台任务提醒不渲染成用户输入（新标记 + 旧文本前缀）", () => {

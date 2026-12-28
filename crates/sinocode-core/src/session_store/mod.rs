@@ -125,9 +125,13 @@ pub fn is_continuation_prompt(text: &str) -> bool {
 /// 会话一旦有正文就应当用用户自己的第一句话当标题。跳过三类不算「用户请求」
 /// 的消息：只承载注入上下文的空消息、一句「继续」的续跑提示、以及本地执行的
 /// 斜杠命令（`/resume`、`/save` 这类命令文本不是任务描述；提示词类命令如
-/// `/review xxx` 仍算请求，保留）。
+/// `/review xxx` 仍算请求，保留）。引擎注入消息（agent-injected 标记或旧存量
+/// 文本前缀，如导入投影的 `[分支摘要]`）同样不是用户请求，不得成为标题。
 pub fn title_from_messages(messages: &[ChatMessage]) -> Option<String> {
-    for message in messages.iter().filter(|m| m.role == "user") {
+    for message in messages
+        .iter()
+        .filter(|m| m.role == "user" && !crate::agent::is_agent_injected_user_message(m))
+    {
         let text = strip_retrieved_context_blocks(&message.content.as_text());
         let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if one_line.is_empty() || is_continuation_prompt(&one_line) || is_local_slash(&one_line) {

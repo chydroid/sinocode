@@ -1716,6 +1716,28 @@ fn title_from_messages_skips_non_requests() {
     assert_eq!(title_from_messages(&[]), None);
 }
 
+/// 回归（v1.0.700）：引擎注入消息不是「首条真实用户请求」——导入投影的
+/// `[分支摘要]`（存量无标记，按前缀兜底）与带 agent-injected 标记的注入
+/// 消息都不得成为会话标题。
+#[test]
+fn title_from_messages_skips_agent_injected() {
+    let messages = vec![
+        ChatMessage::user("[分支摘要]\n另一分支的结论"),
+        ChatMessage::user_injected("[上下文压缩摘要]\n早前对话摘要"),
+        ChatMessage::user_injected("扩展注入的任意文本"),
+        ChatMessage::user("修复导入会话的标题"),
+    ];
+    assert_eq!(
+        title_from_messages(&messages).as_deref(),
+        Some("修复导入会话的标题")
+    );
+    // 全是注入消息时回落 None（由调用方保留随机名）
+    assert_eq!(
+        title_from_messages(&[ChatMessage::user("[分支摘要]\n只有分支摘要")]),
+        None
+    );
+}
+
 /// 随机会话名认不出是哪个任务：有正文后落盘即改用首条用户请求，用户命名不覆盖。
 #[tokio::test]
 async fn save_replaces_memorable_title_with_first_user_request() {

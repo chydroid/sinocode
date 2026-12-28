@@ -265,6 +265,9 @@ impl AgentLoop {
             || t.starts_with("【Task Gate】")
             || t.starts_with("【Goal Gate】")
             || t.starts_with("[分支摘要]")
+            // JSONL 导入投影的压缩摘要（session_entry_log.rs）：新数据带
+            // agent-injected 标记，这里兜导入存量（标记上线前的旧导入会话）。
+            || t.starts_with("[上下文压缩摘要]")
             // 确定性折叠摘要 / 文件读取记录汇总：新数据由 ChatMessage::user_injected
             // 的 name 标记承载（context/mod.rs 折叠点），这里兜历史存量——旧会话以
             // 普通 user 消息持久化、无标记，按文本前缀识别避免被渲染成用户输入

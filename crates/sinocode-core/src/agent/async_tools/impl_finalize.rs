@@ -826,7 +826,9 @@ impl AgentLoop {
         {
             let mut hints = String::new();
             for line in ambiguity_candidate_lines(error_msg) {
-                let offset = line.saturating_sub(2).max(1);
+                // read_file 的 offset 是 0-based，候选行号 line 是 1-based：
+                // 想看 line-2..line+2 共 5 行，起点应为 0-based 的 line-3。
+                let offset = line.saturating_sub(3);
                 let read = self
                     .executor
                     .execute(
@@ -1443,6 +1445,49 @@ mod tests {
     use super::*;
     use crate::agent::tests::create_default_test_agent;
 
+    /// 回读窗口测试需要真实可执行的 read_file：executor 的 working_dir 与
+    /// agent.project_root 都指向 tempdir，edit_file 的相对路径才能命中。
+    fn agent_with_workdir(dir: &std::path::Path) -> AgentLoop {
+        let registry = std::sync::Arc::new(sinocode_tools::registry::ToolRegistry::default());
+        let ctx = sinocode_tools::types::ToolContext {
+            working_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let executor =
+            std::sync::Arc::new(sinocode_tools::executor::ToolExecutor::new(registry, ctx));
+        let mut agent = AgentLoop::new(
+            crate::agent::AgentLoopConfig::default(),
+            std::sync::Arc::new(NoopChatProvider),
+            executor,
+        );
+        agent.set_project_root(dir.to_path_buf());
+        agent
+    }
+
+    struct NoopChatProvider;
+
+    #[async_trait::async_trait]
+    impl sinocode_models::provider::ModelProvider for NoopChatProvider {
+        async fn chat(
+            &self,
+            _request: sinocode_models::types::ChatRequest,
+        ) -> sinocode_models::error::ModelResult<sinocode_models::types::ChatResponse> {
+            Err(sinocode_models::error::ModelError::ApiError(
+                "测试桩：不应发起推理".to_string(),
+            ))
+        }
+
+        fn provider_type(&self) -> sinocode_models::provider::ProviderType {
+            sinocode_models::provider::ProviderType::OpenAI
+        }
+
+        fn config(&self) -> &sinocode_models::provider::ProviderConfig {
+            static CONFIG: std::sync::OnceLock<sinocode_models::provider::ProviderConfig> =
+                std::sync::OnceLock::new();
+            CONFIG.get_or_init(|| sinocode_models::provider::ProviderConfig::openai("k"))
+        }
+    }
+
     /// 结构化结果只在存在时追加，且保留原有自然语言摘要（模型两种都能用）。
     #[test]
     fn merge_structured_content_appends_json_only_when_present() {
@@ -1588,5 +1633,85 @@ mod tests {
             "必须把模型引向 start_line 消歧: {out}"
         );
         assert!(out.contains("1, 2"), "诊断原文必须保留候选行号: {out}");
+    }
+
+    /// 回归（v1.0.700）：候选行回读窗口必须以候选行为中心（line-2..line+2）。
+    /// read_file 的 offset 是 0-based、候选行号是 1-based，旧实现
+    /// `line.saturating_sub(2).max(1)` 使窗口整体后移一行（读 line-1..line+3），
+    /// line=1/2 时 max(1) 还会跳过第 1 行——消歧最需要的上文恰好缺失。
+    #[tokio::test]
+    async fn edit_ambiguity_window_is_centered_on_candidate_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("amb.rs");
+        let mut body = String::new();
+        for n in 1..=10 {
+            body.push_str(&format!("line-{n}\n"));
+        }
+        std::fs::write(&file, &body).unwrap();
+
+        let mut agent = agent_with_workdir(dir.path());
+        let args = serde_json::json!({
+            "file_path": "amb.rs",
+            "old_str": "line-5",
+            "new_str": "line-x"
+        });
+        let err = "old_str 匹配 2 处（行: 5, 9）不唯一。请用更长的上下文、\
+                   传 start_line=<行号> 消歧，或 replace_all=true 全部替换。";
+
+        let out = agent
+            .build_tool_failure_content("edit_file", &args, err)
+            .await;
+
+        let window = out
+            .split("--- 候选行 5 附近 ---")
+            .nth(1)
+            .and_then(|rest| rest.split("--- 候选行").next())
+            .expect("应包含候选行 5 的回读窗口");
+        for n in 3..=7 {
+            assert!(
+                window.contains(&format!("line-{n}")),
+                "候选行 5 的窗口应覆盖第 3..7 行，缺 line-{n}: {window}"
+            );
+        }
+        assert!(
+            !window.contains("line-8"),
+            "窗口不得后移成 line-1..line+3（旧 off-by-one 会读到第 8 行）: {window}"
+        );
+        assert!(
+            !window.contains("line-2"),
+            "5 行窗口只应覆盖候选行 ±2 行，不含更远的上文: {window}"
+        );
+    }
+
+    /// 候选行在文件开头（line=1）时，窗口必须从第 1 行开始，
+    /// 旧实现 `.max(1)` 把 0-based offset 钳到 1，恰好跳过第 1 行。
+    #[tokio::test]
+    async fn edit_ambiguity_window_at_file_head_keeps_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("head.rs");
+        std::fs::write(&file, "first-line\nsecond-line\nthird-line\n").unwrap();
+
+        let mut agent = agent_with_workdir(dir.path());
+        let args = serde_json::json!({
+            "file_path": "head.rs",
+            "old_str": "line",
+            "new_str": "x"
+        });
+        let err = "old_str 匹配 3 处（行: 1, 2, 3）不唯一。请用更长的上下文、\
+                   传 start_line=<行号> 消歧，或 replace_all=true 全部替换。";
+
+        let out = agent
+            .build_tool_failure_content("edit_file", &args, err)
+            .await;
+
+        let window = out
+            .split("--- 候选行 1 附近 ---")
+            .nth(1)
+            .and_then(|rest| rest.split("--- 候选行").next())
+            .expect("应包含候选行 1 的回读窗口");
+        assert!(
+            window.contains("first-line"),
+            "line=1 的窗口必须包含第 1 行: {window}"
+        );
     }
 }

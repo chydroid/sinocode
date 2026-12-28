@@ -1361,7 +1361,7 @@ impl AgentLoop {
             .iter()
             .filter(|m| {
                 m.role == "user"
-                    && !m.is_user_injected()
+                    && !crate::agent::is_agent_injected_user_message(m)
                     && m.name.as_deref() != Some("fewshot")
                     && m.name.as_deref() != Some("memory")
             })
