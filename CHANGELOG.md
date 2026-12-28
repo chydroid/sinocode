@@ -55,6 +55,33 @@
   extension-wasm clippy 全绿。docs/sdk.md §7 补生命周期字段契约，README
   双语补 @session。
 
+### 修复：工具批次误判停丢结果 / JSONL 镜像中间插入丢失 / 命令并发踩踏 / edit_file 冗余参数误拒
+
+依据 `docs/tool-failure-audit-2026-12-28.md`（2026-12-28 三个真实会话 1839 次
+工具调用全量审计，4 处 SinoCode 本体缺陷，均已修复并补回归）：
+
+- **P0 step_execute 误判停跳过整层工具且不补 tool_result**：层循环守护误用
+  `identical_failure.count > stall_baseline`（首个同签名失败 count 0→1 即触发，
+  远未到硬停阈值 5），后续层全部被静默跳过；`LimitReached => break` 也不给剩余
+  调用补结果。修复：守护改回 `tool_failure_limit_reached()`；并发批内触发上限
+  仍 finalize 交付全部已执行结果；新增 `settle_unanswered_tool_calls` 统一出口
+  扫描（正常结束/权限挂起/ask_user），缺失结果优先从 tool_result_store 回填，
+  否则写明确「未执行」占位，保证每个 tool_call 恰有一条 tool 结果；
+  `defer_failure_limit_notice` 延迟失败上限 system 提示到补齐之后，防止插在
+  tool 批次中间破坏 assistant→tool 邻接。
+- **P0 JSONL 镜像增量同步只比末尾哈希**：中间插入占位消息后下标错位，误判
+  「末尾更新」导致丢消息+重复追加。修复：维护完整 msg_hashes 找 first_diff，
+  仅末条变化才 Replace，任何前缀差异写 Reset 全量快照，磁盘与内存逐条一致。
+- **P1 DAG 依赖推断对 run_command 无屏障感知**：生成文件的命令与 read_file
+  并发（读到不存在）、cargo fmt 与 edit_file 并发（old_str 失配）。修复：
+  run_command 设为执行屏障——依赖其前所有非命令工具、其后工具依赖最近命令；
+  连续命令间不加层（串行组顺序执行）。
+- **P2 edit_file 顶层与 edits[] 逐字相同的冗余参数被误拒**：完全一致时静默
+  忽略冗余顶层参数执行 edits，真正冲突才报错；原冲突拒绝测试继续通过。
+- **验证**：新增 6 条回归测试全绿；core --lib 全量 2915/2915、tools --lib
+  929/929、workspace clippy -D warnings / extension-wasm / check-wiring
+  243+16 条契约全绿。
+
 ## [1.0.701] — 2026-12-28
 
 ### 修复：TUI 检查点生产端未接线 + /rewind 恢复污染与跨会话误回滚（第 35 轮全面审计）
