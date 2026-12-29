@@ -104,6 +104,10 @@ $current = @($unwired | Sort-Object -Unique)
 # 若干装配点，重构时若某个入口漏接或接线被删，数字会掉下来。
 $contracts = @(
     @{
+        id = 'config-put-hot-reload'; needle = 'apply_hot_reload_config('; minFiles = 2
+        note = 'PUT /api/config 保存后必须直接应用派生组件（handler 内调用），不得只改内存 config；启动无配置文件时 ConfigWatcher 不会启用'
+    },
+    @{
         id = 'extension-sdk-tools'; needle = '.register_sdk_extension_tools('; minFiles = 6
         note = 'Extension::tools() 必须在 CLI 主/headless/provider_factory/server/GUI 接线，且 /reload 重建运行时后必须重新注册（slash/plugin.rs）；--mcp-server 同在 main.rs 内，由 mcp-server-assembled-registry 单独守'
     },

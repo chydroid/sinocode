@@ -1,3 +1,28 @@
+## [1.0.704] — 2026-12-29
+
+### 修复：Server 配置热重载补齐扩展接线 / PUT /api/config 立即应用派生组件
+
+- **Server 热重载重建 `PluginRuntime` 漏接线（审计 S1/S2/S3）**：此前只替换实例，
+  扩展工具仍指向旧扩展实例，残留的 `ext_*` 工具不清除，也不发生命周期钩子、不核对
+  插件声明的 MCP 服务器。现按 GUI/CLI 同一契约补齐：旧运行时 `SessionStop` →
+  锁外重建 → 锁内替换 → `register_sdk_extension_tools` → 清理残留 `ext_*`
+  （只清 `ext_` 前缀，不误删 `mcp__` 与内建工具，含 deferred catalog）→
+  `register_custom_tools` → `SessionStart(reason=reload)` →
+  `reconcile_plugin_transports`。
+- **`PUT /api/config` 对派生组件不生效（审计 3.8）**：`ConfigWatcher` 只在启动时
+  已有配置文件时启用（`config_watch_paths()` 过滤 `p.exists()`），无配置文件启动的
+  部署里保存配置只改内存，`project_root` / `network_enabled` / `strict_mode` /
+  `default_model` 对 router、sandbox_guard、executor working_dir、permission_rules、
+  plugin_runtime 均不生效。现 `update_config` 保存成功后直接调用
+  `apply_hot_reload_config`；监听循环按配置内容去重，避免文件事件重复重建。
+- **回归与契约**：新增 `test_hot_reload_rewires_extension_tools_and_prunes_stale`、
+  `test_hot_reload_lifecycle_context_marks_reload`；`check-wiring.ps1` 新增
+  `config-put-hot-reload`（needle `apply_hot_reload_config(`，minFiles=2）。
+- **验证**：`cargo check -p sinocode-server --all-targets` 通过；
+  `cargo test -p sinocode-server` 66 passed / 0 failed；
+  `cargo fmt --all -- --check` 通过；`check-wiring.ps1` 247+16 条契约 0 失败、
+  零引用模块 28（基线 28）。
+
 ## [1.0.703] — 2026-12-29
 
 ### 修复：Goal 生命周期与清除墓碑 / 目标状态跨载体持久化 / 后台日志有界分页 / 续跑会话恢复幂等

@@ -99,6 +99,15 @@ pub async fn update_config(
         .save()
         .map_err(|e| ApiError::config_save_failed(e.to_string()))?;
 
+    // 4. 立即把新配置应用到派生组件（router / sandbox_guard / executor working_dir /
+    //    permission_rules / plugin_runtime）。
+    //    审计 3.8：ConfigWatcher 只在启动时已存在配置文件时启用（config_watch_paths
+    //    过滤 p.exists()），启动时没有用户配置文件的部署里 save() 不会触发任何监听，
+    //    只改内存 config 会让 project_root / network_enabled / strict_mode /
+    //    default_model 等字段对派生组件不生效。这里直接同步重建，监听器若也在跑
+    //    会因内容相同被去重，不会重复重建。
+    crate::apply_hot_reload_config(&state, &config_to_save, ".").await;
+
     tracing::info!("配置已更新");
 
     Ok(Json(serde_json::json!({

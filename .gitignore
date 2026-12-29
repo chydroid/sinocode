@@ -116,3 +116,4 @@ gui/src-tauri/cli-sidecar/
 /docs/security-constant-time-token-comparison.md
 /docs/session-analysis-*.md
 /docs/session-runtime-issues-*.md
+/docs/session-tool-failure-audit-*.md

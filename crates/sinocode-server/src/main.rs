@@ -190,6 +190,73 @@ fn build_tool_context(
     }
 }
 
+/// 热重载生命周期上下文。
+///
+/// SDK 扩展分发把 `SessionStart` 的 `user_input` 当作 `source` 参数
+/// （`Extension::session_start`），这里用 `reason=reload` 标记本次来自热重载；
+/// server 无会话上下文，`session_id` 留空（与 GUI `reload_plugin_runtime` 同口径）。
+fn hot_reload_lifecycle_context(
+    event: sinocode_plugins::hooks::HookEvent,
+) -> sinocode_plugins::hooks::HookContext {
+    sinocode_plugins::hooks::HookContext::new(event).with_user_input("reason=reload")
+}
+
+/// 清理旧运行时残留的 SDK 扩展工具，返回被移除的工具名。
+///
+/// 与 GUI `commands/plugins.rs::prune_stale_extension_tools` 同口径：只按
+/// `ext_` 前缀（SDK 扩展工具的宿主命名空间）筛选，builtin、MCP（`mcp__`）与
+/// 宿主扩展自定义工具都不在此命名空间内，不会被误删。
+fn prune_stale_extension_tools(registry: &ToolRegistry, registered: &[String]) -> Vec<String> {
+    let mut candidates = registry.names();
+    // 延迟池里的扩展工具不在活跃表，单独收集（已装载的延迟工具会同时出现在
+    // 两处，靠排序去重收口）。
+    candidates.extend(registry.deferred_catalog().into_iter().map(|(n, _)| n));
+    candidates.sort();
+    candidates.dedup();
+
+    let keep: std::collections::HashSet<&str> = registered.iter().map(String::as_str).collect();
+    let mut removed = Vec::new();
+    for name in candidates {
+        if name.starts_with("ext_")
+            && !keep.contains(name.as_str())
+            && registry.unregister_handler_tool(&name)
+        {
+            removed.push(name);
+        }
+    }
+    removed
+}
+
+/// 把新运行时声明的工具重新接线到宿主工具表。
+///
+/// 三步顺序有依赖：先注册新运行时声明的 SDK 扩展工具（拿到本次真实注册成功的
+/// 名单），再按该名单清理旧运行时残留，最后补注册宿主扩展的自定义工具
+/// （`register_custom_tools` 对已存在的名字是幂等跳过）。
+fn rewire_runtime_tools(runtime: &PluginRuntime, registry: &ToolRegistry) {
+    let wiring = runtime.register_sdk_extension_tools(registry);
+    if !wiring.failures.is_empty() {
+        tracing::warn!(
+            "配置热重载：{} 个扩展工具注册失败: {:?}",
+            wiring.failures.len(),
+            wiring.failures
+        );
+    }
+    let pruned = prune_stale_extension_tools(registry, &wiring.registered);
+    if !pruned.is_empty() {
+        tracing::info!(
+            "配置热重载：清理 {} 个残留扩展工具: {:?}",
+            pruned.len(),
+            pruned
+        );
+    }
+    let extension_tools = runtime.extension_tools();
+    if !extension_tools.is_empty() {
+        if let Err(e) = registry.register_custom_tools(&extension_tools) {
+            tracing::warn!("配置热重载：注册宿主扩展自定义工具失败: {}", e);
+        }
+    }
+}
+
 /// 将热重载后的配置应用到全部派生组件。
 ///
 /// 抽成独立函数以便回归测试直接驱动（审计 #6）：refresh 顺序为
@@ -313,12 +380,59 @@ async fn apply_hot_reload_config(
     // reload() 内部执行文件系统扫描（load_all）和 settings.json 解析，
     // 可能持续数秒。改为锁外 new + 锁内 swap。
     // 审计 #6：使用热重载后的新根重建，不再沿用旧实例的 project_root。
+    //
+    // 热重载契约（AGENTS.md §5）：旧运行时先收 `SessionStop`；重建并替换后，
+    // 新运行时必须重新接线 SDK 扩展工具（并清理旧运行时残留的 `ext_*`）、
+    // 补注册宿主扩展自定义工具、收 `SessionStart(reason=reload)`；最后按新运行时
+    // 重新核对插件声明的 MCP 服务器。此前只替换实例，扩展工具仍指向旧扩展。
     let trusted = sinocode_core::is_workspace_trusted(std::path::Path::new(&reload_project_root));
+    {
+        let old_runtime = app_state.plugin_runtime.read().await;
+        let _ = old_runtime
+            .execute_hooks(
+                sinocode_plugins::hooks::HookEvent::SessionStop,
+                &hot_reload_lifecycle_context(sinocode_plugins::hooks::HookEvent::SessionStop),
+            )
+            .await;
+    }
     match PluginRuntime::new(std::path::PathBuf::from(&reload_project_root), trusted).await {
         Ok(new_pr) => {
-            let mut pr = app_state.plugin_runtime.write().await;
-            *pr = new_pr;
-            tracing::info!("配置热重载：plugin_runtime 已重建");
+            {
+                let mut pr = app_state.plugin_runtime.write().await;
+                *pr = new_pr;
+            }
+            // 4c 可能已把 executor 替换成共享克隆，这里取当前 executor 的工具表。
+            let current_executor = app_state.executor.read().await.clone();
+            let registry = current_executor.registry();
+            {
+                let runtime = app_state.plugin_runtime.read().await;
+                rewire_runtime_tools(&runtime, registry);
+                let _ = runtime
+                    .execute_hooks(
+                        sinocode_plugins::hooks::HookEvent::SessionStart,
+                        &hot_reload_lifecycle_context(
+                            sinocode_plugins::hooks::HookEvent::SessionStart,
+                        ),
+                    )
+                    .await;
+            }
+            // 插件内容变更后调和其声明的 MCP 服务器（与启动路径同口径）。
+            let shared = current_executor
+                .mcp_clients_handle()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(shared) = shared {
+                let user_names = std::collections::HashSet::new();
+                let _on_demand_table = sinocode_core::on_demand_mcp::reconcile_plugin_transports(
+                    std::path::Path::new(&reload_project_root),
+                    &user_names,
+                    registry,
+                    &shared,
+                )
+                .await;
+            }
+            tracing::info!("配置热重载：plugin_runtime 已重建并重新接线扩展工具");
         }
         Err(e) => {
             tracing::warn!("配置热重载：plugin_runtime 重建失败: {}，保留旧实例", e);
@@ -521,6 +635,22 @@ async fn main() -> anyhow::Result<()> {
                 tracing::debug!("配置热重载任务已启动，监听: {:?}", config_paths);
                 while rx.changed().await.is_ok() {
                     let new_config = rx.borrow().clone();
+                    // 去重：PUT /api/config 已在 handler 内直接应用过同一份配置，
+                    // 随后的文件事件不应再重建一次派生组件（避免 SessionStop/Start 双发）。
+                    let already_applied = {
+                        let current = app_state_for_reload.config.read().await;
+                        match (
+                            serde_json::to_value(&*current),
+                            serde_json::to_value(&new_config),
+                        ) {
+                            (Ok(a), Ok(b)) => a == b,
+                            _ => false,
+                        }
+                    };
+                    if already_applied {
+                        tracing::debug!("配置内容已由 API 应用，跳过重复热重载");
+                        continue;
+                    }
                     apply_hot_reload_config(&app_state_for_reload, &new_config, &project_root)
                         .await;
                 }
@@ -1527,5 +1657,93 @@ mod tests {
             "热重载后必须加载新根 settings.json 的 deny 规则，实际: {:?}",
             rules.deny
         );
+    }
+
+    // ==================================================================
+    // 热重载扩展工具重新接线（2026-12-29 审计 S1/S2/S3 回归）
+    // ==================================================================
+
+    struct GhostHandler;
+
+    #[async_trait::async_trait]
+    impl sinocode_tools::registry::ToolHandler for GhostHandler {
+        async fn execute(
+            &self,
+            tool_name: &str,
+            _args: &serde_json::Value,
+            _context: &sinocode_tools::types::ToolContext,
+        ) -> sinocode_tools::error::ToolResult<sinocode_tools::types::ToolExecutionResult> {
+            Ok(sinocode_tools::types::ToolExecutionResult::success(
+                tool_name, "ok",
+            ))
+        }
+    }
+
+    /// 回归（2026-12-29 审计 S1/S2/S3）：配置热重载重建 plugin_runtime 后，
+    /// 必须清理旧运行时残留的 `ext_*` 扩展工具，且不得误伤非 `ext_` 前缀工具。
+    /// 此前只替换实例，扩展工具继续指向旧扩展 handler。
+    #[tokio::test]
+    async fn test_hot_reload_rewires_extension_tools_and_prunes_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_root = tmp.path().join("reload-root");
+        std::fs::create_dir_all(&new_root).unwrap();
+
+        let state = make_test_state();
+        {
+            let executor = state.executor.read().await;
+            let registry = executor.registry();
+            registry
+                .register_handler_tool(sinocode_tools::registry::ToolHandlerRegistration {
+                    tool: sinocode_tools::types::Tool::new(
+                        "ext_ghost_ping",
+                        "旧扩展残留工具",
+                        sinocode_tools::types::ToolCategory::Custom("ext".to_string()),
+                        sinocode_tools::types::RiskLevel::Low,
+                    ),
+                    handler: Arc::new(GhostHandler),
+                })
+                .unwrap();
+            registry
+                .register(sinocode_tools::types::Tool::new(
+                    "mcp__demo__ping",
+                    "MCP 工具",
+                    sinocode_tools::types::ToolCategory::Network,
+                    sinocode_tools::types::RiskLevel::Low,
+                ))
+                .unwrap();
+        }
+
+        let mut new_config = state.config.read().await.clone();
+        new_config.general.project_root = Some(new_root.to_string_lossy().into_owned());
+        apply_hot_reload_config(&state, &new_config, ".").await;
+
+        let executor = state.executor.read().await;
+        let registry = executor.registry();
+        assert!(
+            !registry.contains("ext_ghost_ping"),
+            "热重载后旧运行时残留的 ext_* 扩展工具必须被清理"
+        );
+        assert!(
+            registry.handler_for("ext_ghost_ping").is_none(),
+            "残留 handler 槽位也必须清掉"
+        );
+        assert!(
+            registry.contains("mcp__demo__ping"),
+            "非 ext_ 前缀工具不得被误删"
+        );
+    }
+
+    /// 热重载生命周期上下文：SessionStart 带 `reason=reload` 标记（SDK 当作 source）。
+    #[test]
+    fn test_hot_reload_lifecycle_context_marks_reload() {
+        let start = hot_reload_lifecycle_context(sinocode_plugins::hooks::HookEvent::SessionStart);
+        assert_eq!(
+            start.event,
+            sinocode_plugins::hooks::HookEvent::SessionStart
+        );
+        assert_eq!(start.user_input.as_deref(), Some("reason=reload"));
+
+        let stop = hot_reload_lifecycle_context(sinocode_plugins::hooks::HookEvent::SessionStop);
+        assert_eq!(stop.event, sinocode_plugins::hooks::HookEvent::SessionStop);
     }
 }
