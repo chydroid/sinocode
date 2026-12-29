@@ -277,6 +277,7 @@ fn test_export_markdown() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -316,6 +317,7 @@ fn test_export_markdown_no_title() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -359,6 +361,7 @@ fn test_export_markdown_with_tool_calls() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -393,6 +396,7 @@ fn test_export_json() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -434,6 +438,7 @@ fn test_session_data_roundtrip() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -476,6 +481,7 @@ fn test_extract_metadata() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -695,6 +701,7 @@ async fn test_concurrent_save_same_session() {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            goal_state: None,
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
@@ -785,6 +792,7 @@ async fn test_concurrent_save_different_sessions() {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            goal_state: None,
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
@@ -836,6 +844,7 @@ async fn test_bak_backup_created_on_save() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -1027,6 +1036,7 @@ fn build_jsonl_test_data() -> SessionData {
         parent_session_id: Some("parent-session".to_string()),
         project_root: None,
         agent_loop_state: None,
+        goal_state: None,
         model: Some("test-model".to_string()),
         interrupt_reason: None,
         context_snapshot: None,
@@ -1290,6 +1300,7 @@ fn session_data_with_task_events(events: Vec<crate::task::TaskEventLine>) -> Ses
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -1659,6 +1670,14 @@ async fn test_load_with_continuations_merges_fragment_once() {
         ChatMessage::user("实现登录功能"),
         ChatMessage::assistant("先看一下现有代码"),
     ];
+    root.goal_state = Some(SessionGoalState::Active {
+        condition: crate::goal_evaluator::GoalCondition::custom("完成登录", vec![]),
+    });
+    root.events = Some(vec![crate::agent::AgentStreamEvent::User {
+        content: "实现登录功能".to_string(),
+        images: Vec::new(),
+        created_at: None,
+    }]);
 
     let mut frag = SessionData::empty("frag-continue");
     frag.title = Some("继续".to_string());
@@ -1668,6 +1687,12 @@ async fn test_load_with_continuations_merges_fragment_once() {
         ChatMessage::user("用户回复【继续】不是新指令，请继续推进最初的目标任务。"),
         ChatMessage::assistant("继续实现登录接口"),
     ];
+    frag.goal_state = Some(SessionGoalState::Cleared);
+    frag.events = Some(vec![crate::agent::AgentStreamEvent::User {
+        content: "继续实现登录接口".to_string(),
+        images: Vec::new(),
+        created_at: None,
+    }]);
 
     let mut other = SessionData::empty("other-task");
     other.title = Some("修复导出乱码".to_string());
@@ -1686,11 +1711,107 @@ async fn test_load_with_continuations_merges_fragment_once() {
         "只接紧随其后的续跑片段，并丢弃续接指令本身"
     );
     assert_eq!(merged.messages[2].content.as_text(), "继续实现登录接口");
+    assert_eq!(
+        merged.goal_state,
+        Some(SessionGoalState::Cleared),
+        "续跑片段的显式目标状态必须覆盖主会话的旧状态"
+    );
+    assert_eq!(
+        merged.events.as_ref().map(Vec::len),
+        Some(2),
+        "续跑片段的事件流必须并入主会话"
+    );
 
     // 合并结果落盘后再载入：片段已是连续子序列，不得重复拼接
     store.save_data(&merged).await.unwrap();
     let again = store.load_with_continuations("root-task").await.unwrap();
     assert_eq!(again.messages.len(), 3, "重复载入必须幂等");
+    assert_eq!(again.goal_state, Some(SessionGoalState::Cleared));
+    assert_eq!(
+        again.events.as_ref().map(Vec::len),
+        Some(2),
+        "重复载入不得重复追加片段事件"
+    );
+}
+
+/// 旧版本 load_with_continuations 只合并消息（不合并 goal_state/events）：
+/// 升级后重载必须补回片段的目标状态与事件流；但主会话已有新版写入的显式
+/// 目标状态（例如后续 clear 的墓碑）时不得被旧片段状态覆盖。
+#[tokio::test]
+async fn test_load_with_continuations_backfills_legacy_merged_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let base = Utc::now();
+    let project = Some("d:/develop/demo".to_string());
+
+    let legacy_root = |id: &str, goal_state: Option<SessionGoalState>| {
+        let mut root = SessionData::empty(id);
+        root.title = Some("实现登录功能".to_string());
+        root.project_root = project.clone();
+        root.created_at = base;
+        // 模拟旧版合并结果：消息已包含片段内容，但没有片段的事件/目标状态。
+        root.messages = vec![
+            ChatMessage::user("实现登录功能"),
+            ChatMessage::assistant("继续实现登录接口"),
+        ];
+        root.goal_state = goal_state;
+        root
+    };
+
+    let mut frag = SessionData::empty("frag-continue");
+    frag.title = Some("继续".to_string());
+    frag.project_root = project.clone();
+    frag.created_at = base + chrono::Duration::seconds(1);
+    frag.messages = vec![
+        ChatMessage::user("用户回复【继续】不是新指令，请继续推进最初的目标任务。"),
+        ChatMessage::assistant("继续实现登录接口"),
+    ];
+    frag.goal_state = Some(SessionGoalState::Cleared);
+    frag.events = Some(vec![crate::agent::AgentStreamEvent::User {
+        content: "继续实现登录接口".to_string(),
+        images: Vec::new(),
+        created_at: None,
+    }]);
+
+    let legacy = legacy_root("legacy-root", None);
+    let newer = legacy_root(
+        "newer-root",
+        Some(SessionGoalState::Active {
+            condition: crate::goal_evaluator::GoalCondition::custom("新目标", vec![]),
+        }),
+    );
+    store.save_data(&legacy).await.unwrap();
+    store.save_data(&newer).await.unwrap();
+    store.save_data(&frag).await.unwrap();
+
+    let merged = store.load_with_continuations("legacy-root").await.unwrap();
+    assert_eq!(merged.messages.len(), 2, "已合并消息不得重复追加");
+    assert_eq!(
+        merged.goal_state,
+        Some(SessionGoalState::Cleared),
+        "旧版合并丢失的片段目标状态/墓碑必须补回"
+    );
+    assert_eq!(
+        merged.events.as_ref().map(Vec::len),
+        Some(1),
+        "旧版合并丢失的片段事件流必须补回"
+    );
+
+    let preserved = store.load_with_continuations("newer-root").await.unwrap();
+    assert_eq!(preserved.messages.len(), 2, "已合并消息不得重复追加");
+    match preserved.goal_state {
+        Some(SessionGoalState::Active { condition }) => {
+            assert_eq!(
+                condition.description, "新目标",
+                "主会话显式状态不得被旧片段覆盖"
+            )
+        }
+        other => panic!("主会话显式目标状态应保留，实际: {other:?}"),
+    }
+    assert!(
+        preserved.events.is_none(),
+        "主会话已有自身事件流时不得把旧片段事件乱序追加到末尾"
+    );
 }
 
 /// 标题取首条「真实用户请求」：注入上下文、续跑提示、本地斜杠命令都不算。
@@ -2084,6 +2205,7 @@ fn p4_session_data() -> SessionData {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -2266,4 +2388,70 @@ async fn corrupted_archive_index_degrades_to_empty() {
 
     let ids = store.archived_ids().await.unwrap();
     assert!(ids.is_empty());
+}
+
+#[test]
+fn session_goal_state_roundtrip_and_legacy_events_fallback() {
+    let goal = crate::goal_evaluator::GoalCondition::custom("目标", vec!["条件".to_string()]);
+    let active = SessionGoalState::Active {
+        condition: goal.clone(),
+    };
+    let json = serde_json::to_string(&active).unwrap();
+    assert!(json.contains("\"status\":\"active\""), "{json}");
+    assert_eq!(
+        serde_json::from_str::<SessionGoalState>(&json).unwrap(),
+        active
+    );
+    assert_eq!(active.condition(), Some(&goal));
+
+    let cleared = SessionGoalState::Cleared;
+    assert_eq!(
+        serde_json::to_string(&cleared).unwrap(),
+        r#"{"status":"cleared"}"#
+    );
+    assert!(cleared.is_cleared());
+    assert!(cleared.condition().is_none());
+
+    let mut data = SessionData::empty("legacy-goal");
+    data.goal_state = None;
+    let value = serde_json::to_value(&data).unwrap();
+    assert!(
+        value.get("goal_state").is_none(),
+        "None 必须省略，保持旧会话序列化字节不变"
+    );
+    let mut legacy: SessionData = serde_json::from_value(value).unwrap();
+    assert!(legacy.goal_state.is_none());
+    assert!(SessionGoalState::from_session(&legacy).is_none());
+
+    legacy.events = Some(vec![crate::agent::AgentStreamEvent::GoalUpdated {
+        condition: Some(goal.clone()),
+        criteria_evaluations: Vec::new(),
+    }]);
+    assert_eq!(
+        SessionGoalState::from_session(&legacy),
+        Some(SessionGoalState::Active {
+            condition: goal.clone()
+        })
+    );
+
+    legacy
+        .events
+        .as_mut()
+        .unwrap()
+        .push(crate::agent::AgentStreamEvent::GoalUpdated {
+            condition: None,
+            criteria_evaluations: Vec::new(),
+        });
+    assert_eq!(
+        SessionGoalState::from_session(&legacy),
+        Some(SessionGoalState::Cleared),
+        "旧会话最后一条 GoalUpdated(None) 必须恢复为清除墓碑"
+    );
+
+    legacy.goal_state = Some(SessionGoalState::Cleared);
+    assert_eq!(
+        SessionGoalState::from_session(&legacy),
+        Some(SessionGoalState::Cleared),
+        "显式 goal_state 优先于事件流"
+    );
 }

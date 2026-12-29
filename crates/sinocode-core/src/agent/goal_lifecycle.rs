@@ -249,12 +249,8 @@ pub(crate) fn apply_goal_operation(
             revision,
             authority,
         } => {
-            if *clear {
-                if current.is_none() {
-                    return Err("当前没有目标；无目标条件可清除".to_string());
-                }
-                *current = None;
-                return Ok("已清除目标条件。".to_string());
+            if *clear && current.is_none() {
+                return Err("当前没有目标；无目标条件可清除".to_string());
             }
             let Some(existing) = current.as_ref() else {
                 return Err("当前没有目标；请先用 create_goal 创建".to_string());
@@ -275,6 +271,18 @@ pub(crate) fn apply_goal_operation(
                     ));
                 }
             }
+            // clear 是目标生命周期管理动作，语义上等同 edit：自动续轮内不得
+            // 由模型静默清除用户目标，且必须遵守与其它 update 相同的 CAS。
+            if *clear {
+                if !GoalAction::Edit.allowed_for(*authority) {
+                    return Err(
+                        "goal-round 续轮内不允许清除目标；该动作需用户直接驱动的顶层轮（等待用户指示）"
+                            .to_string(),
+                    );
+                }
+                *current = None;
+                return Ok("已清除目标条件。".to_string());
+            }
             let action = action.unwrap_or(GoalAction::Edit);
             if *authority == GoalAuthority::GoalRound && matches!(auto_continue, Some(true)) {
                 return Err(
@@ -286,6 +294,14 @@ pub(crate) fn apply_goal_operation(
                 return Err(format!(
                     "goal-round 续轮内不允许 {action:?} 目标；该动作需用户直接驱动的顶层轮（等待用户指示）"
                 ));
+            }
+            if existing.phase == GoalPhase::Complete
+                && matches!(action, GoalAction::Pause | GoalAction::Blocked)
+            {
+                return Err(
+                    "目标已完成；如需继续或调整请用 action=edit 重新开启，不能暂停或标记受阻"
+                        .to_string(),
+                );
             }
             let mut goal = existing.clone();
             let receipt = match action {
@@ -324,10 +340,13 @@ pub(crate) fn apply_goal_operation(
                     if goal.phase == GoalPhase::Complete {
                         return Err("目标已完成；如需继续请编辑目标（action=edit）".to_string());
                     }
+                    if let Some(cap) = max_goal_rounds {
+                        goal.max_goal_rounds = Some(*cap);
+                    }
                     let cap = goal.max_goal_rounds.unwrap_or(DEFAULT_MAX_GOAL_ROUNDS);
                     if goal.rounds_started >= cap {
                         return Err(format!(
-                            "续轮已达上限（{}/{cap}）；请先编辑目标提高 max_goal_rounds 再恢复",
+                            "续轮已达上限（{}/{cap}）；请用 /goal resume <更大的最大续轮数> 提高上限后恢复",
                             goal.rounds_started
                         ));
                     }
@@ -459,7 +478,9 @@ pub(crate) fn plan_goal_round(goal: Option<&GoalCondition>, cancelled: bool) -> 
         blocked.auto_continue = false;
         blocked.blocked_reason = Some(GoalBlockedReason {
             code: "round-limit".to_string(),
-            message: format!("自动续轮已达上限（{cap} 轮）；可编辑目标提高 max_goal_rounds 后恢复"),
+            message: format!(
+                "自动续轮已达上限（{cap} 轮）；可用 /goal resume <更大的最大续轮数> 提高上限后恢复"
+            ),
         });
         blocked.revision = goal.revision.saturating_add(1);
         return GoalRoundDecision::LimitReached(blocked);
@@ -569,6 +590,34 @@ mod tests {
         assert!(receipt.starts_with("已暂停目标"));
         assert_eq!(state.as_ref().unwrap().phase, GoalPhase::Paused);
         assert!(!state.as_ref().unwrap().auto_continue);
+    }
+
+    #[test]
+    fn clear_obeys_goal_round_authority_and_revision_cas() {
+        let mut state = None;
+        apply_goal_operation(&mut state, &create("任务")).unwrap();
+        let mut clear = update(None, GoalAuthority::GoalRound);
+        if let GoalOperation::Update { clear: value, .. } = &mut clear {
+            *value = true;
+        }
+        let err = apply_goal_operation(&mut state, &clear).unwrap_err();
+        assert!(err.contains("goal-round"), "{err}");
+        assert!(state.is_some(), "拒绝的 clear 不得删除目标");
+        assert_eq!(state.as_ref().unwrap().revision, 1);
+
+        let mut stale = update(None, GoalAuthority::DirectHuman);
+        if let GoalOperation::Update {
+            clear: value,
+            revision,
+            ..
+        } = &mut stale
+        {
+            *value = true;
+            *revision = Some(99);
+        }
+        let err = apply_goal_operation(&mut state, &stale).unwrap_err();
+        assert!(err.contains("revision 不匹配"), "{err}");
+        assert!(state.is_some());
     }
 
     #[test]
@@ -746,6 +795,30 @@ mod tests {
     }
 
     #[test]
+    fn resume_can_raise_exhausted_cap_atomically() {
+        let mut state = None;
+        apply_goal_operation(&mut state, &create("任务")).unwrap();
+        {
+            let goal = state.as_mut().unwrap();
+            goal.max_goal_rounds = Some(2);
+            goal.rounds_started = 2;
+            goal.phase = GoalPhase::Blocked;
+        }
+        let mut resume = update(Some(GoalAction::Resume), GoalAuthority::Host);
+        if let GoalOperation::Update {
+            max_goal_rounds, ..
+        } = &mut resume
+        {
+            *max_goal_rounds = Some(10);
+        }
+        apply_goal_operation(&mut state, &resume).unwrap();
+        let goal = state.as_ref().unwrap();
+        assert_eq!(goal.phase, GoalPhase::Active);
+        assert_eq!(goal.max_goal_rounds, Some(10));
+        assert!(goal.auto_continue);
+    }
+
+    #[test]
     fn complete_sets_terminal_and_disarms() {
         let mut state = None;
         apply_goal_operation(&mut state, &create("任务")).unwrap();
@@ -761,6 +834,34 @@ mod tests {
         assert!(goal.completed);
         assert_eq!(goal.phase, GoalPhase::Complete);
         assert!(!goal.auto_continue);
+    }
+
+    #[test]
+    fn completed_goal_rejects_pause_and_blocked_without_inconsistent_state() {
+        let mut state = None;
+        apply_goal_operation(&mut state, &create("任务")).unwrap();
+        apply_goal_operation(
+            &mut state,
+            &update(Some(GoalAction::Complete), GoalAuthority::DirectHuman),
+        )
+        .unwrap();
+        let before = state.as_ref().unwrap().revision;
+        let err = apply_goal_operation(
+            &mut state,
+            &update(Some(GoalAction::Pause), GoalAuthority::DirectHuman),
+        )
+        .unwrap_err();
+        assert!(err.contains("已完成"), "{err}");
+        let mut blocked = update(Some(GoalAction::Blocked), GoalAuthority::DirectHuman);
+        if let GoalOperation::Update { blocked_reason, .. } = &mut blocked {
+            *blocked_reason = Some("不应覆盖完成态".to_string());
+        }
+        let err = apply_goal_operation(&mut state, &blocked).unwrap_err();
+        assert!(err.contains("已完成"), "{err}");
+        let goal = state.as_ref().unwrap();
+        assert_eq!(goal.phase, GoalPhase::Complete);
+        assert!(goal.completed);
+        assert_eq!(goal.revision, before);
     }
 
     #[test]

@@ -1078,6 +1078,8 @@ async fn main_inner() -> anyhow::Result<()> {
                 Ok(store) => {
                     match store.load_with_continuations(&session_id).await {
                         Ok(data) => {
+                            let restored_goal_state =
+                                sinocode_core::session_store::SessionGoalState::from_session(&data);
                             // 恢复对话消息历史
                             session.messages = data.messages;
                             session.session_id = Some(session_id.clone());
@@ -1134,6 +1136,15 @@ async fn main_inner() -> anyhow::Result<()> {
                                                 snapshot.compaction_count,
                                                 snapshot.summary_hierarchy.len()
                                             );
+                                        }
+                                        match restored_goal_state {
+                                            Some(sinocode_core::session_store::SessionGoalState::Active {
+                                                condition,
+                                            }) => al.set_goal_condition(condition),
+                                            Some(sinocode_core::session_store::SessionGoalState::Cleared) => {
+                                                al.clear_goal_condition()
+                                            }
+                                            None => {}
                                         }
                                         session.approval_tx = al.approval_sender();
                                         if let Some(title) = &data.title {

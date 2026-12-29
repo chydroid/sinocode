@@ -1179,6 +1179,18 @@ $contracts = @(
         note = '续轮消息前缀契约：goal_lifecycle 定义 + run_loop 注入/让路守卫引用；改前缀 = 权威判定与让路守卫同时失效'
     },
     @{
+        id = 'goal-state-persist'; needle = 'SessionGoalState::from_runtime('; minFiles = 7
+        note = '显式目标状态（Active/Cleared 墓碑）必须随会话落盘：core Session + REPL + TUI 两处 + GUI 聊天增量/周期快照 + Server 聊天收尾；删任一路 = 清除后的目标重启复活或活动目标丢失'
+    },
+    @{
+        id = 'goal-state-restore'; needle = 'SessionGoalState::from_session('; minFiles = 7
+        note = '会话恢复必须读显式目标状态（旧会话回退事件流）：core Session + CLI 启动/REPL/TUI + GUI resume/switch + Server 聊天加载；删任一路 = 跨端恢复丢失或旧目标复活'
+    },
+    @{
+        id = 'goal-tombstone-clear-wired'; needle = 'clear_goal_condition()'; minFiles = 9
+        note = '清除墓碑必须在 core 定义/工具/会话、CLI 启动/命令/引擎重建、GUI 命令与 Server 加载全部接线；缺任一路 = 旧 create_goal 历史在重建后复活已清除目标'
+    },
+    @{
         # 2026-12-28 DSH 对标批5：@session 引用展开（run_loop 与 run_single
         # 经 expand_references_in_text 自动覆盖，此处锁 session 分支本体）
         id = 'session-reference-expand'; needle = 'expand_session_with_store('; minHits = 2

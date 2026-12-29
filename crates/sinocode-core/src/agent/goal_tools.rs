@@ -225,6 +225,7 @@ impl AgentLoop {
     /// 宿主注入持久化目标快照（GUI state.goal_condition / TUI 跨轮快照）。
     /// 仅在引擎尚无显式目标时生效；下一次目标操作/轮开头据此恢复。
     pub fn set_restored_goal_snapshot(&mut self, goal: crate::goal_evaluator::GoalCondition) {
+        self.goal_restore_suppressed = false;
         self.restored_goal_snapshot = Some(goal);
     }
 }

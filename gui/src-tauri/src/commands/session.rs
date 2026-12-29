@@ -17,17 +17,21 @@ use sinocode_core::agent::AgentStreamEvent;
 // 跨窗口串根事故）。
 use crate::commands::util::get_project_root;
 
-/// 从会话事件流恢复目标条件：取最后一条 `GoalUpdated` 的 condition
-/// （含 None——`/goal clear` 与模型 clear 都以 None 快照落盘）。
-/// 无事件或无 GoalUpdated 时返回 None。resume/switch 共用，保证
-/// `state.goal_condition` 跟随切换后的会话而不是残留上一个会话的目标。
-pub(crate) fn goal_condition_from_events(
-    events: Option<&Vec<AgentStreamEvent>>,
-) -> Option<sinocode_core::goal_evaluator::GoalCondition> {
-    events?.iter().rev().find_map(|event| match event {
-        AgentStreamEvent::GoalUpdated { condition, .. } => Some(condition.clone()),
-        _ => None,
-    })?
+/// 把会话目标状态应用到窗口级 AppState：Active 注入快照，Cleared 设置墓碑，
+/// 旧会话（None）保持可回退历史折叠。
+async fn apply_session_goal_state(
+    state: &AppState,
+    goal_state: Option<sinocode_core::session_store::SessionGoalState>,
+) {
+    let (condition, suppressed) = match goal_state {
+        Some(sinocode_core::session_store::SessionGoalState::Active { condition }) => {
+            (Some(condition), false)
+        }
+        Some(sinocode_core::session_store::SessionGoalState::Cleared) => (None, true),
+        None => (None, false),
+    };
+    *state.goal_condition.write().await = condition;
+    *state.goal_restore_suppressed.write().await = suppressed;
 }
 
 /// 从会话元数据中提取项目文件夹名（`e:/develop/novel_reader` → `novel_reader`）
@@ -202,7 +206,7 @@ pub(crate) async fn get_session(
 ) -> Result<serde_json::Value, String> {
     let data = state
         .session_store
-        .load(&id)
+        .load_with_continuations(&id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -460,7 +464,7 @@ pub(crate) async fn export_session(
 ) -> Result<String, String> {
     let data = state
         .session_store
-        .load(&id)
+        .load_with_continuations(&id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -565,7 +569,7 @@ pub(crate) async fn resume_session(
     // 从存储加载会话数据
     let data = state
         .session_store
-        .load(&session_id)
+        .load_with_continuations(&session_id)
         .await
         .map_err(|e| format!("加载会话失败: {}", e))?;
 
@@ -594,7 +598,11 @@ pub(crate) async fn resume_session(
 
     // 恢复目标条件：state.goal_condition 是窗口级共享状态，不随恢复回写
     // 会把上一个会话的目标带进本会话的 Goal Gate / /goal status。
-    *state.goal_condition.write().await = goal_condition_from_events(data.events.as_ref());
+    apply_session_goal_state(
+        state.as_ref(),
+        sinocode_core::session_store::SessionGoalState::from_session(&data),
+    )
+    .await;
 
     // 设置当前会话 ID 并持久化（用于应用启动时恢复）
     {
@@ -724,13 +732,22 @@ pub(crate) async fn switch_session(
     save_last_session_id(&session_id).await;
     // 任务栏窗口名跟随切换后的会话名：轻量切换不重载历史，标题从存储元数据读；
     // 会话尚未落盘（新标签还没发消息）时无名字 → 保持原标题。
-    let loaded = state.session_store.load(&session_id).await.ok();
+    let loaded = state
+        .session_store
+        .load_with_continuations(&session_id)
+        .await
+        .ok();
     let new_title = loaded.as_ref().and_then(|d| d.title.clone());
     state.sync_session_window_title(new_title.as_deref());
     // 目标条件跟随切换后的会话（与 resume_session 同口径）：未落盘的新标签
     // 无事件流 → None；已落盘会话取最后一条 GoalUpdated 快照。
-    *state.goal_condition.write().await =
-        goal_condition_from_events(loaded.as_ref().and_then(|d| d.events.as_ref()));
+    apply_session_goal_state(
+        state.as_ref(),
+        loaded
+            .as_ref()
+            .and_then(sinocode_core::session_store::SessionGoalState::from_session),
+    )
+    .await;
     Ok(())
 }
 
@@ -1007,7 +1024,7 @@ pub(crate) async fn new_session(
     }
 
     // 目标条件同为窗口级状态：新会话不得继承上一会话的目标。
-    *state.goal_condition.write().await = None;
+    apply_session_goal_state(state.as_ref(), None).await;
 
     // 生成新会话 ID
     let session_id = sinocode_core::generate_session_id(None);
@@ -1235,9 +1252,10 @@ pub(crate) async fn run_channel_scheduled_task(
 /// 掉。这里补上它不会自行载入的消息历史、事件、上下文快照、迭代计数与工具
 /// 决策；不存在的会话（首次渠道消息）保持空视图。
 async fn hydrate_channel_session_view(view: &AppState, session_id: &str) {
-    let Ok(data) = view.session_store.load(session_id).await else {
+    let Ok(data) = view.session_store.load_with_continuations(session_id).await else {
         return;
     };
+    let goal_state = sinocode_core::session_store::SessionGoalState::from_session(&data);
     *view.current_messages.write().await = clean_chat_messages(data.messages);
     *view.current_iteration_count.write().await = data.iteration_count;
     *view.current_tool_call_decisions.write().await = data.tool_call_decisions;
@@ -1251,6 +1269,7 @@ async fn hydrate_channel_session_view(view: &AppState, session_id: &str) {
             }
         }
     }
+    apply_session_goal_state(view, goal_state).await;
     *view.current_session_meta.write().await = Some(sinocode_core::session::SessionMeta {
         title: data.title,
         model: data.model,
@@ -1283,6 +1302,7 @@ pub(crate) fn branch_session_data(
         events: None,
         parent_session_id: Some(source_id.to_string()),
         agent_loop_state: None,
+        goal_state: sinocode_core::session_store::SessionGoalState::from_session(source),
         model: source.model.clone(),
         interrupt_reason: None,
         context_snapshot: None,
@@ -1328,7 +1348,7 @@ pub(crate) async fn branch_session(
     // 加载源会话数据
     let source_data = state
         .session_store
-        .load(&session_id)
+        .load_with_continuations(&session_id)
         .await
         .map_err(|e| format!("加载源会话失败: {}", e))?;
 
@@ -1368,7 +1388,7 @@ pub(crate) async fn branch_session_impl(
 
     let source_data = state
         .session_store
-        .load(&session_id)
+        .load_with_continuations(&session_id)
         .await
         .map_err(|e| format!("加载源会话失败: {}", e))?;
 
@@ -1409,6 +1429,7 @@ mod session_field_tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            goal_state: None,
             model,
             // v1.0.442：SessionData 新增字段。SessionData 未实现 Default（status 等
             // 字段无默认值），故每次加字段都会在此类字面量构造处编译失败。
@@ -1487,7 +1508,7 @@ mod session_field_tests {
         );
     }
 
-    /// 会话恢复的目标条件：取事件流最后一条 GoalUpdated（含 None 快照），
+    /// 会话恢复的目标状态：取事件流最后一条 GoalUpdated（含 None 墓碑），
     /// 无事件/无 GoalUpdated 时为 None——上一会话的目标不得残留。
     #[test]
     fn goal_condition_from_events_takes_last_snapshot() {
@@ -1503,21 +1524,27 @@ mod session_field_tests {
                 criteria_evaluations: Vec::new(),
             },
         ];
-        assert!(
-            goal_condition_from_events(Some(&events)).is_none(),
-            "最后一条 None 快照表示目标已清除"
+        assert_eq!(
+            sinocode_core::session_store::SessionGoalState::from_events(Some(&events)),
+            Some(sinocode_core::session_store::SessionGoalState::Cleared),
+            "最后一条 None 快照必须保留显式清除墓碑"
         );
 
         let events_set = vec![AgentStreamEvent::GoalUpdated {
             condition: Some(goal.clone()),
             criteria_evaluations: Vec::new(),
         }];
-        let restored = goal_condition_from_events(Some(&events_set)).expect("应恢复目标");
+        let restored =
+            sinocode_core::session_store::SessionGoalState::from_events(Some(&events_set))
+                .and_then(|state| state.condition().cloned())
+                .expect("应恢复目标");
         assert_eq!(restored.description, "修复缺陷");
 
-        assert!(goal_condition_from_events(None).is_none());
+        assert!(sinocode_core::session_store::SessionGoalState::from_events(None).is_none());
         let no_goal = vec![AgentStreamEvent::System("无关事件".to_string())];
-        assert!(goal_condition_from_events(Some(&no_goal)).is_none());
+        assert!(
+            sinocode_core::session_store::SessionGoalState::from_events(Some(&no_goal)).is_none()
+        );
     }
 
     #[test]

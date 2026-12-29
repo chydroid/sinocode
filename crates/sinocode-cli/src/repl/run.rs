@@ -625,6 +625,7 @@ impl ReplSession {
             self.current_context_snapshot().await,
             crate::slash::session::runtime_entry_tree(self),
             sinocode_core::session::SessionStatus::WaitingForUser,
+            crate::slash::session::runtime_goal_state(self),
         );
         if data.project_root.is_none() {
             data.project_root = Some(self.project_dir.to_string_lossy().into_owned());

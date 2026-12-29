@@ -52,6 +52,9 @@ pub(crate) async fn reset_conversation(session: &mut ReplSession) {
         agent_loop.clear_compaction_state();
         // P4：整体重置语义——分支与 context_edit 一并清空
         agent_loop.reset_entry_tree();
+        // `/clear`/`/new` 同时清除目标并留下墓碑：同一会话文件里的旧 events
+        // 仍可能含 GoalUpdated(Some)，没有墓碑时重载会从事件流复活旧目标。
+        agent_loop.clear_goal_condition();
     }
     *session.context_snapshot.write().await = None;
     session.planned_steps.clear();
@@ -69,6 +72,7 @@ pub(crate) fn reset_conversation_for_new_session(session: &mut ReplSession) {
         agent_loop.set_messages(Vec::new());
         agent_loop.clear_compaction_state();
         agent_loop.reset_entry_tree();
+        agent_loop.clear_goal_condition();
     }
     session.planned_steps.clear();
     session.total_prompt_tokens = 0;
@@ -1165,9 +1169,27 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                         println!("已清除目标条件");
                     }
                     "pause" | "resume" => {
-                        match agent_loop.apply_host_goal_action(&sub, None, None, None) {
-                            Ok(receipt) => println!("🎯 {}", receipt.lines().next().unwrap_or("")),
-                            Err(reason) => println!("[目标] {reason}"),
+                        let max_goal_rounds = if sub == "resume" && !body.is_empty() {
+                            body.parse::<usize>().ok().filter(|cap| *cap > 0)
+                        } else {
+                            None
+                        };
+                        if sub == "resume" && !body.is_empty() && max_goal_rounds.is_none() {
+                            println!(
+                                "用法: /goal resume [最大续轮数]（正整数；省略则保持当前上限）"
+                            );
+                        } else {
+                            match agent_loop.apply_host_goal_action(
+                                &sub,
+                                None,
+                                None,
+                                max_goal_rounds,
+                            ) {
+                                Ok(receipt) => {
+                                    println!("🎯 {}", receipt.lines().next().unwrap_or(""))
+                                }
+                                Err(reason) => println!("[目标] {reason}"),
+                            }
                         }
                     }
                     "edit" => {
@@ -1372,7 +1394,7 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
 
                         match session_id {
                             Some(id) => {
-                                match store.load(&id).await {
+                                match store.load_with_continuations(&id).await {
                                     Ok(data) => {
                                         println!("{}", "═".repeat(80));
                                         println!("📋 会话预览");

@@ -23,6 +23,7 @@ fn test_data(id: &str, messages: Vec<ChatMessage>) -> SessionData {
         parent_session_id: None,
         project_root: None,
         agent_loop_state: None,
+        goal_state: None,
         model: Some("test-model".to_string()),
         interrupt_reason: None,
         context_snapshot: None,

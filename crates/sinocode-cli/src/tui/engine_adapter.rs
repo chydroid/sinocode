@@ -89,6 +89,8 @@ pub(crate) struct EngineTurnConfig {
     /// build_engine 之后经 `set_goal_condition` 注入实现跨轮持久；
     /// core `run_turn` 入口还会按历史恢复模型 create_goal 的目标。
     pub goal_condition: Option<sinocode_core::goal_evaluator::GoalCondition>,
+    /// 显式清除目标后的墓碑：禁止重建引擎时从旧 create_goal 历史复活。
+    pub goal_restore_suppressed: bool,
     /// 检查点回调（run_tui 装配的共享 wrapper）：每轮 build_engine 后注入
     /// AgentLoop，轮次检查点与写前检查点才会创建。None = 检查点不可用
     /// （初始化失败降级），行为退化为不建检查点，不阻断推理。
@@ -618,6 +620,7 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         context_snapshot_store,
         initial_images,
         goal_condition,
+        goal_restore_suppressed,
         checkpoint_callback,
     } = cfg;
 
@@ -696,6 +699,8 @@ pub(crate) fn spawn_engine_turn(cfg: EngineTurnConfig) -> EngineTurnHandle {
         // 快照注入（非直接置值）：保留真实 id/revision/续轮数，且 run_turn
         // 入口的历史折叠可在快照缺失时兜底（DSH 对标批1）。
         agent.set_restored_goal_snapshot(goal);
+    } else if goal_restore_suppressed {
+        agent.clear_goal_condition();
     }
 
     // 历史里的摘要信封 → `compacted_summary` 回填 + builder 重建。
@@ -955,6 +960,7 @@ pub(crate) async fn run_agent_loop(
         context_snapshot_store: None,
         initial_images: Vec::new(),
         goal_condition: None,
+        goal_restore_suppressed: false,
         checkpoint_callback: None,
     };
     let handle = spawn_engine_turn(cfg);

@@ -15,6 +15,18 @@ pub(crate) fn runtime_entry_tree(
         .cloned()
 }
 
+/// 当前运行时的显式目标状态（供会话保存覆盖旧快照）。
+pub(crate) fn runtime_goal_state(
+    session: &ReplSession,
+) -> Option<sinocode_core::session_store::SessionGoalState> {
+    session.agent_loop.as_ref().and_then(|agent_loop| {
+        sinocode_core::session_store::SessionGoalState::from_runtime(
+            agent_loop.goal_condition(),
+            agent_loop.goal_restore_suppressed(),
+        )
+    })
+}
+
 /// 构造待落盘的会话数据：若已有同 ID 会话，则保留其创建时间、配置、快照栈、
 /// 任务事件流等运行态，只覆盖消息/上下文快照/条目树/更新时间。
 ///
@@ -25,6 +37,7 @@ pub(crate) fn runtime_entry_tree(
 /// 不能沿用 `existing` 里的旧值：`/branch`、`/checkout`、`/context-edit` 只改
 /// 内存树，旧值会让重启后的分支停留在上次保存的时刻；`/clear` 后运行时树为空，
 /// 传 `None` 覆盖才能让清空真正落盘（否则旧分支会被“复活”）。
+#[allow(clippy::too_many_arguments)] // 与 SessionData 字段一一对应，拆结构体会让调用点更啰嗦
 pub(crate) fn build_session_data(
     existing: Option<sinocode_core::session_store::SessionData>,
     id: String,
@@ -33,6 +46,7 @@ pub(crate) fn build_session_data(
     context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
     entry_tree: Option<sinocode_core::session_tree::RuntimeEntryTree>,
     status: sinocode_core::session::SessionStatus,
+    goal_state: Option<sinocode_core::session_store::SessionGoalState>,
 ) -> sinocode_core::session_store::SessionData {
     let now = chrono::Utc::now();
     match existing {
@@ -43,6 +57,11 @@ pub(crate) fn build_session_data(
             data.messages = messages;
             data.context_snapshot = context_snapshot;
             data.entry_tree = entry_tree;
+            // None 表示当前没有可观测的引擎状态（如引擎重建失败），不能
+            // 擦掉磁盘上已有的 Active/Cleared；显式清除会传 Some(Cleared)。
+            if let Some(goal_state) = goal_state {
+                data.goal_state = Some(goal_state);
+            }
             if data.title.is_none() {
                 data.title = title;
             }
@@ -61,6 +80,7 @@ pub(crate) fn build_session_data(
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            goal_state,
             model: None,
             interrupt_reason: None,
             context_snapshot,
@@ -112,6 +132,15 @@ pub(crate) async fn resume_session_into(
         }
         if let Some(ref snapshot) = data.context_snapshot {
             al.restore_from_context_snapshot(snapshot);
+        }
+        match sinocode_core::session_store::SessionGoalState::from_session(&data) {
+            Some(sinocode_core::session_store::SessionGoalState::Active { condition }) => {
+                al.set_goal_condition(condition);
+            }
+            Some(sinocode_core::session_store::SessionGoalState::Cleared) => {
+                al.clear_goal_condition();
+            }
+            None => {}
         }
     }
     *session.context_snapshot.write().await = data.context_snapshot.clone();
@@ -174,6 +203,7 @@ pub(crate) async fn handle_save_session(session: &mut ReplSession) {
                 session.current_context_snapshot().await,
                 runtime_entry_tree(session),
                 sinocode_core::session::SessionStatus::WaitingForUser,
+                runtime_goal_state(session),
             );
             if data.project_root.is_none() {
                 data.project_root = Some(session.project_dir.to_string_lossy().into_owned());
@@ -286,6 +316,7 @@ pub(crate) async fn handle_export_session(session: &ReplSession, args: &str) {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: runtime_goal_state(session),
         model: Some(session.current_model.clone()),
         interrupt_reason: None,
         // R-FIX-2026-10-26（CLI 补齐）：导出同样带上上下文快照
@@ -554,6 +585,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            goal_state: None,
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
@@ -593,6 +625,7 @@ mod tests {
             None,
             Some(tree_with_branch("u1")),
             sinocode_core::session::SessionStatus::WaitingForUser,
+            None,
         );
         let tree = data.entry_tree.expect("新建会话也必须携带条目树");
         assert_eq!(tree.branches.len(), 1);
@@ -611,6 +644,7 @@ mod tests {
             None,
             Some(tree_with_branch("new-anchor")),
             sinocode_core::session::SessionStatus::WaitingForUser,
+            None,
         );
         assert_eq!(
             data.entry_tree.unwrap().branches[0].root_parent,
@@ -631,10 +665,53 @@ mod tests {
             None,
             None,
             sinocode_core::session::SessionStatus::WaitingForUser,
+            None,
         );
         assert!(
             data.entry_tree.is_none(),
             "运行时树为空时必须清空落盘旧树（/clear 语义）"
+        );
+    }
+
+    #[test]
+    fn build_session_data_preserves_goal_state_when_runtime_is_unknown() {
+        let goal = sinocode_core::goal_evaluator::GoalCondition::custom("旧目标", vec![]);
+        let active = sinocode_core::session_store::SessionGoalState::Active {
+            condition: goal.clone(),
+        };
+        let mut existing = data_with(None);
+        existing.goal_state = Some(active.clone());
+
+        let preserved = build_session_data(
+            Some(existing.clone()),
+            "s1".into(),
+            None,
+            vec![ChatMessage::user("q")],
+            None,
+            None,
+            sinocode_core::session::SessionStatus::WaitingForUser,
+            None,
+        );
+        assert_eq!(
+            preserved.goal_state,
+            Some(active),
+            "引擎不可用时的 None 是未知状态，不得擦除已落盘目标"
+        );
+
+        let cleared = build_session_data(
+            Some(existing),
+            "s1".into(),
+            None,
+            vec![ChatMessage::user("q")],
+            None,
+            None,
+            sinocode_core::session::SessionStatus::WaitingForUser,
+            Some(sinocode_core::session_store::SessionGoalState::Cleared),
+        );
+        assert_eq!(
+            cleared.goal_state,
+            Some(sinocode_core::session_store::SessionGoalState::Cleared),
+            "显式清除必须覆盖旧 Active"
         );
     }
 

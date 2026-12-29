@@ -155,7 +155,7 @@ pub struct AcceptanceFile {
 }
 
 /// 目标停止条件定义
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalCondition {
     /// 目标 ID
     pub id: String,

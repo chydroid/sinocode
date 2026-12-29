@@ -1295,6 +1295,9 @@ pub(crate) async fn set_config_impl(
 
                     // 清空当前事件缓存
                     state.current_events.write().await.clear();
+                    // 项目切换等价于新会话：窗口级目标状态不得带进新项目。
+                    *state.goal_condition.write().await = None;
+                    *state.goal_restore_suppressed.write().await = false;
                     // 项目根目录已切换，旧会话的实时历史镜像必须丢弃
                     crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
 

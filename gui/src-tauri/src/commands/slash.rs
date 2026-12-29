@@ -2555,7 +2555,11 @@ async fn preview_text(state: &Arc<AppState>, args: &str) -> String {
         .unwrap_or(&matched[0])
         .id
         .clone();
-    let data = match state.session_store.load(&session_id).await {
+    let data = match state
+        .session_store
+        .load_with_continuations(&session_id)
+        .await
+    {
         Ok(data) => data,
         Err(e) => return format!("❌ 读取会话 {session_id} 失败：{e}"),
     };

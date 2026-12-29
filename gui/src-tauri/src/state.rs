@@ -148,6 +148,9 @@ pub struct AppState {
     /// 仲裁据此判定任务是否达成。此前 /goal 在 GUI 只是提示词增强，
     /// GoalEvaluator 从未拿到目标——注册链路是断的。
     pub goal_condition: Arc<RwLock<Option<sinocode_core::goal_evaluator::GoalCondition>>>,
+    /// `/goal clear` 或事件流中的 `GoalUpdated(None)` 墓碑；构造 AgentLoop 时
+    /// 禁止从旧 create_goal 历史复活目标。
+    pub goal_restore_suppressed: Arc<RwLock<bool>>,
     pub feishu_bridge: Arc<feishu::FeishuBridge>,
     pub qq_bridge: Arc<qq::QQBridge>,
     /// 用户级定时任务表（对标 DSH host-owned tasks，持久化于
@@ -359,6 +362,8 @@ impl AppState {
         view.current_iteration_count = Arc::new(RwLock::new(0));
         view.current_tool_call_decisions = Arc::new(RwLock::new(HashMap::new()));
         view.context_snapshot = Arc::new(RwLock::new(None));
+        view.goal_condition = Arc::new(RwLock::new(None));
+        view.goal_restore_suppressed = Arc::new(RwLock::new(false));
         view.agent_messages_mirror = Arc::new(RwLock::new(None));
         view
     }
@@ -691,6 +696,7 @@ impl AppState {
             preview_server: Arc::new(tokio::sync::Mutex::new(None)),
             context_snapshot: Arc::new(RwLock::new(None)),
             goal_condition: Arc::new(RwLock::new(None)),
+            goal_restore_suppressed: Arc::new(RwLock::new(false)),
             feishu_bridge: Arc::new(feishu::FeishuBridge::new()),
             qq_bridge: Arc::new(qq::QQBridge::new()),
             on_demand_session: Arc::new(RwLock::new(None)),

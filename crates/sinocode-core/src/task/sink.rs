@@ -370,6 +370,7 @@ mod tests {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            goal_state: None,
             model: None,
             interrupt_reason: None,
             context_snapshot: None,

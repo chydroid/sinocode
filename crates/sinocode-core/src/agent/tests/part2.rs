@@ -8920,6 +8920,55 @@ async fn goal_tools_do_not_restore_cleared_goal() {
     assert!(agent.goal_condition().is_none(), "clear 后的旧目标不得复活");
 }
 
+/// 宿主 `/goal clear` 的墓碑必须跨引擎重建生效：旧历史里的 create_goal
+/// 不得复活；模型重新 create 后墓碑解除，新目标正常生效。
+#[tokio::test]
+async fn goal_clear_tombstone_blocks_history_restore_until_new_goal() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage {
+        id: None,
+        role: "assistant".to_string(),
+        content: MessageContent::text(""),
+        tool_calls: Some(vec![ToolCall {
+            id: "call_create_old".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: "create_goal".to_string(),
+                arguments: serde_json::json!({"description": "旧目标"}).to_string(),
+            },
+        }]),
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+        thinking_signature: None,
+        timestamp_secs: None,
+    });
+    agent.messages.push(ChatMessage::tool_result(
+        "call_create_old",
+        "已创建目标：旧目标",
+    ));
+
+    // 模拟宿主 clear 后重建引擎：同历史 + 显式墓碑。
+    let mut rebuilt = create_test_agent(MockProvider::new());
+    rebuilt.set_messages(agent.messages.clone());
+    rebuilt.clear_goal_condition();
+    assert!(rebuilt.goal_restore_suppressed());
+    rebuilt.restore_goal_condition_from_history();
+    assert!(
+        rebuilt.goal_condition().is_none(),
+        "清除墓碑必须压过旧 create_goal 历史"
+    );
+
+    // clear 后模型重新 create 是新的 durable 目标，必须解除墓碑。
+    let result = rebuilt
+        .execute_goal_tool("create_goal", &serde_json::json!({"description": "新目标"}))
+        .await
+        .unwrap();
+    assert!(result.success);
+    assert!(!rebuilt.goal_restore_suppressed());
+    assert_eq!(rebuilt.goal_condition().unwrap().description, "新目标");
+}
+
 /// 历史恢复只能采信真正成功的 create_goal；失败的工具调用不能被当成
 /// 已注册目标，否则后续 update_goal 会作用于一个从未创建过的条件。
 #[tokio::test]
@@ -9596,6 +9645,7 @@ async fn goal_round_driver_yields_to_pending_user_steering() {
         inner: MockQueueProvider::new(vec![
             MockQueueProvider::text_response("## 总结\n第一阶段完成。"),
             MockQueueProvider::text_response("## 总结\n续轮阶段完成。"),
+            MockQueueProvider::text_response("## 总结\n已处理补充要求。"),
         ]),
         session_id,
         calls: std::sync::atomic::AtomicUsize::new(0),
@@ -9626,6 +9676,31 @@ async fn goal_round_driver_yields_to_pending_user_steering() {
             .iter()
             .any(|m| m.content.as_text().contains("补充要求：优先处理登录模块")),
         "续轮不得注入用户插话"
+    );
+
+    // 续轮结束后权威仍是 GoalRound；下一次真实用户输入必须立即恢复
+    // DirectHuman，并在首个迭代消费刚才留下的插话，不能整轮漏答。
+    assert_eq!(
+        agent.goal_turn_authority,
+        crate::agent::goal_lifecycle::GoalAuthority::GoalRound
+    );
+    let mut goal = agent.goal_condition().unwrap().clone();
+    goal.auto_continue = false;
+    agent.set_goal_condition(goal);
+    let (_, next_messages) = agent
+        .run_turn("请处理我刚补充的要求".to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::soft_interrupt::pending_count(session_id),
+        0,
+        "新用户轮必须消费待处理插话"
+    );
+    assert!(
+        next_messages
+            .iter()
+            .any(|m| m.content.as_text().contains("补充要求：优先处理登录模块")),
+        "插话内容必须注入下一用户轮"
     );
     crate::soft_interrupt::clear_session(session_id);
 }

@@ -211,10 +211,16 @@ criteria_evaluations: Vec<JudgeCriterionEval> }` 是「当前自动创建/注册
   `goal_id`/`revision` 做 CAS 强校验，不匹配拒绝（陈旧轮次不得覆盖新目标）。
 - `rounds_started` / `max_goal_rounds` / `auto_continue`: goal-round 自动续轮
   计数与护栏。**默认关**：模型 `create_goal` 不开自动续轮，仅宿主
-  `/goal set|resume` 显式开启；续轮消息带权威前缀 `【Goal Round】`，用户插话优先。
+  `/goal set|resume` 显式开启；`/goal resume <最大续轮数>` 可原子提高
+  `max_goal_rounds` 后恢复；续轮消息带权威前缀 `【Goal Round】`，用户插话优先。
 - 权威：create/edit/pause/resume 仅 DirectHuman 轮可用；complete/blocked 允许
   GoalRound（blocked 需 `rounds_started>=3`）；模型不得 resume 持久暂停，
   宿主可以（`apply_host_goal_action` / `apply_host_action_to_snapshot`）。
+- 清除墓碑：`SessionData.goal_state`（`active` / `cleared`，缺省省略）与
+  `AgentLoop::goal_restore_suppressed` 阻止 clear 后重建引擎/恢复会话时从旧
+  `create_goal` 历史复活目标；新的 `set_goal_condition`/`create_goal` 会解除墓碑。
+  旧会话没有 `goal_state` 时按事件流最后一条 `goal_updated` 回退，`None` 即
+  `cleared`。
 
 **消费口径**：
 

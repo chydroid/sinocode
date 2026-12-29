@@ -3093,6 +3093,7 @@ async fn continuation_loaded_adopts_session_and_resumes_message() {
             ChatMessage::user("原任务"),
             ChatMessage::assistant("进行中"),
         ],
+        goal_state: None,
     });
 
     assert_eq!(app.session_id.as_deref(), Some("prev-session"));
@@ -4079,6 +4080,39 @@ fn goal_command_sets_clears_and_reports_status_locally() {
 }
 
 #[test]
+fn goal_resume_accepts_larger_round_cap_and_clear_sets_tombstone() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    assert!(app.handle_tui_slash("/goal set 长程任务", &tx));
+    {
+        let goal = app.goal_condition.as_mut().unwrap();
+        goal.max_goal_rounds = Some(2);
+        goal.rounds_started = 2;
+        goal.phase = sinocode_core::goal_evaluator::GoalPhase::Blocked;
+        goal.auto_continue = false;
+    }
+
+    assert!(app.handle_tui_slash("/goal resume 10", &tx));
+    let goal = app.goal_condition.as_ref().unwrap();
+    assert_eq!(goal.max_goal_rounds, Some(10));
+    assert_eq!(goal.phase, sinocode_core::goal_evaluator::GoalPhase::Active);
+    assert!(goal.auto_continue);
+
+    assert!(app.handle_tui_slash("/goal resume abc", &tx));
+    assert_eq!(
+        app.goal_condition.as_ref().unwrap().max_goal_rounds,
+        Some(10),
+        "非法上限不得修改目标"
+    );
+
+    assert!(app.handle_tui_slash("/goal clear", &tx));
+    assert!(app.goal_condition.is_none());
+    assert!(app.goal_restore_suppressed, "clear 必须留下墓碑");
+    assert!(app.handle_tui_slash("/goal set 新目标", &tx));
+    assert!(!app.goal_restore_suppressed, "重新 set 必须解除墓碑");
+}
+
+#[test]
 fn goal_updated_event_feeds_snapshot_and_none_clears() {
     let mut app = test_app();
     let goal = sinocode_core::goal_evaluator::GoalCondition::custom(
@@ -4114,9 +4148,22 @@ fn session_switch_and_reset_clear_goal_snapshot() {
     let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     assert!(app.handle_tui_slash("/goal set 旧会话的目标", &tx));
-    // /new /clear 共用的重置路径：旧目标不得带进新会话
-    app.reset_conversation_state();
+    // /clear 保留同一会话文件：旧目标不得留下，且必须写墓碑防止旧事件复活
+    assert!(app.handle_tui_slash("/clear", &tx));
     assert!(app.goal_condition.is_none(), "重置会话应清除目标快照");
+    assert!(
+        app.goal_restore_suppressed,
+        "/clear 必须留下墓碑，避免旧事件流在保存重载后复活目标"
+    );
+
+    // /new 是全新会话：同样清目标，但不应把新会话记成显式 Cleared
+    assert!(app.handle_tui_slash("/goal set 另一个目标", &tx));
+    assert!(app.handle_tui_slash("/new", &tx));
+    assert!(app.goal_condition.is_none(), "新会话应清除目标快照");
+    assert!(
+        !app.goal_restore_suppressed,
+        "/new 是新会话，不应带清除墓碑"
+    );
 
     // /resume 载入别的会话：同理清除（由下一轮 run_turn 的恢复重建）
     assert!(app.handle_tui_slash("/goal set 另一个目标", &tx));
@@ -4126,6 +4173,7 @@ fn session_switch_and_reset_clear_goal_snapshot() {
         messages: vec![ChatMessage::user("新会话")],
         project_root: None,
         context_snapshot: None,
+        goal_state: None,
     });
     assert!(app.goal_condition.is_none(), "换会话应清除目标快照");
     assert!(app.goal_evaluations.is_empty());
@@ -7212,6 +7260,7 @@ fn session_store_export_html_escapes_and_folds_details() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: Some("fake-model".into()),
         interrupt_reason: None,
         context_snapshot: None,
@@ -8188,6 +8237,7 @@ fn session_loaded(app: &mut App, project_root: Option<String>) {
         messages: vec![ChatMessage::user("改一下 README")],
         project_root,
         context_snapshot: None,
+        goal_state: None,
     });
 }
 

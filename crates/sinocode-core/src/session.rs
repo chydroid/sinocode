@@ -721,6 +721,11 @@ impl Session {
         let context_window = self.config.context_window;
 
         let mut agent_loop = AgentLoop::new(agent_config, provider, executor);
+        if let Some(condition) = self.agent_loop.goal_condition() {
+            agent_loop.set_goal_condition(condition.clone());
+        } else if self.agent_loop.goal_restore_suppressed() {
+            agent_loop.clear_goal_condition();
+        }
         // P4：分支会话继承父会话的条目树（分支与 context_edit 随历史副本一起带走；
         // 编辑锚点仍指向复制后的同 id 消息，语义不变）
         if !self.agent_loop.entry_tree().is_empty() {
@@ -870,6 +875,7 @@ impl Session {
             context_window * 3 / 4,
         );
         context.rebuild_usage_from_messages(&messages_for_rebuild);
+        let goal_state = crate::session_store::SessionGoalState::from_session(&data);
 
         Self {
             id,
@@ -897,6 +903,15 @@ impl Session {
                 // 恢复持久化的 Agent Loop 运行时状态（迭代次数、连续超时计数等）
                 if let Some(saved_state) = data.agent_loop_state {
                     loop_.restore_loop_state(saved_state);
+                }
+                match goal_state {
+                    Some(crate::session_store::SessionGoalState::Active { condition }) => {
+                        loop_.set_goal_condition(condition);
+                    }
+                    Some(crate::session_store::SessionGoalState::Cleared) => {
+                        loop_.clear_goal_condition();
+                    }
+                    None => {}
                 }
                 loop_
             },
@@ -950,6 +965,10 @@ impl Session {
             // v1.0.438：持久化项目归属，供对话历史按项目隔离
             project_root: self.project_root.clone(),
             agent_loop_state: Some(self.agent_loop.loop_state()),
+            goal_state: crate::session_store::SessionGoalState::from_runtime(
+                self.agent_loop.goal_condition(),
+                self.agent_loop.goal_restore_suppressed(),
+            ),
             model: self
                 .agent_loop
                 .last_inference_model()

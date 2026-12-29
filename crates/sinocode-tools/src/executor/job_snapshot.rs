@@ -141,28 +141,61 @@ impl JobPersistence {
             .join(format!("bg-{}.log", id))
     }
 
-    /// 读历史作业日志（带字节上限，防超大日志灌爆上下文）。
+    /// 从历史作业日志的 `offset` 字节处读取至多 `max_bytes` 字节。
     ///
-    /// 返回 `(内容, 总字节数, 是否被截断)`；文件不存在返回 None。
-    /// stdout/stderr 在日志里是交错的，无法分离——调用方须如实声明。
-    pub fn read_log(&self, id: u64, max_bytes: usize) -> Option<(String, usize, bool)> {
+    /// 返回 `(片段, 日志总字节数, 下一页 offset)`；文件不存在返回 None。
+    /// 只读取所需窗口，不把整个日志读进内存。窗口末端落在 UTF-8 字符
+    /// 中间时回退到字符边界；若窗口连一个多字节字符都装不下，则补读完整
+    /// 字符，保证下一页 offset 必然前进。非 UTF-8 日志由 from_utf8_lossy
+    /// 兜底替换。stdout/stderr 在日志里是交错的，无法分离。
+    pub fn read_log_window(
+        &self,
+        id: u64,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Option<(String, usize, Option<usize>)> {
+        use std::io::{Read, Seek, SeekFrom};
+
         let path = self.log_path(id);
-        let bytes = std::fs::read(&path).ok()?;
-        let total = bytes.len();
-        let mut end = max_bytes.min(total);
-        // 截断点落在 UTF-8 字符中间时回退到字符边界（GBK 等非 UTF-8 日志
-        // 由 from_utf8_lossy 兜底替换，不丢整段）
-        while end > 0 && !bytes[..end].is_empty() {
-            match std::str::from_utf8(&bytes[..end]) {
-                Ok(_) => break,
-                Err(e) if e.error_len().is_none() => end = e.valid_up_to(),
-                Err(_) => break,
+        let mut file = std::fs::File::open(&path).ok()?;
+        let total = file.metadata().ok()?.len() as usize;
+        if offset >= total || max_bytes == 0 {
+            return Some((String::new(), total, None));
+        }
+        file.seek(SeekFrom::Start(offset as u64)).ok()?;
+        let remaining = total - offset;
+        let window = max_bytes.min(remaining);
+        // 额外探测至多 3 字节：窗口边界落在多字节 UTF-8 字符中时，可向后
+        // 找到该字符的完整边界，同时仍保持有界读取。
+        let probe = window.saturating_add(3).min(remaining);
+        let mut buf = vec![0u8; probe];
+        let mut filled = 0usize;
+        while filled < probe {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
             }
         }
+        buf.truncate(filled);
+        let mut end = window.min(filled);
+        // 若窗口末尾切在多字节 UTF-8 字符中间，继续读到该字符结束（至多
+        // 再 3 字节，已包含在 probe 里）。这样即使日志前面夹有非法字节，
+        // 也不会把末尾合法字符切坏，next_offset 始终落在字符边界上。
+        if end < filled && (buf[end] & 0xC0) == 0x80 {
+            while end < filled && (buf[end] & 0xC0) == 0x80 {
+                end += 1;
+            }
+        }
+        if end == 0 && filled > 0 {
+            end = 1;
+        }
+        let next = offset.saturating_add(end);
         Some((
-            String::from_utf8_lossy(&bytes[..end]).to_string(),
+            String::from_utf8_lossy(&buf[..end]).to_string(),
             total,
-            end < total,
+            (next < total).then_some(next),
         ))
     }
 
@@ -270,5 +303,78 @@ mod tests {
         let (persistence, max_id) = JobPersistence::load(&dir.path().to_string_lossy());
         assert_eq!(max_id, 0);
         assert!(persistence.history().is_empty());
+    }
+
+    #[test]
+    fn read_log_window_paginates_large_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = dir.path().to_string_lossy().to_string();
+        let (mut persistence, _) = JobPersistence::load(&working);
+        persistence.record(job(1, true));
+        let log = persistence.log_path(1);
+        std::fs::write(&log, "0123456789").unwrap();
+
+        let (first, total, next) = persistence.read_log_window(1, 0, 4).unwrap();
+        assert_eq!(first, "0123");
+        assert_eq!(total, 10);
+        assert_eq!(next, Some(4));
+
+        let (second, total, next) = persistence.read_log_window(1, 4, 4).unwrap();
+        assert_eq!(second, "4567");
+        assert_eq!(total, 10);
+        assert_eq!(next, Some(8));
+
+        let (last, total, next) = persistence.read_log_window(1, 8, 4).unwrap();
+        assert_eq!(last, "89");
+        assert_eq!(total, 10);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn read_log_window_does_not_split_utf8_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = dir.path().to_string_lossy().to_string();
+        let (mut persistence, _) = JobPersistence::load(&working);
+        persistence.record(job(1, true));
+        let log = persistence.log_path(1);
+        let text = "中文日志";
+        std::fs::write(&log, text).unwrap();
+
+        // max_bytes=1 小于一个汉字的 3 字节宽度，仍必须完整输出该字符并前进。
+        let (first, total, next) = persistence.read_log_window(1, 0, 1).unwrap();
+        assert_eq!(first, "中");
+        assert_eq!(total, text.len());
+        assert_eq!(next, Some(3));
+
+        let mut collected = first;
+        let mut offset = next.unwrap();
+        loop {
+            let (chunk, _, next) = persistence.read_log_window(1, offset, 4).unwrap();
+            collected.push_str(&chunk);
+            match next {
+                Some(value) => offset = value,
+                None => break,
+            }
+        }
+        assert_eq!(collected, text);
+    }
+
+    #[test]
+    fn read_log_window_preserves_utf8_after_invalid_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = dir.path().to_string_lossy().to_string();
+        let (mut persistence, _) = JobPersistence::load(&working);
+        persistence.record(job(1, true));
+        let log = persistence.log_path(1);
+        std::fs::write(&log, [0xFF, 0xE4, 0xB8, 0xAD, b'!']).unwrap();
+
+        let (first, total, next) = persistence.read_log_window(1, 0, 2).unwrap();
+        assert_eq!(first, "\u{FFFD}中");
+        assert_eq!(total, 5);
+        assert_eq!(next, Some(4), "不能把「中」截成两半");
+
+        let (second, _, next) = persistence.read_log_window(1, 4, 2).unwrap();
+        assert_eq!(second, "!");
+        assert_eq!(next, None);
     }
 }

@@ -49,6 +49,15 @@ fn byte_window(text: &str, offset: usize, max_bytes: usize) -> (String, bool, Op
     while end > offset && !text.is_char_boundary(end) {
         end -= 1;
     }
+    if end == offset {
+        // 窗口小于当前字符宽度（或 offset 落在字符中间）：至少推进到下一个
+        // 字符边界，否则 next_offset == offset，调用方按 next_offset 翻页会
+        // 原地打转。
+        end = (offset + 1).min(bytes.len());
+        while end < bytes.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+    }
     let has_more = end < bytes.len();
     (
         String::from_utf8_lossy(&bytes[offset..end]).to_string(),
@@ -289,14 +298,11 @@ async fn historical_job_output(
         job.command,
         job.cwd
     );
-    let (log_text, has_more, next_offset, total) =
-        match persistence.read_log(id, offset.saturating_add(max_bytes)) {
-            Some((full, total, _)) => {
-                let (chunk, more, next) = byte_window(&full, offset, max_bytes);
-                (chunk, more, next, total)
-            }
-            None => (String::new(), false, None, 0),
-        };
+    let (log_text, next_offset, total) = match persistence.read_log_window(id, offset, max_bytes) {
+        Some((chunk, total, next)) => (chunk, next, total),
+        None => (String::new(), None, 0),
+    };
+    let has_more = next_offset.is_some();
     text.push_str(&format!(
         "\n--- 历史日志 bg-{}.log（stdout/stderr 交错，offset {}，共 {} 字节）---\n{}",
         id,
@@ -367,6 +373,23 @@ mod tests {
         assert_eq!(chunk, "abc");
         assert!(!has_more);
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn byte_window_advances_when_max_bytes_is_smaller_than_one_char() {
+        let text = "中文abc";
+        // max_bytes=1 小于一个汉字宽度：必须完整吐出该字符并前进，
+        // 不能返回 next == offset 让分页死循环。
+        let (chunk, has_more, next) = byte_window(text, 0, 1);
+        assert_eq!(chunk, "中");
+        assert!(has_more);
+        assert_eq!(next, Some(3));
+
+        // offset 落在字符中间时也不能原地卡住。
+        let (chunk, has_more, next) = byte_window(text, 1, 1);
+        assert!(!chunk.is_empty());
+        assert!(has_more);
+        assert_eq!(next, Some(3));
     }
 
     #[test]
@@ -513,6 +536,58 @@ mod tests {
             .await
             .unwrap();
         assert!(next.id > id, "新作业 id 应从历史最大 id 之后续起");
+    }
+
+    /// 历史日志大于单次 max_bytes 时必须能按 next_offset 继续翻页，
+    /// 不能把截断后的片段误判为日志末尾。
+    #[tokio::test]
+    async fn historical_job_output_paginates_until_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let working = temp.path().to_string_lossy().to_string();
+        let (mut persistence, _) = super::super::job_snapshot::JobPersistence::load(&working);
+        persistence.record(super::super::job_snapshot::PersistedJob {
+            id: 7,
+            pid: None,
+            command: "historical-log".to_string(),
+            cwd: working.clone(),
+            started_at: "2026-12-29T00:00:00+08:00".to_string(),
+            finished: true,
+            exit_code: Some(0),
+            missing: false,
+        });
+        let log = "0123456789";
+        std::fs::write(persistence.log_path(7), log).unwrap();
+        drop(persistence);
+
+        let mut executor = executor_in(temp.path());
+        executor.enable_job_persistence();
+
+        let mut collected = String::new();
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            let result = execute_job_output(
+                &serde_json::json!({"id": 7, "offset": offset, "max_bytes": 4}),
+                &executor,
+            )
+            .await
+            .unwrap();
+            let structured = result.structured_content.unwrap();
+            let next = structured["next_offset"].as_u64();
+            let has_more = structured["log_has_more"].as_bool().unwrap();
+            assert_eq!(has_more, next.is_some());
+            let text = result.content.unwrap();
+            let start = text.find("---\n").unwrap() + 4;
+            let end = text.find("\n[").unwrap_or(text.len());
+            collected.push_str(&text[start..end]);
+            match next {
+                Some(value) => offset = value as usize,
+                None => break,
+            }
+        }
+        assert_eq!(collected, log);
+        assert_eq!(pages, 3);
     }
 
     /// 上一进程遗留的运行中作业：重启后标记 missing（不猜活死），

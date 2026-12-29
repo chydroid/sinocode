@@ -312,6 +312,7 @@ impl AgentLoop {
             last_goal_evaluations: Vec::new(),
             goal_turn_authority: super::goal_lifecycle::GoalAuthority::DirectHuman,
             restored_goal_snapshot: None,
+            goal_restore_suppressed: false,
             mcp_watchdog_handles: Vec::new(),
             async_tools: crate::async_tool::AsyncToolRegistry::new(),
             async_nudges: Vec::new(),
@@ -662,6 +663,8 @@ impl AgentLoop {
     /// 注册后：(a) judge prompt 携带目标条件；(b) 目标存在本身视作收尾
     /// 仲裁的启用条件（用户明确要求 gate 把关，见 goal_gate::should_judge_stop）。
     pub fn set_goal_condition(&mut self, goal: crate::goal_evaluator::GoalCondition) {
+        // 新的真实目标解除显式清除墓碑，保证“clear 后模型重新 create”仍可恢复。
+        self.goal_restore_suppressed = false;
         // acceptance 只作为宿主传参通道：搬运到运行时字段。无法从 `create_goal`
         // 历史恢复（验收刻意不进入模型可见 schema），因此门禁读取的权威来源
         // 是 `self.acceptance_spec`，而不是 `GoalEvaluator` 里的 GoalCondition。
@@ -695,10 +698,17 @@ impl AgentLoop {
     /// （见 [`Self::set_acceptance_spec`]），生命周期跟宿主，不随 `/goal clear`
     /// 消失。要撤销验收请显式调用 `set_acceptance_spec(None)`。
     pub fn clear_goal_condition(&mut self) {
+        self.goal_restore_suppressed = true;
+        self.restored_goal_snapshot = None;
         self.last_goal_evaluations.clear();
         if let Some(evaluator) = self.goal_evaluator.as_mut() {
             evaluator.clear_goal();
         }
+    }
+
+    /// 当前是否禁止从历史恢复旧目标（显式清除后为 true）。
+    pub fn goal_restore_suppressed(&self) -> bool {
+        self.goal_restore_suppressed
     }
 
     /// 当前注册的目标条件（/goal status）
@@ -742,6 +752,9 @@ impl AgentLoop {
     /// `set_goal_condition` 写入的状态，也不改变 `/goal clear` 的语义：
     /// clear 之后没有新的成功 create/update 时不复活旧目标。
     pub fn restore_goal_condition_from_history(&mut self) {
+        if self.goal_restore_suppressed {
+            return;
+        }
         if self.goal_condition().is_some() {
             return;
         }

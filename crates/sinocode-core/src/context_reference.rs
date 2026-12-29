@@ -1125,6 +1125,7 @@ mod tests {
             parent_session_id: None,
             project_root: None,
             agent_loop_state: None,
+            goal_state: None,
             model: None,
             interrupt_reason: None,
             context_snapshot: None,

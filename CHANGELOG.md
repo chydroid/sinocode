@@ -1,3 +1,42 @@
+## [1.0.703] — 2026-12-29
+
+### 修复：Goal 生命周期与清除墓碑 / 目标状态跨载体持久化 / 后台日志有界分页 / 续跑会话恢复幂等
+
+- **Goal 生命周期与 CAS 校验**：`/goal clear` 原先不校验 `goal_id`/`revision`，
+  且自动续轮（`GoalRound`）可误清目标；`Complete` 状态也允许被 `pause`/`blocked`
+  覆盖成矛盾状态。现 clear 走 CAS 并拒绝 `GoalRound` 轮清除，终态拒绝
+  `pause`/`blocked`；`/goal resume <更大上限>` 支持原子提高 `max_goal_rounds`
+  后恢复。`run_loop` 每轮按真实驱动消息重置 `goal_turn_authority`，
+  `GoalRound` 前缀判断改用 `trim_start()`，避免前导空白绕过权限判定。
+- **清除墓碑防目标复活**：新增 `SessionGoalState::{Active, Cleared}`，并在
+  `AgentLoop` 维护 `goal_restore_suppressed` 墓碑：`clear_goal_condition()` 置位并
+  清空恢复快照，`set_goal_condition()`/`set_restored_goal_snapshot()` 解除；
+  `restore_goal_condition_from_history()` 在墓碑存在时拒绝从历史事件复活已清除
+  目标。旧事件流仍可按 `Active` 回退兼容，不会误判旧会话。
+- **目标状态持久化全链路**：CLI、TUI、GUI、Server 与渠道会话均接入目标状态的
+  保存、恢复、分支、`/fork` 与 `/goal resume`。GUI `persist_session_snapshot`
+  增加运行时权威 `goal_state` 参数，避免旧 `GoalUpdated(Some)` 覆盖显式
+  `Cleared`；窗口关闭保存优先读取运行时目标状态。TUI `/clear` 保留清除墓碑，
+  `/new`、删除会话或从首条消息重开不携带墓碑。
+- **后台日志有界分页**：新增 `read_log_window(id, offset, max_bytes)`，历史 job
+  输出按字节窗口分页并处理 UTF-8 字符边界、非法字节后的合法字符边界与分页推进；
+  活作业 `byte_window` 在 `max_bytes` 小于单个 UTF-8 字符时至少推进一个完整字符，
+  修复 `next_offset == offset` 的死循环和整文件读取导致的内存放大。
+- **GUI/Server 续跑会话恢复**：会话读取、恢复、预览、导出、分支与聊天保存路径
+  统一改用 `load_with_continuations`，并合并续跑片段的显式/事件流目标状态与
+  `events`。修复旧版本只合并过消息时的幂等补齐：重载会补回片段目标状态和事件，
+  但主会话已有新版显式目标状态（如后续 `Cleared`）时不再被旧片段覆盖，已有事件流
+  时也不把旧片段事件乱序追加到末尾。
+- **接线与文档**：`check-wiring.ps1` 新增 `goal-state-persist`、
+  `goal-state-restore`、`goal-tombstone-clear-wired` 三条契约；`docs/json.md`、
+  `docs/sdk.md` 同步目标状态与续跑恢复语义。
+- **验证**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、
+  `cargo test --workspace`、`cargo test -p sinocode-plugins --features extension-wasm`、
+  MCP conformance（1 passed）与 MCP server protocol（3 passed）全绿；
+  `check-wiring.ps1` 246 条接线契约 + 16 条发布链契约 0 失败、零引用棘轮无新增；
+  GUI `npm run typecheck`、`npm run test`（100 files / 965 passed / 1 skipped）与
+  Playwright e2e（15 passed）全绿；`preflight.ps1` 12 项全绿，含 Linux cfg clippy/check。
+
 ## [1.0.702] — 2026-12-28
 
 ### 对标 DSH：Goal 生命周期全套 + goal-round 自动续轮 + @session 引用 + 后台 job 持久化

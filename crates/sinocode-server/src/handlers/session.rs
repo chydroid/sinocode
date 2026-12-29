@@ -78,6 +78,7 @@ pub async fn create_session(
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,
@@ -156,7 +157,7 @@ pub async fn get_session(
 ) -> Result<Json<SessionDetail>, ApiError> {
     let data = state
         .session_store
-        .load(&id)
+        .load_with_continuations(&id)
         .await
         .map_err(|_| ApiError::session_not_found(&id))?;
 

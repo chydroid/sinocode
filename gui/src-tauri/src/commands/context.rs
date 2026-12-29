@@ -157,6 +157,10 @@ pub(crate) async fn compress_context_impl(
         *state.current_iteration_count.read().await,
         state.current_tool_call_decisions.read().await.clone(),
         None,
+        sinocode_core::session_store::SessionGoalState::from_runtime(
+            state.goal_condition.read().await.as_ref(),
+            *state.goal_restore_suppressed.read().await,
+        ),
         // v1.0.438：记录项目归属，供对话历史隔离
         Some(sinocode_core::session_store::normalize_project_root(
             &get_project_root(&state).await,

@@ -272,6 +272,8 @@ pub(crate) enum AppEvent {
         project_root: Option<String>,
         /// 落盘的压缩状态：恢复后灌回下一轮引擎，避免 `--resume` 丢掉摘要。
         context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
+        /// 落盘的显式目标状态（Active/Cleared；旧会话可为 None）。
+        goal_state: Option<sinocode_core::session_store::SessionGoalState>,
     },
     /// 「继续」命中的上一会话全文载入完毕：先接管会话，再重放被延后的用户输入。
     ///
@@ -281,6 +283,7 @@ pub(crate) enum AppEvent {
         session_id: String,
         title: Option<String>,
         messages: Vec<ChatMessage>,
+        goal_state: Option<sinocode_core::session_store::SessionGoalState>,
     },
     /// 「继续」目标读取失败：回退成普通新消息，不再静默吞掉用户输入。
     ContinuationLoadFailed(String),
@@ -1095,6 +1098,8 @@ pub struct App {
     /// 由 core `restore_goal_condition_from_history` 从历史恢复。这里只存
     /// 展示快照：任务清单弹窗底部目标行（分隔线分开）+ `/goal status`。
     goal_condition: Option<sinocode_core::goal_evaluator::GoalCondition>,
+    /// `/goal clear` 后为 true：下一轮重建引擎时禁止从旧 create_goal 历史复活。
+    goal_restore_suppressed: bool,
     /// 最近一次 Goal Judge 的逐条达成态（index 为 success_criteria 的 0 基下标）
     goal_evaluations: Vec<sinocode_core::goal_evaluator::JudgeCriterionEval>,
 
@@ -1611,6 +1616,7 @@ pub(crate) struct ForkSnapshot {
     pub model: String,
     pub project_root: String,
     pub context_snapshot: Option<sinocode_core::context::ContextSnapshot>,
+    pub goal_state: Option<sinocode_core::session_store::SessionGoalState>,
 }
 
 /// Diff 行
@@ -1806,6 +1812,7 @@ impl App {
             task_steps: Vec::new(),
             task_current: 0,
             goal_condition: None,
+            goal_restore_suppressed: false,
             goal_evaluations: Vec::new(),
             subagents: Vec::new(),
             last_osc_state: None,
@@ -2525,34 +2532,7 @@ impl App {
             if let Some((session_id, _)) = self.continuation_candidate.take() {
                 self.pending_continuation = Some((user_message.clone(), record));
                 self.set_status_flash("正在载入上一会话…");
-
-                let task_tx = tx.clone();
-                tokio::spawn(async move {
-                    let result: Result<(String, Option<String>, Vec<ChatMessage>), String> =
-                        async {
-                            let store = sinocode_core::session_store::SessionStore::default_path()
-                                .map_err(|e| format!("无法初始化会话存储：{e}"))?;
-                            let data = store
-                                .load_with_continuations(&session_id)
-                                .await
-                                .map_err(|e| format!("恢复上一会话失败（{session_id}）：{e}"))?;
-                            Ok((session_id, data.title, data.messages))
-                        }
-                        .await;
-
-                    match result {
-                        Ok((session_id, title, messages)) => {
-                            let _ = task_tx.send(AppEvent::ContinuationLoaded {
-                                session_id,
-                                title,
-                                messages,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = task_tx.send(AppEvent::ContinuationLoadFailed(e));
-                        }
-                    }
-                });
+                crate::tui::commands::spawn_continuation_load(session_id, tx.clone());
                 return;
             }
         }
@@ -2713,6 +2693,7 @@ impl App {
             // 的目标在下一轮丢失（模型 create_goal 的目标由 core 按历史恢复，
             // 快照可能比这里新——以 GoalUpdated 回灌为准）。
             goal_condition: self.goal_condition.clone(),
+            goal_restore_suppressed: self.goal_restore_suppressed,
             checkpoint_callback: self.checkpoint_callback.clone(),
         };
         let handle = engine_adapter::spawn_engine_turn(cfg);
@@ -2951,6 +2932,7 @@ impl App {
         // 压缩状态随轮落盘：否则 --resume/崩溃恢复时 context_snapshot 恒为 None，
         // 摘要与压缩次数丢失（REPL 早已接线，TUI 此前一直是缺口）。
         let context_snapshot = self.context_snapshot.clone();
+        let goal_state = self.runtime_goal_state();
         // 与 tick_input_draft 同款：同步写盘走 spawn_blocking + 专用
         // current-thread runtime，不用 block_in_place（后者在 current_thread
         // runtime / 单测环境会 panic）。毫秒级本地 IO，join 等待保证顺序：
@@ -2994,6 +2976,10 @@ impl App {
                     data.title = title.or_else(|| default_title(&data.messages));
                 }
                 data.model = Some(model);
+                // None 表示运行时未知（尚未恢复），不得擦掉磁盘已有显式状态。
+                if let Some(goal_state) = goal_state {
+                    data.goal_state = Some(goal_state);
+                }
                 if let Some(snapshot) = context_snapshot {
                     data.context_snapshot = Some(snapshot);
                 }
@@ -5197,7 +5183,7 @@ impl App {
                         // 复活文件（v1.0.669 修复）。删除失败也不复活——状态已清，
                         // 下一轮 /save 生成新 ID，与磁盘删除结果一致。
                         if self.session_id.as_deref() == Some(id.as_str()) {
-                            self.reset_conversation_state();
+                            self.reset_conversation_state(false);
                             self.session_id = None;
                             self.session_title = None;
                             crate::terminal_title::sync_terminal_title(
@@ -5623,7 +5609,7 @@ impl App {
                     // 此时不落盘（0 条消息的会话文件会被 /resume 与 /sessions
                     // 的 `message_count > 0` 过滤掉，成为不可见的垃圾文件），
                     // 改为「本地清空 + 回填正文」，等价于从头开始重问这一句。
-                    self.reset_conversation_state();
+                    self.reset_conversation_state(false);
                     self.session_id = None;
                     self.session_title = None;
                     crate::terminal_title::sync_terminal_title(
@@ -5671,6 +5657,7 @@ impl App {
             model: self.model_name.clone(),
             project_root: self.executor.context().working_dir.clone(),
             context_snapshot: self.context_snapshot.clone(),
+            goal_state: self.runtime_goal_state(),
         }
     }
 
@@ -7061,6 +7048,7 @@ impl App {
                 // 只回灌展示快照（弹窗底部目标行 + /goal status）。目标权威
                 // 在 core：宿主 /goal set 的目标经 EngineTurnConfig 注入，
                 // 模型 create_goal 的目标由 core 按历史恢复；None = 已清除。
+                self.goal_restore_suppressed = condition.is_none();
                 self.goal_condition = condition;
                 self.goal_evaluations = criteria_evaluations;
             }
@@ -7085,6 +7073,7 @@ impl App {
                 messages,
                 project_root,
                 context_snapshot,
+                goal_state,
             } => {
                 self.messages = messages;
                 self.sig_memo.borrow_mut().valid = false;
@@ -7112,8 +7101,7 @@ impl App {
                 self.task_current = 0;
                 // 目标快照同理：本会话的目标由下一轮 run_turn 入口的
                 // restore_goal_condition_from_history + GoalUpdated 重建
-                self.goal_condition = None;
-                self.goal_evaluations.clear();
+                self.apply_loaded_goal_state(goal_state);
                 // 历史 assistant 消息里的 tool_calls 没有运行时卡片，渲染层
                 // 会把它们全部显示成「工具调用准备中…」。按 call_id 回填持久化
                 // 结果，恢复后直接显示为已完成/已中断的真实卡片。
@@ -7153,6 +7141,7 @@ impl App {
                 session_id,
                 title,
                 messages,
+                goal_state,
             } => {
                 self.continuation_candidate = None;
                 self.messages = messages;
@@ -7165,8 +7154,7 @@ impl App {
                 self.reply_in_flight = false;
                 self.task_steps.clear();
                 self.task_current = 0;
-                self.goal_condition = None;
-                self.goal_evaluations.clear();
+                self.apply_loaded_goal_state(goal_state);
                 self.rebuild_tool_cards_from_messages();
                 self.stream_tool_preview.clear();
                 self.diff_content.clear();

@@ -380,6 +380,9 @@ pub(crate) async fn persist_session_snapshot(
     iteration_count: usize,
     tool_call_decisions: std::collections::HashMap<String, String>,
     save_guard: Option<&RunSaveGuard>,
+    // 运行时权威目标状态（Active/Cleared）。None 表示未知，回退到磁盘显式字段或旧事件流。
+    // 绝不能先用事件流覆盖显式 Cleared，否则旧会话里的 GoalUpdated(Some) 会复活已清除目标。
+    goal_state: Option<sinocode_core::session_store::SessionGoalState>,
     // v1.0.438：当前项目根（规范化后），写入 SessionData 供对话历史按项目隔离。
     // 由调用方从 state 读取后传入 —— 本函数刻意不持有 state 以免扩大依赖面。
     project_root: Option<String>,
@@ -416,6 +419,11 @@ pub(crate) async fn persist_session_snapshot(
             None
         }
     };
+    let goal_state = goal_state.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(sinocode_core::session_store::SessionGoalState::from_session)
+    });
 
     // 读取上下文快照：优先从参数中获取，否则使用已存在的快照
     let ctx_snapshot = if let Some(ctx_lock) = context_snapshot {
@@ -448,6 +456,7 @@ pub(crate) async fn persist_session_snapshot(
         },
         parent_session_id: existing.as_ref().and_then(|d| d.parent_session_id.clone()),
         agent_loop_state: None,
+        goal_state,
         model: existing.as_ref().and_then(|d| d.model.clone()),
         interrupt_reason,
         context_snapshot: ctx_snapshot,
@@ -503,7 +512,12 @@ pub(crate) fn emit_system_event(app_handle: &tauri::AppHandle, session_id: &str,
 pub(crate) async fn persist_messages_now(state: &Arc<AppState>, session_id: &str) {
     let messages_snapshot = state.current_messages.read().await.clone();
     let now = chrono::Utc::now();
-    let existing_data = state.session_store.load(session_id).await.ok();
+    // 续跑片段里的消息/事件/目标状态要一并载入，避免 /save 只保留主文件内容。
+    let existing_data = state
+        .session_store
+        .load_with_continuations(session_id)
+        .await
+        .ok();
     let created_at = existing_data.as_ref().map(|d| d.created_at).unwrap_or(now);
     let mut session_config = existing_data
         .as_ref()
@@ -519,6 +533,15 @@ pub(crate) async fn persist_messages_now(state: &Arc<AppState>, session_id: &str
         } else {
             Some(window_root)
         };
+    let goal_state = sinocode_core::session_store::SessionGoalState::from_runtime(
+        state.goal_condition.read().await.as_ref(),
+        *state.goal_restore_suppressed.read().await,
+    )
+    .or_else(|| {
+        existing_data
+            .as_ref()
+            .and_then(sinocode_core::session_store::SessionGoalState::from_session)
+    });
     let session_data = sinocode_core::session_store::SessionData {
         id: session_id.to_string(),
         title: existing_data.as_ref().and_then(|d| d.title.clone()),
@@ -542,6 +565,7 @@ pub(crate) async fn persist_messages_now(state: &Arc<AppState>, session_id: &str
         agent_loop_state: existing_data
             .as_ref()
             .and_then(|d| d.agent_loop_state.clone()),
+        goal_state,
         model: existing_data.as_ref().and_then(|d| d.model.clone()),
         interrupt_reason: None,
         context_snapshot: state.context_snapshot.read().await.clone(),

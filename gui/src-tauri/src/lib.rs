@@ -1335,6 +1335,23 @@ Start-Sleep -Milliseconds 300
                                                 None
                                             }
                                         };
+                                        let runtime_goal_state =
+                                            sinocode_core::session_store::SessionGoalState::from_runtime(
+                                                app_state_clone
+                                                    .goal_condition
+                                                    .read()
+                                                    .await
+                                                    .as_ref(),
+                                                *app_state_clone
+                                                    .goal_restore_suppressed
+                                                    .read()
+                                                    .await,
+                                            );
+                                        let goal_state = runtime_goal_state.or_else(|| {
+                                            existing.as_ref().and_then(
+                                                sinocode_core::session_store::SessionGoalState::from_session,
+                                            )
+                                        });
                                         // v1.0.438：项目根在闭包外取好（`or_else` 内不能 await）。
                                         // 用 app_state_clone —— 直接用 app_state 会把整个
                                         // Arc 移进闭包，导致后续 app_state 的使用全部报错。
@@ -1380,6 +1397,7 @@ Start-Sleep -Milliseconds 300
                                                     .as_ref()
                                                     .and_then(|d| d.parent_session_id.clone()),
                                                 agent_loop_state: None,
+                                                goal_state,
                                                 model: existing
                                                     .as_ref()
                                                     .and_then(|d| d.model.clone()),

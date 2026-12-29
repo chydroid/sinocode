@@ -100,6 +100,10 @@ impl ReplSession {
             .agent_loop
             .as_ref()
             .and_then(|al| al.goal_condition().cloned());
+        let carried_goal_cleared = self
+            .agent_loop
+            .as_ref()
+            .is_some_and(|al| al.goal_restore_suppressed());
         // 引擎归一 B2：重建同样必须带上 hook_manager（漏挂 = /model 切换后
         // Gate deny/modify 静默失效）。plugin_runtime 是 std::sync::RwLock，
         // try_read 失败时退回空管理器，不让重建因瞬时写锁直接失败。
@@ -148,6 +152,9 @@ impl ReplSession {
                 // 回灌 /goal 目标条件（GoalCondition: Clone）
                 if let Some(goal) = carried_goal {
                     new_agent_loop.set_goal_condition(goal);
+                } else if carried_goal_cleared {
+                    // `/goal clear` 是显式墓碑：重建后不能让旧 create_goal 历史复活。
+                    new_agent_loop.clear_goal_condition();
                 }
                 self.approval_tx = new_agent_loop.approval_sender();
                 self.agent_loop = Some(new_agent_loop);

@@ -31,6 +31,7 @@ async fn test_p1_2_rewind_snapshot_persists_through_save_load() {
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: None,
         interrupt_reason: None,
         context_snapshot: None,

@@ -99,3 +99,9 @@ v2` 条目日志），不是上文的 `HeadlessEvent` stdout 流。消息稳定 
   消息的 id 并给新摘要发 uuid；`/rewind` 的 undo 快照（`MessageRewindSnapshot`）
   与检查点对话快照（`conversation_snapshot_json`）都复用同一持久化形状。
   因此导出条目 id 在压缩、回滚、重开应用之间保持稳定。
+- 会话 JSON / JSONL `meta` 可选携带 `goal_state`：
+  `{"status":"active","condition":{…}}` 保存目标完整快照，
+  `{"status":"cleared"}` 是 `/goal clear` 或 `update_goal(clear)` 的显式墓碑，
+  防止重启、分支或重建引擎后从旧 `create_goal` 历史复活目标。字段缺省
+  （`None`）表示旧会话/未记录，恢复时回退到事件流最后一条 `goal_updated`
+  或消息历史折叠；`None` 序列化时省略，旧会话字节不变。

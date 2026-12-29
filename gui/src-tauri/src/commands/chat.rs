@@ -350,7 +350,11 @@ async fn send_message_impl(
         // R9-F4: 若会话已存在，保留所有元数据（title/config/snapshots/parent/model 等），
         // 仅更新 messages、updated_at、status，避免每次发消息清空元数据
         // R11-F12: load 失败时记录日志而非静默吞没，便于排查存储层问题
-        let existing_data = match state.session_store.load(&session_id).await {
+        let existing_data = match state
+            .session_store
+            .load_with_continuations(&session_id)
+            .await
+        {
             Ok(d) => Some(d),
             Err(e) => {
                 tracing::warn!("加载已有会话数据失败（将使用空元数据）: {}", e);
@@ -397,6 +401,15 @@ async fn send_message_impl(
                 Some(norm)
             }
         };
+        let goal_state = sinocode_core::session_store::SessionGoalState::from_runtime(
+            state.goal_condition.read().await.as_ref(),
+            *state.goal_restore_suppressed.read().await,
+        )
+        .or_else(|| {
+            existing_data
+                .as_ref()
+                .and_then(sinocode_core::session_store::SessionGoalState::from_session)
+        });
         let session_data = sinocode_core::session_store::SessionData {
             id: session_id.clone(),
             title: existing_data
@@ -426,6 +439,7 @@ async fn send_message_impl(
             agent_loop_state: existing_data
                 .as_ref()
                 .and_then(|d| d.agent_loop_state.clone()),
+            goal_state,
             model: existing_data.as_ref().and_then(|d| d.model.clone()),
             interrupt_reason: existing_data
                 .as_ref()
@@ -477,7 +491,7 @@ async fn send_message_impl(
     let collected_events: Arc<RwLock<Vec<AgentStreamEvent>>> = state.current_events.clone();
     let loaded_events = state
         .session_store
-        .load(&session_id)
+        .load_with_continuations(&session_id)
         .await
         .ok()
         .and_then(|d| d.events)
@@ -654,6 +668,8 @@ async fn send_message_impl(
             // 快照注入（非直接置值）：保留真实 id/revision/续轮数（宿主命令
             // 的 durable 变更不在工具历史里）；缺失时 run_turn 历史折叠兜底。
             agent.set_restored_goal_snapshot(goal);
+        } else if *state.goal_restore_suppressed.read().await {
+            agent.clear_goal_condition();
         }
     }
 
@@ -1067,6 +1083,7 @@ async fn send_message_impl(
                     // goal_condition + goal_evaluations）。先发 None 快照再持久化：
                     // 前端目标行即时清除，会话恢复取最后一条 GoalUpdated 也得到 None。
                     *state.goal_condition.write().await = None;
+                    *state.goal_restore_suppressed.write().await = true;
                     emit_goal_updated_event(&app_handle, &session_id, &state, None).await;
                     // 不走 persist_messages_now：它 load-merge-save 时 events 从
                     // 磁盘旧值透传，重启后旧 GoalUpdated 会把已清除的目标复活。
@@ -1082,6 +1099,10 @@ async fn send_message_impl(
                         *state.current_iteration_count.read().await,
                         state.current_tool_call_decisions.read().await.clone(),
                         None,
+                        sinocode_core::session_store::SessionGoalState::from_runtime(
+                            state.goal_condition.read().await.as_ref(),
+                            *state.goal_restore_suppressed.read().await,
+                        ),
                         Some(sinocode_core::session_store::normalize_project_root(
                             &crate::commands::util::get_project_root(&state).await,
                         )),
@@ -1208,6 +1229,7 @@ async fn send_message_impl(
                             // 模型 create_goal 默认不开，防自建目标无限自转）。
                             goal.auto_continue = true;
                             *state.goal_condition.write().await = Some(goal.clone());
+                            *state.goal_restore_suppressed.write().await = false;
                             emit_goal_updated_event(&app_handle, &session_id, &state, Some(goal))
                                 .await;
                             format!(
@@ -1217,6 +1239,7 @@ async fn send_message_impl(
                         "set" => "用法: /goal set <目标条件描述>".to_string(),
                         "clear" => {
                             *state.goal_condition.write().await = None;
+                            *state.goal_restore_suppressed.write().await = true;
                             emit_goal_updated_event(&app_handle, &session_id, &state, None).await;
                             "已清除目标条件。".to_string()
                         }
@@ -1224,18 +1247,30 @@ async fn send_message_impl(
                             let current = state.goal_condition.read().await.clone();
                             let description =
                                 (sub == "edit" && !body.is_empty()).then(|| body.clone());
+                            let max_goal_rounds = if sub == "resume" && !body.is_empty() {
+                                body.parse::<usize>().ok().filter(|cap| *cap > 0)
+                            } else {
+                                None
+                            };
                             if sub == "edit" && description.is_none() {
                                 "用法: /goal edit <新目标描述>".to_string()
+                            } else if sub == "resume"
+                                && !body.is_empty()
+                                && max_goal_rounds.is_none()
+                            {
+                                "用法: /goal resume [最大续轮数]（正整数；省略则保持当前上限）"
+                                    .to_string()
                             } else {
                                 match sinocode_core::agent::goal_lifecycle::apply_host_action_to_snapshot(
                                     current,
                                     &sub,
                                     description,
                                     None,
-                                    None,
+                                    max_goal_rounds,
                                 ) {
                                     Ok((goal, receipt)) => {
                                         *state.goal_condition.write().await = goal.clone();
+                                        *state.goal_restore_suppressed.write().await = false;
                                         emit_goal_updated_event(
                                             &app_handle,
                                             &session_id,
@@ -1430,6 +1465,10 @@ async fn send_message_impl(
             Some(n)
         }
     };
+    // 目标状态是运行时权威值：最终/失败保存不能只凭历史事件流推断，
+    // 否则显式 Cleared 会被旧 GoalUpdated(Some) 覆盖。
+    let spawn_goal_condition = state.goal_condition.clone();
+    let spawn_goal_restore_suppressed = state.goal_restore_suppressed.clone();
 
     // 事件消费任务内需要在任务完成时向已启用的消息渠道推送通知。
     // 必须在 move 进 spawn 之前克隆，否则 state 被移走后无法再借用。
@@ -1703,6 +1742,10 @@ async fn send_message_impl(
                                 iter,
                                 decisions,
                                 Some(&tick_save_guard),
+                                sinocode_core::session_store::SessionGoalState::from_runtime(
+                                    ec_state.goal_condition.read().await.as_ref(),
+                                    *ec_state.goal_restore_suppressed.read().await,
+                                ),
                                 // v1.0.438：记录项目归属，供对话历史隔离
                                 ec_project_root.clone(),
                             ).await;
@@ -1974,6 +2017,8 @@ async fn send_message_impl(
                                     // 只认 /goal set，模型创建的目标跨轮即丢）。
                                     if let AgentStreamEvent::GoalUpdated { condition, .. } = &event {
                                         *ec_state.goal_condition.write().await = condition.clone();
+                                        *ec_state.goal_restore_suppressed.write().await =
+                                            condition.is_none();
                                     }
                                 }
                                 None => {
@@ -2031,6 +2076,8 @@ async fn send_message_impl(
                                         // 收尾仲裁在 Done 前后发出的结论不漏。
                                         if let AgentStreamEvent::GoalUpdated { condition, .. } = &event {
                                             *ec_state.goal_condition.write().await = condition.clone();
+                                            *ec_state.goal_restore_suppressed.write().await =
+                                                condition.is_none();
                                         }
                                         if event.should_persist() {
                                             consume_events.write().await.push(event);
@@ -2149,6 +2196,10 @@ async fn send_message_impl(
                     iter,
                     decisions,
                     Some(&save_guard),
+                    sinocode_core::session_store::SessionGoalState::from_runtime(
+                        spawn_goal_condition.read().await.as_ref(),
+                        *spawn_goal_restore_suppressed.read().await,
+                    ),
                     // v1.0.438：记录项目归属，供对话历史隔离
                     spawn_project_root.clone(),
                 )
@@ -2202,6 +2253,10 @@ async fn send_message_impl(
                     iter,
                     decisions,
                     Some(&save_guard),
+                    sinocode_core::session_store::SessionGoalState::from_runtime(
+                        spawn_goal_condition.read().await.as_ref(),
+                        *spawn_goal_restore_suppressed.read().await,
+                    ),
                     // v1.0.438：记录项目归属，供对话历史隔离
                     spawn_project_root.clone(),
                 )
@@ -2748,6 +2803,10 @@ pub(crate) async fn stop_inference(
                 iter,
                 decisions,
                 None,
+                sinocode_core::session_store::SessionGoalState::from_runtime(
+                    state.goal_condition.read().await.as_ref(),
+                    *state.goal_restore_suppressed.read().await,
+                ),
                 // v1.0.438：记录项目归属，供对话历史隔离
                 Some(sinocode_core::session_store::normalize_project_root(
                     &get_project_root(&state).await,

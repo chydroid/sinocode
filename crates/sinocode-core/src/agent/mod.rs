@@ -3741,6 +3741,13 @@ pub struct AgentLoop {
     /// 一次性：`ensure_goal_state_restored` 消费后清空；不覆盖已有显式目标。
     restored_goal_snapshot: Option<crate::goal_evaluator::GoalCondition>,
 
+    /// 显式清除目标后禁止从旧 `create_goal` 历史恢复。
+    ///
+    /// 这是跨引擎重建/会话恢复的“清除墓碑”：`clear_goal_condition` 置位，
+    /// 之后模型重新 `create_goal`（`set_goal_condition`）会解除；只存在内存，
+    /// 跨进程由 `SessionData.goal_state = Cleared` 持久化。
+    goal_restore_suppressed: bool,
+
     /// MCP 后台健康监控 watchdog 任务句柄
     ///
     /// 每次 `set_mcp_clients` / `set_mcp_clients_shared` 时重建。

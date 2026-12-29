@@ -52,7 +52,7 @@ pub async fn chat(
     // 加载会话数据
     let session_data = state
         .session_store
-        .load(&session_id)
+        .load_with_continuations(&session_id)
         .await
         .map_err(|_| ApiError::session_not_found(&session_id))?;
 
@@ -186,6 +186,17 @@ pub async fn chat(
                     .with_override_model(Some(model_clone.clone()))
                     .with_sandbox_guard(sandbox_guard.clone());
                     let (mut agent, _mirror) = sinocode_core::build_engine(spec);
+                    match sinocode_core::session_store::SessionGoalState::from_session(
+                        &session_data,
+                    ) {
+                        Some(sinocode_core::session_store::SessionGoalState::Active {
+                            condition,
+                        }) => agent.set_restored_goal_snapshot(condition),
+                        Some(sinocode_core::session_store::SessionGoalState::Cleared) => {
+                            agent.clear_goal_condition()
+                        }
+                        None => {}
+                    }
 
                     // 事件泵：core AgentStreamEvent → 既有 SSE 协议。
                     let event_rx = agent.subscribe();
@@ -249,6 +260,10 @@ pub async fn chat(
                     });
 
                     let run_result = agent.run_turn(user_message.clone()).await;
+                    let goal_state = sinocode_core::session_store::SessionGoalState::from_runtime(
+                        agent.goal_condition(),
+                        agent.goal_restore_suppressed(),
+                    );
                     // 收敛事件泵（run_turn 返回后 channel 里可能还有尾事件，给一点排空时间）
                     let _ =
                         tokio::time::timeout(std::time::Duration::from_millis(500), pump_handle)
@@ -290,6 +305,7 @@ pub async fn chat(
                         &final_messages,
                         &user_message,
                         &model_clone,
+                        goal_state,
                     )
                     .await;
                 } else {
@@ -302,6 +318,7 @@ pub async fn chat(
                         &messages,
                         &user_message,
                         &model_clone,
+                        None,
                     )
                     .await;
 
@@ -410,7 +427,7 @@ pub async fn get_messages(
 ) -> Result<Json<Vec<ChatMessageInfo>>, ApiError> {
     let data = state
         .session_store
-        .load(&session_id)
+        .load_with_continuations(&session_id)
         .await
         .map_err(|_| ApiError::session_not_found(&session_id))?;
 
@@ -582,10 +599,11 @@ async fn save_chat_history(
     messages: &[sinocode_models::types::ChatMessage],
     user_message: &str,
     model: &str,
+    goal_state: Option<sinocode_core::session_store::SessionGoalState>,
 ) {
     // 重新加载会话数据
     // R16-DEEP-048: 加载失败时记录错误日志，避免整轮对话静默丢失
-    match session_store.load(session_id).await {
+    match session_store.load_with_continuations(session_id).await {
         Ok(mut data) => {
             // 整体替换消息列表，保留完整的工具调用上下文
             data.messages = messages.to_vec();
@@ -595,6 +613,9 @@ async fn save_chat_history(
 
             // 记录本次使用的模型
             data.model = Some(model.to_string());
+            if let Some(goal_state) = goal_state {
+                data.goal_state = Some(goal_state);
+            }
 
             // R13-F11: 推理结束后更新会话状态为 WaitingForUser，
             // 避免崩溃恢复后 status 仍为 Running 导致前端显示"运行中"但实际无任务
@@ -629,7 +650,34 @@ async fn save_chat_history(
 #[cfg(test)]
 mod adapter_tests {
     use super::*;
+    use sinocode_core::session_store::{SessionGoalState, SessionStore};
     use sinocode_core::AgentStreamEvent as E;
+
+    /// Server 每轮重建 AgentLoop：显式目标快照/清除墓碑必须在收尾时回写，
+    /// 否则模型 clear 后磁盘仍是 Active，GUI 再打开会把已清除目标复活。
+    #[tokio::test]
+    async fn save_chat_history_persists_goal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let mut data = sinocode_core::session_store::SessionData::empty("server-goal");
+        data.goal_state = Some(SessionGoalState::Active {
+            condition: sinocode_core::goal_evaluator::GoalCondition::custom("旧目标", vec![]),
+        });
+        store.save_data(&data).await.unwrap();
+
+        save_chat_history(
+            &store,
+            "server-goal",
+            &[sinocode_models::types::ChatMessage::user("继续")],
+            "继续",
+            "test-model",
+            Some(SessionGoalState::Cleared),
+        )
+        .await;
+
+        let loaded = store.load("server-goal").await.unwrap();
+        assert_eq!(loaded.goal_state, Some(SessionGoalState::Cleared));
+    }
 
     #[test]
     fn token_maps_to_sse_token() {

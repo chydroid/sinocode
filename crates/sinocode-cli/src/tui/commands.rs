@@ -32,6 +32,64 @@ use std::path::{Path, PathBuf};
 
 pub(super) use sinocode_core::slash_catalog::{canonical, CommandKind, CommandSpec};
 
+impl App {
+    /// 载入会话后回填目标快照与清除墓碑（SessionLoaded / ContinuationLoaded 共用）。
+    pub(super) fn apply_loaded_goal_state(
+        &mut self,
+        goal_state: Option<sinocode_core::session_store::SessionGoalState>,
+    ) {
+        self.goal_condition = goal_state
+            .as_ref()
+            .and_then(|state| state.condition().cloned());
+        self.goal_restore_suppressed = goal_state.as_ref().is_some_and(|state| state.is_cleared());
+        self.goal_evaluations.clear();
+    }
+
+    /// 当前运行时目标状态（保存/导出/fork 统一口径）。
+    pub(super) fn runtime_goal_state(
+        &self,
+    ) -> Option<sinocode_core::session_store::SessionGoalState> {
+        sinocode_core::session_store::SessionGoalState::from_runtime(
+            self.goal_condition.as_ref(),
+            self.goal_restore_suppressed,
+        )
+    }
+}
+
+/// 异步载入上一会话（含续跑片段）并回投 [`AppEvent::ContinuationLoaded`]。
+pub(crate) fn spawn_continuation_load(
+    session_id: String,
+    task_tx: mpsc::UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let result = async {
+            let store = sinocode_core::session_store::SessionStore::default_path()
+                .map_err(|e| format!("无法初始化会话存储：{e}"))?;
+            let data = store
+                .load_with_continuations(&session_id)
+                .await
+                .map_err(|e| format!("恢复上一会话失败（{session_id}）：{e}"))?;
+            let goal_state = sinocode_core::session_store::SessionGoalState::from_session(&data);
+            Ok::<_, String>((session_id, data.title, data.messages, goal_state))
+        }
+        .await;
+
+        match result {
+            Ok((session_id, title, messages, goal_state)) => {
+                let _ = task_tx.send(AppEvent::ContinuationLoaded {
+                    session_id,
+                    title,
+                    messages,
+                    goal_state,
+                });
+            }
+            Err(e) => {
+                let _ = task_tx.send(AppEvent::ContinuationLoadFailed(e));
+            }
+        }
+    });
+}
+
 /// TUI 视角的 /help 总表
 pub(super) fn help_text() -> String {
     let mut s = sinocode_core::slash_catalog::help_text(sinocode_core::slash_catalog::Surface::Tui);
@@ -395,7 +453,7 @@ impl App {
             self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /clear。");
             return;
         }
-        self.reset_conversation_state();
+        self.reset_conversation_state(true);
         self.push_notice("对话历史已清空：后续回复不再引用之前的任何内容。");
     }
 
@@ -404,7 +462,7 @@ impl App {
             self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /new。");
             return;
         }
-        self.reset_conversation_state();
+        self.reset_conversation_state(false);
         self.session_id = None;
         self.session_title = None;
         crate::terminal_title::sync_terminal_title(crate::terminal_title::CliSurface::Tui, None);
@@ -435,6 +493,7 @@ impl App {
         self.task_steps.clear();
         self.task_current = 0;
         self.goal_condition = None;
+        self.goal_restore_suppressed = false;
         self.goal_evaluations.clear();
         self.rebuild_tool_cards_from_messages();
         self.stream_tool_preview.clear();
@@ -443,7 +502,7 @@ impl App {
         self.follow_to_bottom();
     }
 
-    pub(super) fn reset_conversation_state(&mut self) {
+    pub(super) fn reset_conversation_state(&mut self, suppress_goal_restore: bool) {
         self.messages.clear();
         self.archived_messages.clear();
         self.pending_archived.clear();
@@ -464,6 +523,10 @@ impl App {
         self.task_current = 0;
         // 目标条件同理：新会话不带旧目标（否则 Goal Gate 会拿旧目标拦新任务）
         self.goal_condition = None;
+        // `/clear` 保留同一会话文件，必须留下墓碑，避免旧 events 里的
+        // GoalUpdated(Some) 在保存重载后把目标复活；`/new`/删会话/从首条重问
+        // 都是新会话，不带墓碑（否则会把全新会话记成 Cleared）。
+        self.goal_restore_suppressed = suppress_goal_restore;
         self.goal_evaluations.clear();
         self.clear_search();
         self.selection = None;
@@ -507,6 +570,10 @@ impl App {
         let model = self.model_name.clone();
         let project_root = self.executor.context().working_dir.clone();
         let context_snapshot = self.context_snapshot.clone();
+        let goal_state = sinocode_core::session_store::SessionGoalState::from_runtime(
+            self.goal_condition.as_ref(),
+            self.goal_restore_suppressed,
+        );
         let pending = format!("正在保存会话 {id} …");
 
         spawn_notice(tx, async move {
@@ -530,6 +597,9 @@ impl App {
             data.model = Some(model);
             // 当前压缩状态是权威值（/clear 后为 None，必须覆盖旧文件里的残留）。
             data.context_snapshot = context_snapshot;
+            if let Some(goal_state) = goal_state {
+                data.goal_state = Some(goal_state);
+            }
             data.updated_at = Utc::now();
             if data.project_root.is_none() {
                 data.project_root = Some(project_root);
@@ -555,6 +625,10 @@ impl App {
         let model = self.model_name.clone();
         let project_root = self.executor.context().working_dir.clone();
         let context_snapshot = self.context_snapshot.clone();
+        let goal_state = sinocode_core::session_store::SessionGoalState::from_runtime(
+            self.goal_condition.as_ref(),
+            self.goal_restore_suppressed,
+        );
         // REPL 惯例旗标（`--json` / `--jsonl` / `--html` / `--htm`）与裸文件名
         // 的区分：旗标没跟文件名时应「选格式 + 用默认名」，而不是写出一个名为
         // `--html` 的 markdown 文件（大小写不敏感地认，避免 `--HTML` 漏判）。
@@ -588,6 +662,9 @@ impl App {
             };
             // 导出的会话文件必须带上当前压缩状态，否则导入/恢复后摘要丢失。
             data.context_snapshot = context_snapshot;
+            if let Some(goal_state) = goal_state {
+                data.goal_state = Some(goal_state);
+            }
 
             // 格式优先级：显式旗标（`--json/--jsonl/--html/--htm`）> 扩展名
             // 推断 > markdown 兜底。此前只看扩展名：只敲 `/export --html` 会写出
@@ -954,6 +1031,10 @@ impl App {
             // fork 继承父会话的压缩状态：否则新分支带着压缩后的消息列表却没有
             // 摘要信封，模型看不到被折叠的旧上下文，等于凭空丢掉一半历史。
             context_snapshot: self.context_snapshot.clone(),
+            goal_state: sinocode_core::session_store::SessionGoalState::from_runtime(
+                self.goal_condition.as_ref(),
+                self.goal_restore_suppressed,
+            ),
         };
         spawn_fork_at(&snapshot, tx);
     }
@@ -1208,6 +1289,7 @@ impl App {
                 // 用户显式注册 = 授权自动续轮（仅宿主命令开启；模型创建默认不开）。
                 goal.auto_continue = true;
                 self.goal_condition = Some(goal);
+                self.goal_restore_suppressed = false;
                 self.goal_evaluations.clear();
                 self.push_notice(&format!(
                     "🎯 已注册目标条件：{body}\n   任务收尾时 Goal Gate 将对照该条件仲裁，未达成会被要求继续。\n   目标显示在 /tasks 清单最下一行；/goal status 查看达成态。"
@@ -1215,19 +1297,34 @@ impl App {
             }
             "clear" => {
                 self.goal_condition = None;
+                self.goal_restore_suppressed = true;
                 self.goal_evaluations.clear();
                 self.push_notice("已清除目标条件");
             }
             "pause" | "resume" => {
+                let max_goal_rounds = if sub == "resume" && !body.is_empty() {
+                    match body.parse::<usize>() {
+                        Ok(cap) if cap > 0 => Some(cap),
+                        _ => {
+                            self.push_notice(
+                                "用法: /goal resume [最大续轮数]（正整数；省略则保持当前上限）",
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 match sinocode_core::agent::goal_lifecycle::apply_host_action_to_snapshot(
                     self.goal_condition.clone(),
                     &sub,
                     None,
                     None,
-                    None,
+                    max_goal_rounds,
                 ) {
                     Ok((goal, receipt)) => {
                         self.goal_condition = goal;
+                        self.goal_restore_suppressed = false;
                         self.push_notice(&format!(
                             "🎯 {}",
                             receipt.lines().next().unwrap_or("")
@@ -1250,6 +1347,7 @@ impl App {
                 ) {
                     Ok((goal, receipt)) => {
                         self.goal_condition = goal;
+                        self.goal_restore_suppressed = false;
                         self.goal_evaluations.clear();
                         self.push_notice(&format!(
                             "🎯 {}",
@@ -3393,6 +3491,13 @@ impl App {
         data.messages = self.messages.clone();
         data.title = title;
         data.model = Some(self.model_name.clone());
+        let goal_state = sinocode_core::session_store::SessionGoalState::from_runtime(
+            self.goal_condition.as_ref(),
+            self.goal_restore_suppressed,
+        );
+        if let Some(goal_state) = goal_state {
+            data.goal_state = Some(goal_state);
+        }
         // 退出保存同样要带压缩状态：否则重启后 `/resume` 看到的是压缩前的
         // 消息列表但 `context_snapshot` 为 None，摘要被丢掉、压缩计数归零。
         data.context_snapshot = self.context_snapshot.clone();
@@ -3433,6 +3538,7 @@ pub(crate) fn spawn_fork_at(snapshot: &super::ForkSnapshot, tx: &mpsc::Unbounded
             snapshot.context_snapshot,
         );
         data.parent_session_id = snapshot.parent_session_id;
+        data.goal_state = snapshot.goal_state;
         match store.save_data(&data).await {
             Ok(()) => format!(
                 "已派生新会话 {}（保留当前会话）。用 /resume {} 打开。",
@@ -3465,6 +3571,7 @@ pub(crate) fn make_session_data(
         events: None,
         parent_session_id: None,
         agent_loop_state: None,
+        goal_state: None,
         model: Some(model.to_string()),
         interrupt_reason: None,
         // 压缩状态必须随会话落盘：否则 `/save`、`/export`、`/fork` 与退出保存
@@ -3508,6 +3615,7 @@ type LoadedSession = (
     Vec<ChatMessage>,
     Option<String>,
     Option<sinocode_core::context::ContextSnapshot>,
+    Option<sinocode_core::session_store::SessionGoalState>,
 );
 
 /// 按会话 ID 载入历史会话（后台读盘 + 发 [`AppEvent::SessionLoaded` 的异步路径）
@@ -3525,23 +3633,26 @@ pub(crate) fn spawn_load_session_into(tx: &mpsc::UnboundedSender<AppEvent>, sess
                 .await
                 .map_err(|e| format!("恢复会话失败（{session_id}）：{e}"))?;
             let project_root = resolve_session_project_root(&data);
+            let goal_state = sinocode_core::session_store::SessionGoalState::from_session(&data);
             Ok((
                 session_id,
                 data.title,
                 data.messages,
                 project_root,
                 data.context_snapshot,
+                goal_state,
             ))
         }
         .await;
         match result {
-            Ok((session_id, title, messages, project_root, context_snapshot)) => {
+            Ok((session_id, title, messages, project_root, context_snapshot, goal_state)) => {
                 let _ = tx.send(AppEvent::SessionLoaded {
                     session_id,
                     title,
                     messages,
                     project_root,
                     context_snapshot,
+                    goal_state,
                 });
             }
             Err(e) => {

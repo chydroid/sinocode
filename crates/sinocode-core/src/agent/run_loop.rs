@@ -652,6 +652,17 @@ impl AgentLoop {
         user_message: String,
     ) -> CoreResult<(AgentOutput, Vec<ChatMessage>)> {
         info!("Agent Loop 开始运行，用户消息: {:?}", user_message);
+        // 权威必须跟随本次真实驱动消息，不能沿用上一次自动续轮留下的
+        // GoalRound。否则长生命周期引擎在新用户轮开头仍会拒绝消费插话队列，
+        // 直到模型碰巧调用目标工具才恢复 DirectHuman，可能整轮漏答用户补充。
+        self.goal_turn_authority = if user_message
+            .trim_start()
+            .starts_with(super::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX)
+        {
+            super::goal_lifecycle::GoalAuthority::GoalRound
+        } else {
+            super::goal_lifecycle::GoalAuthority::DirectHuman
+        };
 
         // R24-FIX(会话隔离)：每个新任务开始前清除遗留的 checkpoint.md。
         // checkpoint.md 记录的是"上次任务/上次会话压缩时"的进度摘要，跨任务持久残留。

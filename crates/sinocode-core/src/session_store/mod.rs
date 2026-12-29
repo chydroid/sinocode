@@ -564,6 +564,83 @@ pub struct CostAggregate {
 // 可序列化的会话数据
 // =============================================================================
 
+/// 会话持久化的显式目标状态。
+///
+/// `SessionData.goal_state = None` 表示旧会话或尚未记录（恢复时回退到工具
+/// 历史折叠）；`Active` 保存宿主设置/模型目标的完整快照；`Cleared` 是显式
+/// 清除标记，防止重启或重建引擎后从旧 `create_goal` 历史复活目标。
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SessionGoalState {
+    /// 当前存在目标，保存完整条件（含 id/revision/续轮计数）。
+    ///
+    /// 直接内嵌 `GoalCondition` 与 `GoalUpdated` 事件/运行时保持同形；Box 化会
+    /// 改动全部跨 crate 读写点，而该状态只在会话加载/保存路径移动，不在热循环。
+    Active {
+        condition: crate::goal_evaluator::GoalCondition,
+    },
+    /// 用户或宿主显式清除了目标；旧历史不得再恢复它。
+    Cleared,
+}
+
+impl SessionGoalState {
+    /// 从运行时状态构造可持久化快照；无目标且未显式清除时返回 None
+    /// （表示未知/旧会话，恢复时允许历史折叠兜底）。
+    pub fn from_runtime(
+        condition: Option<&crate::goal_evaluator::GoalCondition>,
+        restore_suppressed: bool,
+    ) -> Option<Self> {
+        if let Some(condition) = condition {
+            Some(Self::Active {
+                condition: condition.clone(),
+            })
+        } else if restore_suppressed {
+            Some(Self::Cleared)
+        } else {
+            None
+        }
+    }
+
+    /// 当前活动目标（`Cleared` 返回 None）。
+    pub fn condition(&self) -> Option<&crate::goal_evaluator::GoalCondition> {
+        match self {
+            Self::Active { condition } => Some(condition),
+            Self::Cleared => None,
+        }
+    }
+
+    /// 是否为显式清除标记。
+    pub fn is_cleared(&self) -> bool {
+        matches!(self, Self::Cleared)
+    }
+
+    /// 从持久化事件流恢复目标状态（兼容尚未写入 `goal_state` 的旧会话）。
+    ///
+    /// 逆序取最后一条 `GoalUpdated`：有 condition → Active；None → Cleared；
+    /// 没有任何目标事件 → None（允许历史折叠兜底）。
+    pub fn from_events(events: Option<&[crate::agent::AgentStreamEvent]>) -> Option<Self> {
+        events?.iter().rev().find_map(|event| match event {
+            crate::agent::AgentStreamEvent::GoalUpdated { condition, .. } => {
+                Some(match condition {
+                    Some(condition) => Self::Active {
+                        condition: condition.clone(),
+                    },
+                    None => Self::Cleared,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// 会话数据的权威目标状态：显式字段优先，旧会话回退到事件流。
+    pub fn from_session(data: &SessionData) -> Option<Self> {
+        data.goal_state
+            .clone()
+            .or_else(|| Self::from_events(data.events.as_deref()))
+    }
+}
+
 /// 可序列化的会话数据
 ///
 /// 包含会话的完整信息，用于持久化存储和恢复。
@@ -609,6 +686,9 @@ pub struct SessionData {
     /// Agent Loop 运行时状态（用于会话恢复后保持连续超时计数等状态）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_loop_state: Option<AgentLoopState>,
+    /// 显式目标状态（`None` = 旧会话/未记录；`Cleared` = 显式清除墓碑）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_state: Option<SessionGoalState>,
     /// 最近一次推理使用的模型名称
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -690,6 +770,7 @@ impl SessionData {
             events: None,
             parent_session_id: None,
             agent_loop_state: None,
+            goal_state: None,
             model: None,
             interrupt_reason: None,
             context_snapshot: None,
@@ -1554,14 +1635,25 @@ impl SessionStore {
         };
 
         let mut seen: Vec<u64> = data.messages.iter().map(message_fingerprint).collect();
+        // 主会话初始是否已有事件流：旧版只合并过消息（未合并片段事件）且主会话
+        // 自身无事件时，仍需把片段事件补齐；已有事件时不再追加，避免把旧片段
+        // 事件塞到后续新事件之后打乱 UI 回放顺序。
+        let root_has_events = data
+            .events
+            .as_ref()
+            .is_some_and(|events| !events.is_empty());
         for meta in list.iter().skip(pos + 1) {
             // 片段只会紧跟在它的任务起点之后：遇到下一条真实任务就停
             if !is_continuation_session_title(meta.title.as_deref().unwrap_or("")) {
                 break;
             }
-            let Ok(frag) = self.load(&meta.id).await else {
+            let Ok(mut frag) = self.load(&meta.id).await else {
                 continue;
             };
+            // 续跑片段的显式目标状态（或旧片段事件流推出的状态）与事件流
+            // 一并并入主会话，否则恢复出的完整对话会丢失片段里的目标/工具过程。
+            let frag_goal_state = SessionGoalState::from_session(&frag);
+            let frag_events = frag.events.take();
             // 片段开头的「继续」提示是续接指令本身，不是新增的用户发言。
             // 若首条用户消息并不是续接提示，说明它只是标题碰巧像「继续」的
             // 独立会话（老会话无项目归属时尤其容易误判），不拼接。
@@ -1584,6 +1676,24 @@ impl SessionStore {
                 && seen
                     .windows(keys.len())
                     .any(|window| window == keys.as_slice());
+            if !already_merged {
+                // 首次合并：片段时序更晚，其显式目标状态/墓碑覆盖主会话旧状态。
+                if let Some(goal_state) = frag_goal_state {
+                    data.goal_state = Some(goal_state);
+                }
+            } else if data.goal_state.is_none() {
+                // 旧版只并消息后重载：补回此前丢失的显式状态/墓碑；主会话若已有
+                // 新版持久化的显式状态（含后续 clear/更新），它必然比旧片段更新，
+                // 绝不能被覆盖（否则已清除目标会复活）。
+                if let Some(goal_state) = frag_goal_state {
+                    data.goal_state = Some(goal_state);
+                }
+            }
+            if !already_merged || !root_has_events {
+                if let Some(mut events) = frag_events {
+                    data.events.get_or_insert_with(Vec::new).append(&mut events);
+                }
+            }
             if already_merged {
                 continue;
             }
@@ -2449,6 +2559,7 @@ details pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:13px/
                 parent_session_id: header.parent_session_id.clone(),
                 project_root: None,
                 agent_loop_state: None,
+                goal_state: None,
                 model: None,
                 interrupt_reason: None,
                 context_snapshot: None,

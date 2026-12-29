@@ -606,6 +606,7 @@ pub(crate) async fn handle_interactive(session: &mut ReplSession) -> anyhow::Res
                     session.current_context_snapshot().await,
                     crate::slash::session::runtime_entry_tree(session),
                     sinocode_core::session::SessionStatus::Completed,
+                    crate::slash::session::runtime_goal_state(session),
                 );
                 if session_data.project_root.is_none() {
                     session_data.project_root =
