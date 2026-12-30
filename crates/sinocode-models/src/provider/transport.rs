@@ -508,13 +508,10 @@ pub(super) async fn request_with_retry(
                 // 429 用同一把 key 重试必然再失败，还要等最长 3×60s 的 Retry-After，
                 // 因此让它落到下面的「不重试」分支，读出响应体立即上抛，
                 // 把换 key 的时机交给 [crate::provider::MultiKeyProvider]。
-                let is_rate_limited = status.as_u16() == 429 && retry_on_rate_limit;
-                let is_transient = is_rate_limited || status.is_server_error();
-                let retryable = match should_retry {
-                    Some(true) => true,   // 服务端显式要求重试（即使是 4xx）
-                    Some(false) => false, // 服务端显式禁止重试（即使是 5xx）
-                    None => is_transient, // 无头：按默认状态码分类
-                };
+                // 显式关掉 429 重试（多 Key 池成员）时，服务端的 x-should-retry
+                // 也不得把它拉回同一把 key 上退避——这正是要立即换 key 的场景。
+                let retryable =
+                    should_retry_response(status.as_u16(), should_retry, retry_on_rate_limit);
                 // 最后一次尝试不再 sleep：否则本应立即返回的错误会额外等待
                 // 8~60 秒，并丢掉响应体里区分“配额/超窗/鉴权”的关键信息。
                 if retryable && attempt < max_retries {
@@ -1089,9 +1086,45 @@ mod default_headers_tests {
     }
 }
 
+/// 判定非 2xx 响应是否重试。
+///
+/// `retry_on_rate_limit=false`（多 Key 池成员）时，429 必须立即上抛换 key，
+/// 即使服务端带了 `x-should-retry: true` 也不得在同一把 key 上退避重试。
+fn should_retry_response(
+    status: u16,
+    should_retry: Option<bool>,
+    retry_on_rate_limit: bool,
+) -> bool {
+    let is_rate_limited = status == 429 && retry_on_rate_limit;
+    let is_transient = is_rate_limited || (500..600).contains(&status);
+    let rate_limit_opt_out = status == 429 && !retry_on_rate_limit;
+    match should_retry {
+        Some(true) => !rate_limit_opt_out,
+        Some(false) => false,
+        None => is_transient,
+    }
+}
+
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn test_rate_limit_opt_out_beats_server_retry_header() {
+        assert!(
+            !should_retry_response(429, Some(true), false),
+            "多 Key 池成员关掉 429 重试后，x-should-retry:true 也不得拉回同 key 重试"
+        );
+        assert!(
+            should_retry_response(429, Some(true), true),
+            "允许 429 重试时，x-should-retry:true 应生效"
+        );
+        assert!(!should_retry_response(429, None, false));
+        assert!(should_retry_response(429, None, true));
+        assert!(should_retry_response(503, Some(true), false));
+        assert!(!should_retry_response(503, Some(false), true));
+        assert!(should_retry_response(503, None, false));
+    }
 
     #[test]
     fn test_parse_retry_after_seconds() {

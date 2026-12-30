@@ -174,6 +174,8 @@ pub(crate) struct AppConfig {
     #[serde(default)]
     pub(crate) show_international_models: bool,
     #[serde(default)]
+    pub(crate) auto_switch_model: bool,
+    #[serde(default)]
     pub(crate) max_iterations: usize,
     #[serde(default)]
     pub(crate) auto_review: bool,

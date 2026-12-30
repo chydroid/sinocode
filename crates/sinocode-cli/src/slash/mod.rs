@@ -74,6 +74,11 @@ pub(crate) fn reset_conversation_for_new_session(session: &mut ReplSession) {
         agent_loop.reset_entry_tree();
         agent_loop.clear_goal_condition();
     }
+    // 与 `reset_conversation` 同口径：压缩快照属于被清掉的会话，残留会让新会话
+    // 灌回上一段对话的摘要。泵在同步上下文里调用，用 try_write 尽力清零。
+    if let Ok(mut guard) = session.context_snapshot.try_write() {
+        *guard = None;
+    }
     session.planned_steps.clear();
     session.total_prompt_tokens = 0;
     session.total_completion_tokens = 0;

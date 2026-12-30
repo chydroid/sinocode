@@ -1,3 +1,46 @@
+## [1.0.706] — 2026-12-30
+
+### 修复：全项目缺陷审计（6 个确认缺陷）
+
+- **goal-round 权威被引擎注入越权提升（core）**：`execute_goal_tool` 回溯驱动消息时
+  未跳过 `user_injected` 标记的引擎注入，注入消息会把权威改回 `DirectHuman`，
+  使模型在续轮内可越权 edit/clear 目标。现跳过注入并保留 `[用户补充信息]` 用户原话。
+- **验收门禁闩锁跨轮不复位（core）**：`acceptance_gate_blocks` / `_tool_count`
+  从未在新用户轮次复位，长驻引擎下一轮首次验收失败会被当复读静默放行；
+  现与强总结闩锁同处复位。
+- **多 Key 池 429 重试被响应头覆盖（models）**：`retry_on_rate_limit=false` 时
+  `x-should-retry: true` 仍把 429 拉回同一把 key 退避重试；抽出 `should_retry_response`
+  纯函数并让 429 显式关重试优先。
+- **CLI 定时新建会话漏清压缩快照（cli）**：`reset_conversation_for_new_session`
+  与异步 `reset_conversation` 字段清单不一致，新会话残留旧 `context_snapshot`；
+  现同步 `try_write()` 清空。
+- **TUI `/resume` 生成中不拦截（cli）**：旧引擎迟到的 `MessagesSynced` 会覆盖新会话
+  历史并按新 `session_id` 落盘；现与 `/clear` `/new` 同口径拒绝并提示。
+- **GUI `get_session(maxRounds=0)` 越界 panic（gui）**：`user_positions.len() - 0`
+  索引越界；抽出 `filter_events_max_rounds` 并让 0 轮返回空集合。
+
+### 功能：模型自动切换开关（设置页可关闭）
+
+- 设置「模型设置 → AI 自动选择模型」标题行右侧新增开关 `auto_switch_model`，
+  **默认开启**。关闭后模型异常（墙钟卡死 / 连续无正文迭代 / 认证/限流/连通性
+  失败）不再自动切备用模型：`try_model_recovery`（`agent/construct.rs`）入口
+  短路返回 `false`，三个调用点（`run_loop.rs` 墙钟超时 / 无正文迭代 / 推理失败）
+  全部走各自的停止或任务级重试路径。
+- 字段落在 `AgentLoopConfig`（`[agent]` 持久化，`#[serde(default)]` 缺失时
+  默认 `true`，旧配置行为不变）；GUI 装配 `config.agent.clone()` 天然携带，
+  CLI 的 `config.agent` 全量快照同口径生效。
+- 前端走既有 `get_config` / `set_config("auto_switch_model")` 通道保存，
+  `AppConfig`（dto/types）补 `auto_switch_model?: boolean`。
+
+### 回归测试
+
+- `goal_tools_injected_message_does_not_escalate_goal_round_authority`
+- `acceptance_gate_latch_resets_on_new_user_turn`
+- `test_rate_limit_opt_out_beats_server_retry_header`
+- `reset_for_new_session_clears_context_snapshot`
+- `test_filter_events_max_rounds_zero_does_not_panic`
+- 审计明细与待跟进项见本地 `docs/bug-audit-2026-12-30.md`（gitignore）。
+
 ## [1.0.705] — 2026-12-30
 
 ### 安全：升级 zbus 修复 RUSTSEC-2026-0740

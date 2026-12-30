@@ -916,6 +916,10 @@ impl AgentLoop {
         // 一并清空可避免长会话下的无界增长。
         self.strong_summary_gate_blocks = 0;
         self.strong_summary_gate_tool_count = 0;
+        // 验收门禁闩锁与强总结闩锁同口径：跨轮次必须复位，否则上一轮「验收失败
+        // 但无新工作」留下的计数会让下一轮首次验收失败就被当作复读静默放行。
+        self.acceptance_gate_blocks = 0;
+        self.acceptance_gate_tool_count = 0;
         self.poll_repeat_state.clear();
         let memory_context = self.retrieve_persistent_memory(&user_message).await;
         let retrieved: Vec<String> = memory_context.into_iter().collect();

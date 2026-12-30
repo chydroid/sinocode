@@ -197,6 +197,38 @@ pub(crate) fn map_session_messages(data: &SessionData) -> Vec<serde_json::Value>
         .collect()
 }
 
+/// 只保留最后 N 轮（每个 `User` 事件算一轮）；`max_rounds` 为 `None` 时返回全部。
+/// `max_r == 0` 返回空集合（旧实现 `len - 0` 越界 panic）。
+fn filter_events_max_rounds<'a>(
+    evs: &'a [sinocode_core::agent::AgentStreamEvent],
+    max_rounds: Option<usize>,
+) -> Vec<&'a sinocode_core::agent::AgentStreamEvent> {
+    use sinocode_core::agent::AgentStreamEvent;
+    let Some(max_r) = max_rounds else {
+        return evs.iter().collect();
+    };
+    if max_r == 0 {
+        return Vec::new();
+    }
+    let user_positions: Vec<usize> = evs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            if matches!(e, AgentStreamEvent::User { .. }) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if user_positions.len() > max_r {
+        let start_idx = user_positions[user_positions.len() - max_r];
+        evs.iter().skip(start_idx).collect()
+    } else {
+        evs.iter().collect()
+    }
+}
+
 /// 获取会话详情
 #[tauri::command]
 pub(crate) async fn get_session(
@@ -218,31 +250,7 @@ pub(crate) async fn get_session(
     // 前端用它们重建出结构完整、可读的对话（推理、工具调用卡片、任务总结分隔线等）。
     // 支持 max_rounds 参数：只返回最后 N 轮（每个用户消息算一轮），用于懒加载
     let events = data.events.as_ref().map(|evs| {
-        use sinocode_core::agent::AgentStreamEvent;
-        // 如果指定了 max_rounds，只保留最后 N 轮
-        let filtered_evs: Vec<&AgentStreamEvent> = if let Some(max_r) = max_rounds {
-            // 找到最后 max_r 个 User 事件的位置
-            let user_positions: Vec<usize> = evs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| {
-                    if matches!(e, AgentStreamEvent::User { .. }) {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if user_positions.len() > max_r {
-                let start_idx = user_positions[user_positions.len() - max_r];
-                evs.iter().skip(start_idx).collect()
-            } else {
-                evs.iter().collect()
-            }
-        } else {
-            evs.iter().collect()
-        };
-        filtered_evs
+        filter_events_max_rounds(evs, max_rounds)
             .into_iter()
             .map(agent_stream_event_json)
             .collect::<Vec<_>>()
@@ -1459,6 +1467,22 @@ mod session_field_tests {
             thinking_signature: None,
             timestamp_secs: None,
         }
+    }
+
+    #[test]
+    fn test_filter_events_max_rounds_zero_does_not_panic() {
+        use sinocode_core::agent::AgentStreamEvent;
+        let evs = vec![AgentStreamEvent::User {
+            content: "第一轮".to_string(),
+            images: Vec::new(),
+            created_at: None,
+        }];
+        assert!(
+            filter_events_max_rounds(&evs, Some(0)).is_empty(),
+            "max_rounds=0 应返回空集合且不 panic"
+        );
+        assert_eq!(filter_events_max_rounds(&evs, Some(1)).len(), 1);
+        assert_eq!(filter_events_max_rounds(&evs, None).len(), 1);
     }
 
     #[test]

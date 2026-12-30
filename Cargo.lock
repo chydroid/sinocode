@@ -6120,7 +6120,7 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "sinocode-cli"
-version = "1.0.705"
+version = "1.0.706"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6218,7 +6218,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-gui"
-version = "1.0.705"
+version = "1.0.706"
 dependencies = [
  "async-trait",
  "axum",
@@ -6406,7 +6406,7 @@ dependencies = [
 
 [[package]]
 name = "sinocode-watchdog"
-version = "1.0.705"
+version = "1.0.706"
 dependencies = [
  "chrono",
  "dirs 5.0.1",

@@ -1897,6 +1897,15 @@ pub struct AgentLoopConfig {
     #[serde(default)]
     pub show_international_models: bool,
 
+    /// 是否启用「模型自动切换」（默认开启）
+    ///
+    /// 模型异常（超时/无正文/认证失败/限流/连通性等）时，引擎按
+    /// `try_model_recovery` 自动切到备用模型链上的下一个模型；关闭后此类
+    /// 异常直接停止任务，不做任何自动切换。设置页「模型设置 → AI 自动选择
+    /// 模型」右侧开关经 GUI `set_config("auto_switch_model")` 持久化到本字段。
+    #[serde(default = "default_auto_switch_model")]
+    pub auto_switch_model: bool,
+
     /// 是否启用 Plan Mode（只读探索，不修改文件）
     pub plan_mode: bool,
 
@@ -2244,6 +2253,10 @@ fn default_channel_progress_interval() -> usize {
     5
 }
 
+fn default_auto_switch_model() -> bool {
+    true
+}
+
 /// 按 provider/model 精确覆盖的压缩策略（对标 DSH `modelPolicies`）。
 ///
 /// 所有字段均为 `Option`：未设置时沿用全局默认。`retain_ratio` 与 `retain_tokens`
@@ -2372,6 +2385,7 @@ impl Default for AgentLoopConfig {
             compaction_summarization_model: None,
             compaction_model_policies: Vec::new(),
             channel_progress_interval: default_channel_progress_interval(),
+            auto_switch_model: default_auto_switch_model(),
         }
     }
 }

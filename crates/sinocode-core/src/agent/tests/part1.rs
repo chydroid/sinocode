@@ -7314,6 +7314,47 @@ async fn test_model_recovery_writes_non_explicit_override() {
     );
 }
 
+/// 回归：设置页「模型自动切换」开关（`auto_switch_model`，默认开启）关闭后，
+/// 模型异常不再自动切备用模型——`try_model_recovery` 在入口直接短路返回
+/// false，不写 override、不消耗恢复轮次；三个调用点（墙钟卡死 / 连续无正文
+/// 迭代 / 推理失败）随之全部走各自的停止/重试路径。
+#[tokio::test]
+async fn test_model_recovery_disabled_by_auto_switch_model_toggle() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_router(auto_select_chain_router());
+    agent.last_inference_model = Some("m1".to_string());
+
+    // 默认值必须是开启（旧配置无该字段时行为不变）
+    assert!(
+        AgentLoopConfig::default().auto_switch_model,
+        "auto_switch_model 默认必须为 true"
+    );
+    assert!(
+        agent.try_model_recovery("长时间无正文输出").await,
+        "开关默认开启时行为与旧版一致"
+    );
+
+    // 关闭开关：入口短路，链上明明有可用备选也不切
+    agent.config.auto_switch_model = false;
+    agent.last_inference_model = Some("m2".to_string());
+    assert!(
+        !agent
+            .try_model_recovery("连续 64 次迭代未输出实际内容")
+            .await,
+        "开关关闭后 try_model_recovery 必须返回 false"
+    );
+    let router = agent.router().expect("路由器仍在");
+    assert_eq!(
+        router.user_override().as_deref(),
+        Some("gw/m2"),
+        "关闭开关后不得再写入新的恢复 override（仍停留在上一轮结果）"
+    );
+    assert_eq!(
+        agent.model_recovery_round, 1,
+        "关闭开关后不得再消耗恢复轮次"
+    );
+}
+
 // =============================================================================
 // 用户规则（2026-12-17）：自动切换模型只保留两类原因
 //   ① 原模型无法提供服务（认证 / 429 / 连通性 / 模型不可用）
@@ -8775,6 +8816,30 @@ async fn acceptance_first_failure_not_swallowed_by_heuristic_shared_latch() {
         }
         other => panic!("验收首次失败被共享闩锁静默放行，得到 {:?}", other),
     }
+}
+
+/// 回归：验收门禁闩锁跨用户轮次必须复位，否则上一轮「验收失败但无新工作」留下
+/// 的计数会让下一轮首次验收失败被当作复读静默放行。
+#[tokio::test]
+async fn acceptance_gate_latch_resets_on_new_user_turn() {
+    let provider = MockProvider::new_with_text_response("好的");
+    let mut agent = create_test_agent(provider);
+    agent.config.max_iterations = 10;
+    agent.state.work_tool_call_count = 4;
+    // 模拟上一轮验收失败留下的闩锁。
+    agent.acceptance_gate_blocks = 1;
+    agent.acceptance_gate_tool_count = 4;
+
+    let _ = agent.run_turn("新的一轮任务".to_string()).await;
+
+    assert_eq!(
+        agent.acceptance_gate_blocks, 0,
+        "新用户轮次应复位验收闩锁计数"
+    );
+    assert_eq!(
+        agent.acceptance_gate_tool_count, 0,
+        "新用户轮次应复位验收闩锁工具计数"
+    );
 }
 
 /// 验收命令失败必须拦下，且执行验收本身不得计入工具调用序列。

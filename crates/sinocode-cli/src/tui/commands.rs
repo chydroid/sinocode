@@ -900,6 +900,12 @@ impl App {
     }
 
     fn cmd_resume(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
+        // 生成中/压缩中恢复会话会让旧引擎迟到的 MessagesSynced 覆盖新会话历史
+        // 并按新 session_id 落盘；与 /clear、/new 同口径明确拒绝。
+        if self.is_generating || self.compact_inflight || self.compaction_inflight {
+            self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /resume。");
+            return;
+        }
         let target = args.trim().to_string();
         // 无参 = Claude 同款：打开会话选择器（↑↓/数字/回车/ Esc），直接回车即载入
         // 最近一条；`/resume last` 保持旧语义直接载入最近一条。

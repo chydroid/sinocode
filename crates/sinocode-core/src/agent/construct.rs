@@ -1180,6 +1180,13 @@ impl AgentLoop {
     /// - `true`: 已成功切换模型，应重置计数器并继续循环
     /// - `false`: 无法恢复（轮次耗尽或链上没有其他模型），应停止任务
     pub(super) async fn try_model_recovery(&mut self, reason: &str) -> bool {
+        // 模型自动切换开关（`auto_switch_model`，默认开启）：关闭后模型异常
+        // （超时/无正文/认证/限流/连通性）不再自动切备用模型，三个调用点
+        // （墙钟卡死 / 连续无正文迭代 / 推理失败）全部走各自的停止/重试路径。
+        if !self.config.auto_switch_model {
+            return false;
+        }
+
         let current_model = self
             .last_inference_model
             .clone()

@@ -9329,6 +9329,45 @@ async fn goal_tools_goal_round_authority_restrictions() {
     assert!(early.error.unwrap().contains("过早"));
 }
 
+/// 回归：goal-round 之后的引擎注入（`user_injected` 标记）不得把本轮权威
+/// 提升回 `DirectHuman`，否则模型可借注入消息越权 edit/clear 目标。
+#[tokio::test]
+async fn goal_tools_injected_message_does_not_escalate_goal_round_authority() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.messages.push(ChatMessage::user(format!(
+        "{} 测试续轮",
+        crate::agent::goal_lifecycle::GOAL_ROUND_MESSAGE_PREFIX
+    )));
+    // 工具执行后引擎注入的上下文（非 `[用户补充信息]` 原话包装）。
+    agent
+        .messages
+        .push(ChatMessage::user_injected("hook 注入的上下文"));
+
+    agent
+        .execute_goal_tool(
+            "create_goal",
+            &serde_json::json!({"description": "长程任务"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.goal_turn_authority,
+        crate::agent::goal_lifecycle::GoalAuthority::GoalRound,
+        "引擎注入不应把 goal-round 权威提升为 DirectHuman"
+    );
+    let denied = agent
+        .execute_goal_tool(
+            "update_goal",
+            &serde_json::json!({"action": "edit", "description": "偷改目标"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !denied.success,
+        "goal-round 内注入后 edit 仍应被拒: {denied:?}"
+    );
+}
+
 /// CAS：携带陈旧 revision / 错误 goal_id 的 update 必须被拒且状态不变；
 /// get_goal 返回 goal_id/revision/phase 供模型对照。
 #[tokio::test]

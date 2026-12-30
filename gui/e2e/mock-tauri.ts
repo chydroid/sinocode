@@ -71,6 +71,7 @@ export async function mockTauriAPI(
         default_model: "mock-model",
         project_root: "/tmp",
         plan_mode: false,
+        auto_switch_model: true,
       },
       // 项目提示词编辑器（项目设置页）：返回真实形状，避免 null.content 崩溃
       project_prompt_load: {

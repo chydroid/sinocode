@@ -554,6 +554,29 @@ mod tests {
         )
     }
 
+    /// 回归：定时新建会话的同步重置必须清掉压缩快照槽（与异步 `reset_conversation`
+    /// 同口径），否则新会话会残留上一会话的压缩状态。
+    #[tokio::test]
+    async fn reset_for_new_session_clears_context_snapshot() {
+        let mut session = offline_session("reset-snapshot").await;
+        let snapshot = sinocode_core::context::ContextSnapshot {
+            compacted_summary: Some("上一会话摘要".to_string()),
+            compaction_count: 1,
+            ..Default::default()
+        };
+        *session.context_snapshot.write().await = Some(snapshot);
+        session.messages.push(ChatMessage::user("旧消息"));
+
+        crate::slash::reset_conversation_for_new_session(&mut session);
+
+        assert!(session.messages.is_empty());
+        assert!(
+            session.context_snapshot.read().await.is_none(),
+            "同步重置应清空压缩快照"
+        );
+        assert!(session.session_id.is_none());
+    }
+
     /// 缺陷 1：`/schedule`、`/loop` 登记的任务此前没有任何执行端，永远不会跑。
     /// 泵必须把到点任务的载荷当斜杠命令真执行，并把任务重排到下一次。
     #[tokio::test]

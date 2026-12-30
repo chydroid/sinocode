@@ -124,6 +124,8 @@ export interface AppConfig {
   auto_fix_after_edit?: boolean;
   permission_mode?: string;
   show_international_models?: boolean;
+  /** 模型自动切换开关（默认开启）；关闭后模型异常时不再自动切备用模型 */
+  auto_switch_model?: boolean;
   reasoning_preview_len?: number;
   /** 任务完成后自动折叠本轮执行过程（仅保留任务完成总结），默认关闭 */
   collapse_completed_process?: boolean;

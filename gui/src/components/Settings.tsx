@@ -129,6 +129,7 @@ type SettingKey =
   | "auto_fix_after_edit"
   | "permission_mode"
   | "show_international_models"
+  | "auto_switch_model"
   | "reasoning_preview_len"
   | "collapse_completed_process"
   | "accent_color"
@@ -545,6 +546,8 @@ export default function Settings({ onClose }: SettingsProps) {
   const [fetchingModels, setFetchingModels] = useState(false);
   // 国际模型开关：默认隐藏国外提供商（国内无法直接访问）
   const [showInternationalModels, setShowInternationalModels] = useState(false);
+  // 模型自动切换开关：默认开启；关闭后模型异常（超时/认证/限流等）不再自动切备用模型
+  const [autoSwitchModel, setAutoSwitchModel] = useState(true);
   // 首次配置向导：当无已配置提供商时引导用户 3 步完成配置
   // step 1=选择提供商, 2=输入密钥, 3=测试并选择模型
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
@@ -770,6 +773,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
           setError(null);
           // 加载国际模型开关状态
           setShowInternationalModels((result as AppConfig & { show_international_models?: boolean }).show_international_models ?? false);
+          // 加载模型自动切换开关状态（旧配置无该字段时保持默认开启）
+          setAutoSwitchModel((result as AppConfig & { auto_switch_model?: boolean }).auto_switch_model ?? true);
           // Parse output_style
           const parsed = parseOutputStyle(result.output_style ?? "");
           setOutputStyleDropdown(parsed.dropdown);
@@ -2737,7 +2742,17 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
             {/* AI 自动选择模型配置 */}
             <div className="pt-4 border-t border-border mt-4">
-              <div className="text-sm font-medium text-text mb-2">AI 自动选择模型</div>
+              <div className="flex items-center gap-3 mb-2">
+                <div className="text-sm font-medium text-text">AI 自动选择模型</div>
+                <ToggleSwitch
+                  checked={autoSwitchModel}
+                  onChange={(v) => {
+                    setAutoSwitchModel(v);
+                    saveConfig("auto_switch_model", String(v));
+                  }}
+                  label="模型自动切换"
+                />
+              </div>
               <div className="text-xs text-text-secondary mb-3">
                 当聊天框选择"让AI自行选择"时，按下面的顺序从上到下尝试模型：前一个不可用或请求失败时自动换下一个；全部不可用后使用兜底模型。拖动行可调整顺序。
               </div>

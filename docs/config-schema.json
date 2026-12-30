@@ -63,6 +63,11 @@
           "description": "任务完成前自动触发代码审查（子 Agent 编排，ModeAgent/PlanCheck）。\n开启后，任务产生最终答复前会自动运行 repo_map + review 子代理校验并把小结回写。\n默认关闭（避免额外模型成本）；开启需配置 SubagentManager。",
           "type": "boolean"
         },
+        "auto_switch_model": {
+          "default": true,
+          "description": "是否启用「模型自动切换」（默认开启）\n\n模型异常（超时/无正文/认证失败/限流/连通性等）时，引擎按\n`try_model_recovery` 自动切到备用模型链上的下一个模型；关闭后此类\n异常直接停止任务，不做任何自动切换。设置页「模型设置 → AI 自动选择\n模型」右侧开关经 GUI `set_config(\"auto_switch_model\")` 持久化到本字段。",
+          "type": "boolean"
+        },
         "auto_test_after_edit": {
           "default": false,
           "description": "是否在文件编辑后自动运行测试（自动测试修复）\n\n编辑文件后自动检测项目类型并运行对应的测试命令：\n- Rust: cargo test\n- Python: pytest\n- JS/TS: npm test\n- Go: go test ./...\n\n测试失败会反馈给 Agent 进行自动修复",
@@ -1347,6 +1352,7 @@
         "auto_fix_after_edit": false,
         "auto_lint_after_edit": false,
         "auto_review": false,
+        "auto_switch_model": true,
         "auto_test_after_edit": false,
         "autonomous_mode": false,
         "channel_progress_interval": 5,

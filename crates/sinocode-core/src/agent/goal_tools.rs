@@ -54,6 +54,13 @@ impl AgentLoop {
                 self.goal_turn_authority = GoalAuthority::GoalRound;
                 break;
             }
+            // 引擎注入（name 标记）不改变本轮权威：新数据靠 `user_injected` 标记识别，
+            // 文本前缀只是历史存量兜底。`[用户补充信息]` 是用户原话的包装，仍算真实输入。
+            if message.is_user_injected()
+                && !text.starts_with(crate::soft_interrupt::INJECTED_HEADER)
+            {
+                continue;
+            }
             if text.is_empty() || Self::is_agent_hint(text) {
                 continue;
             }

@@ -132,6 +132,7 @@ pub(crate) async fn get_config(
         auto_approve_low_risk: config.agent.auto_approve_low_risk,
         permission_mode: config.agent.permission_mode.clone(),
         show_international_models: config.agent.show_international_models,
+        auto_switch_model: config.agent.auto_switch_model,
         max_iterations: config.agent.max_iterations,
         auto_review: config.agent.auto_review,
         output_style: format!("{:?}", config.agent.output_style),
@@ -1417,6 +1418,11 @@ pub(crate) async fn set_config_impl(
             }
             "show_international_models" => {
                 config.agent.show_international_models = value == "true";
+            }
+            "auto_switch_model" => {
+                // 模型自动切换开关（默认开启）：关闭后 try_model_recovery 三个调用点
+                // 全部返回 false，引擎不再自动切备用模型。
+                config.agent.auto_switch_model = value == "true";
             }
             "max_iterations" => {
                 config.agent.max_iterations = value

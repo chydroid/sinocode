@@ -55,6 +55,7 @@ Agent Loop 配置
 | `auto_fix_after_edit` | 布尔 | 否 | `false` |  | 是否在文件编辑后自动运行 format→lint→re-lint 修复循环 |
 | `auto_lint_after_edit` | 布尔 | 否 | `false` |  | 是否在文件编辑后自动运行 linter（自动 lint 修复） |
 | `auto_review` | 布尔 | 否 | `false` |  | 任务完成前自动触发代码审查（子 Agent 编排，ModeAgent/PlanCheck）。 |
+| `auto_switch_model` | 布尔 | 否 | `true` |  | 是否启用「模型自动切换」（默认开启） |
 | `auto_test_after_edit` | 布尔 | 否 | `false` |  | 是否在文件编辑后自动运行测试（自动测试修复） |
 | `autonomous_mode` | 布尔 | 否 | `false` |  | 无人值守自主模式：任务完成后自动退出循环，不等待用户输入 |
 | `channel_progress_interval` | 整数 | 否 | `5` |  | 渠道任务进度回发间隔（每完成 N 次迭代向消息渠道回发一条进度报告）。 |
