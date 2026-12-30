@@ -2401,14 +2401,14 @@ details pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:13px/
         serde_json::to_string_pretty(data).map_err(CoreError::SerializationError)
     }
 
-    /// 开放 JSONL 会话格式（sinocode-session-jsonl v2）导出
+    /// 开放 JSONL 会话格式（sinocode-session-jsonl v3）导出
     // 设计参考 earendil-works/pi 的会话树格式（id/parentId JSONL），
     // 目标是让 SinoCode 会话可被外部工具/脚本消费，并可导入回本工具链。
     // 内部存储仍是 JSON/SQLite（权威源），JSONL 是开放交换格式。
     /// 导出会话为开放 JSONL 文本
     ///
     /// 布局：
-    /// 1. 第 1 行会话头 `{"typ":"session","version":2, ...}`
+    /// 1. 第 1 行会话头 `{"typ":"session","version":3, ...}`
     /// 2. 条目行（`id` + `parent_id` 串成树）：消息 `{"typ":"message", ...}`；
     ///    存在压缩记录时插入 `{"typ":"compaction","first_kept_entry_id":...}` 一等条目
     /// 3. 末行 `{"typ":"meta","data":{... 除 messages 外的 SessionData 全量 ...}}`
@@ -2592,8 +2592,10 @@ details pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:13px/
 ///
 /// v1：线性消息数组（`typ:"message"` + `meta`）+ 索引级镜像；
 /// v2：Pi 风格条目日志（`id`/`parent_id` 树 + 压缩/上下文编辑/标签等一等条目），
-///     见 [`crate::session_entry_log`]。v1 文件仍可导入。
-pub const SESSION_JSONL_VERSION: u32 = 2;
+///     见 [`crate::session_entry_log`]。v1 文件仍可导入；
+/// v3：会话快照携带 `agent_config.auto_switch_model`（模型自动切换开关，
+///     2026-12-30 新增，默认 true），持久化字段形状变更，指纹清单已刷新。
+pub const SESSION_JSONL_VERSION: u32 = 3;
 
 /// JSONL 首行：会话头
 #[derive(Debug, Clone, Serialize, Deserialize)]

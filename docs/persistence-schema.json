@@ -3,8 +3,8 @@
     {
       "id": "session_data",
       "path": "~/.sinocode/sessions/<session_id>.json",
-      "schema_version": 2,
-      "sha256": "cb9c52c8d65a86665956a52e89d99f3eb55290728d8ddf5fd132e8018f35e4c1",
+      "schema_version": 3,
+      "sha256": "292a9a0817ebcfc8cb890421a2974f0052c771c9bcc47ccb8769a163ed0af85e",
       "version_const": "crates/sinocode-core/src/session_store/mod.rs:SESSION_JSONL_VERSION"
     },
     {

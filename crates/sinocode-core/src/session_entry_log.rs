@@ -1,5 +1,5 @@
 // =============================================================================
-// Pi 风格条目级会话日志（sinocode-session-jsonl v2）
+// Pi 风格条目级会话日志（sinocode-session-jsonl v3）
 // =============================================================================
 // 设计参考 earendil-works/pi 的会话条目树（`SessionEntry` / `id` + `parentId`）：
 //
@@ -52,7 +52,7 @@ pub struct SessionHeaderEntry {
     pub parent_session_id: Option<String>,
 }
 
-/// 可解析的最高外部版本（Pi 当前为 v3；SinoCode 自身导出为 v2）
+/// 可解析的最高外部版本（Pi 当前为 v3；SinoCode 自身导出为 v3）
 const MAX_ACCEPTED_SESSION_VERSION: u32 = 3;
 
 fn default_entry_log_version() -> u32 {
@@ -605,7 +605,7 @@ impl SessionEntryLog {
 
     /// 转为 SinoCode 会话数据
     ///
-    /// - `meta` 存在（SinoCode v2 自身导出）：以 meta 为准，消息取活动路径的**原始**
+    /// - `meta` 存在（SinoCode v3 自身导出）：以 meta 为准，消息取活动路径的**原始**
     ///   历史，保证往返无损；
     /// - `meta` 缺失（外部/Pi 导入）：消息取**压缩投影**，并把压缩条目映射到
     ///   `ContextSnapshot`，让 SinoCode 继续以摘要+保留段的方式工作。

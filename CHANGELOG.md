@@ -1,3 +1,33 @@
+## [1.0.707] — 2026-12-30
+
+### 修复：v1.0.706 持久化指纹失配导致 CI Test job 失败（根因修复）
+
+- **根因**：1.0.706 给 `AgentLoopConfig` 新增模型自动切换开关
+  `auto_switch_model`，会话快照持久化全量 `agent_config`，`SessionData`
+  的持久化形状随之变化，`docs/persistence-schema.json` 指纹清单未同步，
+  GitHub CI（Run #52771806023）ubuntu / windows 两个 Test job 的
+  `persistence_fingerprints_match_manifest` 均失败
+  （`session_data` 清单 schema_version=2 指纹 cb9c52… vs 实际 292a9a…），
+  release 未生成。
+- **修复**（按测试指引的「有意字段形状变更」路径）：`SESSION_JSONL_VERSION`
+  由 2 递增为 3（`session_store/mod.rs`，常量注释补 v3 说明）；以
+  `SINOCODE_UPDATE_PERSISTENCE_FINGERPRINTS=1` 刷新指纹清单
+  （`session_data` 条目 schema_version=3 + 新 sha256）；同步
+  `export_jsonl` 文档注释与 `session_entry_log` 模块内过时的「自身导出
+  为 v2」表述。旧 ≤v2 会话文件仍可导入（加载器仅拒绝
+  `h.version > SESSION_JSONL_VERSION`）。
+- **验证**：本地 `persistence_fingerprint` 两个测试通过；CLI
+  `docs_are_up_to_date` 配置 schema 快照测试通过。Windows 侧同 run 的
+  `test_run_command_spills_large_output_to_readable_file` 为既有 flaky
+  （12-29 23:49 run 失败、12-30 00:56 run 通过；本修复未触碰 executor），
+  本地复跑通过。
+
+### 说明
+
+- 「模型自动切换开关」与 6 项审计修复的源码已随 1.0.706 tag 发出，
+  但 CI Test 失败使该 tag 没有 release 产物；v1.0.707 连同上述指纹
+  修复重新发布，release 正文仍取自 [1.0.706] 段（见下）。
+
 ## [1.0.706] — 2026-12-30
 
 ### 修复：全项目缺陷审计（6 个确认缺陷）
