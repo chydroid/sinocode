@@ -51,7 +51,7 @@
 - `unmaintained` / `unsound` / `yanked` 属于 warning，`audit-check` 不会因它们
   失败，但维护者仍需逐条确认并在本节留档。
 
-截至本仓库当前锁文件：vulnerabilities = 0，warning = 10。能通过兼容升级消除的问题一律
+截至本仓库当前锁文件：vulnerabilities = 0，warning = 11。能通过兼容升级消除的问题一律
 升级（该版本：rusqlite 0.32→0.43 修 SQLite CVE、tract 0.21→0.22 修整数溢出、
 锁定 h2 0.4.21；serde/serde_core/serde_derive 1.0.229→1.0.230 消除 3 条 yanked
 warning，即 v1.0.681 CI「16 warnings」与本文档基线 13 的差值）；上游固定旧依赖且
@@ -66,12 +66,24 @@ PR（plugins-workspace#3792）未发版，按同一模式 vendor
 notify-rust 4.18→4.19），顺带消除 zvariant / zvariant_derive / zbus_names 3 条
 unmaintained warning（RUSTSEC-2026-0370/0371/0372），基线 13 → 10。
 
-剩余 10 条 warning 来自直接/间接依赖，暂不阻塞发布：
+v1.0.705：RUSTSEC-2026-0740（zbus < 6.10.0 单条 D-Bus 消息可致 3 GiB 内存耗尽、
+断连或 panic，2026-12-29 披露）为 v1.0.704 发布当天新出现的漏洞公告，同一条
+zbus 链。经 `cargo update -p zbus --precise 6.11.0` 把 zbus 6.9.0 → 6.11.0
+（连带 zbus_macros 6.11.0、zbus_utils 6.2.1、zocket 0.3.0、zruntime 0.3.1），
+并把 `third_party/tauri-plugin-notification-patched` 的 zbus 下限 6.9 → 6.10
+（公告 patched 为 `^5.19.2` / `>= 6.10.0`）；`cargo audit` 0 vulnerabilities。
+同日 cargo-audit 新增 1 条 yanked warning（`field-offset 0.3.6`，来自 gtk
+0.18.2 ← muda ← tauri，仅 Linux GTK 构建），基线 10 → 11。
+
+关键基线变更记录：v1.0.705 后待观察。
+
+剩余 11 条 warning 来自直接/间接依赖，暂不阻塞发布：
 
 | 依赖 | 来源 | 现状 |
 | --- | --- | --- |
 | `lru 0.12.5`（2 条 unsound） | ratatui 0.29 → lru | 修复需 ratatui 0.30 大版本升级，影响 CLI 渲染层，另行立项 |
 | `glib 0.18.5`（unsound） | Linux GTK 栈（tauri） | 仅 Linux 构建；修复需 GTK 0.20 链整体升级 |
+| `field-offset 0.3.6`（yanked） | Linux GTK 栈（tauri → muda → gtk 0.18.2） | 仅 Linux GTK 构建；上游 yanked 无可用替代版本，待 gtk 链升级后消除 |
 | `chrono`、`paste`、`proc-macro-error`、`rustls-pemfile`、`unsafe-libyaml`、`anymap2`、`number_prefix` | 各直接/间接依赖 | unmaintained，暂无可用替代版本；无已知可利用路径 |
 
 ## 5. 已知限制（不构成承诺）

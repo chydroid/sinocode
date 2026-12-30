@@ -1,7 +1,7 @@
 # tauri-plugin-notification 2.8.1 → SinoCode 本地补丁
 #
 # 内容（整体套用上游未发布 PR tauri-apps/plugins-workspace#3792，head b5658b33）：
-#   1) Linux/BSD 依赖 zbus 5 → 6.9（default-features=false + default-rt），
+#   1) Linux/BSD 依赖 zbus 5 → 6.10（default-features=false + default-rt），
 #      新增 futures-util（StreamExt）与 tokio（rt-multi-thread）；
 #   2) notify-rust 4.18 → 4.19（其 zbus ^6，弃用 zvariant/zbus_names 链）；
 #   3) src/desktop.rs 的 Linux/BSD 分支迁移 zbus 6 async API：
@@ -14,8 +14,10 @@
 #   release）。上游插件 2.8.1 固定 zbus ^5，cargo update 无法兼容升级。
 #   顺带消除 zvariant / zvariant_derive / zbus_names 3 条 unmaintained warning
 #   （RUSTSEC-2026-0370/0371/0372）。
-# 与上游 PR 的唯一差异：zbus 下限 6.9（PR 写 6.2，早于 advisory 发布，
-#   6.2..6.8 仍在漏洞范围内）。其余 src/lib.rs、commands.rs、models.rs、
+# 与上游 PR 的唯一差异：zbus 下限 6.10（PR 写 6.2，早于 advisory 发布，
+#   6.2..6.8 仍在 RUSTSEC-2026-0724 漏洞范围内；6.9 在 RUSTSEC-2026-0740
+#   仍受影响，该公告 2026-12-29 披露、修复版 >= 6.10.0，故下限抬到 6.10）。
+#   其余 src/lib.rs、commands.rs、models.rs、
 #   error.rs、mobile.rs、build.rs 等与 crates.io 2.8.1 逐字节一致（哈希比对）。
 # 验证：Windows 全量（check/clippy/test/preflight）+ WSL Ubuntu Linux cfg
 #   cargo check/clippy/test 本补丁 crate（CI clippy 排除 sinocode-gui，
@@ -250,7 +252,7 @@ index 24ec481a..13c9e010 100644
  
  [target."cfg(any(target_os = \"linux\", target_os = \"dragonfly\", target_os = \"freebsd\", target_os = \"openbsd\", target_os = \"netbsd\"))".dependencies]
 -zbus = "5"
-+zbus = { version = "6.9", default-features = false, features = ["default-rt"] }
++zbus = { version = "6.10", default-features = false, features = ["default-rt"] }
 +futures-util = { version = "0.3", default-features = false }
 +tokio = { version = "1", features = ["rt-multi-thread"] }
  

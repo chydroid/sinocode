@@ -1,3 +1,24 @@
+## [1.0.705] — 2026-12-30
+
+### 安全：升级 zbus 修复 RUSTSEC-2026-0740
+
+- **背景**：v1.0.704 发布当天 CI `Security Audit` 失败，原因是
+  `RUSTSEC-2026-0740`（2026-12-29 披露）：zbus < 6.10.0 收到任意 peer 的
+  单条 D-Bus 消息即可耗用至 3 GiB 内存、断开总线连接或触发 panic；本仓库
+  Linux GTK 栈经 `tauri-plugin-notification`（补丁版）引入 zbus 6.9.0。
+- **修复**：`cargo update -p zbus --precise 6.11.0`，锁文件 zbus 6.9.0 →
+  6.11.0（连带 zbus_macros 6.11.0、zbus_utils 6.2.0→6.2.1、
+  zocket 0.2.2→0.3.0、zruntime 0.2.5→0.3.1、windows-sys 依赖上调）；
+  `third_party/tauri-plugin-notification-patched` 的 zbus 下限 6.9 → 6.10
+  （公告 patched 为 `^5.19.2` / `>= 6.10.0`），同步更新根 `Cargo.toml`
+  补丁注释与 `SinoCode-PATCH.diff` 说明；`SECURITY.md` §4.1 登记本次
+  公告与基线变化。
+- **验证**：`cargo audit` 0 vulnerabilities（warning 10 → 11，新增
+  `field-offset 0.3.6` yanked，来自 GTK 栈，已在 SECURITY.md 留档）；
+  `cargo metadata --locked` 通过；WSL Ubuntu `cargo check
+  -p tauri-plugin-notification --locked` 通过（Linux zbus 6.11.0 编译）。
+  其余验证沿用 `scripts/publish.ps1 -Version 1.0.705` 质量门。
+
 ## [1.0.704] — 2026-12-29
 
 ### 修复：Server 配置热重载补齐扩展接线 / PUT /api/config 立即应用派生组件

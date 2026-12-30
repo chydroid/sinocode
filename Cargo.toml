@@ -30,7 +30,7 @@ resolver = "2"
 # 下次发版只改这里一行
 # =============================================================================
 [workspace.package]
-version = "1.0.704"
+version = "1.0.705"
 edition = "2021"
 authors = ["SinoCode Team"]
 license = "Apache-2.0"
@@ -231,10 +231,12 @@ sinocode-evals = { path = "crates/sinocode-evals" }
 # 补丁内容：vendor 2.8.1 并整体套用上游未发布 PR tauri-apps/plugins-workspace#3792
 # （head b5658b33）：Linux/BSD 分支 desktop.rs 迁 zbus 6 async API（经
 # tauri::async_runtime::block_on 驱动），notify-rust 4.18→4.19（其 zbus ^6）。
-# 与上游 PR 的唯一差异：zbus 下限写 6.9（PR 写 6.2 早于 advisory 发布，6.2..6.8
-# 仍在漏洞范围内）。除 desktop.rs / Cargo.toml(.orig) 外全部文件与 2.8.1 逐字节
-# 一致（已哈希比对）。顺带消除 zvariant / zvariant_derive / zbus_names 3 条
-# unmaintained warning（RUSTSEC-2026-0370/0371/0372）。
+# 与上游 PR 的唯一差异：zbus 下限写 6.10（PR 写 6.2 早于 advisory 发布，6.2..6.8
+# 仍在漏洞范围内；RUSTSEC-2026-0740 修复版 >= 6.10.0，2026-12-29 披露后把
+# 下限从 6.9 再抬到 6.10，锁文件解析到 6.11.0）。除 desktop.rs /
+# Cargo.toml(.orig) 外全部文件与 2.8.1 逐字节一致（已哈希比对）。顺带消除
+# zvariant / zvariant_derive / zbus_names 3 条 unmaintained warning
+# （RUSTSEC-2026-0370/0371/0372）。
 # 补丁文件：third_party/tauri-plugin-notification-patched/SinoCode-PATCH.diff。
 # 摘除条件：上游合并 #3792 并发布 zbus >= 6.9 的 tauri-plugin-notification
 # 版本后，删除本条目与 third_party/tauri-plugin-notification-patched，并把
