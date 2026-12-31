@@ -1327,6 +1327,7 @@ pub(super) fn test_context(temp_dir: &std::path::Path) -> ToolContext {
         path_allowlist: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
+        tool_exec_inflight: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),
@@ -3301,6 +3302,123 @@ fn test_resolve_path_with_dot_working_dir_allows_relative_path() {
         r.is_ok(),
         "working_dir=\".\" 时普通相对路径应可解析，实际: {:?}",
         r.err().map(|e| e.to_string())
+    );
+}
+
+// ── v1.0.709 B2：current_tool_name 槽位粘滞 + 并发污染 ──
+
+/// B2 回归①：工具执行收口后，`current_tool_name` 槽位必须清回 `None`、
+/// 在飞计数归零——否则执行器空闲后槽位残留上一工具名，未授权路径
+/// （undo/redo 快照等直调 `resolve_path`）会误命中 `runtime_overrides`
+/// 宽松分支（旧实现粘滞：script 批准后第 2 趟 grep_lines 语义漂移）。
+#[tokio::test]
+async fn b2_stale_tool_slot_cleared_after_execution() {
+    let temp = TempDir::new().unwrap();
+    let registry = Arc::new(ToolRegistry::default());
+    let executor = ToolExecutor::new(registry, test_context(temp.path()));
+
+    // 「write_file 已被用户授权」状态：执行期宽松分支依赖槽位命中 overrides
+    executor
+        .context()
+        .runtime_overrides
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("write_file".to_string());
+
+    let result = executor
+        .execute(
+            "write_file",
+            &serde_json::json!({"file_path": "b2_out.txt", "content": "data"}),
+        )
+        .await;
+    assert!(
+        result.is_ok(),
+        "授权工具写项目内文件应成功: {:?}",
+        result.err()
+    );
+
+    // 收口后槽位必须清零（RAII 守卫），在飞计数归零
+    assert!(
+        executor
+            .context()
+            .current_tool_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none(),
+        "执行结束后 current_tool_name 必须还原为 None（旧实现粘滞残留工具名）"
+    );
+    assert_eq!(
+        executor
+            .context()
+            .tool_exec_inflight
+            .load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "执行结束后在飞计数必须归零"
+    );
+
+    // 粘滞消除的语义证明（保持默认 recommended 模式：全权下严格/宽松分支
+    // 都放行项目外路径，失去区分度，不能当判据）：同一 context 的 overrides
+    // 里仍有 write_file，直调 resolve_path 走严格分支必须拒绝项目外路径；
+    // 若槽位残留 Some("write_file")，宽松分支条件「槽位∈overrides」会命中
+    // 并放行——正是旧实现的粘滞漏洞面。
+    let outside = if cfg!(windows) {
+        r"C:\outside_b2_probe\x.txt"
+    } else {
+        "/outside_b2_probe/x.txt"
+    };
+    let denied = super::resolve_path(outside, executor.context());
+    assert!(
+        denied.is_err(),
+        "槽位清零后直调 resolve_path 必须走严格分支拒绝项目外路径，实际: {:?}",
+        denied
+    );
+}
+
+/// B2 回归②：在飞 ≥2（并行批次/嵌套调用）时 `resolve_path` 必须保守走
+/// 严格分支——槽位值可能属于另一个并行工具，命中 overrides 不能证明
+/// 「当前调用」被授权；单条在飞时槽位可信，保持宽松语义。
+#[test]
+fn b2_concurrent_inflight_forces_strict_resolve() {
+    let temp = TempDir::new().unwrap();
+    let context = test_context(temp.path());
+    context
+        .runtime_overrides
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("write_file".to_string());
+    // 保持默认 recommended 模式（test_context 初值）：严格分支拒项目外、
+    // 宽松分支放行，两分支可区分。全权下严格分支也放行项目外，失去判据。
+    let outside = if cfg!(windows) {
+        r"C:\outside_b2_probe\y.txt"
+    } else {
+        "/outside_b2_probe/y.txt"
+    };
+
+    // 模拟并行批次：槽位被某在飞工具占有 + 在飞计数 ≥2
+    *context
+        .current_tool_name
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some("write_file".to_string());
+    context
+        .tool_exec_inflight
+        .store(2, std::sync::atomic::Ordering::Release);
+
+    let strict = super::resolve_path(outside, &context);
+    assert!(
+        strict.is_err(),
+        "在飞≥2 时即使槽位工具已授权也必须走严格分支（并行污染防护），实际: {:?}",
+        strict
+    );
+
+    // 单条在飞：槽位可信，宽松分支放行项目外路径
+    context
+        .tool_exec_inflight
+        .store(1, std::sync::atomic::Ordering::Release);
+    let lenient = super::resolve_path(outside, &context);
+    assert!(
+        lenient.is_ok(),
+        "单条在飞且槽位工具已授权时，宽松分支应放行项目外路径，实际: {:?}",
+        lenient.err()
     );
 }
 

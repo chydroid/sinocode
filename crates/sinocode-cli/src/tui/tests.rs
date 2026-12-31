@@ -3291,6 +3291,99 @@ fn inference_started_clears_compaction_inflight() {
     assert!(!app.compaction_inflight, "下一轮推理开始即压缩已结束");
 }
 
+/// 自动压缩收尾窗口（`compaction_inflight`）里 `/clear` 必须拒绝：
+/// 迟到的压缩收口事件会整体替换 messages，把刚清掉的历史写回去。
+/// 与 /resume 守卫同口径（生成/手动压缩/自动压缩收尾三态全拦）。
+#[test]
+fn clear_refuses_while_auto_compaction_inflight() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.messages = vec![
+        ChatMessage::user("旧问题"),
+        ChatMessage::assistant("旧答案"),
+    ];
+    app.compaction_inflight = true;
+
+    app.handle_tui_slash("/clear", &tx);
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(
+        last.contains("仍在生成/压缩中"),
+        "自动压缩在途时应拒绝 /clear: {last}"
+    );
+    // 拒绝只追加一条本地提示行；真实对话历史（非本地展示消息）不得被清空。
+    assert_eq!(
+        app.messages
+            .iter()
+            .filter(|m| !super::is_local_display_message(m))
+            .count(),
+        2,
+        "真实历史不得被清空"
+    );
+
+    // 收口事件撤掉标志后，/clear 恢复正常
+    app.handle_app_event(AppEvent::CompactionNotice("上下文已压缩".to_string()));
+    app.handle_tui_slash("/clear", &tx);
+    assert!(
+        app.messages.iter().all(super::is_local_display_message),
+        "压缩收口后 /clear 应正常生效"
+    );
+}
+
+/// `/new` 同口径：自动压缩收尾窗口里不得重置会话（否则迟到的
+/// `ManualCompactDone` 会把压缩结果灌进刚重置的空会话）。
+#[test]
+fn new_refuses_while_auto_compaction_inflight() {
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    app.messages = vec![
+        ChatMessage::user("旧问题"),
+        ChatMessage::assistant("旧答案"),
+    ];
+    app.session_id = Some("旧会话ID".to_string());
+    app.compaction_inflight = true;
+
+    app.handle_tui_slash("/new", &tx);
+    let last = app.messages.last().unwrap().content.as_text().to_string();
+    assert!(
+        last.contains("仍在生成/压缩中"),
+        "自动压缩在途时应拒绝 /new: {last}"
+    );
+    assert_eq!(
+        app.messages
+            .iter()
+            .filter(|m| !super::is_local_display_message(m))
+            .count(),
+        2,
+        "真实历史不得被重置"
+    );
+    assert_eq!(
+        app.session_id.as_deref(),
+        Some("旧会话ID"),
+        "会话 ID 不得被清掉"
+    );
+
+    app.handle_app_event(AppEvent::CompactionNotice("上下文已压缩".to_string()));
+    app.handle_tui_slash("/new", &tx);
+    assert!(
+        app.messages.iter().all(super::is_local_display_message),
+        "收口后 /new 应正常重置"
+    );
+    assert!(app.session_id.is_none(), "新会话不再挂旧 ID");
+}
+
+/// 防御性收口：`/clear`、`/new` 成功重置后，迟到的压缩收尾标志必须清零
+/// （`reset_conversation_state` 统一撤位，避免下一轮误判压缩在途）。
+#[test]
+fn reset_conversation_state_clears_compaction_inflight() {
+    let mut app = test_app();
+    app.compaction_inflight = true;
+    app.reset_conversation_state(false);
+    assert!(
+        !app.compaction_inflight,
+        "/clear 口径的重置必须撤掉自动压缩收尾标志"
+    );
+}
+
 /// 空输入时 Esc 先把排队的那条取回来，而不是直接退出编辑
 #[tokio::test]
 async fn steer_injects_queued_message_at_tool_boundary() {

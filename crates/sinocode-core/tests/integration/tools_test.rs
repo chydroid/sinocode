@@ -41,6 +41,7 @@ fn create_executor(working_dir: &std::path::Path) -> ToolExecutor {
         path_allowlist: Default::default(),
         runtime_overrides: Default::default(),
         current_tool_name: Default::default(),
+        tool_exec_inflight: Default::default(),
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         stdin_request_tx: None,
         file_fingerprints: Default::default(),

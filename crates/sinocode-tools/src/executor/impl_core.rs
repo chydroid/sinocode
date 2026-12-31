@@ -10,6 +10,60 @@ use super::*;
 /// 完成的轮询间隔普遍在 15 秒以上（实测发布任务为 16~20 秒）。
 const DOOM_LOOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// 工具执行槽位守卫（RAII）：进入时保存并覆写 `current_tool_name`，
+/// Drop 时（含正常返回 / 早退 / panic）把在飞计数减回；计数归零即清槽。
+///
+/// 修复 v1.0.709 B2：旧实现在 `execute_inner` 入口裸写 `current_tool_name`
+/// **从不还原**，执行器空闲后槽位残留上一个工具名——未授权路径直调
+/// `resolve_path`（undo/redo 快照等）会误命中 `runtime_overrides` 宽松分支。
+///
+/// 语义（首个进入者占有，末个退出者清零）：
+/// - 进入：槽位为空则写入本工具名（非空 = 已有并行/嵌套在飞，不覆盖——
+///   并行批次共享单槽位，谁先占有由并发顺序决定，无所谓，因为读端
+///   `resolve_path` 在 `tool_exec_inflight ≥ 2` 时一律走严格分支）。
+/// - 退出：在飞计数 -1，归零时把槽位清回 `None`。
+///
+/// 计数保证「清零时无任何在飞调用」：交错顺序（A 先入 B 后入、A 先出 B 后出等）
+/// 都不会残留上一批的工具名；panic 走 Drop 同样收口。
+struct CurrentToolGuard {
+    slot: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CurrentToolGuard {
+    fn enter(context: &crate::types::ToolContext, tool_name: &str) -> Self {
+        {
+            let mut ct = context
+                .current_tool_name
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if ct.is_none() {
+                *ct = Some(tool_name.to_string());
+            }
+        }
+        context
+            .tool_exec_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            slot: context.current_tool_name.clone(),
+            inflight: context.tool_exec_inflight.clone(),
+        }
+    }
+}
+
+impl Drop for CurrentToolGuard {
+    fn drop(&mut self) {
+        // 先减计数再清槽：只有计数归零（无任何在飞调用）才允许清空，
+        // 否则并行批次里先退出的守卫会抹掉仍属其他在飞调用的槽位。
+        let remaining = self
+            .inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if remaining == 1 {
+            *self.slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
 /// 计算工具结果的指纹，用于判断同一调用的重复执行是否产出了新信息。
 ///
 /// 只覆盖模型实际看到的内容（成功标记 + content/error），不包含耗时等
@@ -1079,14 +1133,10 @@ impl ToolExecutor {
         }
 
         // 设置当前正在执行的工具名（供 resolve_path 等内部函数检查授权）
-        {
-            let mut ct = self
-                .context
-                .current_tool_name
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            *ct = Some(tool_name.to_string());
-        }
+        // RAII 守卫：本函数内所有出口（return / ? / panic）都会把槽位还原为
+        // 进入前的值并减在飞计数（见 `CurrentToolGuard` 注释）。旧实现裸写不
+        // 还原，槽位粘滞导致未授权路径误走宽松分支、并行批次互相污染。
+        let _guard = CurrentToolGuard::enter(&self.context, tool_name);
 
         // 0.5. 运行时用户授权检查：用户在权限对话框中选择"允许"或"加入白名单"后，
         // 该工具名被加入 runtime_overrides 集合，跳过 Plan Mode、权限规则等检查

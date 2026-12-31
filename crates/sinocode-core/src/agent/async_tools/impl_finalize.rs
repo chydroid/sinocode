@@ -1243,8 +1243,19 @@ impl AgentLoop {
             if let Err(e) = self.handle_manual_compact().await {
                 warn!("ManualCompact 处理失败: {}", e);
             }
-            let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(&sid);
-            self.inject_soft_interrupts(interrupts);
+            // goal-round 续轮对用户插话让路（与 drain_steering_queue / 主循环
+            // 收尾兜底同口径）：用户输入优先于目标驱动。这里不消费队列，外层
+            // 驱动看到 pending_count > 0 会停止续轮，插话留给下一用户轮次注入。
+            // 若在此提前消费，pending_count 归零，外层不再让路，用户插话会在
+            // 受限的 goal-round 权威下被处理。
+            if self.goal_turn_authority == crate::agent::goal_lifecycle::GoalAuthority::GoalRound {
+                if crate::soft_interrupt::pending_count(&sid) > 0 {
+                    info!("goal-round 让路：用户插话留待下一用户轮次注入（G14 注入点）");
+                }
+            } else {
+                let interrupts = crate::soft_interrupt::take_post_tool_soft_interrupt(&sid);
+                self.inject_soft_interrupts(interrupts);
+            }
         }
     }
 

@@ -505,6 +505,7 @@ impl AppState {
             // v1.0.437：路径白名单（用户逐条确认，默认空）
             path_allowlist: Default::default(),
             current_tool_name: Default::default(),
+            tool_exec_inflight: Default::default(),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
             file_fingerprints: Default::default(),

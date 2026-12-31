@@ -1,3 +1,69 @@
+## [1.0.709] — 2027-01-01
+
+### 修复：v1.0.708 审计遗留的 5 个高/中优先级缺陷（B1–B5）
+
+基线 v1.0.708，逐条按 `文件:行号` 复核 `docs/bug-audit-2026-12-31.md` §3 登记项与
+前轮审计遗留，仅修确认是 bug 的项；每个接线点补了能证明调用发生的回归测试。
+
+- **B1 CLI `/compact` 降级分支不同步引擎**（`crates/sinocode-cli/src/slash/mod.rs`）：
+  LLM 摘要失败 / 未配置 provider 时降级 `compact_context()` 只裁宿主
+  `session.messages`，引擎内部仍是压缩前完整历史；下一轮 `run_turn` 成功后
+  宿主把引擎旧历史整体拷回，本地裁剪（含「[上下文摘要] 已压缩 N 条」标记）被
+  静默抹掉。两处降级分支各补 `agent_loop.set_messages(session.messages)` 同步，
+  回归测试 `repl::pump::tests::compact_fallback_syncs_agent_loop_history`。
+- **B2 执行器 `current_tool_name` 粘滞 + 并行污染**
+  （`crates/sinocode-tools/src/executor/impl_core.rs` / `format_helpers.rs` / `types.rs`）：
+  执行入口裸写槽位从不还原——执行器空闲后残留上一工具名，未授权路径直调
+  `resolve_path`（undo/redo 快照等）误命中 `runtime_overrides` 宽松分支（script
+  批准后 `grep_lines` 语义随趟数漂移的同类面）；并行批次共享单槽位互相污染。
+  改为 RAII `CurrentToolGuard`（首入占有、末退清零，panic 也收口）+ 新增
+  `tool_exec_inflight` 在飞计数，`resolve_path` 在飞 ≥2 时保守走严格分支
+  （宁误拒不越权）。回归测试 `b2_stale_tool_slot_cleared_after_execution` /
+  `b2_concurrent_inflight_forces_strict_resolve`；全部全字段 `ToolContext`
+  字面量与 `Default` impl 同步补字段。
+- **B3 TUI `/clear`、`/new` 漏拦自动压缩收尾窗口**
+  （`crates/sinocode-cli/src/tui/commands.rs`）：守卫只查
+  `is_generating || compact_inflight`，漏 `compaction_inflight`（自动压缩结束到
+  下一轮推理之间的窗口）；`/clear` 成功后迟到的 `ManualCompactDone` 整体替换
+  messages，把刚清掉的历史写回。两处守卫补 `compaction_inflight` 并与 `/resume`
+  口径对齐；`reset_conversation_state` 补撤位。回归测试
+  `clear/new_refuses_while_auto_compaction_inflight`、
+  `reset_conversation_state_clears_compaction_inflight`。
+- **B4 G14 工具后注入点缺 goal-round 让路守卫**
+  （`crates/sinocode-core/src/agent/async_tools/impl_finalize.rs`）：
+  `record_tool_result_effects` 无条件 `take_post_tool_soft_interrupt` 消费插话，
+  续轮中 `pending_count` 归零后外层驱动不再停止续轮，用户插话在受限的
+  goal-round 权威下被处理。与 `run_loop.rs` 三处守卫同口径：goal-round 只记
+  info 让路、不消费队列。回归测试
+  `agent::tests::part2::g14_injection_point_yields_during_goal_round`。
+- **B5 Linux 更新脚本 deb/rpm 分支误判成功**（`gui/src-tauri/src/update.rs`）：
+  `xdg-open` 后轮询 `[ -x "$cand" ]` 即算成功——已装旧版 deb/rpm 的机器
+  `/usr/bin/$EXE` 本就存在，第 1 秒误判并拉起旧版；success 标记只写
+  `install_dir`，装到 `~/.local/bin` 时新版进程读不到；120s 耗尽静默
+  `exit 0` 无 failed 标记。候选须 `-x` 且 ctime（`stat -c %Z`，用户态不可
+  回拨）不早于脚本启动时刻——不能用 mtime（dpkg/rpm 解包保留包内构建时间，
+  早于 pending 标记，会把刚装好的新版误判成旧版）；命中后在候选目录旁补写
+  success 标记；轮询耗尽写
+  `update_failed.json`（JSON 形状对齐 Windows 脚本，客户端
+  `update_failed_status()` 读原文展示原因）。回归测试
+  `update::tests::test_linux_install_sh_requires_fresh_binary_and_writes_markers`，
+  并做 WSL 端到端模拟（旧二进制不误拉起、替换后 6s 内识别并写双标记）。
+
+### 验证
+
+- `cargo clippy --workspace --all-targets --exclude sinocode-gui -- -D warnings`、
+  `cargo clippy -p sinocode-plugins --features extension-wasm --all-targets`、
+  `cargo test -p sinocode-tools --test mcp_conformance`、`cargo fmt --all -- --check`、
+  `cargo metadata --locked --format-version 1`：全绿。
+- `cargo test --workspace --exclude sinocode-gui --no-fail-fast` 全绿；
+  `pwsh ./scripts/check-wiring.ps1` 247 接线契约 + 16 发布链契约 + 零引用基线全过；
+  `pwsh ./scripts/preflight.ps1` 12 项全绿（含 WSL Ubuntu Linux cfg clippy）；
+  `cd gui && npm run typecheck && npm run test`（967 通过 / 1 跳过）、
+  `npm run test:e2e`（15 通过）全绿。
+- GUI Rust 侧（`update.rs` 测试、`state.rs` 字段）本机缺 GNU `windres` 无法编译，
+  由 CI Windows job 覆盖（本机 preflight 一贯排除 sinocode-gui 的既有口径）；
+  B5 脚本断言另以独立 rustc 抽函数跑过全通过。
+
 ## [1.0.708] — 2026-12-31
 
 ### 修复：全项目缺陷审计（19 个确认缺陷）

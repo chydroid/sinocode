@@ -1228,23 +1228,44 @@ case "{pkg_path}" in
     ;;
   *.deb|*.rpm)
     # 交给系统软件中心/自带安装器，走"正常图形化安装"
+    # 更新启动时刻（秒）：作为「二进制是否被本次安装替换」的 ctime 基准。
+    START_TS=$(date +%s)
     xdg-open "{pkg_path}" 2>/dev/null
 
     # 软件中心为异步安装，轮询常见安装产物路径（最多等 120s），就绪后自动启动新版
+    # v1.0.709 B5：「可执行文件存在」不等于「本次装成功」——本机若已装旧版
+    # deb/rpm，`/usr/bin/$EXE` 本来就存在，第 1 秒轮询就误判成功并拉起**旧版**。
+    # 追加 ctime 判据：候选二进制必须是本次安装刚替换的（inode 变更时间 ≥
+    # START_TS）。不能用 mtime——dpkg/rpm 解包保留包内 mtime（构建时间，通常
+    # 早于 pending 标记），拿 mtime 对比 pending 会把「刚装好的新版」误判成旧版。
+    PENDING="{install_dir}/update_pending.json"
     tries=0
     while [ $tries -lt 120 ]; do
       # Tauri deb/rpm 默认安装到 /usr/bin 下的可执行文件；兼容 ~/.local/bin 与 /opt 目录
       for cand in /usr/bin/$EXE "$HOME/.local/bin/$EXE" /opt/*/$EXE; do
         if [ -x "$cand" ]; then
-          "$cand" &
-          echo "{version}" > "{install_dir}/update_success.json"
-          rm -f "{install_dir}/update_pending.json"
-          exit 0
+          # ctime 由内核在替换/写入时刷新，用户态无法回拨：历史遗留的旧版
+          # ctime 早于 START_TS，只有本次安装刚替换的二进制才满足。
+          cand_ctime=$(stat -c %Z "$cand" 2>/dev/null || echo 0)
+          if [ "$cand_ctime" -ge "$START_TS" ]; then
+            "$cand" &
+            # 成功标记写两处：`install_dir`（旧进程 pending 逻辑读的位置）与
+            # 候选目录旁（新版进程 `update_success_status()` 读的是**自己**的
+            # 安装目录，装到 `~/.local/bin` 时与 install_dir 不同，只写前者读不到
+            echo "{version}" > "{install_dir}/update_success.json"
+            echo "{version}" > "$(dirname "$cand")/update_success.json" 2>/dev/null
+            rm -f "$PENDING"
+            exit 0
+          fi
         fi
       done
       tries=$((tries+1))
       sleep 1
     done
+    # 轮询耗尽：安装器未在时限内刷新二进制。显式写失败标记（JSON 形状对齐
+    # Windows 脚本，客户端 `update_failed_status()` 读原文展示原因），随后的
+    # 脚本尾部 `rm -f pending` 会清掉 pending，避免 App 永久卡在「更新在途」。
+    echo '{{"version":"{version}","exit_code":-3,"reason":"install timeout (120s)"}}' > "{install_dir}/update_failed.json" 2>/dev/null
     ;;
   *)
     echo "[Update] Unknown package: {pkg_path}" >&2
@@ -1624,6 +1645,53 @@ mod tests {
         assert!(script.contains("AFTER"));
     }
 
+    /// B5 回归（Linux deb/rpm 引导脚本）：「二进制存在」≠「本次装成功」。
+    /// 已装旧版的机器 `/usr/bin/$EXE` 本就存在，旧脚本第 1 秒就误判成功
+    /// 并拉起**旧版**；成功标记只写 install_dir（装到 ~/.local/bin 时新版
+    /// 进程读不到）；轮询耗尽静默 exit 0 且无失败标记。
+    #[test]
+    fn test_linux_install_sh_requires_fresh_binary_and_writes_markers() {
+        let script = linux_install_sh(&sample_pending(), "SinoCode");
+
+        // 成功判据必须叠加 ctime 新鲜度（不能用 mtime：dpkg/rpm 解包保留包内
+        // 构建时间 mtime，比 pending 标记旧，会把刚装好的新版误拒）。
+        assert!(
+            script.contains(r#"stat -c %Z "$cand""#),
+            "deb/rpm 分支必须取候选二进制的 ctime, got:\n{script}"
+        );
+        assert!(
+            script.contains(r#"[ "$cand_ctime" -ge "$START_TS" ]"#),
+            "候选 ctime 必须不早于脚本启动时刻才判本次安装成功, got:\n{script}"
+        );
+        assert!(
+            !script.contains(r#"-nt "$cand""#),
+            "不得用 mtime（-nt 对 pending）判新鲜度：deb/rpm 解包保留构建时间 mtime"
+        );
+        // 旧实现的「可执行即成功」短路判据不得复活
+        assert!(
+            !script.contains(r#"[ -x "$cand" ] &&"#),
+            "不得退回到仅凭可执行文件存在判定成功"
+        );
+
+        // 成功标记除 install_dir 外必须补写候选目录旁（新版进程读的是
+        // 自己的安装目录，装到 ~/.local/bin 时与 install_dir 不同）
+        assert!(
+            script.contains(r#""$(dirname "$cand")/update_success.json""#),
+            "success 标记必须邻接候选二进制补写, got:\n{script}"
+        );
+
+        // 轮询耗尽必须写失败标记（JSON 形状对齐 Windows，客户端读原文）
+        assert!(
+            script.contains(r#""reason":"install timeout (120s)"#),
+            "超时分支必须写 update_failed.json 原因, got:\n{script}"
+        );
+        // sample_pending 的 install_dir 固定为 "D:\Program Files\SinoCode"，
+        // 格式化后失败标记路径应原样出现
+        assert!(
+            script.contains(r#"D:\Program Files\SinoCode/update_failed.json"#),
+            "失败标记必须写进 install_dir, got:\n{script}"
+        );
+    }
     #[test]
     fn test_effective_current_version_falls_back_when_empty() {
         assert_eq!(effective_current_version("1.0.600"), "1.0.600");

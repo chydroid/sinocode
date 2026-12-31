@@ -9744,6 +9744,89 @@ async fn goal_round_driver_yields_to_pending_user_steering() {
     crate::soft_interrupt::clear_session(session_id);
 }
 
+/// B4 回归：G14 工具后注入点（`record_tool_result_effects`）在 goal-round
+/// 续轮必须对用户插话让路，不得提前消费队列。
+///
+/// 旧实现无条件 `take_post_tool_soft_interrupt + inject_soft_interrupts`：
+/// 续轮中插话被消费后 `pending_count` 归零，外层驱动（run_loop 的 goal-round
+/// 收尾检查）不再停止续轮，用户插话会在受限的 goal-round 权威下被处理。
+/// 修复后 G14 注入点与 `drain_steering_queue` / 收尾兜底同口径：goal-round
+/// 只记日志让路，插话留给下一真实用户轮（权威恢复 DirectHuman）消费。
+#[tokio::test]
+async fn g14_injection_point_yields_during_goal_round() {
+    let session_id = "g14-goal-round-yield";
+    let mut agent = create_test_agent(MockProvider::new());
+    let _event_rx = agent.subscribe().unwrap();
+    agent.set_session_id(session_id.to_string());
+    crate::soft_interrupt::queue_soft_interrupt(
+        session_id,
+        "补充要求：优先处理登录模块".to_string(),
+        false,
+        crate::soft_interrupt::SoftInterruptSource::UserMessage,
+    );
+
+    let tc = ToolCall {
+        id: "call-g14".to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: "run_command".to_string(),
+            arguments: "{}".to_string(),
+        },
+    };
+    let messages_before = agent.messages.len();
+
+    // goal-round 续轮：G14 安全点不得消费插话队列
+    agent.goal_turn_authority = crate::agent::goal_lifecycle::GoalAuthority::GoalRound;
+    agent
+        .record_tool_result_effects(
+            &tc,
+            "run_command",
+            &serde_json::json!({}),
+            true,
+            false,
+            "ok",
+            0,
+        )
+        .await;
+    assert_eq!(
+        crate::soft_interrupt::pending_count(session_id),
+        1,
+        "goal-round 期间 G14 注入点不得消费插话队列"
+    );
+    assert_eq!(
+        agent.messages.len(),
+        messages_before,
+        "goal-round 不得注入用户插话消息"
+    );
+
+    // 下一真实用户轮权威恢复 DirectHuman 后，G14 注入点正常消费插话
+    agent.goal_turn_authority = crate::agent::goal_lifecycle::GoalAuthority::DirectHuman;
+    agent
+        .record_tool_result_effects(
+            &tc,
+            "run_command",
+            &serde_json::json!({}),
+            true,
+            false,
+            "ok",
+            0,
+        )
+        .await;
+    assert_eq!(
+        crate::soft_interrupt::pending_count(session_id),
+        0,
+        "权威恢复 DirectHuman 后 G14 注入点必须消费插话"
+    );
+    assert!(
+        agent
+            .messages
+            .iter()
+            .any(|m| m.content.as_text().contains("补充要求：优先处理登录模块")),
+        "插话必须被注入 messages"
+    );
+    crate::soft_interrupt::clear_session(session_id);
+}
+
 fn schedule_test_agent() -> (AgentLoop, crate::scheduler::SharedTaskScheduler) {
     let mut agent = create_test_agent(MockProvider::new());
     let scheduler: crate::scheduler::SharedTaskScheduler =

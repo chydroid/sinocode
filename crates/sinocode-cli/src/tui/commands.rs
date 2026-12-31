@@ -448,8 +448,10 @@ impl App {
         // 生成中清空会被后台任务收尾的 MessagesSynced 整体换回旧历史，
         // 让用户误以为清空失败；此时明确拒绝，等本轮收口再清。
         // 空闲态压缩在途同理：`ManualCompactDone` 回投会整体替换 messages，
-        // 把「已清空」重新写回压缩结果。
-        if self.is_generating || self.compact_inflight {
+        // 把「已清空」重新写回压缩结果。`compaction_inflight`（自动压缩收尾
+        // 窗口、或手动摘要进行中）与 /resume 守卫同口径：迟到的压缩收口事件
+        // 同样会整体替换 messages，必须在守卫里拦住。
+        if self.is_generating || self.compact_inflight || self.compaction_inflight {
             self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /clear。");
             return;
         }
@@ -458,7 +460,9 @@ impl App {
     }
 
     fn cmd_new(&mut self) {
-        if self.is_generating || self.compact_inflight {
+        // 与 /clear 同口径：压缩在途（含自动压缩收尾窗口 `compaction_inflight`）
+        // 时迟到的压缩收口事件会整体替换 messages，把刚重置的新会话冲掉。
+        if self.is_generating || self.compact_inflight || self.compaction_inflight {
             self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /new。");
             return;
         }
@@ -543,6 +547,10 @@ impl App {
         // 会话已重置：在途压缩结果不再适用于当前会话，标记一并清零
         // （否则若后台任务因故未回投事件，App 会永久卡在「压缩中」）。
         self.compact_inflight = false;
+        // 自动压缩收尾窗口（自动压缩结束到下一轮推理之间）也一并撤掉：
+        // 会话已重置，迟到的压缩提示不再属于当前会话。与 /clear、/new 守卫
+        // 的 `compaction_inflight` 口径保持一致。
+        self.compaction_inflight = false;
     }
 
     fn cmd_save(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {

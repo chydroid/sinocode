@@ -987,4 +987,82 @@ mod tests {
         assert_eq!(ambient::get_session(&id).unwrap().stats.cycles_completed, 2);
         ambient::remove_session(&id);
     }
+
+    /// B1 回归（v1.0.709）：`/compact` 未配置 provider 降级本地裁剪后，
+    /// 引擎历史必须与宿主 `session.messages` 同步。旧实现只裁宿主侧，
+    /// 下一轮 `run_turn` 成功后宿主会把引擎旧历史整体拷回，本地裁剪
+    /// （含「[上下文摘要] 已压缩 N 条」标记）被静默抹掉。
+    #[tokio::test]
+    async fn compact_fallback_syncs_agent_loop_history() {
+        use sinocode_models::error::ModelResult;
+        use sinocode_models::provider::{ModelProvider, ProviderConfig, ProviderType};
+        use sinocode_models::types::{ChatRequest, ChatResponse};
+
+        /// 永不成功的假 provider：只用于挂进 AgentLoop，`/compact` 的
+        /// 无-provider 分支根本不会调它（调用到即测试失守）。
+        struct CompactMockProvider(ProviderConfig);
+        #[async_trait::async_trait]
+        impl ModelProvider for CompactMockProvider {
+            async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
+                Err(sinocode_models::error::ModelError::ApiError(
+                    "mock: 不应被调用".into(),
+                ))
+            }
+            fn provider_type(&self) -> ProviderType {
+                ProviderType::OpenAI
+            }
+            fn config(&self) -> &ProviderConfig {
+                &self.0
+            }
+        }
+
+        let mut session = offline_session("compact-sync").await;
+        // offline 会话没配 provider，ReplSession::new 建不出引擎；手动挂上，
+        // 模拟「引擎已装配但本会话压缩路径查不到可用 provider」。
+        let executor = session.executor.clone();
+        session.agent_loop = Some(AgentLoop::new(
+            AgentLoopConfig::default(),
+            Arc::new(CompactMockProvider(ProviderConfig::openai("mock-key"))),
+            executor,
+        ));
+        for i in 0..10 {
+            session
+                .messages
+                .push(sinocode_models::types::ChatMessage::user(format!(
+                    "问题 {i}"
+                )));
+        }
+
+        // 空 router → /compact 走「未配置模型提供商」本地裁剪分支
+        crate::slash::handle_slash_command("/compact", &mut session).await;
+
+        assert!(
+            session
+                .messages
+                .iter()
+                .any(|m| m.content.as_text().contains("[上下文摘要] 已压缩")),
+            "本地裁剪必须留下「[上下文摘要]」标记: {:?}",
+            session.messages
+        );
+        assert!(
+            session.messages.len() < 10,
+            "裁剪后宿主历史必须缩短，实际 {} 条",
+            session.messages.len()
+        );
+        let engine = session.agent_loop.as_ref().expect("引擎句柄仍在");
+        // ChatMessage 未实现 PartialEq，逐条比 role + 正文文本
+        let engine_msgs = engine.messages();
+        assert_eq!(
+            engine_msgs.len(),
+            session.messages.len(),
+            "引擎与宿主历史条数必须一致"
+        );
+        assert!(
+            engine_msgs
+                .iter()
+                .zip(session.messages.iter())
+                .all(|(e, h)| e.role == h.role && e.content.as_text() == h.content.as_text()),
+            "本地裁剪后引擎历史必须与宿主侧逐条一致（旧实现不同步，下一轮会被压缩前的旧历史整体覆盖）"
+        );
+    }
 }

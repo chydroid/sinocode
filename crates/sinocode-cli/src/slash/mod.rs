@@ -916,12 +916,25 @@ pub(crate) async fn handle_slash_command(cmd: &str, session: &mut ReplSession) -
                                 session.messages = msgs; // 还原，避免丢历史
                                 println!("LLM 摘要压缩失败: {}，降级为本地裁剪", e);
                                 session.compact_context();
+                                // 与成功分支同口径：本地裁剪只动了宿主侧
+                                // `session.messages`，引擎内部仍是压缩前的完整历史。
+                                // 不同步则下一轮 run_turn 成功后会用引擎旧历史整体
+                                // 覆盖 `session.messages`，把本地裁剪（含「[上下文摘要]
+                                // 已压缩 N 条」标记）静默抹掉。
+                                if let Some(ref mut al) = session.agent_loop {
+                                    al.set_messages(session.messages.clone());
+                                }
                             }
                         }
                     }
                     None => {
                         println!("未配置模型提供商，降级为本地裁剪压缩");
                         session.compact_context();
+                        // 同上：本地裁剪后必须同步引擎历史，否则下一轮引擎
+                        // 会用压缩前的旧历史覆盖宿主侧裁剪结果。
+                        if let Some(ref mut al) = session.agent_loop {
+                            al.set_messages(session.messages.clone());
+                        }
                     }
                 }
             }

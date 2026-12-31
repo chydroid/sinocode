@@ -544,6 +544,15 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
 
     // 运行时用户授权覆盖：仅当"当前正在执行的工具"被用户明确授权时，
     // 才跳过路径安全检查。避免集合非空时全局绕过的安全隐患。
+    //
+    // v1.0.709 B2：在飞计数 ≥2 时保守降级——此时 `current_tool_name` 单槽位
+    // 可能属于**另一个并行执行的**工具（或嵌套调用残留），命中
+    // `runtime_overrides` 无法证明是「当前这个工具」被授权，必须走严格
+    // 分支（宁误拒不越权）。单条在飞时槽位可信，保持原宽松语义。
+    let in_flight = context
+        .tool_exec_inflight
+        .load(std::sync::atomic::Ordering::Acquire);
+    let single_tool_in_flight = in_flight <= 1;
     let current_tool = context
         .current_tool_name
         .read()
@@ -558,7 +567,8 @@ pub(crate) fn resolve_path(file_path: &str, context: &ToolContext) -> ToolResult
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(name)
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && single_tool_in_flight;
     if is_current_tool_approved {
         // 已授权工具仍保留路径遍历和受保护文件检查，防止安全绕过
         let path = Path::new(file_path);

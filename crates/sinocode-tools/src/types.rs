@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -1508,6 +1508,16 @@ pub struct ToolContext {
     #[serde(skip)]
     pub current_tool_name: Arc<RwLock<Option<String>>>,
 
+    /// 在飞工具执行计数（v1.0.709 B2：execute_inner 入口 +1、RAII 守卫 Drop -1）。
+    ///
+    /// `current_tool_name` 是**单槽位**：并行批次（execute_concurrent /
+    /// execute_batch 并行路径）与脚本嵌套调用共享同一个槽位、互相污染。
+    /// 读端（`resolve_path`）发现在飞 ≥2 时槽位值可能属于**别的**工具，
+    /// 保守走严格分支：宁误拒不越权。单条在飞时槽位可信，授权工具
+    /// 仍走宽松分支。
+    #[serde(skip)]
+    pub tool_exec_inflight: Arc<AtomicUsize>,
+
     /// 取消令牌（与 AgentLoop.cancellation_token 共享内部状态）
     ///
     /// M6 修复：工具执行期间可通过 `is_cancelled()` 检查或纳入 `tokio::select!`
@@ -1613,6 +1623,7 @@ impl Default for ToolContext {
             runtime_overrides: Arc::new(RwLock::new(HashSet::new())),
             path_allowlist: Arc::new(RwLock::new(Vec::new())),
             current_tool_name: Arc::new(RwLock::new(None)),
+            tool_exec_inflight: Arc::new(AtomicUsize::new(0)),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             stdin_request_tx: None,
             file_fingerprints: Arc::new(Mutex::new(HashMap::new())),
