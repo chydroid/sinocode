@@ -163,6 +163,11 @@ pub struct RpcSession {
     pub busy: Arc<AtomicBool>,
     /// 当前 turn 的 abort 句柄（abort 命令消费）
     pub current_turn: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    /// 当前 turn 的代次：与 `current_cancel`/`current_turn` 成对写入，
+    /// 防止旧 turn 尾部清理新 turn 的取消令牌或补发响应
+    pub current_turn_gen: Arc<AtomicU64>,
+    /// 当前 turn 的 prompt 请求 id（abort 补发响应时取用并清空，防重复）
+    pub current_prompt_id: Arc<Mutex<Option<Option<String>>>>,
     /// 当前 turn 的取消令牌（只 cancel 本轮的 child token；
     /// 直接 cancel 根令牌会让之后的 child_token 一出生即被取消）
     pub current_cancel: Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>,
@@ -184,6 +189,8 @@ impl RpcSession {
             state: Arc::new(Mutex::new(TurnState::default())),
             busy: Arc::new(AtomicBool::new(false)),
             current_turn: Arc::new(Mutex::new(None)),
+            current_turn_gen: Arc::new(AtomicU64::new(0)),
+            current_prompt_id: Arc::new(Mutex::new(None)),
             current_cancel: Arc::new(Mutex::new(None)),
             client_approval: Arc::new(AtomicBool::new(false)),
             approval_timeout_ms: Arc::new(AtomicU64::new(DEFAULT_CLIENT_APPROVAL_TIMEOUT_MS)),
@@ -491,9 +498,15 @@ impl RpcSession {
         let state = self.state.clone();
         let busy = self.busy.clone();
         let current_cancel = self.current_cancel.clone();
+        let current_turn_gen = self.current_turn_gen.clone();
+        let current_prompt_id = self.current_prompt_id.clone();
         let out = out.clone();
         let id_owned = id.map(|s| s.to_string());
+        // 代次在登记 current_cancel 之前分配：abort 时推进代次，
+        // 使旧 turn 尾部不再发响应，避免与 abort 补发重复。
+        let turn_gen = self.current_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         *self.current_cancel.lock().await = Some(cancel.clone());
+        *self.current_prompt_id.lock().await = Some(id_owned.clone());
         // #7 opt-in：开启客户端审批时本轮才注入裁决器；默认 None 保持自动批准
         let client_approval = self
             .client_approval
@@ -524,25 +537,40 @@ impl RpcSession {
             )
             .await;
             *state.lock().await = local_state;
-            busy.store(false, Ordering::SeqCst);
-            *current_cancel.lock().await = None;
-            let _ = out.send(response(
-                id_owned.as_deref(),
-                "prompt",
-                outcome.success,
-                Some(serde_json::json!({
-                    "output": outcome.output,
-                    "aborted": outcome.aborted,
-                })),
-            ));
+            // 仅当代次仍是本 turn 时才复位 busy / 清理取消令牌 / 发响应；
+            // 已被 abort 且开启新 turn 的旧任务不得触碰新 turn 状态。
+            if current_turn_gen
+                .compare_exchange(turn_gen, turn_gen + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                busy.store(false, Ordering::SeqCst);
+                *current_cancel.lock().await = None;
+                // 取走 prompt id：abort 已消费时这里拿不到，不会重复响应
+                let _ = current_prompt_id.lock().await.take();
+                let _ = out.send(response(
+                    id_owned.as_deref(),
+                    "prompt",
+                    outcome.success,
+                    Some(serde_json::json!({
+                        "output": outcome.output,
+                        "aborted": outcome.aborted,
+                    })),
+                ));
+            }
         });
-        *self.current_turn.lock().await = Some(handle.abort_handle());
+        // abort 已消费本 turn 时不再写回句柄，避免悬空句柄被后续 abort 使用
+        if self.current_turn_gen.load(Ordering::SeqCst) == turn_gen {
+            *self.current_turn.lock().await = Some(handle.abort_handle());
+        }
     }
 
     /// abort：取消令牌 + tokio abort 双通道
     async fn handle_abort(&self, id: Option<&str>, out: &mpsc::UnboundedSender<RpcOutbound>) {
         let running = self.busy.load(Ordering::SeqCst);
         if running {
+            // 代次推进：本 turn 已由 abort 收尾，旧任务尾部（即使未被
+            // tokio abort 及时杀死）不得发响应或清理新 turn 的取消令牌。
+            let _ = self.current_turn_gen.fetch_add(1, Ordering::SeqCst);
             // 只取消本轮 child token。cancel 根令牌会把后续 child_token
             // 也永久置为已取消，导致 abort 之后所有 prompt 一启动就中止。
             if let Some(token) = self.current_cancel.lock().await.take() {
@@ -554,6 +582,21 @@ impl RpcSession {
             // 任务体被 abort 杀死时体内的 busy 复位不会执行——
             // abort 主动杀，复位也由 abort 承担
             self.busy.store(false, Ordering::SeqCst);
+            // 请求-响应 id 契约：带 id 的 prompt 必须收到对应的 response；
+            // turn 任务被 tokio abort 杀死后不会发响应，由此处补发一次。
+            // 与正常 prompt 响应同形状，data.aborted=true 标明取消。
+            // take() 保证 abort 与 turn 任务至多有一方补发该响应。
+            if let Some(prompt_id) = self.current_prompt_id.lock().await.take() {
+                let _ = out.send(response(
+                    prompt_id.as_deref(),
+                    "prompt",
+                    false,
+                    Some(serde_json::json!({
+                        "output": "",
+                        "aborted": true,
+                    })),
+                ));
+            }
         }
         let _ = out.send(response(
             id,
@@ -947,6 +990,83 @@ mod tests {
             !session.busy.load(Ordering::SeqCst),
             "abort 后 busy 必须复位"
         );
+        // 请求-响应 id 契约：被中止的带 id prompt 必须恰好收到一条
+        // command=prompt 的响应，且带回原 id 与 aborted=true；
+        // 不能因 turn 任务被 tokio abort 杀死而永远无响应，也不能重复响应。
+        let prompt_resps: Vec<_> = items
+            .iter()
+            .filter(|o| matches!(o, RpcOutbound::Response { command, .. } if command == "prompt"))
+            .collect();
+        assert_eq!(prompt_resps.len(), 1, "abort 后 prompt 响应应恰好一条");
+        match prompt_resps[0] {
+            RpcOutbound::Response {
+                id, success, data, ..
+            } => {
+                assert_eq!(id.as_deref(), Some("1"));
+                assert!(!success);
+                assert_eq!(data.as_ref().unwrap()["aborted"], true);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_response_is_sent_once_and_does_not_leave_stale_cancel() {
+        let session = session_with(vec![ScriptedStep::Hang, ScriptedStep::Hang]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        session
+            .handle_line(r#"{"type":"prompt","id":"p1","message":"第一轮"}"#, &tx)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = drain(&mut rx).await;
+
+        // 第一次 abort：补发 p1 的 prompt 响应（aborted=true）
+        session
+            .handle_line(r#"{"type":"abort","id":"a1"}"#, &tx)
+            .await;
+        let items = drain(&mut rx).await;
+        let p1_resps: Vec<_> = items
+            .iter()
+            .filter(|o| {
+                matches!(o, RpcOutbound::Response { id: Some(i), command, .. } if command == "prompt" && i == "p1")
+            })
+            .collect();
+        assert_eq!(p1_resps.len(), 1, "p1 应恰好收到一次 prompt 响应");
+        let resp: serde_json::Value =
+            serde_json::from_str(&p1_resps[0].to_jsonl().unwrap()).unwrap();
+        assert_eq!(resp["type"], "response");
+        assert_eq!(resp["id"], "p1");
+        assert_eq!(resp["command"], "prompt");
+        assert_eq!(resp["success"], false);
+        assert_eq!(resp["data"]["aborted"], true);
+        assert_eq!(resp["data"]["output"], "");
+
+        // 立即发起新 turn：旧 turn 尾部不得清掉新 turn 的 current_cancel
+        session
+            .handle_line(r#"{"type":"prompt","id":"p2","message":"第二轮"}"#, &tx)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            session.current_cancel.lock().await.is_some(),
+            "新 turn 的取消令牌应仍在"
+        );
+        assert!(session.busy.load(Ordering::SeqCst), "新 turn 应处于 busy");
+        session
+            .handle_line(r#"{"type":"abort","id":"a2"}"#, &tx)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let items = drain(&mut rx).await;
+        let prompt_resps: Vec<_> = items
+            .iter()
+            .filter(|o| matches!(o, RpcOutbound::Response { command, .. } if command == "prompt"))
+            .collect();
+        assert_eq!(prompt_resps.len(), 1, "p2 应恰好收到一次 prompt 响应");
+        assert!(matches!(
+            prompt_resps[0],
+            RpcOutbound::Response { id: Some(i), .. } if i == "p2"
+        ));
+        assert!(!session.busy.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

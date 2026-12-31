@@ -692,6 +692,10 @@ pub(super) fn truncate_with_error_priority(content: &str, max_chars: usize) -> O
         selected_ranges.push((start, end));
     }
 
+    // 为截断标记预留预算，避免最终输出超过 max_chars
+    const MARKER_BUDGET: usize = 96;
+    let effective_max = max_chars.saturating_sub(MARKER_BUDGET);
+
     // 计算选中内容的总字节大小
     let mut selected_content = String::new();
     for &(start, end) in &selected_ranges {
@@ -702,12 +706,12 @@ pub(super) fn truncate_with_error_priority(content: &str, max_chars: usize) -> O
     }
 
     // 如果关键行内容已超预算，回退到头尾截断
-    if selected_content.len() > max_chars {
+    if selected_content.len() > effective_max {
         return None;
     }
 
     // 剩余预算用于头部和尾部
-    let remaining_budget = max_chars.saturating_sub(selected_content.len());
+    let remaining_budget = effective_max.saturating_sub(selected_content.len());
     let head_budget = (remaining_budget as f64 * 0.5) as usize;
     let tail_budget = remaining_budget.saturating_sub(head_budget);
 
@@ -728,6 +732,7 @@ pub(super) fn truncate_with_error_priority(content: &str, max_chars: usize) -> O
         }
         if head_size > 0 {
             let mut written = 0usize;
+            let mut written_lines = 0usize;
             for line in &lines[..head_end] {
                 if written + line.len() + 1 > head_size {
                     break;
@@ -735,8 +740,13 @@ pub(super) fn truncate_with_error_priority(content: &str, max_chars: usize) -> O
                 result.push_str(line);
                 result.push('\n');
                 written += line.len() + 1;
+                written_lines += 1;
             }
-            truncated_chars += head_size;
+            // 只统计未写出的行数，不能把保留的头部计成“已截断”
+            truncated_chars += lines[written_lines..head_end]
+                .iter()
+                .map(|l| l.len() + 1)
+                .sum::<usize>();
         }
     }
 
@@ -785,6 +795,8 @@ pub(super) fn truncate_with_error_priority(content: &str, max_chars: usize) -> O
             }
             let total_tail_bytes: usize = tail_lines.iter().map(|l| l.len() + 1).sum();
             truncated_chars += total_tail_bytes - tail_size;
+        } else {
+            truncated_chars += tail_lines.iter().map(|l| l.len() + 1).sum::<usize>();
         }
     }
 
@@ -1361,6 +1373,33 @@ mod keyword_matcher_tests {
                 "大小写不敏感匹配结果漂移: {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn error_priority_respects_max_bytes() {
+        // 9 行错误行（每行约 30 字节）+ 50 行普通行
+        let mut content = String::new();
+        for i in 0..9 {
+            content.push_str(&format!(
+                "ERROR: important failure line {i:02} padding padding\n"
+            ));
+        }
+        for i in 0..50 {
+            content.push_str(&format!(
+                "normal noise line {i:02} padding padding padding\n"
+            ));
+        }
+        let max_chars = 1200;
+        let out = super::truncate_with_error_priority(&content, max_chars)
+            .expect("应产生错误优先截断结果");
+        assert!(
+            out.len() <= max_chars,
+            "输出 {} 字节超过上限 {} 字节",
+            out.len(),
+            max_chars
+        );
+        assert!(out.contains("ERROR: important failure line 00"));
+        assert!(out.contains("total truncated"), "应保留截断统计标记: {out}");
     }
 
     #[test]

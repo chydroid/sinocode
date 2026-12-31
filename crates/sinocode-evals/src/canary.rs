@@ -74,13 +74,17 @@ impl CanaryReport {
 
 /// 从评测报告判定 canary 是否通过。
 ///
-/// 失败原因按「运行级错误 → 失败断言 → 兜底」三级取值：运行级错误（脚本耗尽、
+/// 失败原因按「运行级错误 → 致命原因 → 失败断言 → 兜底」取值：运行级错误（脚本耗尽、
 /// panic、超时）才是最常见的 canary 失败形态，只说「断言失败」会掩盖真正原因。
+/// `capture_fatal_reason` 命中时 `score=None`（unscored）但 `success` 仍可能为 true，
+/// canary 不得把它当成通过。
 pub fn evaluate(report: &EvalReport) -> CanaryReport {
     let mut failures = Vec::new();
     let mut passed = 0usize;
     for case in &report.cases {
-        if case.success {
+        // capture_fatal_reason（如训练样本非法、轨迹读取失败）会把 score 置为 None
+        // 并把原因写入 error，但 success 仍为 true；这类 rollout 必须判为失败。
+        if case.success && case.score.is_some() {
             passed += 1;
             continue;
         }
@@ -88,6 +92,8 @@ pub fn evaluate(report: &EvalReport) -> CanaryReport {
             err.to_string()
         } else if let Some(check) = case.checks.iter().find(|c| !c.passed) {
             format!("断言 {} 失败（{}）", check.name, check.detail)
+        } else if case.score.is_none() {
+            "未评分（score=None）".to_string()
         } else {
             "未通过（无错误信息、无失败断言）".to_string()
         };
@@ -143,6 +149,39 @@ mod tests {
         assert!(canary.is_ok());
         assert_eq!(canary.passed, 1);
         assert!(canary.summary().contains("全部通过"));
+    }
+
+    #[test]
+    fn fatal_reason_with_success_true_is_failure() {
+        // capture_fatal_reason 命中时 runner.rs 保持 success=true、score=None，
+        // 并把致命原因写进 error；canary 只看 success 会误报通过。
+        let mut case = outcome(
+            "a",
+            true,
+            Some("第 1 轮训练样本非法（该 rollout 降为未评分）"),
+            None,
+        );
+        case.score = None;
+        let report = EvalReport::from_outcomes(vec![case]);
+        let canary = evaluate(&report);
+        assert!(!canary.is_ok());
+        assert_eq!(canary.passed, 0);
+        assert_eq!(canary.failures.len(), 1);
+        assert_eq!(
+            canary.failures[0].reason,
+            "第 1 轮训练样本非法（该 rollout 降为未评分）"
+        );
+        assert!(canary.summary().contains("训练样本非法"));
+    }
+
+    #[test]
+    fn unscored_success_without_error_is_failure() {
+        let mut case = outcome("a", true, None, None);
+        case.score = None;
+        let report = EvalReport::from_outcomes(vec![case]);
+        let canary = evaluate(&report);
+        assert!(!canary.is_ok());
+        assert_eq!(canary.failures[0].reason, "未评分（score=None）");
     }
 
     #[test]

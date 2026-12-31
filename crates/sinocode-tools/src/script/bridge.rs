@@ -725,7 +725,18 @@ impl ScriptTools {
                 rhai::Position::NONE,
             ))
         })?;
-        Ok(g.get(i.max(0) as usize).map(|(ok, _)| *ok).unwrap_or(false))
+        // 与 result/result_json 同口径：第一轮结果未就绪时软失败返回 false，
+        // 就绪后负索引或越界必须明确报错，不静默钳到 0。
+        if g.is_empty() {
+            return Ok(false);
+        }
+        match usize::try_from(i).ok().and_then(|idx| g.get(idx)) {
+            Some((ok, _)) => Ok(*ok),
+            None => Err(Box::new(rhai::EvalAltResult::ErrorRuntime(
+                format!("tools.ok({}) 索引越界（共 {} 个结果）", i, g.len()).into(),
+                rhai::Position::NONE,
+            ))),
+        }
     }
 
     /// 脚本内读取第 i 个结果的**结构化视图**

@@ -215,7 +215,7 @@ pub struct ResourceInfo {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "mimeType")]
     pub mime_type: Option<String>,
 }
 
@@ -299,7 +299,7 @@ fn cursor_params(cursor: Option<&str>) -> serde_json::Value {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceContent {
     pub uri: String,
-    #[serde(default)]
+    #[serde(default, alias = "mimeType")]
     pub mime_type: Option<String>,
     pub text: Option<String>,
     pub blob: Option<String>, // base64 编码
@@ -347,7 +347,11 @@ pub enum PromptMessageContent {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image")]
-    Image { data: String, mime_type: String },
+    Image {
+        data: String,
+        #[serde(alias = "mimeType")]
+        mime_type: String,
+    },
     #[serde(rename = "resource")]
     Resource { resource: ResourceContent },
 }
@@ -402,10 +406,15 @@ struct JsonRpcError {
 /// JSON-RPC 2.0 规范允许 id 为 number 或 string，二者语义等价但序列化形态不同。
 /// 只做 `as_u64` 比较会让字符串 id 的响应永远对不上号。
 fn jsonrpc_id_matches(resp_id: &serde_json::Value, expected: u64) -> bool {
-    match resp_id {
-        serde_json::Value::Number(n) => n.as_u64() == Some(expected),
-        serde_json::Value::String(s) => s.parse::<u64>().ok() == Some(expected),
-        _ => false,
+    jsonrpc_id_u64(resp_id) == Some(expected)
+}
+
+/// JSON-RPC 2.0 允许 id 为 number 或数字字符串，二者都映射到同一个 u64 键。
+fn jsonrpc_id_u64(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.parse::<u64>().ok(),
+        _ => None,
     }
 }
 
@@ -552,7 +561,7 @@ async fn handle_stdio_notification<W: tokio::io::AsyncWrite + Unpin>(
     match notif_method {
         // 服务器取消通知
         "notifications/cancelled" => {
-            if let Some(request_id) = notif_params.get("requestId").and_then(|v| v.as_u64()) {
+            if let Some(request_id) = notif_params.get("requestId").and_then(jsonrpc_id_u64) {
                 if let Some(token) = pending_requests.read().await.get(&request_id) {
                     token.cancel();
                     tracing::debug!("收到服务器取消通知: request_id={}", request_id);
@@ -1817,10 +1826,9 @@ impl McpHttpClient {
                 });
             }
 
-            Ok(data
-                .get("result")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null))
+            data.get("result").cloned().ok_or_else(|| {
+                ToolError::Internal("MCP 响应未包含匹配 id 的 result/error".to_string())
+            })
         }
     }
 
@@ -1843,7 +1851,7 @@ impl McpHttpClient {
     ) -> ToolResult<serde_json::Value> {
         let mut stream = response.bytes_stream();
         let mut raw: Vec<u8> = Vec::new();
-        let mut result = serde_json::Value::Null;
+        let mut result: Option<serde_json::Value> = None;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ToolError::Internal(format!("读取 SSE 失败: {}", e)))?;
@@ -1869,7 +1877,9 @@ impl McpHttpClient {
             }
         }
 
-        Ok(result)
+        result.ok_or_else(|| {
+            ToolError::Internal("MCP SSE 响应未包含匹配 id 的 result/error".to_string())
+        })
     }
 
     /// 处理单个 SSE 事件文本；返回 `Some(value)` 表示本次请求已得到最终结果。
@@ -1877,7 +1887,7 @@ impl McpHttpClient {
         &self,
         event_text: &str,
         expected_id: u64,
-        result: &mut serde_json::Value,
+        result: &mut Option<serde_json::Value>,
     ) -> ToolResult<Option<serde_json::Value>> {
         // M2：事件内行边界按 SSE 规范统一切（\r\n / \r / \n）；多行 `data:`
         // 以 \n 拼接成单一负载后整体解析（EventSource 口径）。此前按 \n 逐行
@@ -1937,7 +1947,7 @@ impl McpHttpClient {
                 });
             }
             if let Some(r) = data_value.get("result") {
-                *result = r.clone();
+                *result = Some(r.clone());
                 return Ok(Some(r.clone()));
             }
         }

@@ -1598,6 +1598,12 @@ fn stdout_text_denies_predicate_is_the_single_rule() {
     assert!(stdout_text_denies("  DENY: no  "));
     assert!(!stdout_text_denies("denied"));
     assert!(!stdout_text_denies("allow"));
+    // F6: 否定上下文中的 deny 词不得误拦（如 "no deny rules matched"），
+    // 但句中拒绝语义（既有契约）仍必须生效
+    assert!(!stdout_text_denies("no deny rules matched"));
+    assert!(!stdout_text_denies("without deny rules"));
+    assert!(stdout_text_denies("deny budget exceeded"));
+    assert!(stdout_text_denies("Operation deny: not allowed"));
 }
 
 // =======================================================================

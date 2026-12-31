@@ -1186,7 +1186,14 @@ impl ToolExecutor {
                     if let Some(t) = item.text.as_deref() {
                         text.push_str(t);
                     } else if let Some(blob) = item.blob.as_deref() {
-                        text.push_str(&format!("[base64 blob] {blob}"));
+                        // 与 tools/call 的非文本降级同口径：原始 base64 仍留在
+                        // structured_content.contents，模型可见文本只给体积占位，
+                        // 避免大二进制资源直接撑爆上下文。
+                        let mime = item.mime_type.as_deref().unwrap_or("未知类型");
+                        let approx_bytes = (blob.len() / 4).saturating_mul(3);
+                        text.push_str(&format!(
+                            "[资源内容已省略：{mime}，约 {approx_bytes} 字节；原始内容见结构化结果]"
+                        ));
                     }
                     contents.push(serde_json::to_value(&item).unwrap_or_default());
                 }

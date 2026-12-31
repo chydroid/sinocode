@@ -5,6 +5,7 @@
 // =============================================================================
 
 use crate::error::ApiError;
+use crate::handlers::models::{is_valid_model_name, validate_model_exists};
 use crate::protocol::NegotiatedJson;
 use crate::state::AppState;
 use crate::types::UpdateConfigRequest;
@@ -68,7 +69,7 @@ pub async fn update_config(
     // R7.3k: 将 canonicalize 和 save 移到锁外执行，避免写锁持有期间
     // 执行 async/sync IO 阻塞所有读请求
 
-    // 1. 在锁外校验 project_root（async IO）
+    // 1. 在锁外校验 project_root（async IO）和默认模型/提供商（与 switch_model 同口径）
     let canonical_root: Option<String> = if let Some(root) = req.project_root.as_ref() {
         let root_path = std::path::Path::new(root);
         if !root_path.is_absolute() {
@@ -84,6 +85,9 @@ pub async fn update_config(
     } else {
         None
     };
+    // F12：与 switch_model 同口径校验默认模型（静态列表 ∪ 动态目录）和提供商。
+    // 在获取 config 写锁前完成，避免无效默认模型写入后 /chat 全部被拒。
+    validate_default_model(&state, &req).await?;
 
     // 2. 获取写锁，应用变更后克隆供锁外保存
     let config_to_save = {
@@ -155,6 +159,63 @@ fn apply_update(
     Ok(())
 }
 
+/// 校验 `PUT /api/config` 中待写入的默认提供商/默认模型（与 [crate::handlers::models::switch_model] 同口径）。
+///
+/// 二者均为 None/缺省时放行；否则校验模型名合法性、模型在路由器的已知集合内，
+/// 以及提供商已注册且支持该模型。
+async fn validate_default_model(
+    state: &AppState,
+    req: &UpdateConfigRequest,
+) -> Result<(), ApiError> {
+    let model = match &req.default_model {
+        Some(model) => model.as_str(),
+        None => match &req.default_provider {
+            Some(provider) => {
+                let router = state.router.read().await;
+                if router.get_provider(provider).is_none() {
+                    return Err(ApiError::invalid_provider(format!(
+                        "提供商 '{}' 未注册",
+                        provider
+                    )));
+                }
+                return Ok(());
+            }
+            None => return Ok(()),
+        },
+    };
+
+    if model.trim().is_empty() {
+        return Err(ApiError::invalid_model("模型名称不能为空"));
+    }
+    if !is_valid_model_name(model) {
+        return Err(ApiError::invalid_model("模型名称包含非法字符"));
+    }
+
+    let router = state.router.read().await;
+    validate_model_exists(&router, model)?;
+    // 待生效的提供商：显式指定优先，否则取当前配置中的默认提供商。
+    let current_provider = state.config.read().await.general.default_provider.clone();
+    let effective_provider = match &req.default_provider {
+        Some(provider) => Some(provider.as_str()),
+        None => Some(current_provider.as_str()),
+    };
+    if let Some(provider) = effective_provider {
+        if router.get_provider(provider).is_none() {
+            return Err(ApiError::invalid_provider(format!(
+                "提供商 '{}' 未注册",
+                provider
+            )));
+        }
+        if !router.is_model_known_for(provider, model) {
+            return Err(ApiError::invalid_model(format!(
+                "提供商 '{}' 不支持模型 '{}'",
+                provider, model
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 初始化配置
 ///
 /// POST /api/config/init
@@ -181,6 +242,7 @@ pub async fn init_config(State(_): State<AppState>) -> Result<Json<serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn sample_request(context_window: Option<usize>) -> UpdateConfigRequest {
         UpdateConfigRequest {
@@ -230,5 +292,128 @@ mod tests {
         assert_eq!(config.general.context_window, 8000);
         assert!(config.sandbox.network_enabled);
         assert!(config.sandbox.strict_mode);
+    }
+
+    /// 回归（F12）：PUT /api/config 写入未知默认模型/未注册提供商时必须被拒，
+    /// 与 switch_model 同口径；未指定默认模型/提供商时放行。
+    #[tokio::test]
+    async fn update_config_rejects_unknown_default_model_and_provider() {
+        use sinocode_models::provider::{OpenAiProvider, ProviderConfig};
+
+        let mut provider_cfg = ProviderConfig::openai("test-key");
+        provider_cfg.available_models = vec!["known-model".to_string()];
+        provider_cfg.default_model = "known-model".to_string();
+        let provider = Arc::new(OpenAiProvider::new(provider_cfg).expect("OpenAiProvider 构造"));
+        let mut router = sinocode_models::router::ModelRouter::new();
+        router.add_provider("openai", provider, None);
+
+        let state = AppState {
+            config: Arc::new(tokio::sync::RwLock::new(
+                sinocode_core::SinoCodeConfig::default(),
+            )),
+            session_store: Arc::new(sinocode_core::SessionStore::default_path().unwrap()),
+            router: Arc::new(tokio::sync::RwLock::new(router)),
+            executor: Arc::new(tokio::sync::RwLock::new(Arc::new(
+                sinocode_tools::executor::ToolExecutor::new(
+                    Arc::new(sinocode_tools::registry::ToolRegistry::default()),
+                    sinocode_tools::types::ToolContext {
+                        working_dir: ".".to_string(),
+                        plan_mode: Arc::new(std::sync::RwLock::new(false)),
+                        skip_approval: false,
+                        permission_mode: Arc::new(std::sync::RwLock::new(
+                            "recommended".to_string(),
+                        )),
+                        timeout_ms: 30_000,
+                        max_file_read_size: 10 * 1024 * 1024,
+                        command_timeout_secs: 120,
+                        command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(28_800)),
+                        default_shell: Arc::new(std::sync::RwLock::new(
+                            sinocode_tools::types::ShellKind::default(),
+                        )),
+                        os_sandbox_config: None,
+                        checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
+                        session_history_searcher: None,
+                        skill_loader: None,
+                        output_callback: Arc::new(std::sync::RwLock::new(None)),
+                        allowed_commands: None,
+                        allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
+                        session_allowed_commands: Arc::new(std::sync::RwLock::new(
+                            std::collections::HashSet::new(),
+                        )),
+                        tool_timeouts: Default::default(),
+                        permission_rules: Default::default(),
+                        protected_files: Default::default(),
+                        runtime_overrides: Default::default(),
+                        path_allowlist: Default::default(),
+                        auto_approve_low_risk: Default::default(),
+                        current_tool_name: Default::default(),
+                        cancellation_token: tokio_util::sync::CancellationToken::new(),
+                        stdin_request_tx: None,
+                        file_fingerprints: Default::default(),
+                        lsp: Default::default(),
+                    },
+                ),
+            ))),
+            plugin_runtime: Arc::new(tokio::sync::RwLock::new(
+                sinocode_plugins::runtime::PluginRuntime::empty(std::path::PathBuf::from(".")),
+            )),
+            sandbox_guard: Arc::new(tokio::sync::RwLock::new(
+                sinocode_sandbox::guard::SandboxGuard::new(
+                    sinocode_sandbox::config::SandboxConfig::default(),
+                ),
+            )),
+            server_api_key: None,
+            running_tasks: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            task_generations: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            session_event_txs: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            session_save_locks: Arc::new(
+                tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            ),
+            event_router: Arc::new(crate::session_router::SessionEventRouter::new()),
+        };
+
+        let mut unknown_model = sample_request(None);
+        unknown_model.default_provider = Some("openai".to_string());
+        unknown_model.default_model = Some("nonexistent-model".to_string());
+        assert_eq!(
+            validate_default_model(&state, &unknown_model)
+                .await
+                .unwrap_err()
+                .code,
+            "INVALID_MODEL"
+        );
+
+        let mut unknown_provider = sample_request(None);
+        unknown_provider.default_provider = Some("missing-provider".to_string());
+        unknown_provider.default_model = Some("known-model".to_string());
+        assert_eq!(
+            validate_default_model(&state, &unknown_provider)
+                .await
+                .unwrap_err()
+                .code,
+            "INVALID_PROVIDER"
+        );
+
+        let mut mismatch = sample_request(None);
+        mismatch.default_provider = Some("openai".to_string());
+        mismatch.default_model = Some("other-provider-model".to_string());
+        // 其它提供商独有的模型对当前默认提供商同样应被拒
+        assert_eq!(
+            validate_default_model(&state, &mismatch)
+                .await
+                .unwrap_err()
+                .code,
+            "INVALID_MODEL"
+        );
+
+        let mut valid = sample_request(None);
+        valid.default_provider = Some("openai".to_string());
+        valid.default_model = Some("known-model".to_string());
+        assert!(validate_default_model(&state, &valid).await.is_ok());
+
+        let mut omitted = sample_request(Some(8000));
+        omitted.default_provider = None;
+        omitted.default_model = None;
+        assert!(validate_default_model(&state, &omitted).await.is_ok());
     }
 }

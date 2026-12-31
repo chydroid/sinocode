@@ -120,6 +120,10 @@ pub async fn chat(
 
     // 在 spawn 前 clone tx，供 register_task 使用（tx 会被 move 到 spawn 闭包内）
     let tx_for_register = tx.clone();
+    // 任务代次槽：在 spawn 前创建，register_task 返回后填入，
+    // spawn 闭包收尾时读取；用 Arc<Mutex> 同步避免代次尚未写入时任务已结束。
+    let generation_slot = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let generation_slot_task = Arc::clone(&generation_slot);
 
     // 在后台启动推理任务
     let router = state.router.clone();
@@ -358,15 +362,26 @@ pub async fn chat(
                 }
             }
 
-            // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理
-            state_panic.unregister_task(&session_id_panic).await;
+            // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理。
+            // 仅当代次仍属于本任务时才注销，避免旧任务收尾误删新任务 sender。
+            {
+                let generation = generation_slot_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or(0);
+                state_panic
+                    .unregister_task(&session_id_panic, generation)
+                    .await;
+            }
         }
     });
 
     // 注册任务句柄和 SSE sender（如果该会话已有运行中任务，自动取消旧的）
-    state
+    let generation = state
         .register_task(&session_id, task_handle, tx_for_register)
         .await;
+    *generation_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
 
     // 将 mpsc receiver 转换为 SSE 流（带事件 ID 支持断线重连）
     //

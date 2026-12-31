@@ -521,6 +521,8 @@ export default function Settings({ onClose }: SettingsProps) {
   // API Key management state
   const [newApiKeyName, setNewApiKeyName] = useState("");
   const [showApiKey, setShowApiKey] = useState<Record<string, boolean>>({});
+  // API 密钥管理折叠：默认只显示前 3 个，其余收起
+  const [apiKeysExpanded, setApiKeysExpanded] = useState(false);
 
   // 模型配置 draft 状态（显式保存按钮，保存时测试连接）
   const [modelDraft, setModelDraft] = useState({
@@ -749,6 +751,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
   // 组件挂载状态与定时器引用，防止卸载后 setState 导致内存泄漏
   const mountedRef = useRef(true);
+  // 提供商对话框环境变量检查的请求序号：只接受最新一次 get_env_var 的响应
+  const envCheckSeqRef = useRef(0);
   const savedKeyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 渠道 webhook 字段的防抖保存定时器：逐字键入时避免每次按键都打 set_config
   // （后端校验要求 https，中间态必被拒；旧实现失败还被静默吞掉）。
@@ -1056,10 +1060,11 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
   // 自动选择顺序链的本地操作（保存前只改 draft）
   const addAutoSelectModel = useCallback(() => {
+    if (autoSelectModels.length >= 16) return; // 最多 16 个备用模型
     // 新行默认空，用户从下拉里选；保存时会过滤空值
     setAutoSelectModels(prev => [...prev, ""]);
     setAutoSelectDirty(true);
-  }, []);
+  }, [autoSelectModels]);
 
   const removeAutoSelectModel = useCallback((index: number) => {
     setAutoSelectModels(prev => prev.filter((_, i) => i !== index));
@@ -1213,12 +1218,14 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
 
   // 实际执行删除 API Key
   const doDeleteApiKey = async (provider: string) => {
+    if (!mountedRef.current) return;
     if (apiKeyTimerRef.current[provider]) {
       clearTimeout(apiKeyTimerRef.current[provider]!);
       delete apiKeyTimerRef.current[provider];
     }
     try {
       await invoke("set_config", { key: `api_key.${provider}`, value: "" });
+      if (!mountedRef.current) return;
       setConfig(prev => {
         if (!prev) return prev;
         const newKeys = { ...prev.api_keys };
@@ -1229,6 +1236,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
       // 删除密钥可能影响连接状态，通知 Layout 重新检测
       window.dispatchEvent(new CustomEvent("config-changed"));
     } catch (err) {
+      if (!mountedRef.current) return;
       toast("error", `删除 API Key 失败: ${err}`);
     }
   };
@@ -1551,6 +1559,8 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
     // v1.0.442：清掉环境变量检查结果，避免下次打开时显示上一次的结论
     setProviderDialogEnvStatus(null);
     setProviderDialogEnvCheckedName("");
+    // 作废在途的 get_env_var 请求，避免关闭后旧响应污染状态
+    envCheckSeqRef.current += 1;
   }, []);
 
   // v1.0.442：检查环境变量是否存在（输入即检查，反馈链路最短）
@@ -1559,17 +1569,21 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   // 因此**已运行的进程也能读到刚 setx 的变量**，无需重开终端 —— 这点很关键，
   // 否则用户明明设了却以为没生效）。
   const checkProviderDialogEnv = useCallback(async (envName: string) => {
+    const seq = ++envCheckSeqRef.current;
     const name = envName.trim();
     if (!name) {
+      envCheckSeqRef.current += 1;
       setProviderDialogEnvStatus(null);
       setProviderDialogEnvCheckedName("");
       return;
     }
     try {
       const value = await invoke<string | null>("get_env_var", { key: name });
+      if (!mountedRef.current || seq !== envCheckSeqRef.current) return;
       setProviderDialogEnvStatus(!!value && value.trim().length > 0);
       setProviderDialogEnvCheckedName(name);
     } catch (e) {
+      if (!mountedRef.current || seq !== envCheckSeqRef.current) return;
       // 读不到不等于不存在（可能是权限问题），不谎报「未设置」
       console.warn("检查环境变量失败:", e);
       setProviderDialogEnvStatus(null);
@@ -1609,6 +1623,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
   // 变量名或模式变化时自动检查（防抖 300ms，避免逐字输入时反复 invoke）
   useEffect(() => {
     if (!providerDialogForm.use_env) {
+      envCheckSeqRef.current += 1;
       setProviderDialogEnvStatus(null);
       setProviderDialogEnvCheckedName("");
       return;
@@ -2744,14 +2759,16 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
             <div className="pt-4 border-t border-border mt-4">
               <div className="flex items-center gap-3 mb-2">
                 <div className="text-sm font-medium text-text">AI 自动选择模型</div>
-                <ToggleSwitch
-                  checked={autoSwitchModel}
-                  onChange={(v) => {
-                    setAutoSwitchModel(v);
-                    saveConfig("auto_switch_model", String(v));
-                  }}
-                  label="模型自动切换"
-                />
+                <div className="ml-auto">
+                  <ToggleSwitch
+                    checked={autoSwitchModel}
+                    onChange={(v) => {
+                      setAutoSwitchModel(v);
+                      saveConfig("auto_switch_model", String(v));
+                    }}
+                    label="模型自动切换"
+                  />
+                </div>
               </div>
               <div className="text-xs text-text-secondary mb-3">
                 当聊天框选择"让AI自行选择"时，按下面的顺序从上到下尝试模型：前一个不可用或请求失败时自动换下一个；全部不可用后使用兜底模型。拖动行可调整顺序。
@@ -2866,10 +2883,12 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               <button
                 type="button"
                 onClick={addAutoSelectModel}
-                className="mt-2 text-xs text-accent hover:underline flex items-center gap-1"
+                disabled={autoSelectModels.length >= 16}
+                title={autoSelectModels.length >= 16 ? "最多 16 个备用模型" : undefined}
+                className="mt-2 text-xs text-accent hover:underline flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <FiPlus className="w-3 h-3" />
-                添加模型
+                添加模型{autoSelectModels.length > 0 ? `（${autoSelectModels.length}/16）` : ""}
               </button>
 
               <div className="mt-3">
@@ -2938,7 +2957,7 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
               </p>
 
               <div className="space-y-2">
-                {Object.entries(config.api_keys || {}).map(([key, pool]) => (
+                {(Object.entries(config.api_keys || {})).slice(0, apiKeysExpanded ? undefined : 3).map(([key, pool]) => (
                   <div key={key} className="flex items-center gap-2">
                     {/* 每行是一个提供商：编辑的是池里的第 1 把，后面的把原样保留
                         （增删整池在「编辑提供商」对话框里做） */}
@@ -2978,6 +2997,21 @@ Write-Host "已回滚到检查点 $($json.checkpoint_id)"`,
                   </div>
                 ))}
               </div>
+
+              {Object.keys(config.api_keys || {}).length > 3 && (
+                <button
+                  type="button"
+                  onClick={() => setApiKeysExpanded(v => !v)}
+                  className="mt-2 text-xs text-accent hover:underline flex items-center gap-1"
+                >
+                  <FiChevronDown
+                    className={`w-3 h-3 transition-transform ${apiKeysExpanded ? "rotate-180" : ""}`}
+                  />
+                  {apiKeysExpanded
+                    ? "收起"
+                    : `显示其余 ${Object.keys(config.api_keys || {}).length - 3} 个密钥`}
+                </button>
+              )}
 
               {/* 添加新密钥 */}
               <div className="flex items-center gap-2 mt-3 pt-3 border-t border-border/50">

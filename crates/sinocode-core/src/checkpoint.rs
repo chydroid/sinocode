@@ -239,6 +239,16 @@ const ROUND_NEXT_INDEX_FILE: &str = "round_next_index.txt";
 /// 并发开轮必须串行；锁用 OS 文件锁挂在句柄上，进程崩溃由内核释放。
 const ROUND_NEXT_LOCK_FILE: &str = "round_next_index.lock";
 
+/// 轮次号发号锁文件名：按会话隔离（与 [`round_high_water_file_name`] 同源命名）。
+/// 全局单锁会让不相关会话互相串行；一旦某会话持锁做慢 IO 超 10s，其他会话
+/// 会一起超时降级为无锁发号并产生重号。按会话隔离后不同会话互不阻塞。
+fn round_index_lock_file_name(session_id: Option<&str>) -> String {
+    round_high_water_file_name(session_id)
+        .strip_suffix(".txt")
+        .map(|stem| format!("{}.lock", stem))
+        .unwrap_or_else(|| ROUND_NEXT_LOCK_FILE.to_string())
+}
+
 /// 轮次号高水位文件名：按会话隔离。
 ///
 /// - `session_id=None`（legacy 调用点）沿用旧的全局文件 `round_next_index.txt`；
@@ -272,11 +282,14 @@ struct RoundIndexLock {
 
 /// 获取轮次号发号锁（异步轮询 `File::try_lock`，不阻塞运行时线程）。
 /// 等待超时返回 Err，由调用方降级为无锁发号并告警。
-async fn acquire_round_index_lock(storage_dir: &Path) -> CoreResult<RoundIndexLock> {
+async fn acquire_round_index_lock(
+    storage_dir: &Path,
+    session_id: Option<&str>,
+) -> CoreResult<RoundIndexLock> {
     use std::time::{Duration, Instant};
     const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
     const RETRY: Duration = Duration::from_millis(5);
-    let path = storage_dir.join(ROUND_NEXT_LOCK_FILE);
+    let path = storage_dir.join(round_index_lock_file_name(session_id));
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -2220,7 +2233,8 @@ impl CheckpointCallbackWrapper {
         // 发号是 read-modify-write（读高水位 → 创建检查点 → 写回高水位），
         // 同项目多窗口/多进程并发开轮时必须串行，否则会拿到同一个轮次号（#3）。
         // 锁覆盖整个发号过程；拿锁失败时降级为无锁发号并告警，不阻断主流程。
-        let _round_lock = match acquire_round_index_lock(self.inner.storage_dir()).await {
+        let _round_lock = match acquire_round_index_lock(self.inner.storage_dir(), session_id).await
+        {
             Ok(lock) => Some(lock),
             Err(e) => {
                 warn!(
@@ -2918,6 +2932,30 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+    }
+
+    /// F19 回归：轮次号发号锁按会话隔离；其他会话持锁不得阻塞本会话发号，
+    /// 避免全局单锁慢 IO 超 10s 后一并降级为无锁发号而重号。
+    #[tokio::test]
+    async fn test_round_index_lock_isolated_per_session() {
+        let (_project_dir, storage_dir, _) = create_test_manager();
+        let holder = super::acquire_round_index_lock(storage_dir.path(), Some("sess-a"))
+            .await
+            .expect("获取会话 A 的发号锁");
+
+        // 会话 B 的锁文件不同，可立即获取；同一会话仍被串行化。
+        let other = super::acquire_round_index_lock(storage_dir.path(), Some("sess-b")).await;
+        assert!(other.is_ok(), "不同会话的发号锁必须互不阻塞");
+        assert_ne!(
+            super::round_index_lock_file_name(Some("sess-a")),
+            super::round_index_lock_file_name(Some("sess-b"))
+        );
+        assert_eq!(
+            super::round_index_lock_file_name(None),
+            super::ROUND_NEXT_LOCK_FILE,
+            "legacy 路径仍沿用旧全局锁文件"
+        );
+        drop(holder);
     }
 
     /// 测试检查点管理器初始化

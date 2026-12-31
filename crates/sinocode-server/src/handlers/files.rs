@@ -176,11 +176,13 @@ async fn validate_path_within_root(
 }
 
 /// 把文件目标展开成绝对路径（沙箱 `allowed_paths` 是绝对口径，相对路径直接比较会误判越界）
-fn absolute_sandbox_target(path: &Path) -> String {
+fn absolute_sandbox_target(path: &Path, project_root: &Path) -> String {
     let resolved = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_default().join(path)
+        // 与 validate_path_within_root 同坐标系：相对路径始终基于 project_root，
+        // 不能按进程 cwd 绝对化（server 启动 cwd 常与项目根不同）。
+        project_root.join(path)
     };
     resolved.to_string_lossy().into_owned()
 }
@@ -193,12 +195,13 @@ fn absolute_sandbox_target(path: &Path) -> String {
 /// 拒绝原因原样带入 API 错误；`Ask`（需审批）在 server 无交互通道时同样拒绝。
 async fn enforce_sandbox(
     state: &AppState,
+    project_root: &Path,
     tool_name: &str,
     path: &Path,
     display_path: &str,
 ) -> Result<(), ApiError> {
     let executor = state.executor.read().await.clone();
-    let args = serde_json::json!({ "path": absolute_sandbox_target(path) });
+    let args = serde_json::json!({ "path": absolute_sandbox_target(path, project_root) });
     match AgentLoop::check_sandbox_for_tool(
         executor.as_ref(),
         &state.sandbox_guard,
@@ -240,6 +243,7 @@ pub async fn get_file_tree(
 
     enforce_sandbox(
         &state,
+        Path::new(&project_root),
         "read_file",
         &root_path,
         query.path.as_deref().unwrap_or(&project_root),
@@ -286,7 +290,14 @@ pub async fn get_file_tree_post(
 
     // 统一使用 validate_path_within_root 校验路径，防止绝对路径、目录遍历和符号链接逃逸
     let root_path = validate_path_within_root(&req.path, Path::new(&root_path)).await?;
-    enforce_sandbox(&state, "read_file", &root_path, &req.path).await?;
+    enforce_sandbox(
+        &state,
+        Path::new(&root_path),
+        "read_file",
+        &root_path,
+        &req.path,
+    )
+    .await?;
 
     if !root_path.exists() {
         return Err(ApiError::file_not_found(&req.path));
@@ -320,7 +331,14 @@ pub async fn read_file(
     drop(config);
 
     let path = validate_path_within_root(&query.path, Path::new(&project_root)).await?;
-    enforce_sandbox(&state, "read_file", &path, &query.path).await?;
+    enforce_sandbox(
+        &state,
+        Path::new(&project_root),
+        "read_file",
+        &path,
+        &query.path,
+    )
+    .await?;
 
     // R17-DEEP-005: 消除 TOCTOU 竞态和文件大小检查窗口
     // 原实现先 exists()/is_file() 同步检查，再 metadata() 异步检查，再 read_to_string() 异步读取，
@@ -394,7 +412,14 @@ pub async fn write_file(
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
     // 写路径按写工具映射（FileWrite / Medium），受保护文件与严格模式策略与 CLI 一致
-    enforce_sandbox(&state, "edit_file", &path, &req.path).await?;
+    enforce_sandbox(
+        &state,
+        Path::new(&project_root),
+        "edit_file",
+        &path,
+        &req.path,
+    )
+    .await?;
 
     // 写入内容大小限制：防止超大写入导致 OOM 或磁盘耗尽
     const MAX_WRITE_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
@@ -454,7 +479,14 @@ pub async fn edit_file(
     drop(config);
 
     let path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
-    enforce_sandbox(&state, "edit_file", &path, &req.path).await?;
+    enforce_sandbox(
+        &state,
+        Path::new(&project_root),
+        "edit_file",
+        &path,
+        &req.path,
+    )
+    .await?;
 
     // R17-DEEP-006: 移除冗余的 exists() 检查，消除 TOCTOU 竞态
     // （exists() 与 read_to_string() 之间文件可能被删除）

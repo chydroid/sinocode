@@ -1155,3 +1155,70 @@ fn test_get_client_sessions() {
     let p1_sessions = manager.get_client_sessions(&p1_id);
     assert_eq!(p1_sessions.len(), 1);
 }
+
+/// F18(1) 回归：create_session 必须拒绝未注册的 owner，避免会话路由中
+/// 包含永不 poll 的客户端，使 poll_messages 的 all_received 永不满、消息滞留。
+#[test]
+fn test_create_session_rejects_unregistered_owner() {
+    let mut manager = create_test_manager();
+    let session = GatewaySession::new("Orphan".to_string(), "ghost-client".to_string());
+    let session_id = session.session_id.clone();
+
+    let err = manager.create_session(session).unwrap_err();
+    assert!(matches!(err, CoreError::SessionError(_)));
+    assert!(err.to_string().contains("ghost-client"));
+    assert_eq!(manager.session_count(), 0);
+    assert!(!manager.routes.contains_key(&session_id));
+}
+
+/// F18(2) 回归：队列满 pop_front 丢弃旧消息时，必须同步清理该消息的 message_receipts。
+#[test]
+fn test_queue_overflow_cleans_dropped_message_receipts() {
+    let mut manager = GatewayManager::new(GatewayConfig {
+        max_pending_messages: 2,
+        max_clients: 10,
+        ..Default::default()
+    });
+    let c1 = create_test_client("C1");
+    let c1_id = c1.client_id.clone();
+    manager.register_client(c1).unwrap();
+    let c2 = create_test_client("C2");
+    let c2_id = c2.client_id.clone();
+    manager.register_client(c2).unwrap();
+    let c3 = create_test_client("C3");
+    manager.register_client(c3).unwrap();
+
+    // C1 广播给 C2/C3；仅 C2 轮询 → 消息留在队列且保留 C2 回执。
+    let first = GatewayMessage::new(
+        c1_id.clone(),
+        GatewayMessageType::NewMessage,
+        serde_json::json!(1),
+    );
+    let first_id = first.message_id.clone();
+    manager.route_message(first).unwrap();
+    assert!(manager
+        .poll_messages(&c2_id)
+        .iter()
+        .any(|m| m.message_id == first_id));
+    assert_eq!(
+        manager.message_receipts.get(&first_id).map(|s| s.len()),
+        Some(1)
+    );
+
+    // 再入队两条点对点消息，容量 2 → 丢弃队首的第 1 条消息。
+    for seq in 2..=3 {
+        let msg = GatewayMessage::new(
+            c1_id.clone(),
+            GatewayMessageType::NewMessage,
+            serde_json::json!(seq),
+        )
+        .with_target(c2_id.clone());
+        manager.route_message(msg).unwrap();
+    }
+
+    assert_eq!(manager.pending_message_count(), 2);
+    assert!(
+        !manager.message_receipts.contains_key(&first_id),
+        "被 pop_front 丢弃的消息回执必须清理，防止泄漏"
+    );
+}

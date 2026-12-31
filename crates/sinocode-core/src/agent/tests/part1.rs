@@ -5157,8 +5157,8 @@ async fn test_goal_gate_blocks_unverified_system_mutation() {
     assert_eq!(verdict, GoalGateVerdict::Completed);
 }
 
-/// 相位语义（DSH 对标批2）：目标暂停/受阻时 Gate 放行收尾——
-/// 即使还有未回读的系统变更也不强制续写（显式声明的暂停/受阻优先）。
+/// 相位语义（DSH 对标批2）：目标暂停/受阻时仅豁免 LLM 仲裁与 judge，
+/// **不绕过**未回读系统变更这类确定性门禁；回读验证后应直接放行收尾。
 /// Active 相位下同一场景必须仍被拦截（原有门禁不削弱）。
 #[tokio::test]
 async fn test_goal_gate_paused_or_blocked_goal_allows_stop() {
@@ -5183,7 +5183,17 @@ async fn test_goal_gate_paused_or_blocked_goal_allows_stop() {
             command: "edit_file a.rs".to_string(),
         });
         let verdict = agent.goal_gate_check("任务暂停，先停在这里。").await;
-        assert_eq!(verdict, GoalGateVerdict::Completed, "相位 {phase:?} 应放行");
+        assert!(
+            matches!(verdict, GoalGateVerdict::NeedsMoreWork(_)),
+            "相位 {phase:?} 不得绕过未回读系统变更的确定性门禁"
+        );
+        agent.system_mutations[0].verified = true;
+        let verdict = agent.goal_gate_check("任务暂停，先停在这里。").await;
+        assert_eq!(
+            verdict,
+            GoalGateVerdict::Completed,
+            "相位 {phase:?} 回读后应放行"
+        );
     }
 
     // Active 相位：同一未回读变更必须仍被拦截（不削弱既有门禁）
@@ -8887,6 +8897,66 @@ async fn acceptance_command_failure_blocks_without_recording_tool_call() {
         agent.state.tool_call_count, before,
         "验收命令由宿主声明，不得作为模型工具调用进入 tool_sequence"
     );
+}
+
+/// 回归：暂停/受阻相位不得绕过宿主声明的确定性验收；
+/// 验收失败时仍注入 NeedsMoreWork(hint) 并记账验收闩锁，
+/// 验收通过后直接 Completed（不走 judge_before_stop）。
+#[tokio::test]
+async fn test_goal_gate_paused_or_blocked_still_enforces_acceptance() {
+    use crate::goal_evaluator::{AcceptanceFile, AcceptanceSpec, GoalPhase};
+
+    for phase in [GoalPhase::Paused, GoalPhase::Blocked] {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = MockProvider::new_with_text_response("测试");
+        let mut agent = create_test_agent(provider);
+        agent.config.max_iterations = 50;
+        agent.config.goal_judge_before_stop = true;
+        agent.state.iteration = 3;
+        agent.state.tool_call_count = 4;
+        agent.state.work_tool_call_count = 4;
+        let mut goal = crate::goal_evaluator::GoalCondition::custom("长程任务", vec![]);
+        goal.phase = phase;
+        agent.set_goal_condition(goal);
+        agent.set_project_root(temp.path().to_path_buf());
+        agent.set_acceptance_spec(Some(AcceptanceSpec {
+            commands: vec![],
+            files: vec![AcceptanceFile {
+                path: "out.txt".to_string(),
+                exists: Some(true),
+                content_contains: None,
+            }],
+        }));
+
+        let content = "<summary-start>\n已完成：任务完成。\n</summary-end>";
+        match agent.goal_gate_check(content).await {
+            GoalGateVerdict::NeedsMoreWork(hint) => {
+                assert!(
+                    hint.contains("out.txt"),
+                    "相位 {phase:?} 不得绕过验收: {hint}"
+                );
+                assert!(hint.contains("验收未通过"), "应注入验收补救提示: {hint}");
+            }
+            other => panic!("相位 {phase:?} 验收未通过应拦截，得到 {:?}", other),
+        }
+        assert_eq!(agent.acceptance_gate_blocks, 1, "验收闩锁必须记账");
+
+        // 无新工作复读同一总结 → 验收闩锁放行（与 Active 语义一致）
+        assert_eq!(
+            agent.goal_gate_check(content).await,
+            GoalGateVerdict::Completed
+        );
+
+        // 补做工作并满足验收 → 直接 Completed，不受 stop arbitration 阻拦
+        std::fs::write(temp.path().join("out.txt"), "ok\n").unwrap();
+        agent.state.work_tool_call_count += 1;
+        let long_wrapup = "目标已完成。".repeat(200);
+        assert_eq!(
+            agent.goal_gate_check(&long_wrapup).await,
+            GoalGateVerdict::Completed,
+            "验收通过且暂停/受阻时应直接放行，不走 judge_before_stop"
+        );
+    }
 }
 
 #[test]

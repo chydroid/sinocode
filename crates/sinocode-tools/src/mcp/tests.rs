@@ -1174,7 +1174,7 @@ fn sse_multiline_data_joined_and_parsed() {
     .expect("构造 HTTP 客户端不应失败（不联网）");
 
     // 多行 data（\n 行尾）拼接成 pretty JSON 后整体解析
-    let mut result = serde_json::Value::Null;
+    let mut result = None;
     let event = "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7,\ndata: \"result\":{\"ok\":true}}";
     let got = client.handle_sse_event(event, 7, &mut result).unwrap();
     assert_eq!(
@@ -1182,10 +1182,10 @@ fn sse_multiline_data_joined_and_parsed() {
         Some(serde_json::json!({"ok": true})),
         "多行 data 应拼接解析"
     );
-    assert_eq!(result, serde_json::json!({"ok": true}));
+    assert_eq!(result, Some(serde_json::json!({"ok": true})));
 
     // 事件内纯 \r 行尾同样要切行
-    let mut result_cr = serde_json::Value::Null;
+    let mut result_cr = None;
     let event_cr =
         "data: {\"jsonrpc\":\"2.0\",\rdata: \"id\":7,\rdata: \"result\":{\"v\":\"中文\"}}";
     let got_cr = client
@@ -1198,7 +1198,7 @@ fn sse_multiline_data_joined_and_parsed() {
     );
 
     // 兼容旧口径：同一事件两行 data 各是独立 JSON-RPC 消息时逐行解析
-    let mut result_multi = serde_json::Value::Null;
+    let mut result_multi = None;
     let event_multi = "data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"n\":1}}\n\
                        data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"n\":2}}";
     let got_multi = client
@@ -1211,7 +1211,7 @@ fn sse_multiline_data_joined_and_parsed() {
     );
 
     // 单行 data 回归：行为不变
-    let mut result_one = serde_json::Value::Null;
+    let mut result_one = None;
     let event_one = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"solo\":true}}";
     let got_one = client
         .handle_sse_event(event_one, 9, &mut result_one)
@@ -1219,7 +1219,7 @@ fn sse_multiline_data_joined_and_parsed() {
     assert_eq!(got_one, Some(serde_json::json!({"solo": true})));
 
     // 非 data 行（如 event:/id: 字段）不参与拼接
-    let mut result_fields = serde_json::Value::Null;
+    let mut result_fields = None;
     let event_fields =
         "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"f\":1}}\nid: 10";
     let got_fields = client
@@ -1243,6 +1243,79 @@ fn http_json_response_id_must_match() {
         "method": "notifications/tools/list_changed"
     });
     assert!(super::validate_jsonrpc_response_id(&notification, 7).is_ok());
+}
+
+/// F1: HTTP JSON/SSE 响应缺少匹配的 result/error 时必须报错，不能返回 Ok(Null) 被当成功。
+#[test]
+fn http_missing_result_is_error() {
+    let client =
+        super::McpHttpClient::build("http://127.0.0.1:1/mcp".to_string(), HashMap::new(), true)
+            .expect("构造 HTTP 客户端不应失败（不联网）");
+
+    // 旧实现把 result 初始化为 Value::Null，流结束时无匹配响应会返回 Ok(Null)；
+    // 现在 result 是 Option，通知/错配 id 都不能写入结果，handle_sse_response
+    // 收尾的 `result.ok_or_else(...)` 因此必然报错而非静默返回 Null。
+    for event in [
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"ok\":true}}",
+    ] {
+        let mut result = None;
+        assert_eq!(
+            client.handle_sse_event(event, 7, &mut result).unwrap(),
+            None
+        );
+        assert_eq!(result, None, "无匹配 id 的响应不得产生结果");
+    }
+
+    // 匹配 id 的 result（含 null）仍应被正常识别
+    let mut result = None;
+    assert_eq!(
+        client
+            .handle_sse_event(
+                "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}",
+                7,
+                &mut result,
+            )
+            .unwrap(),
+        Some(serde_json::Value::Null)
+    );
+}
+
+/// F2: MCP 规范要求 mimeType（camelCase），三种结构体都必须兼容。
+#[test]
+fn mime_type_alias_accepts_spec_field() {
+    let prompt: super::PromptMessageContent = serde_json::from_value(serde_json::json!({
+        "type": "image",
+        "data": "AAAA",
+        "mimeType": "image/png"
+    }))
+    .expect("prompts/get 图片消息应接受 mimeType");
+    match prompt {
+        super::PromptMessageContent::Image { mime_type, .. } => assert_eq!(mime_type, "image/png"),
+        other => panic!("期望 Image，实际 {other:?}"),
+    }
+
+    let info: super::ResourceInfo = serde_json::from_value(serde_json::json!({
+        "uri": "file:///a", "name": "a", "mimeType": "text/plain"
+    }))
+    .expect("ResourceInfo 应接受 mimeType");
+    assert_eq!(info.mime_type.as_deref(), Some("text/plain"));
+
+    let content: super::ResourceContent = serde_json::from_value(serde_json::json!({
+        "uri": "file:///a", "mimeType": "application/octet-stream", "blob": "AAAA"
+    }))
+    .expect("ResourceContent 应接受 mimeType");
+    assert_eq!(
+        content.mime_type.as_deref(),
+        Some("application/octet-stream")
+    );
+}
+
+/// F3: notifications/cancelled 的 requestId 允许字符串形态。
+#[test]
+fn cancelled_notification_accepts_string_id() {
+    assert_eq!(super::jsonrpc_id_u64(&serde_json::json!("12")), Some(12));
+    assert_eq!(super::jsonrpc_id_u64(&serde_json::json!(12)), Some(12));
 }
 
 /// HTTP 通知的非 2xx 必须报错：4xx 拒绝 initialized 不能算握手成功。

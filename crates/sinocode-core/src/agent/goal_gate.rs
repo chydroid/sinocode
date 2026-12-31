@@ -414,20 +414,14 @@ impl AgentLoop {
     ///
     ///   LLM 调用失败或响应解析失败时降级：NeedMoreWork 路径保持原提示，
     ///   收尾仲裁路径保持放行，保证不会因 judge 故障而阻塞或拖住 Agent Loop。
+    ///
+    /// 暂停/受阻相位：仅豁免 LLM 仲裁/judge 与未验证系统变更的续写提示，
+    /// 宿主声明的确定性验收（`run_acceptance`）仍必须执行；验收通过后直接
+    /// Completed，不再走 `judge_before_stop`。Active 相位语义完全不变。
     pub(super) async fn goal_gate_check(&mut self, content: &str) -> GoalGateVerdict {
-        // 相位语义（DSH 对标批2）：目标处于暂停/受阻时不再强制续写——
-        // 用户/模型显式声明的暂停或受阻，继续注入「请继续工作」违背意图，
-        // 且会与模型的受阻声明互相打架形成空转。Active 相位行为完全不变；
-        // 终态（complete/blocked）回执已携带收尾指令（goal_lifecycle wrap-up）。
-        if self
-            .goal_condition()
-            .is_some_and(crate::goal_evaluator::GoalCondition::is_paused_or_blocked)
-        {
-            info!("Goal Gate：目标处于暂停/受阻相位，放行收尾");
-            return GoalGateVerdict::Completed;
-        }
         // 确定性门禁：有未回读的系统变更时先补验证，不进入 LLM judge。
         // 达到反应上限后放行，避免回读命令不可用时无限循环。
+        // 注意：暂停/受阻相位**不豁免**此确定性门禁，只豁免 LLM 仲裁与 judge。
         if self.state.goal_gate_react_count < MAX_GOAL_REACT {
             if let Some(hint) = self.unverified_system_mutation_hint() {
                 self.state.goal_gate_react_count += 1;
@@ -435,9 +429,16 @@ impl AgentLoop {
             }
         }
         let verdict = self.goal_gate_heuristic_check(content).await;
+        let is_paused_or_blocked = self
+            .goal_condition()
+            .is_some_and(crate::goal_evaluator::GoalCondition::is_paused_or_blocked);
         match verdict {
             // 启发式拿不准：显式配置了 judge 模型时才评审（保持原语义）
             GoalGateVerdict::NeedsMoreWork(ref hint) if self.config.goal_judge_model.is_some() => {
+                if is_paused_or_blocked {
+                    info!("Goal Gate：目标处于暂停/受阻相位，跳过 judge 放行收尾");
+                    return GoalGateVerdict::Completed;
+                }
                 self.goal_gate_judge(content, hint).await
             }
             // 启发式要放行：先跑宿主声明的确定性验收，再决定是否交给 judge。
@@ -465,6 +466,17 @@ impl AgentLoop {
                         self.state.goal_gate_react_count, MAX_GOAL_REACT
                     );
                     return GoalGateVerdict::NeedsMoreWork(hint);
+                }
+                // 相位语义（DSH 对标批2）：目标处于暂停/受阻时不再强制续写——
+                // 用户/模型显式声明的暂停或受阻，继续注入「请继续工作」违背意图，
+                // 且会与模型的受阻声明互相打架形成空转。
+                // 必须放在确定性验收之后：暂停/受阻只豁免 LLM 仲裁/judge，
+                // 不得绕过未回读系统变更提示、run_acceptance 及其闩锁逻辑；
+                // 验收通过后才直接 Completed，不走 judge_before_stop。
+                // Active 相位语义完全不变。
+                if is_paused_or_blocked {
+                    info!("Goal Gate：目标处于暂停/受阻相位，放行收尾");
+                    return GoalGateVerdict::Completed;
                 }
                 // 启发式要放行、验收也通过，但收尾不像规范总结：交给 judge
                 // 复核，避免"默认放行"把半截推演当最终答复（2026-10-29 21:11 事故）。

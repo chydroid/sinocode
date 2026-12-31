@@ -1,3 +1,35 @@
+## [1.0.708] — 2026-12-31
+
+### 修复：全项目缺陷审计（19 个确认缺陷）
+
+基线 v1.0.707，四区域并行广扫 + 逐条按 `文件:行号` 独立复核，仅修确认是 bug 的项；
+存疑与设计取舍登记在 `docs/bug-audit-2026-12-31.md` §3，零行为变更。
+
+- **core（5 项）**：Goal Gate 暂停/受阻相位不再绕过确定性验收 `run_acceptance`（F16）；
+  `save_data_locked` 显式接收写锁代次并校验，杜绝 delete 后在途保存让会话「复活」（F17）；
+  gateway `create_session` 校验 owner 已注册、队列溢出丢弃消息时同步清理回执（F18）；
+  轮次发号 OS 锁按 session 隔离并缩短持锁范围（F19）。
+- **tools / plugins（7 项）**：MCP HTTP/SSE 缺匹配 `result`/`error` 不再静默 `Ok(Null)`（F1），
+  3 处结构体兼容规范 `mimeType` 别名（F2），`notifications/cancelled` 支持字符串 `requestId`（F3）；
+  `read_mcp_resource` 二进制资源不再把完整 base64 内联进模型文本（F4）；
+  错误优先截断修正头部误计与标记预算（F5）；`stdout_text_denies` 排除 `denied`/`denial`
+  与 `no deny rules matched` 等误拦（F6）；`tools.ok(i)` 负索引/越界明确报错（F7）。
+- **server / cli / evals（6 项）**：文件沙箱相对路径统一按 `project_root` 绝对化（F8）；
+  任务代次校验防止旧 /chat 收尾误删新任务 SSE sender（F9）；升级清理只匹配本程序
+  `<exe>.old-<ts>` 备份，不再误删含 `.old-` 的用户文件（F10）；RPC abort 补发对应 id 的
+  prompt 响应并防重复/防清掉新 turn 取消令牌（F11）；`PUT /api/config` 与 `switch_model`
+  同口径校验默认模型/提供商（F12）；canary 把 `score=None` 的致命 rollout 判为失败（F13）。
+- **gui（2 项 + 3 项界面调整）**：`checkProviderDialogEnv` 加请求序号与 `mountedRef`
+  时序守卫（F14），`doDeleteApiKey` 加卸载守卫（F15）；设置页「AI 自动选择模型」开关靠右、
+  备用模型最多 16 个、API 密钥管理默认显示 3 个其余折叠。
+
+### 验证
+
+- `pwsh ./scripts/preflight.ps1`：12 项全绿（含 Linux cfg clippy、接线契约、文档/体积/workflow 棘轮）。
+- `cargo test --workspace`（core 2929 项）、`cargo test -p sinocode-plugins --features extension-wasm`、
+  `cargo test -p sinocode-tools --test mcp_conformance`：全绿。
+- `cd gui && npm run typecheck && npm run test`（967 通过 / 1 跳过）、`npm run test:e2e`（15 通过）：全绿。
+
 ## [1.0.707] — 2026-12-30
 
 ### 修复：v1.0.706 持久化指纹失配导致 CI Test job 失败（根因修复）

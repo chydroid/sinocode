@@ -2455,3 +2455,50 @@ fn session_goal_state_roundtrip_and_legacy_events_fallback() {
         "显式 goal_state 优先于事件流"
     );
 }
+
+/// F17 回归：delete 前已取到旧写锁 Arc 的在途保存，不得在 delete 完成后
+/// 写回文件、更新索引或同步镜像而让已删除会话“复活”；同 id 重建的新代次保存仍可落盘。
+#[tokio::test]
+async fn test_inflight_save_after_delete_does_not_resurrect_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStore::new(dir.path().to_path_buf()));
+    let session = create_test_session();
+    let id = session.id().to_string();
+    let path = dir.path().join(format!("{}.json", id));
+    store.save(&session, &create_test_messages()).await.unwrap();
+    assert!(path.exists());
+
+    // 模拟在途 save：已拿到旧锁 Arc 并等锁，尚未开始落盘。
+    let (generation, stale_lock) = store.get_write_lock(&id);
+    let inflight = {
+        let store_clone = Arc::clone(&store);
+        let old_lock = Arc::clone(&stale_lock);
+        let data = crate::session_store::SessionData::empty(&id);
+        tokio::spawn(async move {
+            let _guard = old_lock.lock().await;
+            store_clone.save_data_locked(&data, generation).await
+        })
+    };
+
+    // 删除会话：删文件 + 递增代次，锁表条目保留为墓碑。
+    store.delete(&id).await.unwrap();
+    assert!(!path.exists());
+
+    // 释放旧的写锁占用，让在途保存继续；其代次已落后，必须被丢弃。
+    drop(stale_lock);
+    inflight.await.unwrap().unwrap();
+    assert!(!path.exists(), "delete 后的旧代次在途保存不得复活会话文件");
+    assert!(
+        store.load(&id).await.is_err(),
+        "已删除会话不得重新出现于 load 或索引中"
+    );
+    assert_eq!(store.index_count(), Some(0));
+
+    // 同 id 重建：新代次保存必须正常放行。
+    assert!(generation == 0, "首次锁代次应为 0");
+    let rebuilt = store
+        .save_data(&crate::session_store::SessionData::empty(&id))
+        .await;
+    assert!(rebuilt.is_ok(), "delete 后同 id 新会话保存应放行");
+    assert!(path.exists());
+}

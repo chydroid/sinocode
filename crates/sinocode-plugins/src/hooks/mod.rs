@@ -2093,12 +2093,23 @@ pub fn results_denial_reason(results: &[HookResult]) -> Option<&str> {
 
 /// 纯文本 stdout 的拒绝形态（历史协议）
 ///
-/// 整行 `deny`，或任一变体以 `deny` 开头（`deny: 预算不足`、`DENY`）。
+/// 整行 `deny`，或文本中含 `deny` 词首的拒绝变体（`Operation deny: not allowed`、`DENY`）。
+/// 排除 `denied`/`denies`/`denial` 等描述词，以及 `no deny rules matched` 这类否定上下文，
+/// 避免正常输出被误当拒绝；同时保留 `deny` 出现在句中时的既有拒绝契约。
 /// 判定只在这里做一次：`parse_command_hook_payload` 据此折算 `proceed`，
 /// 兼容层与调用方复用同一谓词，避免出现第二套「文本看起来像拒绝」的规则。
 pub fn stdout_text_denies(text: &str) -> bool {
     let lowered = text.trim().to_lowercase();
-    lowered == "deny" || lowered.split_whitespace().any(|w| w.starts_with("deny"))
+    let mut prev = "";
+    for word in lowered.split_whitespace() {
+        let is_deny_word =
+            word.starts_with("deny") && !matches!(word, "denied" | "denies" | "denial");
+        if is_deny_word && !matches!(prev, "no" | "not" | "without") {
+            return true;
+        }
+        prev = word;
+    }
+    false
 }
 
 /// 解析 Command Hook 的 stdout，生成 [`HookResult`]

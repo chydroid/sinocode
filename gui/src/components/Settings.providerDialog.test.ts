@@ -116,3 +116,56 @@ describe("save_provider invoke：必须有错误处理", () => {
     expect(suffix).toMatch(/setProviderDialogTesting\(false\)/);
   });
 });
+
+/**
+ * 异步结果的时序保护（F14 / F15）
+ *
+ * F14：关闭对话框或快速改环境变量名后，先前在途的 get_env_var 响应
+ * 不能覆盖新状态；F15：卸载后 doDeleteApiKey 不得再 setConfig / toast / dispatchEvent。
+ * 口径与同文件 saveConfig 一致（mountedRef + 请求序号）。
+ */
+function functionBody(name: string): string {
+  const anchor = `const ${name} =`;
+  const start = source.indexOf(anchor);
+  expect(start, `应能找到 ${name} 定义`).toBeGreaterThan(-1);
+  const braceStart = source.indexOf("{", start);
+  expect(braceStart, `应能找到 ${name} 函数体`).toBeGreaterThan(start);
+  let depth = 0;
+  for (let i = braceStart; i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}") {
+      depth--;
+      if (depth === 0) return source.slice(braceStart, i + 1);
+    }
+  }
+  throw new Error(`未找到 ${name} 函数体结束`);
+}
+
+describe("异步操作时序保护", () => {
+  it("F14: checkProviderDialogEnv 用请求序号 + mountedRef 拒绝过期响应", () => {
+    const body = functionBody("checkProviderDialogEnv");
+    expect(body).toMatch(/const seq = \+\+\w+\.current;/);
+    expect(body).toMatch(/await invoke<string \| null>\("get_env_var"/);
+    const guards = body.match(/!mountedRef\.current \|\| seq !== \w+\.current/g) || [];
+    expect(guards.length, "成功与 catch 分支都需时序守卫").toBeGreaterThanOrEqual(2);
+    // 关闭对话框 / 切出 env 模式时必须作废旧请求
+    expect(functionBody("closeProviderDialog")).toMatch(/\w+\.current \+= 1;/);
+    const effect = source.slice(
+      source.indexOf("// 变量名或模式变化时自动检查"),
+      source.indexOf("// 从提供商官网获取模型列表")
+    );
+    expect(effect).toMatch(/\w+\.current \+= 1;/);
+  });
+
+  it("F15: doDeleteApiKey 在 invoke 前后与 catch 分支均检查 mountedRef", () => {
+    const body = functionBody("doDeleteApiKey");
+    const guards = body.match(/if \(!mountedRef\.current\) return;/g) || [];
+    expect(guards.length, "入口、await 后、catch 分支都需挂载守卫").toBeGreaterThanOrEqual(3);
+    expect(body.indexOf("if (!mountedRef.current) return;")).toBeLessThan(
+      body.indexOf('await invoke("set_config"')
+    );
+    expect(body.indexOf("setConfig(")).toBeGreaterThan(
+      body.indexOf('await invoke("set_config"')
+    );
+  });
+});

@@ -41,6 +41,8 @@ pub struct AppState {
     /// 正在运行的推理任务句柄（session_id -> JoinHandle）
     /// 用于支持任务取消和防止同一会话并发推理
     pub running_tasks: Arc<RwLock<HashMap<String, JoinHandle<()>>>>,
+    /// 当前会话任务代次（单调递增，仅用于区分同一 session 先后注册的任务）
+    pub task_generations: Arc<RwLock<HashMap<String, u64>>>,
     /// 各会话的 SSE 事件 sender（session_id -> Sender<SseEvent>）
     /// 用于在 cancel_task 时发送 Error 事件，让客户端得知任务被取消而非正常结束
     pub session_event_txs: Arc<RwLock<HashMap<String, mpsc::Sender<SseEvent>>>>,
@@ -57,17 +59,24 @@ impl AppState {
     /// 注册推理任务句柄和 SSE sender
     ///
     /// 如果该 session 已有运行中的任务，先 abort 旧的（防止资源泄漏），
-    /// 并修复旧任务可能遗留的孤立 tool_calls 消息
+    /// 并修复旧任务可能遗留的孤立 tool_calls 消息。
+    ///
+    /// 返回本次注册的任务代次：旧任务收尾调用 [AppState::unregister_task] 时
+    /// 必须传回该代次，避免误删新任务的句柄与 SSE sender。
     pub async fn register_task(
         &self,
         session_id: &str,
         handle: JoinHandle<()>,
         event_tx: mpsc::Sender<SseEvent>,
-    ) {
+    ) -> u64 {
         // 锁内仅做 insert + abort，不跨锁 await 文件 IO
-        let need_repair = {
+        let (need_repair, generation) = {
             let mut tasks = self.running_tasks.write().await;
             let mut txs = self.session_event_txs.write().await;
+            let mut generations = self.task_generations.write().await;
+            let gen = generations.entry(session_id.to_string()).or_insert(0);
+            *gen = gen.wrapping_add(1);
+            let generation = *gen;
             let need = if let Some(old) = tasks.insert(session_id.to_string(), handle) {
                 old.abort();
                 tracing::warn!("会话 {} 已有运行中的任务，已取消旧任务", session_id);
@@ -76,12 +85,13 @@ impl AppState {
                 false
             };
             txs.insert(session_id.to_string(), event_tx);
-            need
+            (need, generation)
         }; // 写锁在此释放
            // 锁外修复旧任务可能遗留的孤立 tool_calls，避免阻塞其他 handler
         if need_repair {
             self.repair_session_messages(session_id).await;
         }
+        generation
     }
 
     /// 修复会话消息中的孤立 tool_calls
@@ -186,11 +196,19 @@ impl AppState {
     }
 
     /// 注销推理任务句柄和 SSE sender（任务正常完成后调用）
-    pub async fn unregister_task(&self, session_id: &str) {
+    ///
+    /// 仅当传入的 `generation` 仍是该会话当前任务代次时才删除；
+    /// 旧任务被新 /chat 顶替后收尾时不会误删新任务的句柄和 sender。
+    pub async fn unregister_task(&self, session_id: &str, generation: u64) {
         let mut tasks = self.running_tasks.write().await;
         let mut txs = self.session_event_txs.write().await;
+        let mut generations = self.task_generations.write().await;
+        if generations.get(session_id).copied() != Some(generation) {
+            return;
+        }
         tasks.remove(session_id);
         txs.remove(session_id);
+        generations.remove(session_id);
     }
 
     /// 获取或创建指定会话的保存互斥锁
@@ -229,6 +247,10 @@ impl AppState {
         let mut txs = self.session_event_txs.write().await;
         let handle = tasks.remove(session_id);
         let tx = txs.remove(session_id);
+        {
+            let mut generations = self.task_generations.write().await;
+            generations.remove(session_id);
+        }
         if let Some(handle) = handle {
             // 先发送 Error 事件，让客户端得知任务被取消（而非正常结束）
             // R17-DEEP-008: 记录 send 错误便于诊断（channel 满或客户端断连）
@@ -249,5 +271,94 @@ impl AppState {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归（F9）：旧任务收尾不得删除被新 /chat 顶替后注册的新任务 sender，
+    /// 否则新轮 /cancel 找不到 sender 而失效。
+    #[tokio::test]
+    async fn stale_task_unregister_does_not_remove_new_task_sender() {
+        let state = AppState {
+            config: Arc::new(RwLock::new(SinoCodeConfig::default())),
+            session_store: Arc::new(SessionStore::default_path().unwrap()),
+            router: Arc::new(RwLock::new(ModelRouter::new())),
+            executor: Arc::new(RwLock::new(Arc::new(ToolExecutor::new(
+                Arc::new(sinocode_tools::registry::ToolRegistry::default()),
+                sinocode_tools::types::ToolContext {
+                    working_dir: ".".to_string(),
+                    plan_mode: Arc::new(std::sync::RwLock::new(false)),
+                    skip_approval: false,
+                    permission_mode: Arc::new(std::sync::RwLock::new("recommended".to_string())),
+                    timeout_ms: 30_000,
+                    max_file_read_size: 10 * 1024 * 1024,
+                    command_timeout_secs: 120,
+                    command_idle_timeout_secs: Arc::new(std::sync::RwLock::new(28_800)),
+                    default_shell: Arc::new(std::sync::RwLock::new(
+                        sinocode_tools::types::ShellKind::default(),
+                    )),
+                    os_sandbox_config: None,
+                    checkpoint_callback: Arc::new(std::sync::RwLock::new(None)),
+                    session_history_searcher: None,
+                    skill_loader: None,
+                    output_callback: Arc::new(std::sync::RwLock::new(None)),
+                    allowed_commands: None,
+                    allowed_commands_override: Arc::new(std::sync::RwLock::new(None)),
+                    session_allowed_commands: Arc::new(std::sync::RwLock::new(
+                        std::collections::HashSet::new(),
+                    )),
+                    tool_timeouts: Default::default(),
+                    permission_rules: Default::default(),
+                    protected_files: Default::default(),
+                    runtime_overrides: Default::default(),
+                    path_allowlist: Default::default(),
+                    auto_approve_low_risk: Default::default(),
+                    current_tool_name: Default::default(),
+                    cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    stdin_request_tx: None,
+                    file_fingerprints: Default::default(),
+                    lsp: Default::default(),
+                },
+            )))),
+            plugin_runtime: Arc::new(RwLock::new(
+                sinocode_plugins::runtime::PluginRuntime::empty(std::path::PathBuf::from(".")),
+            )),
+            sandbox_guard: Arc::new(RwLock::new(sinocode_sandbox::guard::SandboxGuard::new(
+                sinocode_sandbox::config::SandboxConfig::default(),
+            ))),
+            server_api_key: None,
+            running_tasks: Arc::new(RwLock::new(HashMap::new())),
+            task_generations: Arc::new(RwLock::new(HashMap::new())),
+            session_event_txs: Arc::new(RwLock::new(HashMap::new())),
+            session_save_locks: Arc::new(RwLock::new(HashMap::new())),
+            event_router: Arc::new(SessionEventRouter::new()),
+        };
+
+        let session = "concurrent-chat-session";
+        let (old_tx, _old_rx) = mpsc::channel::<SseEvent>(4);
+        let (new_tx, mut new_rx) = mpsc::channel::<SseEvent>(4);
+
+        let old_gen = state
+            .register_task(session, tokio::spawn(async {}), old_tx)
+            .await;
+        // 新 /chat 顶替旧任务，旧 JoinHandle 被 abort；此处用简单句柄模拟新任务。
+        let new_gen = state
+            .register_task(session, tokio::spawn(async {}), new_tx)
+            .await;
+        assert_ne!(old_gen, new_gen);
+
+        // 旧任务收尾调用 unregister_task，不得影响新任务
+        state.unregister_task(session, old_gen).await;
+
+        assert!(state.session_event_txs.read().await.contains_key(session));
+        assert!(state.running_tasks.read().await.contains_key(session));
+        assert!(
+            state.cancel_task(session).await,
+            "旧任务收尾后新轮 /cancel 必须仍能取消新任务"
+        );
+        assert!(matches!(new_rx.try_recv(), Ok(SseEvent::Error { .. })));
     }
 }

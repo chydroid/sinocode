@@ -590,6 +590,15 @@ impl GatewayManager {
         let session_id = session.session_id.clone();
         let owner_id = session.owner_client_id.clone();
 
+        // R13-GW-002 修复：owner 必须已注册。否则 poll_messages 的 all_received
+        // 不可能满足（routes 里的 owner 从未 poll），会话消息永久滞留并挤占队列。
+        if !self.clients.contains_key(&owner_id) {
+            return Err(CoreError::SessionError(format!(
+                "会话拥有者客户端未注册: {}",
+                owner_id
+            )));
+        }
+
         info!(
             "Gateway 会话已创建: id={}, name={}, owner={}",
             session_id, session.name, owner_id
@@ -852,8 +861,10 @@ impl GatewayManager {
 
         // 将消息入队到待处理队列
         if self.pending_messages.len() >= self.config.max_pending_messages {
-            // 队列满时从头部移除旧消息
-            self.pending_messages.pop_front();
+            // 队列满时从头部移除旧消息；同步清理其回执，避免 message_receipts 泄漏。
+            if let Some(dropped) = self.pending_messages.pop_front() {
+                self.message_receipts.remove(&dropped.message_id);
+            }
             debug!("消息队列已满，移除最旧消息");
         }
         self.pending_messages.push_back(msg);

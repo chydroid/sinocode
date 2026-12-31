@@ -601,6 +601,7 @@ async fn main() -> anyhow::Result<()> {
         sandbox_guard: Arc::new(RwLock::new(sandbox_guard)),
         server_api_key: server_api_key.clone(),
         running_tasks: Arc::new(RwLock::new(HashMap::new())),
+        task_generations: Arc::new(RwLock::new(HashMap::new())),
         session_event_txs: Arc::new(RwLock::new(HashMap::new())),
         session_save_locks: Arc::new(RwLock::new(HashMap::new())),
         event_router: Arc::new(SessionEventRouter::new()),
@@ -927,6 +928,9 @@ mod tests {
             sandbox_guard: std::sync::Arc::new(tokio::sync::RwLock::new(sandbox_guard)),
             server_api_key: None,
             running_tasks: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            task_generations: std::sync::Arc::new(tokio::sync::RwLock::new(
                 std::collections::HashMap::new(),
             )),
             session_event_txs: std::sync::Arc::new(tokio::sync::RwLock::new(

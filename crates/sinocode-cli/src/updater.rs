@@ -1237,11 +1237,18 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
             }
         }
         // 4) 清理：pending 根 + 旧 .old-* 残留（在跑进程持有句柄的删不掉属正常）
+        // 只清理本程序生成的备份 `<exe_stem>.old-<毫秒时间戳>`，绝不按子串
+        // 误删 exe 同目录里名字碰巧含 `.old-` 的用户文件。
         let _ = std::fs::remove_dir_all(&staging_root);
+        let exe_stem = current_exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sinocode");
+        let exe_backup_prefix = format!("{exe_stem}.old-");
         for entry in std::fs::read_dir(exe_dir).into_iter().flatten().flatten() {
             let n = entry.file_name();
             let s = n.to_string_lossy();
-            if s.contains(".old-") {
+            if is_exe_backup(&s, &exe_backup_prefix) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -1249,7 +1256,8 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
         if rg_dir.is_dir() {
             for entry in std::fs::read_dir(&rg_dir).into_iter().flatten().flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with("rg.exe.old-") {
+                let s = name.to_string_lossy();
+                if is_exe_backup(&s, "rg.exe.old-") {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -1282,6 +1290,18 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
     // 启动兜底调用时，当前进程已映入旧 exe，需再启动一次才生效。
     tracing::info!("已应用 pending 更新 v{version}（当前进程仍是旧映像，下次启动加载新版）");
     Some(version)
+}
+
+/// 判断文件名是否为升级器产生的 `<name>.old-<毫秒时间戳>` 备份。
+///
+/// 备份命名见 `apply_pending_update_at`：`current_exe` 用 `<file_stem>.old-{ts}`
+///（`ts` 为 UNIX 毫秒），`rg.exe` / `sino.exe` 用 `<完整文件名>.old-{ts}`。
+/// 后缀必须是纯 ASCII 数字，避免 `s.contains(".old-")` 误删用户文件。
+fn is_exe_backup(name: &str, prefix: &str) -> bool {
+    let Some(ts) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    !ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Windows 路径比较（大小写不敏感）；非 Windows 返回 false 走精确比较
@@ -3146,6 +3166,56 @@ mod tests {
             std::fs::read_to_string(&exe).expect("read exe"),
             "OLD-EXE-BYTES"
         );
+    }
+
+    #[test]
+    fn test_is_exe_backup_only_matches_exact_prefix_and_numeric_ts() {
+        assert!(is_exe_backup("sinocode.old-1700000000000", "sinocode.old-"));
+        assert!(is_exe_backup("rg.exe.old-1700000000000", "rg.exe.old-"));
+        assert!(!is_exe_backup("my.sinocode.old-notes.txt", "sinocode.old-"));
+        assert!(!is_exe_backup("sinocode.old-backup.txt", "sinocode.old-"));
+        assert!(!is_exe_backup("sinocode.old-", "sinocode.old-"));
+        assert!(!is_exe_backup(
+            "sino.exe.old-1700000000000",
+            "sinocode.old-"
+        ));
+    }
+
+    #[test]
+    fn test_apply_pending_update_only_cleans_matching_exe_backups() {
+        let (_dir, exe) = make_fake_exe_dir();
+        let exe_dir = exe.parent().unwrap();
+        let source = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        stage_version(exe_dir, "1.0.996", Some(&source));
+
+        // 本程序备份：`<exe_stem>.old-<毫秒时间戳>`，应被清理
+        let own_backup = exe_dir.join("sinocode.old-1700000000000");
+        std::fs::write(&own_backup, "BACKUP").expect("write own backup");
+        // 同目录用户文件：含 `.old-` 子串但非本程序备份命名，必须保留
+        let user_files = [
+            "my.sinocode.old-notes.txt",
+            "sinocode.old-backup.txt",
+            "sinocode.old-xyz",
+            "sino.exe", // 附带启动器（升级包未含 sino.exe 时不应被清理）
+            "notes.old-1700000000000",
+        ];
+        for name in user_files {
+            std::fs::write(exe_dir.join(name), "USER").expect("write user file");
+        }
+        let bin_dir = exe_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let rg_backup = bin_dir.join("rg.exe.old-1700000000000");
+        std::fs::write(&rg_backup, "BACKUP").expect("write rg backup");
+        let user_bin = bin_dir.join("my.rg.exe.old-1700000000000");
+        std::fs::write(&user_bin, "USER").expect("write user bin");
+
+        assert_eq!(apply_pending_update_at(&exe), Some("1.0.996".to_string()));
+        assert!(!own_backup.exists(), "本程序备份应被清理");
+        assert!(!rg_backup.exists(), "rg.exe 备份应被清理");
+        for name in user_files {
+            assert!(exe_dir.join(name).exists(), "用户文件 {name} 不得被误删");
+        }
+        assert!(user_bin.exists(), "bin 下非备份文件不得被误删");
     }
 
     #[test]

@@ -26,6 +26,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+/// 按 session_id 串行化写入的锁条目：(代次，互斥锁)。
+/// 代次在 delete 成功后递增，使在途旧代次保存失效。
+type WriteLockEntry = (u64, Arc<Mutex<()>>);
+
 /// 会话 v2 阶段 A：append-only JSONL 镜像（与 JSON 权威存储双写）
 mod jsonl_mirror;
 
@@ -819,7 +823,10 @@ pub struct SessionStore {
     /// 外层 `std::sync::Mutex` 仅在查找/插入 HashMap 时短暂持有（不跨 .await）；
     /// 内层 `tokio::sync::Mutex` 用于跨 .await 串行化同一 session 的写操作，
     /// 防止并发保存同一 session 时出现 last-writer-wins 数据丢失。
-    write_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    ///
+    /// `get_write_lock` 每次读取当前 `(generation, Arc<Mutex<()>>)`；
+    /// `delete` 成功后递增代次并把条目保留为墓碑，使在途旧代次保存失效。
+    write_locks: StdMutex<HashMap<String, WriteLockEntry>>,
     /// v1.0.442：老会话 project_root 回填是否已在本进程执行过。
     ///
     /// 回填要全量扫描 JSON（百来个大文件，最大数 MB），属一次性动作。
@@ -866,29 +873,42 @@ impl SessionStore {
     ///
     /// 外层 `std::sync::Mutex` 仅用于保护 HashMap 查找/插入，不跨 .await 持有。
     /// 内层 `tokio::sync::Mutex` 的 Guard 由调用方在 .await 上下文中持有。
-    fn get_write_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+    fn get_write_lock(&self, session_id: &str) -> WriteLockEntry {
         // R3b-4: 使用 unwrap_or_else(into_inner) 从 mutex poisoning 恢复，
         // 避免某个线程 panic 后所有后续操作级联 panic
         let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(arc) = locks.get(session_id) {
-            arc.clone()
+        if let Some((epoch, arc)) = locks.get(session_id) {
+            (*epoch, arc.clone())
         } else {
             let arc = Arc::new(Mutex::new(()));
-            locks.insert(session_id.to_string(), arc.clone());
-            arc
+            locks.insert(session_id.to_string(), (0, arc.clone()));
+            (0, arc)
         }
     }
 
-    /// R3b-2: 移除指定 session_id 的写入锁条目
-    ///
-    /// 在会话删除时调用，防止 `write_locks` HashMap 无限增长导致内存泄漏。
-    ///
-    /// R9-F12: 会话已删除时强制移除锁条目（无视 strong_count），
-    /// 因为已删除的会话不应再有保存任务。若有在途保存任务持有旧锁，
-    /// 它会在完成时自然释放 Arc，不影响新会话（新会话使用新的 session_id）。
-    fn remove_write_lock(&self, session_id: &str) {
+    /// 删除成功后递增代次，令在途旧代次保存失效（锁表条目保留为墓碑）。
+    fn bump_write_lock_generation(&self, session_id: &str) {
         let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
-        locks.remove(session_id);
+        let entry = locks
+            .entry(session_id.to_string())
+            .or_insert_with(|| (0, Arc::new(Mutex::new(()))));
+        entry.0 += 1;
+    }
+
+    /// 当前会话的写锁代次。
+    fn write_lock_generation(&self, session_id: &str) -> Option<u64> {
+        self.write_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|(epoch, _)| *epoch)
+    }
+
+    /// 落盘前校验：自己的写锁代次与当前代次一致（未因 delete 失效）。
+    ///
+    /// 持 tokio 写锁调用；外层 HashMap 锁仅短暂持有，不跨 .await，不会死锁。
+    fn is_current_generation(&self, session_id: &str, generation: u64) -> bool {
+        self.write_lock_generation(session_id) == Some(generation)
     }
 
     /// 使用默认路径创建 SessionStore
@@ -1054,8 +1074,14 @@ impl SessionStore {
         let path = self.session_file_path(&session_id)?;
 
         // M9: 按 session_id 加锁，串行化同一会话的并发写入
-        let lock = self.get_write_lock(&session_id);
+        let (generation, lock) = self.get_write_lock(&session_id);
         let _guard = lock.lock().await;
+        // 代次校验必须在 atomic_write 之前：delete 前取到旧 Arc 的在途保存
+        // 不得重写已删除会话文件，也不得更新索引/镜像。
+        if !self.is_current_generation(&session_id, generation) {
+            warn!("会话 {} 已被删除，丢弃在途旧代次保存", session_id);
+            return Ok(());
+        }
 
         self.atomic_write(&path, json.as_bytes()).await?;
         debug!("会话已保存: {:?}", path);
@@ -1077,7 +1103,11 @@ impl SessionStore {
         drop(_guard);
         {
             let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
-            if Arc::strong_count(&lock) == 2 {
+            if Arc::strong_count(&lock) == 2
+                && locks
+                    .get(&session_id)
+                    .is_some_and(|(epoch, _)| *epoch == generation)
+            {
                 locks.remove(&session_id);
             }
         }
@@ -1096,16 +1126,25 @@ impl SessionStore {
         let session_id = data.id.clone();
 
         // M9: 按 session_id 加锁，串行化同一会话的并发写入
-        let lock = self.get_write_lock(&session_id);
+        let (generation, lock) = self.get_write_lock(&session_id);
         let _guard = lock.lock().await;
 
-        let result = self.save_data_locked(data).await;
+        let result = if self.is_current_generation(&session_id, generation) {
+            self.save_data_locked(data, generation).await
+        } else {
+            warn!("会话 {} 已被删除，丢弃在途旧代次保存", session_id);
+            Ok(())
+        };
 
         // R6-BUG-001 修复：同 save()，在持有 HashMap 锁时检查 strong_count == 2
         drop(_guard);
         {
             let mut locks = self.write_locks.lock().unwrap_or_else(|e| e.into_inner());
-            if Arc::strong_count(&lock) == 2 {
+            if Arc::strong_count(&lock) == 2
+                && locks
+                    .get(&session_id)
+                    .is_some_and(|(epoch, _)| *epoch == generation)
+            {
                 locks.remove(&session_id);
             }
         }
@@ -1113,11 +1152,19 @@ impl SessionStore {
         result
     }
 
-    /// `save_data` 的实际落盘实现：**假定调用方已持有该会话的写锁**。
+    /// `save_data` 的实际落盘实现：**假定调用方已持有该会话的写锁且传入其代次**。
     ///
     /// 之所以拆分：`append_task_event` 需要「读-改-写」原子性，已经在锁内，
     /// 若再调 `save_data` 会二次获取同一把 tokio Mutex（不可重入）而死锁。
-    async fn save_data_locked(&self, data: &SessionData) -> CoreResult<()> {
+    /// `generation` 显式传入并在落盘前复核，保证 delete 后旧代次在途写入无法复活会话。
+    async fn save_data_locked(&self, data: &SessionData, generation: u64) -> CoreResult<()> {
+        if !self.is_current_generation(&data.id, generation) {
+            warn!(
+                "会话 {} 已被删除，丢弃在途旧代次保存（save_data_locked）",
+                data.id
+            );
+            return Ok(());
+        }
         self.ensure_dir().await?;
 
         let mut data = data.clone();
@@ -1194,8 +1241,14 @@ impl SessionStore {
         session_id: &str,
         line: crate::task::TaskEventLine,
     ) -> CoreResult<crate::task::ReplayOutcome> {
-        let lock = self.get_write_lock(session_id);
+        let (generation, lock) = self.get_write_lock(session_id);
         let _guard = lock.lock().await;
+        if !self.is_current_generation(session_id, generation) {
+            return Err(CoreError::SessionError(format!(
+                "会话已删除，拒绝追加任务事件: {}",
+                session_id
+            )));
+        }
 
         // 会话文件可能尚不存在（启动期不再预落盘空文件）：缺失时以空骨架
         // 创建，首个任务事件即可落盘，无需先落一份 0 消息的空壳。文件存在但
@@ -1228,7 +1281,7 @@ impl SessionStore {
         data.task_events.push(line);
         let outcome = data.task_graph();
         // 已在写锁内：走无锁内部实现，避免二次加锁自死锁（历史 bug）
-        self.save_data_locked(&data).await?;
+        self.save_data_locked(&data, generation).await?;
         Ok(outcome)
     }
 
@@ -2142,8 +2195,14 @@ impl SessionStore {
         // 同时删除后重建的同 id 会话拿到的是新 Arc，与原在途 Arc 不同，二者可并发写
         // 同一文件，失去串行化。此处先取同一把锁，in-flight save 先跑完（文件已重写），
         // delete 再删，杜绝旧保存的复活。删除后的新 save 是合法重建，不受影响。
-        let lock = self.get_write_lock(&session_id);
+        // 成功后递增代次：在 delete 前拿到旧 Arc、但在删除后才轮到执行的保存
+        // 会因代次落后被丢弃，且锁表条目保留为墓碑代次以防旧代次重新放行。
+        let (generation, lock) = self.get_write_lock(&session_id);
         let _guard = lock.lock().await;
+
+        if !self.is_current_generation(&session_id, generation) {
+            return Err(CoreError::SessionError(format!("会话文件不存在: {}", id)));
+        }
 
         if !path.exists() {
             return Err(CoreError::SessionError(format!("会话文件不存在: {}", id)));
@@ -2151,6 +2210,9 @@ impl SessionStore {
 
         tokio::fs::remove_file(&path).await?;
         info!("会话已删除: {:?}", path);
+        // 删除文件后立刻递增代次（在慢 IO 之前），阻断所有旧代次在途保存；
+        // 锁表条目保留为墓碑代次，避免清空后旧 Arc 再次以同一代次抢锁复活。
+        self.bump_write_lock_generation(&session_id);
 
         // 同步删除 JSONL 镜像与镜像进度（best-effort）
         if let Ok(mirror_path) = self.mirror_path_for(id) {
@@ -2178,10 +2240,9 @@ impl SessionStore {
             warn!("清理会话归档标记失败（不影响删除）: {} - {}", id, e);
         }
 
-        // 先释放锁再清理锁表条目，避免持锁期间 remove 后并发的 get_write_lock 重建新 Arc
+        // 先释放锁；锁表条目保留为墓碑代次（防止旧 Arc 在途保存复活），
+        // 同 id 新会话的保存会复用该锁 Arc、以递增代次放行。
         drop(_guard);
-        // R3b-2: 清理 write_locks 条目，防止内存泄漏
-        self.remove_write_lock(&session_id);
 
         // BUG-056 修复：清理全局注册表中该会话的残留数据，防止内存泄漏。
         // 长期运行的 GUI 进程在多次创建/关闭会话后，这些 HashMap 会无限增长。
