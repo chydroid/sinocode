@@ -41,6 +41,10 @@ dirs = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 which = "7"
 
+# macOS 平台：用于查找 sandbox-exec（Seatbelt）
+[target.'cfg(target_os = "macos")'.dependencies]
+which = "7"
+
 # Windows 平台：用于 Job Object 进程隔离
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [

@@ -1,3 +1,24 @@
+## [1.0.713] — 2027-01-01
+
+### 修复：v1.0.712 的 macOS 构建失败（Seatbelt 分支编译错误）
+
+v1.0.712 的 GitHub Actions 中 `Build (macos-15-intel)` 与 Release 的 macOS job 均失败，
+其余 job（Windows / Linux / clippy / 测试 / 前端）全绿。根因是本轮 `os_sandbox.rs` 的
+Seatbelt 分支改动只在 `cfg(target_os = "macos")` 下编译，本地 Windows 与 WSL Linux 检查
+均看不到该分支，CI 的 macOS runner 首次编译即报 3 个错误：
+
+- `crates/sinocode-sandbox/src/os_sandbox.rs:352`：`warn!` 未导入（该文件 macOS 分支只
+  `use tracing::debug;`）→ 改为 `use tracing::{debug, warn};`
+- `os_sandbox.rs:346`：`which::which("sandbox-exec")` 未解析——`which` 只配了 Linux
+  target 依赖 → `Cargo.toml` 补 `[target.'cfg(target_os = "macos")'.dependencies] which = "7"`
+- `os_sandbox.rs:373`：`tokio::fs::File::write_all` 缺 `AsyncWriteExt`（文件里引的是
+  `std::io::Write`）→ 改 `use tokio::io::AsyncWriteExt as _;`，并去除未使用的
+  `std::os::unix::fs::OpenOptionsExt`
+
+验证：本机补装 `x86_64-apple-darwin` / `aarch64-apple-darwin` rust-std 后交叉
+`cargo check -p sinocode-sandbox --all-targets --target <mac>` 两个架构均通过；
+`cargo fmt --all -- --check`、`cargo metadata --locked`、preflight 全项通过。
+
 ## [1.0.712] — 2027-01-01
 
 ### 修复：第四轮全项目审计确认的 13 项缺陷

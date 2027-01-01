@@ -331,7 +331,7 @@ async fn execute_with_bubblewrap(
 // =============================================================================
 
 #[cfg(target_os = "macos")]
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[cfg(target_os = "macos")]
 async fn execute_with_seatbelt(
@@ -361,8 +361,7 @@ async fn execute_with_seatbelt(
     let policy_file =
         std::env::temp_dir().join(format!("sinocode_sandbox_{}.sb", uuid::Uuid::new_v4()));
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use tokio::io::AsyncWriteExt as _;
         let mut f = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
