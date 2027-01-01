@@ -1,3 +1,60 @@
+## [1.0.714] — 2027-01-01
+
+### 修复：第五轮全项目审计确认的 14 项缺陷
+
+基线 v1.0.713，全仓库（sandbox / tools / core / server）逐条按文件:行号取证确认。
+详细记录见 `docs/bug-audit-2027-01-01-r5.md`。
+
+**安全（硬拒门/保护门）**
+
+- `crates/sinocode-sandbox/src/permission.rs`：`is_root_deletion` 不归一化 POSIX 路径，
+  `rm -rf //etc` / `rm -rf /./etc` / `rm -rf //` / `rm -rf //*` 均绕过灾难性硬拒。
+  新增 `normalize_root_target`（折叠重复斜杠、去 `/./` 段，保留尾部 `/.`），目标比较前归一化。
+  同时修 `token_matches`：默认黑名单 `rm -rf /` 的 token `/` 以边界前缀命中
+  `//tmp/build`、`/./tmp/build`（归一化后是普通临时目录）——模式 token 以 `/` 结尾时，
+  再跟随的 `/` 或 `.` 视为同路径续接字符，不再构成边界；`rm -rf /*` 仍命中。
+- `crates/sinocode-tools/src/executor/search_shell.rs`：执行层 `is_dangerous_root_deletion`
+  只认字面 token，做同样的归一化（新增 `normalize_target_path`，剥引号/`--target=`、折叠斜杠、去 `/./`）。
+- `crates/sinocode-core/src/agent/hooks_sandbox.rs`：配置保护门漏别名/漏工具——`multi_edit` /
+  `insert_at_line` / `replace_lines` / `syntax_aware_edit` 只查 `file` 键，`apply_patch` / `hash_edit`
+  只查 `file_path`；模型传 `path` / `file` 别名可绕过对受保护配置文件（如 `.git/config`）的写保护。
+  统一并入 `ToolExecutor::path_arg_values`（顶层）与 `operations[]`/`edits[]` 三键检查。
+- `crates/sinocode-core/src/agent/failure_guard.rs`：行级编辑路径键补 `path` 别名
+  （执行器 `get_path_arg` 优先读 `path`）。
+
+**会话与用量持久化**
+
+- `crates/sinocode-core/src/session_store/mod.rs`：`delete` 未清理 `.bak`，被删会话的完整历史仍留盘——
+  删除主文件后 best-effort 同步删 `.bak`；`prune_old_backups` 同时清理崩溃残留的 `.tmp.*` 文件。
+- `crates/sinocode-core/src/session_store/jsonl_mirror.rs`：`write_mirror_full` 写 tmp 后直接 rename，
+  断电/崩溃可能留空文件——`flush` 后、`rename` 前补 `sync_all()`。
+- `crates/sinocode-core/src/usage_accounting.rs`：`rebuild_from_jsonl` 用 `let _ =` 吞掉 DELETE/INSERT
+  失败，投影可能非空但漏计且不置 `PROJECTION_DIRTY`；`ensure_projection_ready` 在拿锁前就消费脏标记，
+  早退分支会永久丢脏。改为 `ingest_file` 返回 `bool`、任一失败置 `PROJECTION_DIRTY`，脏标记在拿锁后才 `swap(false)`。
+
+**服务端任务生命周期**
+
+- `crates/sinocode-server/src/handlers/chat.rs`：`finished` 旗标与 `generation_slot` 是两把锁，
+  登记侧与收尾侧交错时可留永不清理的死 entry。改为单 `Mutex<(bool, Option<u64>)>` 握手，
+  `need_unregister` 在锁外 await。
+- `crates/sinocode-server/src/handlers/session.rs`：`delete_session` 未先取消运行中推理任务——
+  删除前 `state.cancel_task(&id).await`。
+
+**工具执行器**
+
+- `crates/sinocode-tools/src/executor/output_spool.rs`：`roll_tail` 滚动前未落盘——head 区遇超长行提前结束、
+  `total_bytes` 尚未越阀时 tail 先滚，滚掉的行既不在内存也不在文件。滚动前先 `open_spill_file()`。
+- `crates/sinocode-tools/src/executor/run_command.rs`：沙箱分支不走流式/进程树超时路径，
+  `timeout_ms` 被静默丢弃——克隆 `OsSandboxConfig` 写入 `wall_clock_timeout_secs`（与已有配置取 min）。
+- `crates/sinocode-tools/src/file_mutation_queue.rs`：`locks` 的 Weak 表不清理死条目，
+  长进程随不同路径无限增长——`lock()` 内 `locks.retain(|_, w| w.strong_count() > 0)`。
+
+**验证**：`cargo check -p sinocode-sandbox -p sinocode-tools -p sinocode-core -p sinocode-server --all-targets`
+通过；`cargo test -p sinocode-core --lib` 2934 passed、`sinocode-tools --lib` 944 passed、
+`sinocode-sandbox --lib` 128 passed、`sinocode-server` 68 passed；新增回归测试
+`test_catastrophic_floor_slash_normalization`（sandbox）与
+`test_is_dangerous_root_deletion_slash_normalization`（tools）。
+
 ## [1.0.713] — 2027-01-01
 
 ### 修复：v1.0.712 的 macOS 构建失败（Seatbelt 分支编译错误）

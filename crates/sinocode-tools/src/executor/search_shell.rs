@@ -432,16 +432,26 @@ pub(super) fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
     }
     // 裸根 `/` 本身：长选项形式（`rm --recursive --force /`）不在 EXACT_DANGEROUS
     // 精确匹配里，须在此用 token 精确匹配兜底（子串 " /" 会误伤 /tmp/foo）。
-    if cmd_normalized.split_whitespace().any(|t| t == "/") {
-        return true;
+    // 逐个 token 归一化后判定：折叠重复斜杠、去掉 `/./` 段——POSIX 下
+    // `//etc`、`/./etc`、`//`、`//*` 与 `/etc`、`/`、`/*` 等价，不归一化
+    // 就能绕过灾难性删除硬拒门（旧实现只认字面 `/` 与 ` /etc` 子串）。
+    for tok in cmd_normalized.split_whitespace() {
+        let t = normalize_target_path(tok);
+        if matches!(t.as_str(), "/" | "/*" | "/." | "/..") {
+            return true;
+        }
+        for path in DANGEROUS_ROOT_PATHS {
+            if t == *path
+                || t.starts_with(&format!("{}/", path))
+                || t.starts_with(&format!("{}\\", path))
+            {
+                return true;
+            }
+        }
     }
-    // 检查是否针对危险系统目录
+    // 含空格的 Windows 系统路径（如 `c:\program files`）无法按 token 切分，
+    // 保留子串变体判定兜底。
     for path in DANGEROUS_ROOT_PATHS {
-        // SEC-BUG-002 修复：原代码两个分支完全相同（复制粘贴 bug），
-        // 无法检测引号包裹或 = 形式的参数。补充这些变体。
-        // 匹配 `rm -rf /etc`、`rm -rf /etc/xxx`（空格分隔）
-        // 匹配 `rm -rf "/etc"`、`rm -rf '/etc'`（引号包裹）
-        // 匹配 `rm -rf --target=/etc`（= 形式）
         if cmd_normalized.contains(&format!(" {}", path))
             || cmd_normalized.contains(&format!(" \"{}\"", path))
             || cmd_normalized.contains(&format!(" '{}'", path))
@@ -451,6 +461,30 @@ pub(super) fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
         }
     }
     false
+}
+
+/// 归一化 shell 目标路径 token：剥引号 / `--target=` 前缀，折叠重复斜杠，
+/// 去掉 `/./` 段（保留尾部 `/.` 供调用方按根路径判定）。
+pub(super) fn normalize_target_path(tok: &str) -> String {
+    let t = tok.trim_matches(|c| c == '\'' || c == '"');
+    let t = t.strip_prefix("--target=").unwrap_or(t);
+    let mut out = String::with_capacity(t.len());
+    let mut prev_slash = false;
+    for ch in t.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+            out.push(ch);
+        }
+    }
+    while out.contains("/./") {
+        out = out.replace("/./", "/");
+    }
+    out
 }
 
 /// 检测 Windows 磁盘格式化命令（`format C:` / `format.com /q D:` 等）。

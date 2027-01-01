@@ -1012,7 +1012,8 @@ impl AgentLoop {
             // 修复：旧实现只查 file_path——模型同时传 path=".git/config" 与
             // file_path="ok.txt" 时，保护检查看后者放行、执行侧却写前者，绕过配置保护。
             // 改为复用执行器同一份 path_arg_values，覆盖所有别名与数组形态。
-            "edit_file" | "delete_file" => {
+            "edit_file" | "delete_file" | "multi_edit" | "insert_at_line" | "replace_lines"
+            | "syntax_aware_edit" => {
                 for path in sinocode_tools::executor::ToolExecutor::path_arg_values(args) {
                     if should_block(path, full_permission) {
                         return Some(deny(path));
@@ -1020,33 +1021,39 @@ impl AgentLoop {
                 }
                 None
             }
-            // 工具使用 file 参数
-            "multi_edit" | "insert_at_line" | "replace_lines" | "syntax_aware_edit" => {
-                let file = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                if should_block(file, full_permission) {
-                    return Some(deny(file));
-                }
-                None
-            }
-            // apply_patch: operations[].file_path
+            // apply_patch: operations[].file_path / path / file + 顶层别名
             "apply_patch" => {
+                for path in sinocode_tools::executor::ToolExecutor::path_arg_values(args) {
+                    if should_block(path, full_permission) {
+                        return Some(deny(path));
+                    }
+                }
                 if let Some(ops) = args.get("operations").and_then(|v| v.as_array()) {
                     for op in ops {
-                        let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
-                        if should_block(fp, full_permission) {
-                            return Some(deny(fp));
+                        for key in ["file_path", "path", "file"] {
+                            let fp = op.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                            if !fp.is_empty() && should_block(fp, full_permission) {
+                                return Some(deny(fp));
+                            }
                         }
                     }
                 }
                 None
             }
-            // hash_edit: edits[].file_path
+            // hash_edit: edits[].file_path / path / file + 顶层别名
             "hash_edit" => {
+                for path in sinocode_tools::executor::ToolExecutor::path_arg_values(args) {
+                    if should_block(path, full_permission) {
+                        return Some(deny(path));
+                    }
+                }
                 if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
                     for op in edits {
-                        let fp = op.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
-                        if should_block(fp, full_permission) {
-                            return Some(deny(fp));
+                        for key in ["file_path", "path", "file"] {
+                            let fp = op.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                            if !fp.is_empty() && should_block(fp, full_permission) {
+                                return Some(deny(fp));
+                            }
                         }
                     }
                 }
@@ -1351,7 +1358,9 @@ mod config_protection_tests {
             "/src/agent/hooks_sandbox.rs"
         ));
         // 拼接构造 needle 防自指：include_str! 读整个文件，含本测试。
-        let branch = ["\"edit_file\" | \"delete_file\" => {", ""].concat();
+        // v1.0.714：保护分支已扩展到 multi_edit/insert_at_line/replace_lines/syntax_aware_edit，
+        // needle 取分支开头三个别名即可唯一锁定该 match 臂。
+        let branch = ["\"edit_file\" | \"delete_file\" | \"multi_edit\"", ""].concat();
         let api = ["ToolExecutor::path_arg_values", "(args)"].concat();
         let start = src.find(&branch).expect("edit_file 保护分支应存在");
         let window = &src[start..start + 500.min(src.len() - start)];

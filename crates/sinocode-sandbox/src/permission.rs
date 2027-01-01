@@ -633,6 +633,30 @@ fn command_contains_pattern_outside(
     false
 }
 
+/// 归一化危险删除目标 token：折叠重复斜杠、去掉 `/./` 段。
+///
+/// POSIX 下 `//etc`、`/./etc`、`//`、`//*` 与 `/etc`、`/`、`/*` 等价，
+/// 不归一化就能绕过硬拒门；保留尾部 `/.` 供调用方按根路径判定。
+fn normalize_root_target(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut prev_slash = false;
+    for ch in t.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+            out.push(ch);
+        }
+    }
+    while out.contains("/./") {
+        out = out.replace("/./", "/");
+    }
+    out
+}
+
 /// rm -rf 指向系统根目录（允许 /tmp、/var/tmp 等临时目录）
 ///
 /// v1.0.647：落在扫描区间（引号内容 / heredoc 正文）内的 token 是**数据**，
@@ -680,6 +704,9 @@ fn is_root_deletion(normalized: &str, regions: Option<&[(usize, usize)]>) -> boo
             }
             let t = target.trim_matches(|c| c == '\'' || c == '"');
             let t = t.strip_prefix("--target=").unwrap_or(t);
+            // 归一化：折叠重复斜杠、去掉 `/./` 段。POSIX 下 `//etc`、`/./etc`、
+            // `//`、`//*` 与 `/etc`、`/`、`/*` 等价，不归一化就能绕过硬拒门。
+            let t = normalize_root_target(t);
             for root in DANGEROUS_ROOT_PATHS {
                 if t == *root
                     || t.starts_with(&format!("{}/", root))
@@ -690,7 +717,7 @@ fn is_root_deletion(normalized: &str, regions: Option<&[(usize, usize)]>) -> boo
             }
             // rm -rf / 及其等价的根目录写法：`/*`、`/.`、`/..` 在 shell
             // 展开后同样覆盖整盘（旧实现只认字面 `/`）。
-            if matches!(t, "/" | "/*" | "/." | "/..") {
+            if matches!(t.as_str(), "/" | "/*" | "/." | "/..") {
                 return true;
             }
         }
@@ -931,6 +958,14 @@ fn token_matches(pattern_token: &str, cmd_token: &str) -> bool {
     if cmd_token.starts_with(pattern_token) && pattern_token.len() < cmd_token.len() {
         let next_char = cmd_token[pattern_token.len()..].chars().next();
         if let Some(c) = next_char {
+            // v1.0.714：模式 token 以 `/` 结尾时，再跟随的 `/` 或 `.` 视为同路径续接字符。
+            // 否则默认黑名单 `rm -rf /` 的 token `/` 会以“下一字符不是字母数字”
+            // 命中 `//tmp/build`、`/./tmp/build`（POSIX 等价 `/tmp/build`，普通临时目录）。
+            // 真正的根删除由 `is_root_deletion` 归一化后硬拒，不依赖此处匹配；
+            // `rm -rf /*`（下一字符 '*'）仍命中，保持原有拦截。
+            if (c == '/' || c == '.') && pattern_token.ends_with('/') {
+                return false;
+            }
             return !c.is_alphanumeric() && c != '_' && c != '-';
         }
     }
@@ -2309,6 +2344,36 @@ mod tests {
         assert!(pm
             .check_command("dd if=input.img of=backup.img")
             .is_allowed());
+    }
+
+    /// v1.0.714：POSIX 下 `//etc`、`/./etc`、`//`、`//*` 与 `/etc`、`/`、`/*` 等价，
+    /// 根删除判定必须先归一化，否则重复斜杠/`/./` 可直接绕过硬拒门。
+    #[test]
+    fn test_catastrophic_floor_slash_normalization() {
+        let pm = PermissionManager::new(test_config());
+        for cmd in [
+            "rm -rf //etc",
+            "rm -rf /./etc",
+            "rm -rf //",
+            "rm -rf //*",
+            "rm -rf /./",
+        ] {
+            assert!(
+                pm.is_destructive_command(cmd),
+                "归一化后为根删除必须硬拒: {cmd}"
+            );
+            assert!(
+                !pm.check_command(cmd).is_allowed(),
+                "归一化后为根删除必须 Denied: {cmd}"
+            );
+        }
+        // 临时目录可逆，归一化后仍不得误杀
+        for cmd in ["rm -rf //tmp/build", "rm -rf /./tmp/build"] {
+            assert!(
+                pm.check_command(cmd).is_allowed(),
+                "临时目录不得误杀: {cmd}"
+            );
+        }
     }
 
     /// v1.0.646：灾难性硬底线在所有权限模式下不可覆盖；其余命令不再硬拒。

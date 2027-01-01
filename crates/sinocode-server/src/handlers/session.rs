@@ -196,6 +196,12 @@ pub async fn delete_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // 删除前先取消运行中的推理任务：否则任务继续跑并把结果写回已删除的会话，
+    // task 表中的句柄与 SSE sender 也留在内存里。
+    if state.cancel_task(&id).await {
+        tracing::info!("删除会话前已取消运行中任务: {}", id);
+    }
+
     state
         .session_store
         .delete(&id)

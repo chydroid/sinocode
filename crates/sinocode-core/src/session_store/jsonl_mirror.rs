@@ -433,6 +433,8 @@ impl SessionStore {
             let mut file = tokio::fs::File::create(&tmp).await?;
             file.write_all(out.as_bytes()).await?;
             file.flush().await?;
+            // 与 sync_all 保证 rename 前数据已落盘，断电/崩溃不会留下空文件
+            file.sync_all().await?;
             tokio::fs::rename(&tmp, path).await
         }
         .await;

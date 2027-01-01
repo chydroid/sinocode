@@ -599,10 +599,11 @@ impl AgentLoop {
                         .collect()
                 })
                 .unwrap_or_default(),
-            // 行级编辑：file 参数
+            // 行级编辑：file 参数（执行器 get_path_arg 优先 path，别名与 file_path 同样读）
             "insert_at_line" | "replace_lines" | "multi_edit" | "syntax_aware_edit" => args
                 .get("file")
                 .or_else(|| args.get("file_path"))
+                .or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())
                 .map(|s| vec![s.to_string()])
                 .unwrap_or_default(),

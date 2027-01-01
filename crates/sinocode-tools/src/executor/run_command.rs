@@ -368,8 +368,18 @@ pub(super) async fn execute_run_command(
             let shell_args: Vec<&str> = shell_args.iter().map(|s| s.as_str()).collect();
 
             let sandbox_started = std::time::Instant::now();
+            // 沙箱分支不走下方的流式/进程树路径，必须自己把本次调用的有效超时
+            // 交给沙箱配置，否则模型传的 timeout_ms 在开沙箱时被静默丢弃。
+            // 用 min 保守合并已有配置，不把用户配置的更短壁钟超时放大。
+            let mut sandbox_config = os_sandbox_config.clone();
+            let eff_secs = (effective_timeout.as_secs().max(1).min(u32::MAX as u64)) as u32;
+            sandbox_config.wall_clock_timeout_secs = Some(
+                sandbox_config
+                    .wall_clock_timeout_secs
+                    .map_or(eff_secs, |c| c.min(eff_secs)),
+            );
             let output = sinocode_sandbox::os_sandbox::execute_in_sandbox(
-                os_sandbox_config,
+                &sandbox_config,
                 &shell,
                 &shell_args,
                 &cwd,

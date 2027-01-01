@@ -17,7 +17,7 @@ use futures::stream::Stream;
 use futures::FutureExt;
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// 发送消息（SSE 流式响应）
@@ -120,15 +120,12 @@ pub async fn chat(
 
     // 在 spawn 前 clone tx，供 register_task 使用（tx 会被 move 到 spawn 闭包内）
     let tx_for_register = tx.clone();
-    // 任务代次槽：在 spawn 前创建，register_task 返回后填入，
-    // spawn 闭包收尾时读取；用 Arc<Mutex> 同步避免代次尚未写入时任务已结束。
-    let generation_slot = Arc::new(std::sync::Mutex::new(None::<u64>));
-    let generation_slot_task = Arc::clone(&generation_slot);
-    // 任务收尾旗标：收尾块置位后再取槽。若任务在 register_task 返回前就跑完，
-    // 它只能拿到占位代次 0（unregister 被代次校验丢弃），此时由登记侧看到
-    // 旗标后补一次带真实代次的注销，避免残留死 entry。
-    let task_finished = Arc::new(AtomicBool::new(false));
-    let task_finished_task = Arc::clone(&task_finished);
+    // 任务代次握手状态（finished, generation）：两项在同一把锁内读写，
+    // 消除「收尾置 finished → 登记侧读完旗标 → 任务侧取槽 → 登记侧写槽」
+    // 的窗口（旧实现下任务可能取到 0 空注销、登记侧又看到未完成而不再补注销，
+    // 留下永不清理的死 entry）。
+    let handshake = Arc::new(std::sync::Mutex::new((false, None::<u64>)));
+    let handshake_task = Arc::clone(&handshake);
 
     // 在后台启动推理任务
     let router = state.router.clone();
@@ -369,13 +366,13 @@ pub async fn chat(
 
             // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理。
             // 仅当代次仍属于本任务时才注销，避免旧任务收尾误删新任务 sender。
+            // 取代次与置 finished 同一锁内完成（见 handshake 声明处）。
             {
-                task_finished_task.store(true, Ordering::SeqCst);
-                let generation = generation_slot_task
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .unwrap_or(0);
+                let generation = {
+                    let mut hs = handshake_task.lock().unwrap_or_else(|e| e.into_inner());
+                    hs.0 = true;
+                    hs.1.take().unwrap_or(0)
+                };
                 state_panic
                     .unregister_task(&session_id_panic, generation)
                     .await;
@@ -387,11 +384,18 @@ pub async fn chat(
     let generation = state
         .register_task(&session_id, task_handle, tx_for_register)
         .await;
-    if task_finished.load(Ordering::SeqCst) {
-        // 任务在登记前已跑完收尾（它那次 unregister 是代次 0 空操作），补注销。
+    let need_unregister = {
+        let mut hs = handshake.lock().unwrap_or_else(|e| e.into_inner());
+        if hs.0 {
+            // 任务在登记前已跑完收尾（它那次 unregister 是代次 0 空操作），补注销。
+            true
+        } else {
+            hs.1 = Some(generation);
+            false
+        }
+    };
+    if need_unregister {
         state.unregister_task(&session_id, generation).await;
-    } else {
-        *generation_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
     }
 
     // 将 mpsc receiver 转换为 SSE 流（带事件 ID 支持断线重连）

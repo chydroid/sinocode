@@ -598,11 +598,14 @@ fn upsert_rollup(rec: &DailyUsageRecord, day: &str) {
 /// 从权威 JSONL 重建投影（先清空再全量聚合），保证与 JSONL 严格一致。
 /// 仅在投影表为空（全新数据库 / 重建回填）时调用，正常运行时无需重建。
 fn rebuild_from_jsonl() {
-    with_catalog(|conn| {
+    // 重建中途任一 DELETE/INSERT 失败都置脏：投影可能只重建了一半，
+    // 非空但漏计，下次查询会再重建自愈（旧实现 let _ = 吞错，永久漏计）。
+    let failed = with_catalog(|conn| {
+        let mut failed = false;
         let dir = usage_dir();
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(_) => return,
+            Err(_) => return true,
         };
         let mut files: Vec<(PathBuf, String)> = Vec::new();
         for entry in read_dir.flatten() {
@@ -632,10 +635,17 @@ fn rebuild_from_jsonl() {
                 std::time::Duration::from_secs(2),
             ) else {
                 warn!("UsageAccounting 重建跳过 {}：无法取得该日追加锁", day);
+                failed = true;
                 continue;
             };
-            let _ = conn.execute("DELETE FROM usage_rollups WHERE day=?1", [day]);
-            ingest_file(conn, p, day);
+            if let Err(e) = conn.execute("DELETE FROM usage_rollups WHERE day=?1", [day]) {
+                warn!("UsageAccounting 重建清空 {} 失败: {}", day, e);
+                failed = true;
+                continue;
+            }
+            if !ingest_file(conn, p, day) {
+                failed = true;
+            }
             rebuilt_days.push(day.clone());
         }
         // 清理已无 JSONL 文件的历史投影行（等价于旧实现的全表 DELETE 语义）
@@ -650,17 +660,26 @@ fn rebuild_from_jsonl() {
             }
         }
         for d in stale {
-            let _ = conn.execute("DELETE FROM usage_rollups WHERE day=?1", [&d]);
+            if let Err(e) = conn.execute("DELETE FROM usage_rollups WHERE day=?1", [&d]) {
+                warn!("UsageAccounting 清理陈旧投影行 {} 失败: {}", d, e);
+                failed = true;
+            }
         }
+        failed
     });
+    if failed != Some(false) {
+        PROJECTION_DIRTY.store(true, Ordering::SeqCst);
+    }
 }
 
-fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
+/// 从单日 JSONL 重建投影行；返回 false 表示有记录写入失败。
+fn ingest_file(conn: &mut Connection, path: &Path, day: &str) -> bool {
+    let mut ok = true;
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
             warn!("UsageAccounting 读取投影源失败 {}: {}", path.display(), e);
-            return;
+            return false;
         }
     };
     for line in content.lines() {
@@ -672,7 +691,7 @@ fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
             Ok(r) => r,
             Err(_) => continue, // 损坏行跳过，不影响其他记录
         };
-        let _ = conn.execute(
+        if let Err(e) = conn.execute(
             r#"INSERT INTO usage_rollups(day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd)
                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                ON CONFLICT(day,source,model) DO UPDATE SET
@@ -702,8 +721,12 @@ fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
                 if rec.turn { 1 } else { 0 },
                 rec.cost_usd
             ],
-        );
+        ) {
+            warn!("UsageAccounting 重建写入失败（{}）: {}", day, e);
+            ok = false;
+        }
     }
+    ok
 }
 
 // =============================================================================
@@ -713,7 +736,7 @@ fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
 /// 查询预处理：仅在投影表为空（全新数据库 / 重建回填）时全量重建，
 /// 正常运行时投影由 write 路径增量 upsert 维护，无需重建。
 fn ensure_projection_ready() {
-    let dirty = PROJECTION_DIRTY.swap(false, Ordering::SeqCst);
+    let dirty = PROJECTION_DIRTY.load(Ordering::SeqCst);
     let empty = with_catalog(|conn| {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM usage_rollups", [], |r| r.get(0))
@@ -742,6 +765,9 @@ fn ensure_projection_ready() {
         count <= 0
     })
     .unwrap_or(false);
+    // 拿到锁之后才消费脏标记：早于锁的 swap 会在「目录创建失败 / 拿不到锁」
+    // 的早退分支上把 dirty 丢掉——本次没重建，下次也不再重建。
+    let dirty = PROJECTION_DIRTY.swap(false, Ordering::SeqCst);
     if still_empty || dirty {
         rebuild_from_jsonl();
     }

@@ -1489,8 +1489,13 @@ impl SessionStore {
         while let Some(entry) = read_dir.next_entry().await? {
             let path = entry.path();
 
-            // 仅处理 .bak 文件
-            if path.extension().and_then(|s| s.to_str()) != Some("bak") {
+            // 处理 .bak 与崩溃残留的 .tmp.* 文件（atomic_write 的未完成临时文件）
+            let is_bak = path.extension().and_then(|s| s.to_str()) == Some("bak");
+            let is_tmp = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains(".tmp."));
+            if !is_bak && !is_tmp {
                 continue;
             }
 
@@ -2210,6 +2215,14 @@ impl SessionStore {
 
         tokio::fs::remove_file(&path).await?;
         info!("会话已删除: {:?}", path);
+        // 同步清理 .bak 备份：备份是被删会话的完整历史，不删则仍留在盘上
+        // 直到 prune_old_backups 过期（默认保留多日）。best-effort。
+        let bak_path = path.with_extension("bak");
+        if bak_path.exists() {
+            if let Err(e) = tokio::fs::remove_file(&bak_path).await {
+                warn!("删除会话备份失败（不影响删除）: {:?} - {}", bak_path, e);
+            }
+        }
         // 删除文件后立刻递增代次（在慢 IO 之前），阻断所有旧代次在途保存；
         // 锁表条目保留为墓碑代次，避免清空后旧 Arc 再次以同一代次抢锁复活。
         self.bump_write_lock_generation(&session_id);

@@ -141,6 +141,12 @@ impl OutputSpool {
     /// 尾部超预算 → 从队首丢弃到 90% 预算，且对齐到行首与字符边界。
     /// 留 10% 余量是为摊薄 `drain` 的搬移成本（与 `append_bg_line` 同一手法）。
     fn roll_tail(&mut self) {
+        // 落盘必须先于丢弃：spill 阈值基于 total_bytes，但 head 区遇到超长行会
+        // 提前结束（head.len() < head_cap），此时 total_bytes 尚未越阀，tail 就
+        // 先滚动，滚掉的行既不在内存也不在文件里。
+        if self.file.is_none() && !self.spill_disabled {
+            self.open_spill_file();
+        }
         let target = self.tail_cap * 9 / 10;
         let mut at = self.tail.len().saturating_sub(target);
         while at < self.tail.len() && !self.tail.is_char_boundary(at) {

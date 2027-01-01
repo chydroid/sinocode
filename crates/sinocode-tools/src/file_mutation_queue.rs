@@ -59,6 +59,8 @@ impl FileMutationQueue {
     pub async fn lock(&self, path: &Path) -> FileLockGuard {
         let key = Self::canonical_key(path);
         let mut locks = self.locks.lock().await;
+        // 顺手清理已无持有者的死条目：每个不同路径一条，长进程不清理会无限增长。
+        locks.retain(|_, w| w.strong_count() > 0);
         let lock = if let Some(weak) = locks.get(&key) {
             if let Some(strong) = weak.upgrade() {
                 strong

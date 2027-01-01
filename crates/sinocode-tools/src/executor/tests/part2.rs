@@ -2582,6 +2582,20 @@ fn test_is_dangerous_base64_pipe_sh() {
 }
 
 #[test]
+fn test_is_dangerous_root_deletion_slash_normalization() {
+    // 回归：POSIX 下 `//etc`、`/./etc`、`//` 与 `/etc`、`/` 等价，
+    // 不归一化就能绕过硬拒门（旧实现按字面 token 比较）。
+    assert!(is_dangerous_command("rm -rf //etc"));
+    assert!(is_dangerous_command("rm -rf /./etc"));
+    assert!(is_dangerous_command("rm -rf //"));
+    assert!(is_dangerous_command("rm -rf //*"));
+    assert!(is_dangerous_command("rm -rf /./"));
+    // 归一化后仍可逆的临时目录/相对路径不得被误杀
+    assert!(!is_dangerous_command("rm -rf //tmp/build"));
+    assert!(!is_dangerous_command("rm -rf /./tmp/build"));
+}
+
+#[test]
 fn test_is_dangerous_root_deletion_long_options() {
     // 回归：GNU rm 长选项 --recursive/--force 与 -rf 等价，灾难性根删除
     // 不得因长选项形式绕过硬拒门（旧实现只识别短选项 -r/-f/-rf/-fr）。
