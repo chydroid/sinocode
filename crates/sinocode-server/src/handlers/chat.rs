@@ -17,7 +17,7 @@ use futures::stream::Stream;
 use futures::FutureExt;
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// 发送消息（SSE 流式响应）
@@ -124,6 +124,11 @@ pub async fn chat(
     // spawn 闭包收尾时读取；用 Arc<Mutex> 同步避免代次尚未写入时任务已结束。
     let generation_slot = Arc::new(std::sync::Mutex::new(None::<u64>));
     let generation_slot_task = Arc::clone(&generation_slot);
+    // 任务收尾旗标：收尾块置位后再取槽。若任务在 register_task 返回前就跑完，
+    // 它只能拿到占位代次 0（unregister 被代次校验丢弃），此时由登记侧看到
+    // 旗标后补一次带真实代次的注销，避免残留死 entry。
+    let task_finished = Arc::new(AtomicBool::new(false));
+    let task_finished_task = Arc::clone(&task_finished);
 
     // 在后台启动推理任务
     let router = state.router.clone();
@@ -365,6 +370,7 @@ pub async fn chat(
             // 任务完成后注销句柄和 SSE sender，允许该会话发起新推理。
             // 仅当代次仍属于本任务时才注销，避免旧任务收尾误删新任务 sender。
             {
+                task_finished_task.store(true, Ordering::SeqCst);
                 let generation = generation_slot_task
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -381,7 +387,12 @@ pub async fn chat(
     let generation = state
         .register_task(&session_id, task_handle, tx_for_register)
         .await;
-    *generation_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
+    if task_finished.load(Ordering::SeqCst) {
+        // 任务在登记前已跑完收尾（它那次 unregister 是代次 0 空操作），补注销。
+        state.unregister_task(&session_id, generation).await;
+    } else {
+        *generation_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
+    }
 
     // 将 mpsc receiver 转换为 SSE 流（带事件 ID 支持断线重连）
     //

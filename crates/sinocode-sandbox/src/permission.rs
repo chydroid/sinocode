@@ -314,7 +314,7 @@ pub fn is_catastrophic_command(command: &str) -> bool {
 
     // 1. 灾难性模式（format/mkfs/fork bomb）与 Windows 灾难性命令
     for pattern in DANGEROUS_PATTERNS.iter().chain(WINDOWS_DANGEROUS_COMMANDS) {
-        if command_contains_pattern_outside(&lower, pattern, regions.as_deref()) {
+        if command_contains_pattern_outside(&normalized, pattern, regions.as_deref()) {
             return true;
         }
     }
@@ -764,7 +764,7 @@ fn has_pipe_to_shell(normalized: &str, regions: Option<&[(usize, usize)]>) -> bo
             "sudo" | "doas" | "env" | "command" | "exec" | "nohup" | "time" | "nice" | "setsid"
         ) || t.contains('=')
     };
-    let is_separator = |t: &str| matches!(t, "|" | "||" | "&&" | ";");
+    let is_separator = |t: &str| matches!(t, "||" | "&&" | ";");
 
     let bytes = normalized.as_bytes();
     for pos in 0..bytes.len() {
@@ -784,7 +784,9 @@ fn has_pipe_to_shell(normalized: &str, regions: Option<&[(usize, usize)]>) -> bo
             .map(|(s, e)| &normalized[(pos + 1).max(s)..e])
             .filter(|t| !t.is_empty());
 
-        // 左段：同一命令段（不跨 `;` `&&` `|`）内存在未落在数据区间的下载词。
+        // 左段：同一命令链（不跳 `;` `&&` `||`）内存在未落在数据区间的下载词。
+        // 旧实现把 `|` 也当段边界，`curl x | tee f | sh` 的第二根管道只看
+        // `tee f` → 漏拦。管道不会中止链，下载词应按整条链回溯。
         let seg_start = spans
             .iter()
             .rev()

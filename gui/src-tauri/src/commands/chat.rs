@@ -2702,6 +2702,11 @@ pub(crate) async fn stop_inference(
     };
 
     if let Some(handle) = handle_to_abort {
+        // 句柄自然完成后不会清空：只看 is_some() 会把已结束的任务当成还在跑，
+        // 伪造中断事件、把会话状态覆写为 Completed 并误触发排队消息。
+        if handle.inner().is_finished() {
+            return Ok(());
+        }
         // 读取当前 session_id，用于发送 done 事件
         let session_id = state
             .current_session_id

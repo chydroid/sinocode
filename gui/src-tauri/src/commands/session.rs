@@ -738,15 +738,33 @@ pub(crate) async fn switch_session(
     // 与 resume_session 一致：旧会话的实时历史镜像必须丢弃，否则下一次
     // 发消息会把旧会话的历史回填进新会话。
     crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
-    *state.current_session_id.write().await = Some(session_id.clone());
-    save_last_session_id(&session_id).await;
-    // 任务栏窗口名跟随切换后的会话名：轻量切换不重载历史，标题从存储元数据读；
-    // 会话尚未落盘（新标签还没发消息）时无名字 → 保持原标题。
-    let loaded = state
-        .session_store
-        .load_with_continuations(&session_id)
-        .await
-        .ok();
+    // 与 resume_session 同口径：上一会话的审批/提问通道、取消令牌与会话变更记录
+    // 必须清掉，否则切标签后 submit_approval 会把决定投进上一会话的僵尸通道，
+    // stop_inference 会读到陈旧 cancel_token。
+    *state.approval_tx.write().await = None;
+    *state.user_input_tx.write().await = None;
+    *state.cancel_token.write().await = None;
+    if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
+        callback.clear_session_changes();
+        callback.clear_round_checkpoints();
+    }
+    // 空白占位标签（后端尚未生成会话 id）传空串：复位为「无当前会话」，
+    // 下一次 send_message 才会生成新的会话 id。旧实现把前端占位 id（"default"）
+    // 直接存成会话 id，之后的消息全落进固定 id 的会话文件。
+    let loaded = if session_id.is_empty() {
+        *state.current_session_id.write().await = None;
+        None
+    } else {
+        *state.current_session_id.write().await = Some(session_id.clone());
+        save_last_session_id(&session_id).await;
+        // 任务栏窗口名跟随切换后的会话名：轻量切换不重载历史，标题从存储元数据读；
+        // 会话尚未落盘（新标签还没发消息）时无名字 → 保持原标题。
+        state
+            .session_store
+            .load_with_continuations(&session_id)
+            .await
+            .ok()
+    };
     // 与 resume_session 同口径：切换标签后后端窗口级状态必须整体换成目标会话的。
     // 旧实现只换 current_session_id，下一次 send_message 会把上一会话的
     // current_messages 追加后按新 session_id 落盘（旧历史写进新会话、新会话原历史丢失）。

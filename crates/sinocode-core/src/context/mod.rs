@@ -3087,14 +3087,20 @@ impl ContextManager {
                     }
                     // 字节冻结：已是 `[工具结果已压缩]` 产物的不再二次截断
                     // （tool_limit 随压力 200→150→80 收紧，否则同一条结果被反复重写）
-                    let truncate_at = content_char_boundary(&text, tool_limit);
-                    compressed_middle.push(ChatMessage {
-                        content: MessageContent::text(format!(
-                            "[工具结果已压缩] {}",
-                            &text[..truncate_at]
-                        )),
-                        ..msg
-                    });
+                    // 未超上限的结果必须原样保留：旧实现缺长度守卫，短结果每轮都被
+                    // 加上「[工具结果已压缩] 」前缀并改写历史，既误导模型又作废前缀缓存。
+                    if text.len() > tool_limit {
+                        let truncate_at = content_char_boundary(&text, tool_limit);
+                        compressed_middle.push(ChatMessage {
+                            content: MessageContent::text(format!(
+                                "[工具结果已压缩] {}",
+                                &text[..truncate_at]
+                            )),
+                            ..msg
+                        });
+                    } else {
+                        compressed_middle.push(msg);
+                    }
                 }
                 _ => compressed_middle.push(msg),
             }

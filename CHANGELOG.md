@@ -1,3 +1,70 @@
+## [1.0.712] — 2027-01-01
+
+### 修复：第四轮全项目审计确认的 13 项缺陷
+
+基线 v1.0.711，全仓库（core / sandbox / tools / mcp / server / gui）逐条按
+`文件:行号` 取证确认。只修确认是 bug 的项；5 项经复核为误报或风险不成比例仅记录不修
+（详见本地 `docs/bug-audit-2027-01-01-r4.md`，该目录被 `.gitignore` 忽略）。
+
+**sinocode-core（4）**
+
+- **工具结果截断缺长度守卫**（`context/mod.rs`）：非文件读取工具结果分支在
+  `contains(TOOL_COMPACTED_MARKER)` 后直接切片改写，无 `text.len() > tool_limit` 判断，
+  短结果首轮就被贴上「已压缩」标签并改写内容。补长度守卫，未超上限原样保留。
+- **用量投影 SQLite 无 `busy_timeout`/WAL**（`usage_accounting.rs`）：CLI 与 GUI
+  两进程写同一 `usage-catalog/v1.sqlite`，并发写立即 `SQLITE_BUSY`。打开连接时加
+  `busy_timeout(5s)` + `PRAGMA journal_mode=WAL`。
+- **upsert 失败被吞且投影非空后永不重建**（`usage_accounting.rs`）：`let _ =` 吞掉
+  写入失败，一次失败即永久漏计。`upsert_rollup` 返回成败，失败置 `PROJECTION_DIRTY`，
+  `ensure_projection_ready` 见到脏标记也触发重建。
+- **重建与追加不是同一把锁（双计）**（`usage_accounting.rs` `rebuild_from_jsonl`）：
+  重建持 `rollup_rebuild.lock`、追加持 `<day>.jsonl.lock`，窗口内交错把同一记录累加
+  两次。改为逐日 `acquire_wait(<day>.jsonl.lock)` → `DELETE WHERE day=?` → ingest，
+  新增 `FileLock::acquire_wait`；重建末清理无 JSONL 的残留日行。
+
+**sinocode-sandbox / tools（4）**
+
+- **灾难性命令扫描坐标错位**（`permission.rs`）：区间表用空白折叠后的坐标，却拿未折叠
+  的命令串做 token span 比较，引号/heredoc 区间覆盖判定错位。入参改传 `normalized`。
+- **`has_pipe_to_shell` 多级管道漏拦**（`permission.rs`）：左段回溯把单根 `|` 当段
+  边界，`curl … | tee … | sh` 漏拦。段边界只认 `||`/`&&`/`;`，下载词按整条链回溯。
+- **`AuditLogger::flush` 回填锁毒化丢条目**（`audit.rs`）：`if let Ok(..)` 在 Mutex
+  毒化时丢弃整批未落盘条目。改 `unwrap_or_else(|e| e.into_inner())`。
+- **Seatbelt 缺 `sandbox-exec` 降级、策略文件权限**（`os_sandbox.rs`）：入口加
+  `which::which("sandbox-exec")`（strict → ConfigError，非 strict → 直接执行）；
+  策略文件改 `create_new(true)` + `mode(0o600)` 写入。
+- **MCP HTTP 重定向不复校 SSRF**（`mcp/mod.rs`）：`validate_mcp_url` 只校验初始 URL，
+  307/308 可把 POST 改送内网。改 `Policy::custom`，每跳重跑 `validate_mcp_url`，
+  超 5 跳或校验失败即中止。
+
+**sinocode-server / gui（5）**
+
+- **`handlers/config.rs` 与 `chat.rs` 构成 ABBA 死锁**：config 侧持 `router.read()`
+  期间取 `config.read()`，与 chat 侧顺序相反。改为先读 `default_provider` 并释放
+  `config` 读锁，再取 `router` 读锁。
+- **`create_session` 绕过 SessionStore 不入索引**（`handlers/session.rs`）：手写
+  temp+rename 不走 `save_data`，`GET /api/sessions`（索引非空即返回）看不到新会话。
+  改用 `state.session_store.save_data`。
+- **任务先结束再登记的代次竞态**（`handlers/chat.rs`）：收尾块拿不到代次时
+  `unregister_task(sid, 0)` 被丢弃，`running_tasks`/`session_event_txs` 残留死条目。
+  加 `task_finished` 旗标，登记后若已结束由登记侧用真实代次补注销。
+- **`switch_session` 清理不全 + 占位标签写坏会话 id**（gui `commands/session.rs`）：
+  补 `approval_tx`/`user_input_tx`/`cancel_token` 置 None 与
+  `clear_session_changes`/`clear_round_checkpoints`；传空串时把 `current_session_id`
+  复位为 `None`。前端三处 `switch_session` 改传 `backendSessionIdOf(...) ?? ""`
+  （`ChatPanel.tsx`），不再把占位 id `"default"` 写成真实会话 id。
+- **`stop_inference` 未判 `is_finished()`**（gui `commands/chat.rs`）：句柄自然完成后
+  不清空，空闲态调用会伪造中断事件、覆写会话状态并误触发排队消息。改为
+  `handle.inner().is_finished()` 时直接返回。
+
+### 验证
+
+`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、
+`pwsh ./scripts/preflight.ps1`（12 项：宿主/Linux cfg clippy、extension-wasm、
+metadata --locked、接线契约、文档链接、体积棘轮、workflow 卫生）、
+`sandbox 127` / `server 68` / `mcp_conformance 1` / `core usage_accounting 12` /
+`core context 206` 单测、`gui npm run typecheck` 与 `npm run test`（969 passed）全通过。
+
 ## [1.0.711] — 2027-01-01
 
 ### 修复：第三轮全项目审计确认的 25 项缺陷

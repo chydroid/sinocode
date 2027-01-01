@@ -205,10 +205,12 @@ async fn validate_default_model(
         return Err(ApiError::invalid_model("模型名称包含非法字符"));
     }
 
+    // 待生效的提供商：显式指定优先，否则取当前配置中的默认提供商。
+    // 先读 config 并立即释放，再取 router 锁：chat.rs 是 config → router，
+    // 这里反着拿（router → config）会构成 ABBA 死锁。
+    let current_provider = state.config.read().await.general.default_provider.clone();
     let router = state.router.read().await;
     validate_model_exists(&router, model)?;
-    // 待生效的提供商：显式指定优先，否则取当前配置中的默认提供商。
-    let current_provider = state.config.read().await.general.default_provider.clone();
     let effective_provider = match &req.default_provider {
         Some(provider) => Some(provider.as_str()),
         None => Some(current_provider.as_str()),

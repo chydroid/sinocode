@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 use tracing::warn;
@@ -245,6 +246,21 @@ impl FileLock {
             _file: file,
             token,
         })
+    }
+
+    /// 带等锁的重试版本：追加路径持锁时间很短（读长度+追加+upsert），
+    /// 重建逐日重建时必须等它释放，否则会跳过该日导致投影缺数据。
+    fn acquire_wait(lock_path: PathBuf, timeout: std::time::Duration) -> Option<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(lock) = Self::acquire(lock_path.clone()) {
+                return Some(lock);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     fn acquire(lock_path: PathBuf) -> Option<Self> {
@@ -491,6 +507,10 @@ INSERT OR IGNORE INTO usage_state(id, revision, schema_version) VALUES(1, 0, 1);
 /// 进程级投影连接（懒初始化）
 static CATALOG: Mutex<Option<Connection>> = Mutex::new(None);
 
+/// 增量 upsert 失败标记：置位后下一次查询强制全量重建，
+/// 避免某次写入失败（如磁盘抖动 / SQLITE_BUSY）变成永久漏计。
+static PROJECTION_DIRTY: AtomicBool = AtomicBool::new(false);
+
 fn open_catalog() -> Option<Connection> {
     let path = projection_path();
     if let Some(parent) = path.parent() {
@@ -504,6 +524,11 @@ fn open_catalog() -> Option<Connection> {
         }
     }
     let conn = Connection::open(&path).ok()?;
+    // CLI 与 GUI 是两个进程、两条连接写同一个投影库：没有 busy_timeout 时
+    // 并发写会立即返回 SQLITE_BUSY（同 crate 其余 SQLite 使用者同口径）。
+    // WAL 让读写互不阻塞，配合 busy_timeout 吸收短时写冲突。
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
     conn.execute_batch(SCHEMA).ok()?;
     Some(conn)
 }
@@ -520,8 +545,8 @@ fn with_catalog<T>(f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
 /// 增量 upsert 单条用量记录到聚合投影（写入 JSONL 后调用）。
 /// 使投影与 JSONL 保持同步，查询时无需全量重建（修复仪表盘加载 12s+ 极慢问题）。
 fn upsert_rollup(rec: &DailyUsageRecord, day: &str) {
-    with_catalog(|conn| {
-        let _ = conn.execute(
+    let ok = with_catalog(|conn| {
+        let res = conn.execute(
             r#"INSERT INTO usage_rollups(day,source,model,provider,prompt,completion,cache_hit,cache_miss,total,requests,turns,cost_usd)
                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                ON CONFLICT(day,source,model) DO UPDATE SET
@@ -552,19 +577,34 @@ fn upsert_rollup(rec: &DailyUsageRecord, day: &str) {
                 rec.cost_usd
             ],
         );
+        match res {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(
+                    "UsageAccounting 投影 upsert 失败（下次查询将全量重建）: {}",
+                    e
+                );
+                false
+            }
+        }
     });
+    // 连接缺失或写入失败都视为投影不可信：置脏，由下一次查询重建对账。
+    // 旧实现 `let _ =` 吞掉失败且投影非空即不再重建，丢一次就永久漏计。
+    if ok != Some(true) {
+        PROJECTION_DIRTY.store(true, Ordering::SeqCst);
+    }
 }
 
 /// 从权威 JSONL 重建投影（先清空再全量聚合），保证与 JSONL 严格一致。
 /// 仅在投影表为空（全新数据库 / 重建回填）时调用，正常运行时无需重建。
 fn rebuild_from_jsonl() {
     with_catalog(|conn| {
-        let _ = conn.execute("DELETE FROM usage_rollups", []);
         let dir = usage_dir();
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(_) => return,
         };
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
         for entry in read_dir.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -577,7 +617,40 @@ fn rebuild_from_jsonl() {
             else {
                 continue;
             };
-            ingest_file(conn, &p, &day);
+            files.push((p, day));
+        }
+        files.sort();
+
+        // 与追加路径（record_usage 持有该日的 `.jsonl.lock`）互斥：
+        // 旧实现只拿 rollup_rebuild.lock、追加拿的是 .jsonl.lock，重建窗口内
+        // 另一进程的追加（写 JSONL + upsert 投影）与本进程的 ingest 交错，
+        // 同一条记录被累加两次。改为逐日拿同一把锁 + 按日 DELETE 后重建。
+        let mut rebuilt_days: Vec<String> = Vec::new();
+        for (p, day) in &files {
+            let Some(_lock) = FileLock::acquire_wait(
+                p.with_extension("jsonl.lock"),
+                std::time::Duration::from_secs(2),
+            ) else {
+                warn!("UsageAccounting 重建跳过 {}：无法取得该日追加锁", day);
+                continue;
+            };
+            let _ = conn.execute("DELETE FROM usage_rollups WHERE day=?1", [day]);
+            ingest_file(conn, p, day);
+            rebuilt_days.push(day.clone());
+        }
+        // 清理已无 JSONL 文件的历史投影行（等价于旧实现的全表 DELETE 语义）
+        let mut stale: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT day FROM usage_rollups") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for d in rows.flatten() {
+                    if !rebuilt_days.contains(&d) {
+                        stale.push(d);
+                    }
+                }
+            }
+        }
+        for d in stale {
+            let _ = conn.execute("DELETE FROM usage_rollups WHERE day=?1", [&d]);
         }
     });
 }
@@ -640,6 +713,7 @@ fn ingest_file(conn: &mut Connection, path: &Path, day: &str) {
 /// 查询预处理：仅在投影表为空（全新数据库 / 重建回填）时全量重建，
 /// 正常运行时投影由 write 路径增量 upsert 维护，无需重建。
 fn ensure_projection_ready() {
+    let dirty = PROJECTION_DIRTY.swap(false, Ordering::SeqCst);
     let empty = with_catalog(|conn| {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM usage_rollups", [], |r| r.get(0))
@@ -647,7 +721,7 @@ fn ensure_projection_ready() {
         count <= 0
     })
     .unwrap_or(false);
-    if !empty {
+    if !empty && !dirty {
         return;
     }
     // 并发重建互斥：新库首启时两个进程（GUI 与 CLI）可能同时判定投影表为空，
@@ -668,7 +742,7 @@ fn ensure_projection_ready() {
         count <= 0
     })
     .unwrap_or(false);
-    if still_empty {
+    if still_empty || dirty {
         rebuild_from_jsonl();
     }
 }

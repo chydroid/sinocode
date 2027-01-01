@@ -340,15 +340,40 @@ async fn execute_with_seatbelt(
     args: &[&str],
     working_dir: &Path,
 ) -> Result<SandboxOutput, OsSandboxError> {
+    // 与 Linux 分支同口径：sandbox-exec 缺失时按 strict_mode 决定拒绝还是降级，
+    // 旧实现直接进入执行并把「sandbox-exec 执行失败」当运行错误抛出，
+    // 导致 strict_mode=false 在未装该命令的环境下任何命令都失败。
+    if which::which("sandbox-exec").is_err() {
+        if config.strict_mode {
+            return Err(OsSandboxError::ConfigError(
+                "sandbox-exec 不可用且 strict_mode=true，拒绝在无沙箱环境下执行命令".to_string(),
+            ));
+        }
+        warn!("sandbox-exec 不可用，降级为直接执行（strict_mode=false）");
+        return execute_directly(command, args, working_dir).await;
+    }
+
     // 生成 Seatbelt 策略
     let policy = generate_seatbelt_policy(config);
 
-    // 使用 UUID 命名策略文件，避免同一进程内并发沙箱执行共享 PID 导致策略文件互相覆盖
+    // 使用 UUID 命名策略文件，避免同一进程内并发沙箱执行共享 PID 导致策略文件互相覆盖；
+    // 以 0600 独占创建（create_new），防同机其他用户在 exec 前替换成宽松策略。
     let policy_file =
         std::env::temp_dir().join(format!("sinocode_sandbox_{}.sb", uuid::Uuid::new_v4()));
-    tokio::fs::write(&policy_file, &policy)
-        .await
-        .map_err(|e| OsSandboxError::ExecutionError(format!("写入策略文件失败: {}", e)))?;
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&policy_file)
+            .await
+            .map_err(|e| OsSandboxError::ExecutionError(format!("创建策略文件失败: {}", e)))?;
+        f.write_all(policy.as_bytes())
+            .await
+            .map_err(|e| OsSandboxError::ExecutionError(format!("写入策略文件失败: {}", e)))?;
+    }
 
     debug!("Seatbelt 策略文件: {:?}", policy_file);
 

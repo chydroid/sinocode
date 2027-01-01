@@ -3732,7 +3732,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
         // 与标签点击切换同口径：任务运行中不清事件流/运行指针，否则后台推理
         // 的输出会被清空或串路由到新活动标签。
         if (!agent.isRunning) {
-          void invoke("switch_session", { sessionId: next.id }).catch((e) => {
+          // 占位标签（id="default"）在后端尚无会话 id：传空串让后端复位为「无当前会话」，
+          // 否则后端会把占位 id 当成真实会话 id。
+          void invoke("switch_session", { sessionId: backendSessionIdOf(next) ?? "" }).catch((e) => {
             console.warn("切换后端会话失败:", e);
           });
           agent.clearEvents();
@@ -3770,7 +3772,9 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
       // 同标签切换：关闭当前标签后必须让后端指针指向新的活动会话，
       // 否则后续消息会被写进刚关闭的会话。
       if (!agent.isRunning) {
-        void invoke("switch_session", { sessionId: remaining[0].id }).catch((e) => {
+        void invoke("switch_session", {
+          sessionId: backendSessionIdOf(remaining[0]) ?? "",
+        }).catch((e) => {
           console.warn("切换后端会话失败:", e);
         });
       }
@@ -4271,7 +4275,11 @@ export default function ChatPanel({ loadedSession, onSessionLoaded, agent, onMod
               if (!agent.isRunning) {
                 // 同步后端「当前会话」指针：send_message / 历史镜像 / 审批通道
                 // 都以它为准，不同步会把切换后发的消息写进上一个会话。
-                void invoke("switch_session", { sessionId: session.id }).catch((e) => {
+                // 占位标签在后端尚无会话 id：传空串复位后端指针（旧实现把 "default"
+                // 直接当会话 id 写进后端，后续消息全落进固定 id 的会话文件）。
+                void invoke("switch_session", {
+                  sessionId: backendSessionIdOf(session) ?? "",
+                }).catch((e) => {
                   console.warn("切换后端会话失败:", e);
                 });
                 agent.clearEvents();

@@ -1627,17 +1627,26 @@ impl McpHttpClient {
         allow_internal: bool,
     ) -> ToolResult<Self> {
         validate_mcp_url(&server_url, allow_internal)?;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(HTTP_TRANSPORT_TIMEOUT_SECS))
-            .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-            .build()
-            .unwrap_or_else(|_| {
-                reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(HTTP_TRANSPORT_TIMEOUT_SECS))
-                    .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new())
-            });
+        // 重定向逐跳复校：旧实现用默认策略（自动跟随最多 10 跳），只校验了初始
+        // URL，服务器/中间人可 307/308 把请求改送到内网或云元数据地址（SSRF）。
+        let build_client = || {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(HTTP_TRANSPORT_TIMEOUT_SECS))
+                .connect_timeout(std::time::Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() >= 5 {
+                        return attempt.error("MCP 服务器重定向次数过多");
+                    }
+                    match validate_mcp_url(attempt.url().as_str(), allow_internal) {
+                        Ok(()) => attempt.follow(),
+                        Err(e) => attempt.error(e.to_string()),
+                    }
+                }))
+                .build()
+        };
+        let client = build_client()
+            .or_else(|_| build_client())
+            .unwrap_or_else(|_| reqwest::Client::new());
         Ok(Self {
             server_url,
             headers,

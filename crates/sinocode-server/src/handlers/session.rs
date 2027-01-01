@@ -92,20 +92,14 @@ pub async fn create_session(
         message_feedback: Vec::new(),
     };
 
-    // 序列化并保存到文件
-    let json = serde_json::to_string_pretty(&session_data)
+    // 经 SessionStore 保存：除原子写 JSON 外还写入 SQLite 会话索引。
+    // 旧实现手写 temp+rename，绕过 save_data → 不入索引，而 list() 优先读索引，
+    // 新会话在 GET /api/sessions 里看不到（要到首次 chat 落盘才补上）。
+    state
+        .session_store
+        .save_data(&session_data)
+        .await
         .map_err(|e| ApiError::session_create_failed(e.to_string()))?;
-
-    // 确保存储目录存在
-    let home = dirs::home_dir().ok_or_else(|| ApiError::internal("无法确定用户主目录"))?;
-    let dir = home.join(".sinocode").join("sessions");
-    tokio::fs::create_dir_all(&dir).await?;
-    let file_path = dir.join(format!("{}.json", session_id));
-    // R2.3h: 使用 temp file + rename 实现原子写入
-    // 防止进程在写入过程中崩溃导致 session 文件损坏为半截 JSON
-    let temp_path = dir.join(format!("{}.json.tmp", session_id));
-    tokio::fs::write(&temp_path, &json).await?;
-    tokio::fs::rename(&temp_path, &file_path).await?;
 
     tracing::info!("创建会话: {}", session_id);
 

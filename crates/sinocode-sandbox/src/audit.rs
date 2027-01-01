@@ -376,10 +376,11 @@ impl AuditLogger {
         if let Err(e) = self.write_batch(&batch).await {
             // 写失败必须原序放回队首：这些条目的审计证据只能等到下次 flush 再落盘，
             // 绝不能因为一次磁盘错误被静默丢弃。
-            if let Ok(mut pending) = self.pending.lock() {
-                for entry in batch.into_iter().rev() {
-                    pending.push_front(entry);
-                }
+            // 毒化只说明别处在持锁时 panic 过，队列内容仍完整，必须原序放回：
+            // 用 `if let Ok` 会让这批尚未落盘的审计证据被静默丢弃。
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in batch.into_iter().rev() {
+                pending.push_front(entry);
             }
             return Err(e);
         }
