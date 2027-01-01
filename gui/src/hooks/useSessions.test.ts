@@ -227,4 +227,44 @@ describe("useSessions", () => {
     });
     expect(newId).toBeNull();
   });
+
+  it("并发 loadSessions 的旧响应不得覆盖新列表", async () => {
+    // 回归：loadSessions 无请求序号，切换 scope 时旧响应晚到会盖掉新结果。
+    let resolveOld: ((v: SessionMetadata[]) => void) | null = null;
+    let call = 0;
+    mockInvoke((cmd: string) => {
+      if (cmd === "list_sessions") {
+        call += 1;
+        if (call === 1) {
+          return new Promise<SessionMetadata[]>((resolve) => {
+            resolveOld = resolve;
+          });
+        }
+        return Promise.resolve(mockSessions);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { result } = renderHook(() => useSessions());
+
+    // 第一次加载在途
+    act(() => {
+      void result.current.loadSessions();
+    });
+    await waitFor(() => {
+      expect(resolveOld).not.toBeNull();
+    });
+
+    // 第二次加载先完成，列表为新值
+    await act(async () => {
+      await result.current.loadSessions();
+    });
+    expect(result.current.sessions).toHaveLength(2);
+
+    // 旧响应晚到，不得覆盖
+    await act(async () => {
+      resolveOld!([]);
+    });
+    expect(result.current.sessions).toHaveLength(2);
+  });
 });

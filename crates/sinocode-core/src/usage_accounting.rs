@@ -222,64 +222,66 @@ fn now_unix_ms() -> i64 {
 struct FileLock {
     path: PathBuf,
     _file: std::fs::File,
+    /// 本次持锁写入的归属标记；Drop 时只有锁文件内容仍等于它才删除。
+    token: String,
 }
 
 impl FileLock {
-    fn acquire(lock_path: PathBuf) -> Option<Self> {
-        match std::fs::OpenOptions::new()
+    /// 新建锁文件并写入归属标记；已存在则返回 None。
+    fn try_create(lock_path: PathBuf) -> Option<Self> {
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&lock_path)
-        {
-            Ok(mut file) => {
-                if let Err(e) =
-                    file.write_all(format!("{}:{}", std::process::id(), now_unix_ms()).as_bytes())
-                {
-                    warn!("UsageAccounting 写入锁文件 PID 失败（不影响锁持有）: {}", e);
-                }
-                Some(FileLock {
-                    path: lock_path,
-                    _file: file,
-                })
-            }
-            Err(_) => {
-                if let Ok(metadata) = std::fs::metadata(&lock_path) {
-                    if let Ok(modified) = metadata.modified() {
-                        if let Ok(elapsed) = modified.elapsed() {
-                            if elapsed.as_secs() > LOCK_STALE_SECS {
-                                warn!(
-                                    "UsageAccounting 锁文件已 stale（>{}s），强制覆盖",
-                                    LOCK_STALE_SECS
-                                );
-                                if let Err(e) = std::fs::remove_file(&lock_path) {
-                                    warn!(
-                                        "UsageAccounting 删除 stale 锁文件失败 {:?}: {}",
-                                        lock_path, e
-                                    );
-                                    return None;
-                                }
-                                return std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(&lock_path)
-                                    .ok()
-                                    .map(|f| FileLock {
-                                        path: lock_path,
-                                        _file: f,
-                                    });
-                            }
+            .ok()?;
+        let token = format!("{}:{}", std::process::id(), now_unix_ms());
+        if let Err(e) = file.write_all(token.as_bytes()) {
+            warn!("UsageAccounting 写入锁文件 PID 失败（放弃本次持锁）: {}", e);
+            let _ = std::fs::remove_file(&lock_path);
+            return None;
+        }
+        Some(FileLock {
+            path: lock_path,
+            _file: file,
+            token,
+        })
+    }
+
+    fn acquire(lock_path: PathBuf) -> Option<Self> {
+        if let Some(lock) = Self::try_create(lock_path.clone()) {
+            return Some(lock);
+        }
+        if let Ok(metadata) = std::fs::metadata(&lock_path) {
+            if let Ok(modified) = metadata.modified() {
+                if let Ok(elapsed) = modified.elapsed() {
+                    if elapsed.as_secs() > LOCK_STALE_SECS {
+                        warn!(
+                            "UsageAccounting 锁文件已 stale（>{}s），强制覆盖",
+                            LOCK_STALE_SECS
+                        );
+                        if let Err(e) = std::fs::remove_file(&lock_path) {
+                            warn!(
+                                "UsageAccounting 删除 stale 锁文件失败 {:?}: {}",
+                                lock_path, e
+                            );
+                            return None;
                         }
+                        return Self::try_create(lock_path);
                     }
                 }
-                None
             }
         }
+        None
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // 锁文件可能已被 stale 接管换成别人的锁：归属标记不符就不删。
+        let ours = std::fs::read_to_string(&self.path).is_ok_and(|cur| cur == self.token);
+        if ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

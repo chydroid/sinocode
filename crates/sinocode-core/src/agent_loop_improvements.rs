@@ -1077,7 +1077,14 @@ impl NestedAgentScheduler {
             return Vec::new();
         }
 
-        let completed_ids: Vec<&str> = self.completed_tasks.keys().map(|s| s.as_str()).collect();
+        // 依赖只有「真正完成」才能解锁后继：Failed/Cancelled 也存放在
+        // completed_tasks 里，直接用 keys() 会让依赖失败任务的后继继续被调度。
+        let completed_ids: Vec<&str> = self
+            .completed_tasks
+            .iter()
+            .filter(|(_, task)| task.status == NestedAgentTaskStatus::Completed)
+            .map(|(id, _)| id.as_str())
+            .collect();
 
         self.task_queue
             .iter()
@@ -2153,5 +2160,58 @@ mod tests {
         let batch = scheduler.next_batch();
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].id, id2);
+    }
+
+    #[test]
+    fn failed_dependency_does_not_unlock_dependent_task() {
+        // 回归：completed_tasks 同时存 Failed/Cancelled，旧实现用 keys() 解锁后继。
+        let mut scheduler = NestedAgentScheduler::new(2);
+        let a_id = scheduler.spawn_agent("p", "searcher", "A", "A", "ctx", vec![], 5, 5);
+        let b_agent = NestedAgentDefinition {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "B".to_string(),
+            description: "依赖 A".to_string(),
+            role: "analyzer".to_string(),
+            system_prompt: "x".to_string(),
+            allowed_tools: vec![],
+            max_iterations: 5,
+            read_only: true,
+            priority: 5,
+            timeout_secs: Some(60),
+        };
+        let b_id = uuid::Uuid::new_v4().to_string();
+        scheduler.submit_task(NestedAgentTask {
+            id: b_id.clone(),
+            parent_agent_id: "p".to_string(),
+            agent: b_agent,
+            task_description: "B".to_string(),
+            context: "ctx".to_string(),
+            status: NestedAgentTaskStatus::Queued,
+            result: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            completed_at: None,
+            depends_on: vec![a_id.clone()],
+            priority: 5,
+        });
+        assert!(scheduler.start_task(&a_id).is_some());
+        scheduler.complete_task(
+            &a_id,
+            NestedAgentResult {
+                success: false,
+                summary: "失败".to_string(),
+                output: String::new(),
+                tools_used: vec![],
+                iterations: 1,
+                tokens_used: 10,
+                duration_ms: 1,
+                files_touched: vec![],
+                error: Some("boom".to_string()),
+            },
+        );
+        let batch = scheduler.next_batch();
+        assert!(
+            batch.iter().all(|t| t.id != b_id),
+            "依赖任务失败时后继不得被调度"
+        );
     }
 }

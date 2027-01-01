@@ -670,6 +670,8 @@ const TABLE_LOCK_RETRIES: u32 = 60;
 struct TaskTableLock {
     path: std::path::PathBuf,
     _file: Option<std::fs::File>,
+    /// 本次持锁写入的随机归属标记；Drop 时只有锁文件内容仍等于它才删除。
+    token: Option<String>,
 }
 
 impl TaskTableLock {
@@ -677,15 +679,8 @@ impl TaskTableLock {
         let path = storage_path.with_extension("json.lock");
         let _ = std::fs::create_dir_all(path.parent()?);
         for _ in 0..TABLE_LOCK_RETRIES {
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                return Some(Self {
-                    path,
-                    _file: Some(file),
-                });
+            if let Some(lock) = Self::try_create(&path) {
+                return Some(lock);
             }
             // 持锁者崩溃/被杀：mtime 停滞超过阈值才删掉重建，避免误抢活跃写者。
             let stale = std::fs::metadata(&path)
@@ -695,27 +690,45 @@ impl TaskTableLock {
                 .is_some_and(|e| e.as_secs() > TABLE_LOCK_STALE_SECS);
             if stale {
                 let _ = std::fs::remove_file(&path);
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                {
-                    return Some(Self {
-                        path,
-                        _file: Some(file),
-                    });
+                if let Some(lock) = Self::try_create(&path) {
+                    return Some(lock);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(TABLE_LOCK_RETRY_MS));
         }
         None
     }
+
+    fn try_create(path: &Path) -> Option<Self> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .ok()?;
+        let token = uuid::Uuid::new_v4().to_string();
+        if let Err(e) = file.write_all(token.as_bytes()) {
+            tracing::warn!("任务表锁写入归属标记失败: {}，放弃本次持锁", e);
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        Some(Self {
+            path: path.to_path_buf(),
+            _file: Some(file),
+            token: Some(token),
+        })
+    }
 }
 
 impl Drop for TaskTableLock {
     fn drop(&mut self) {
         // 只删自己持有的锁；没拿到锁（_file=None）时不动别人的锁文件。
-        if self._file.is_some() {
+        // 锁文件可能已被 stale 接管换成别人的锁：归属标记不符就不删。
+        let (Some(_), Some(token)) = (&self._file, &self.token) else {
+            return;
+        };
+        let ours = std::fs::read_to_string(&self.path).is_ok_and(|cur| cur == *token);
+        if ours {
             let _ = std::fs::remove_file(&self.path);
         }
     }

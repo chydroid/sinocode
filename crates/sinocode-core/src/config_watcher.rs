@@ -64,6 +64,10 @@ pub struct ConfigWatcher {
     /// 空表示监听启动失败（如目录不存在），但 watch channel 仍可用。
     /// 用户级与项目级配置可能位于不同目录，因此按目录各持一个 watcher。
     _watchers: Vec<RecommendedWatcher>,
+    /// 无任何 watcher 时由本结构持有 watch Sender：否则 `start_paths` 返回时
+    /// `tx` 立即 drop，`rx.changed()` 会立刻报 Closed，与文档的「channel 仍然有效」矛盾。
+    /// 正常路径下 `tx` 移交给 reload 任务（watcher 被 drop → 任务退出 → tx drop）。
+    _tx: Option<watch::Sender<SinoCodeConfig>>,
 }
 
 impl ConfigWatcher {
@@ -170,6 +174,7 @@ impl ConfigWatcher {
             return (
                 Self {
                     _watchers: Vec::new(),
+                    _tx: Some(tx),
                 },
                 rx,
             );
@@ -273,6 +278,7 @@ impl ConfigWatcher {
         (
             Self {
                 _watchers: watchers,
+                _tx: None,
             },
             rx,
         )

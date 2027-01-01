@@ -266,9 +266,12 @@ pub(crate) async fn lint_file(
     .await
     .map_err(|e| format!("lint 任务失败: {}", e))??;
 
-    // R9-F13: 为所有诊断补充 file_path，使前端 DiagnosticItem 类型完整
+    // R9-F13: 仅为没有自带路径的诊断补充 file_path，使前端 DiagnosticItem 类型完整。
+    // clippy / tsc 解析器已从输出中带上真实文件（多文件项目里被覆盖成目标路径会报错行）。
     for d in &mut result {
-        d.file_path = path.clone();
+        if d.file_path.is_empty() {
+            d.file_path = path.clone();
+        }
     }
 
     Ok(result)
@@ -316,6 +319,11 @@ pub(crate) fn parse_cargo_clippy(output: &str) -> Vec<DiagnosticInfo> {
                                     "warning" => "warning",
                                     _ => "info",
                                 };
+                                let file_path = span
+                                    .get("file_name")
+                                    .and_then(|f| f.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
                                 diagnostics.push(DiagnosticInfo {
                                     severity: severity.to_string(),
                                     message: message.to_string(),
@@ -324,7 +332,7 @@ pub(crate) fn parse_cargo_clippy(output: &str) -> Vec<DiagnosticInfo> {
                                     end_line,
                                     end_column,
                                     code: code.clone(),
-                                    file_path: String::new(),
+                                    file_path,
                                 });
                                 break;
                             }
@@ -343,11 +351,12 @@ pub(crate) fn parse_tsc(output: &str) -> Vec<DiagnosticInfo> {
     for line in output.lines() {
         // tsc 输出格式: file.ts(line,col): error TS1234: message
         if let Some(rest) = line.find("(") {
-            let (_file, rest) = line.split_at(rest);
+            let (file_part, rest) = line.split_at(rest);
             if let Some(end) = rest.find("): ") {
                 let coords = &rest[1..end];
                 let parts: Vec<&str> = coords.split(',').collect();
                 if parts.len() >= 2 {
+                    let file_path = file_part.trim().to_string();
                     let line_num = parts[0].trim().parse::<u32>().unwrap_or(1);
                     let col = parts[1].trim().parse::<u32>().unwrap_or(1);
                     let msg_part = &rest[end + 3..];
@@ -366,7 +375,7 @@ pub(crate) fn parse_tsc(output: &str) -> Vec<DiagnosticInfo> {
                         end_line: line_num,
                         end_column: col + 1,
                         code: None,
-                        file_path: String::new(),
+                        file_path,
                     });
                 }
             }
@@ -463,17 +472,24 @@ pub(crate) async fn replace_in_files(
         path
     };
 
-    // 先用 grep_content 逻辑找到所有匹配
-    let matches = grep_content(state, project_root, pattern.clone()).await?;
-
     let regex_pattern = if use_regex {
         Some(regex::Regex::new(&pattern).map_err(|e| format!("无效正则: {}", e))?)
     } else {
         None
     };
 
+    // 找到所有匹配。grep_content 只做 line.contains（字面量），
+    // use_regex 时必须用真正的正则匹配器，否则带语法（如 \bfn\b）的模式找不到待替换行。
+    let hits: Vec<(String, usize)> = match regex_pattern.as_ref() {
+        Some(re) => grep_regex_lines(&state, project_root, re.clone()).await?,
+        None => {
+            let matches = grep_content(state, project_root, pattern.clone()).await?;
+            matches.into_iter().map(|m| (m.path, m.line)).collect()
+        }
+    };
+
     let mut previews = Vec::new();
-    for m in &matches {
+    for (hit_path, hit_line) in &hits {
         // 必须取磁盘上的**真实整行**，不能用 grep 的 preview。
         //
         // preview 生成时做了 `line.trim().chars().take(200)`：带缩进的行
@@ -481,8 +497,8 @@ pub(crate) async fn replace_in_files(
         // 失败 → 「预览里有 N 处匹配」但应用时一处都没改；若拿截断文本回写，
         // 还会把行尾内容截掉。这里按行号回读原文，替换后原样写回。
         // G5: 同步磁盘读会阻塞 async 执行器，移入 spawn_blocking（路径先 clone 成 owned）
-        let read_path = m.path.clone();
-        let read_line = m.line;
+        let read_path = hit_path.clone();
+        let read_line = *hit_line;
         let old_text = match tokio::task::spawn_blocking(move || std::fs::read(&read_path))
             .await
             .map_err(|e| format!("读取文件任务失败: {}", e))?
@@ -503,8 +519,8 @@ pub(crate) async fn replace_in_files(
         };
         if old_text != new_text {
             previews.push(ReplacePreview {
-                file_path: m.path.clone(),
-                line: m.line as u32,
+                file_path: hit_path.clone(),
+                line: *hit_line as u32,
                 old_text,
                 new_text,
             });
@@ -714,6 +730,63 @@ pub(crate) async fn format_file(
     .map_err(|e| format!("格式化任务失败: {}", e))?;
 
     result
+}
+
+/// 正则模式下的内容搜索：与 `grep_content` 同口径遍历（跳过隐藏/构建目录与超大文件），
+/// 但按正则匹配。返回 (路径, 行号)。
+async fn grep_regex_lines(
+    state: &tauri::State<'_, Arc<AppState>>,
+    root: String,
+    re: regex::Regex,
+) -> Result<Vec<(String, usize)>, String> {
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    let project_root = get_project_root(state).await;
+    let validated = validate_path_within_root(&root, &project_root, true).await?;
+    tokio::task::spawn_blocking(move || {
+        fn walk(dir: &std::path::Path, re: &regex::Regex, results: &mut Vec<(String, usize)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_dir {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with('.')
+                        || name == "node_modules"
+                        || name == "target"
+                        || name == "__pycache__"
+                        || name == "dist"
+                        || name == ".git"
+                    {
+                        continue;
+                    }
+                    walk(&path, re, results);
+                } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    let too_big = std::fs::metadata(&path)
+                        .map(|m| m.len() > MAX_FILE_BYTES)
+                        .unwrap_or(true);
+                    if too_big {
+                        continue;
+                    }
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        let content = decode_file_content(&bytes);
+                        for (idx, line) in content.lines().enumerate() {
+                            if re.is_match(line) {
+                                results.push((path.to_string_lossy().to_string(), idx + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut results = Vec::new();
+        walk(&validated, &re, &mut results);
+        results.truncate(100);
+        results
+    })
+    .await
+    .map_err(|e| format!("搜索任务失败: {}", e))
 }
 
 /// 将文件扩展名映射为 prettier parser 名称

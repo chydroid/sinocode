@@ -279,7 +279,7 @@ pub async fn get_file_tree_post(
     NegotiatedJson(req): NegotiatedJson<FileTreeRequest>,
 ) -> Result<Json<FileTreeNode>, ApiError> {
     let config = state.config.read().await;
-    let root_path = config
+    let project_root = config
         .general
         .project_root
         .clone()
@@ -289,10 +289,10 @@ pub async fn get_file_tree_post(
     let max_depth = req.depth.unwrap_or(3);
 
     // 统一使用 validate_path_within_root 校验路径，防止绝对路径、目录遍历和符号链接逃逸
-    let root_path = validate_path_within_root(&req.path, Path::new(&root_path)).await?;
+    let root_path = validate_path_within_root(&req.path, Path::new(&project_root)).await?;
     enforce_sandbox(
         &state,
-        Path::new(&root_path),
+        Path::new(&project_root),
         "read_file",
         &root_path,
         &req.path,

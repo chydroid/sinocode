@@ -137,4 +137,34 @@ describe("useAgent 事件监听", () => {
     // 旧实现 clearEvents 里 setContextUsage(0)：切标签/队列发送都会误清 Ctx。
     expect(result.current.contextUsage).toBeCloseTo(0.58);
   });
+
+  it("clearEvents 必须把 toolCallCount 归零（否则状态栏残留上一轮计数）", async () => {
+    const handlers: Record<string, (e: { payload: unknown }) => void> = {};
+    const listenMock = listen as unknown as ReturnType<typeof vi.fn>;
+    listenMock.mockImplementation((event: string, handler: (e: { payload: unknown }) => void) => {
+      handlers[event] = handler;
+      return Promise.resolve(() => Promise.resolve());
+    });
+    mockInvoke(async () => undefined);
+
+    const { result } = renderHook(() => useAgent());
+
+    await act(async () => {
+      handlers["agent-event"]({
+        payload: {
+          event_type: "session_stats",
+          session_id: "sess-1",
+          data: { tool_call_count: 7 },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(result.current.toolCallCount).toBe(7);
+
+    act(() => {
+      result.current.clearEvents();
+    });
+
+    expect(result.current.toolCallCount).toBe(0);
+  });
 });

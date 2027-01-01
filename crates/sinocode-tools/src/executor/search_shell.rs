@@ -353,10 +353,65 @@ pub(super) const DANGEROUS_ROOT_PATHS: &[&str] = &[
     "c:\\users",
 ];
 
+/// 剥离 `rm` 之前的包装前缀（sudo/doas/env/nohup/command/exec/setsid/nice/time），
+/// 包括包装词自带的选项（带值选项连值一起）与 `VAR=val` 环境赋值。
+///
+/// 不剥前缀时 `sudo rm -rf /etc` 不以 `rm` 开头，会绕过灾难性硬拒门。
+fn strip_wrapper_prefix(cmd: &str) -> &str {
+    // 包装词及其需跳过下一个 token 的带值选项。
+    const WRAPPERS: &[(&str, &[&str])] = &[
+        (
+            "sudo",
+            &["-u", "-g", "-p", "-C", "-r", "-t", "-U", "-h", "-T"],
+        ),
+        ("doas", &["-u", "-C"]),
+        ("env", &["-u", "-C", "-S"]),
+        ("nohup", &[]),
+        ("command", &[]),
+        ("exec", &["-a"]),
+        ("setsid", &[]),
+        ("nice", &["-n"]),
+        ("time", &["-o", "-f"]),
+    ];
+    let mut rest = cmd.trim_start();
+    loop {
+        let Some(tok) = rest.split_whitespace().next() else {
+            return rest;
+        };
+        let Some((_, value_opts)) = WRAPPERS.iter().find(|(w, _)| *w == tok) else {
+            // VAR=val 前缀赋值（无引号包裹）不是命令本身
+            let is_assignment = tok.contains('=')
+                && !tok.starts_with('-')
+                && !tok.starts_with('\'')
+                && !tok.starts_with('"');
+            if is_assignment {
+                rest = rest[tok.len()..].trim_start();
+                continue;
+            }
+            return rest;
+        };
+        rest = rest[tok.len()..].trim_start();
+        while let Some(opt) = rest.split_whitespace().next() {
+            if !opt.starts_with('-') || opt == "-" {
+                break;
+            }
+            let takes_value = value_opts.contains(&opt);
+            rest = rest[opt.len()..].trim_start();
+            if takes_value {
+                if let Some(val) = rest.split_whitespace().next() {
+                    rest = rest[val.len()..].trim_start();
+                }
+            }
+        }
+    }
+}
+
 /// 检查是否为危险根路径删除（SEC-BUG-001 修复）
 ///
 /// 匹配 `rm -rf /<系统目录>` 模式，但允许 `/tmp`、`/var/tmp` 等临时目录。
 pub(super) fn is_dangerous_root_deletion(cmd_normalized: &str) -> bool {
+    // `sudo rm -rf /etc` 这类带包装前缀的命令先剥到真正的命令主体再判定
+    let cmd_normalized = strip_wrapper_prefix(cmd_normalized);
     // 仅检查 rm -rf /xxx 模式
     if !cmd_normalized.starts_with("rm ") && !cmd_normalized.starts_with("rm -") {
         return false;
@@ -2512,4 +2567,16 @@ fn background_launch_receipt_warns_about_pipe_and_points_to_job_output() {
         piped.contains("命令含管道"),
         "含管道时必须在启动回执里警告日志不会实时落盘: {piped}"
     );
+}
+
+#[test]
+fn wrapper_prefix_is_stripped_before_dangerous_root_deletion_check() {
+    // 回归：`sudo rm -rf /etc` 不以 `rm` 开头，旧实现直接返回 false ⇒ 绕过硬拒门。
+    assert!(dangerous_command_reason("sudo rm -rf /etc").is_some());
+    assert!(dangerous_command_reason("sudo -u root rm -rf /usr").is_some());
+    assert!(dangerous_command_reason("env FOO=1 rm -rf /home").is_some());
+    assert!(dangerous_command_reason("nohup rm -rf /etc").is_some());
+    assert!(dangerous_command_reason("sudo rm -rf /").is_some());
+    // 非危险：sudo 但目标不是系统目录
+    assert!(dangerous_command_reason("sudo rm -rf /tmp/build").is_none());
 }

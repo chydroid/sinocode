@@ -709,11 +709,12 @@ impl SubagentManager {
                     }
                     Ok((seq, Err(e))) => {
                         warn!("子代理执行出错(seq={}): {}", seq, e);
-                        let name = task_meta
-                            .get(seq)
-                            .map(|(_, n)| n.clone())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        let failed = Self::make_failed_subagent(name, e.to_string());
+                        // 沿用提交时的预生成 id，父层按 id 对账不会错位
+                        let (id, name) = task_meta.get(seq).cloned().unwrap_or_else(|| {
+                            (uuid::Uuid::new_v4().to_string(), "unknown".to_string())
+                        });
+                        let mut failed = Self::make_failed_subagent(name, e.to_string());
+                        failed.id = id;
                         self.bump_batch_completed();
                         Self::emit_progress(
                             progress_cb.as_ref(),
@@ -730,14 +731,14 @@ impl SubagentManager {
                         join_error_count += 1;
                         error!("子代理任务 join 失败: {}", join_err);
                         if let Some(seq) = (0..total).find(|i| !collected.contains_key(i)) {
-                            let name = task_meta
-                                .get(seq)
-                                .map(|(_, n)| n.clone())
-                                .unwrap_or_else(|| "unknown".to_string());
-                            let failed = Self::make_failed_subagent(
+                            let (id, name) = task_meta.get(seq).cloned().unwrap_or_else(|| {
+                                (uuid::Uuid::new_v4().to_string(), "unknown".to_string())
+                            });
+                            let mut failed = Self::make_failed_subagent(
                                 name,
                                 format!("任务 join 失败: {}", join_err),
                             );
+                            failed.id = id;
                             self.bump_batch_completed();
                             Self::emit_progress(
                                 progress_cb.as_ref(),

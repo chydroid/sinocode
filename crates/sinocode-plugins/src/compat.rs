@@ -947,7 +947,8 @@ impl PluginCompatLayer {
                 let matcher = item.matcher.clone().or_else(|| group.matcher.clone());
                 let name = command.clone();
                 hooks.push(Hook {
-                    if_condition: group.if_cond.clone().or_else(|| item.if_cond.clone()),
+                    // 条目级条件优先，回退分组级条件（与 matcher 分层同口径）
+                    if_condition: item.if_cond.clone().or_else(|| group.if_cond.clone()),
                     name,
                     event: event.clone(),
                     hook_type: HookType::Command,
@@ -2770,6 +2771,38 @@ mod tests {
     /// 会话实证：claude-security 的 matcher 是 `Bash`、条件写在 `if`，
     /// 且 metrics hook 标记 `"async": true`。旧解析只取 matcher，
     /// 导致 `async` 被忽略（阻塞主流程）、`if` 丢失（每个命令都触发）。
+    /// 条目级 `if` 必须优先于分组级 `if`（与 matcher 分层同口径）。
+    #[tokio::test]
+    async fn test_nested_hook_item_if_overrides_group_if() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_dir = dir.path().join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        fs::write(
+            hooks_dir.join("hooks.json"),
+            r#"{
+              "hooks": {
+                "PreToolUse": [
+                  {
+                    "matcher": "Bash",
+                    "if": "Bash(git *)",
+                    "hooks": [
+                      { "type": "command", "command": "echo a", "if": "Bash(rm *)" },
+                      { "type": "command", "command": "echo b" }
+                    ]
+                  }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let layer = PluginCompatLayer::new(dir.path().to_path_buf());
+        let hooks = layer.load_hooks(dir.path()).await.unwrap();
+        assert_eq!(hooks.len(), 2, "应解析出 2 个 hook");
+        assert_eq!(hooks[0].if_condition.as_deref(), Some("Bash(rm *)"));
+        assert_eq!(hooks[1].if_condition.as_deref(), Some("Bash(git *)"));
+    }
+
     #[tokio::test]
     async fn test_load_nested_hooks_preserves_if_and_async() {
         let dir = tempfile::tempdir().unwrap();

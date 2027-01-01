@@ -1130,13 +1130,13 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
         return None;
     }
 
-    // 多版本并存时取最高（compare_versions_simple(b, a) = "b 比 a 新"）
+    // 多版本并存时取最高（与 is_newer_version 同口径，含预发布后缀比较）
     let (_, ver_dir) = candidates
         .iter()
         .max_by(|(a, _), (b, _)| {
-            if compare_versions_simple(a, b) {
+            if is_newer_version(a, b) {
                 std::cmp::Ordering::Greater
-            } else if compare_versions_simple(b, a) {
+            } else if is_newer_version(b, a) {
                 std::cmp::Ordering::Less
             } else {
                 std::cmp::Ordering::Equal

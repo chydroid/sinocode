@@ -564,8 +564,10 @@ pub(crate) async fn resume_session(
     if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
         callback.clear_session_changes();
         callback.clear_round_checkpoints();
-        state.current_events.write().await.clear();
     }
+    // 事件缓存清空不得依赖 checkpoint_callback 存在：初始化失败时回调为空，
+    // 否则旧会话事件会残留串到新会话。
+    state.current_events.write().await.clear();
 
     // R13-F14: 清理 cancel_token，避免切换会话后 stop_inference 读到陈旧 token
     *state.cancel_token.write().await = None;
@@ -1056,9 +1058,9 @@ pub(crate) async fn new_session(
     if let Some(callback) = state.checkpoint_callback.read().await.as_ref() {
         callback.clear_session_changes();
         callback.clear_round_checkpoints();
-        // 同时清空共享事件缓存，避免串到新会话
-        state.current_events.write().await.clear();
     }
+    // 同时清空共享事件缓存，避免串到新会话（不因回调解空而跳过）
+    state.current_events.write().await.clear();
 
     // R13-F14: 清理 cancel_token，与 load_session 保持一致
     *state.cancel_token.write().await = None;

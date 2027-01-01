@@ -390,7 +390,8 @@ pub fn record_cycle(
                     session_id, session.stats.cycles_completed
                 );
             }
-        } else {
+        } else if session.status != AmbientStatus::Paused {
+            // 暂停中完成的循环不得把 Paused 推翻成 Waiting（那样定时泵会继续调度）。
             session.status = AmbientStatus::Waiting;
         }
         true
@@ -804,5 +805,31 @@ mod tests {
     fn test_status_report_nonexistent() {
         let report = status_report("nonexistent_session");
         assert!(report.is_none());
+    }
+
+    #[test]
+    fn paused_session_stays_paused_after_cycle_recorded() {
+        // 回归：暂停中完成的循环旧实现把 Paused 推回 Waiting，定时泵会继续调度。
+        remove_session("test_paused_record");
+        let mut cfg = make_config("test_paused_record");
+        cfg.safety.max_cycles = 10;
+        start_ambient(cfg);
+        assert!(mark_cycle_start("test_paused_record"));
+        assert!(pause_ambient("test_paused_record"));
+        assert_eq!(get_status("test_paused_record"), AmbientStatus::Paused);
+
+        assert!(record_cycle(
+            "test_paused_record",
+            "暂停期间完成".to_string(),
+            1,
+            0,
+            0.01
+        ));
+        assert_eq!(
+            get_status("test_paused_record"),
+            AmbientStatus::Paused,
+            "暂停中的会话不得被 record_cycle 改成 Waiting"
+        );
+        remove_session("test_paused_record");
     }
 }

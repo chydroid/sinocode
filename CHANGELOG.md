@@ -1,3 +1,55 @@
+## [1.0.710] — 2027-01-01
+
+### 修复：第二轮全项目审计确认的 16 项缺陷
+
+基线 v1.0.709，逐条按 `文件:行号` 取证确认（复核后排除的 3 项误报见
+本地 `docs/bug-audit-2027-01-01-r2.md` §3）。只修确认是 bug 的项。
+
+- **跨进程锁文件误删**（`crates/sinocode-core/src/scheduler.rs` `TaskTableLock`、
+  `usage_accounting.rs` `FileLock`）：`Drop` 无条件 `remove_file`，未持锁或锁被 stale
+  接管时删掉的是别人的锁。改为持锁时写入随机归属 token，`Drop` 只在文件内容仍等于
+  自身 token 时删除。
+- **Ambient 暂停被循环完成推翻**（`crates/sinocode-core/src/ambient.rs`）：
+  `record_cycle` 在 `should_continue()` 为真时无条件置 `Waiting`，暂停中跑完一轮
+  会把 `Paused` 改成 `Waiting`，定时泵继续调度。补 `status != Paused` 守卫。
+  回归测试 `ambient::tests::paused_session_stays_paused_after_cycle_recorded`。
+- **嵌套代理依赖把失败/取消当完成**（`crates/sinocode-core/src/agent_loop_improvements.rs`）：
+  `next_batch` 用 `completed_tasks.keys()` 判断依赖已满足，而 `Failed`/`Cancelled`
+  也在该表里 → 依赖失败任务的后继仍被调度。只认 `Completed`。回归测试
+  `failed_dependency_does_not_unlock_dependent_task`。
+- **配置监听无 watcher 时通道立即关闭**（`crates/sinocode-core/src/config_watcher.rs`）：
+  `start_paths` 无任何 watcher 时 `tx` 随函数返回 drop，`rx.changed()` 立刻 `Closed`，
+  与文档「channel 仍有效」矛盾。无 watcher 时由 `ConfigWatcher` 持有 `_tx`。
+- **子代理失败占位结果 id 与提交 id 不一致**（`crates/sinocode-core/src/subagent/impl_execute.rs`）：
+  执行错误 / join 失败用 `make_failed_subagent` 新生成 uuid，父层按预生成 id 对账
+  错位；改为从 `task_meta` 取回 id 覆盖。
+- **`sudo rm -rf /etc` 绕过硬拒门**（`crates/sinocode-tools/src/executor/search_shell.rs`）：
+  `is_dangerous_root_deletion` 只认 `rm` 开头。新增 `strip_wrapper_prefix` 剥
+  sudo/doas/env/nohup/command/exec/setsid/nice/time（含带值选项）与 `VAR=val`。
+  回归测试 `wrapper_prefix_is_stripped_before_dangerous_root_deletion_check`。
+- **嵌套 hook `if` 条件优先级反了**（`crates/sinocode-plugins/src/compat.rs`）：
+  分组级覆盖条目级，与 matcher「条目优先」口径不一致。改为 `item.or(group)`。
+  回归测试 `test_nested_hook_item_if_overrides_group_if`。
+- **文件树沙箱基准取成了请求路径**（`crates/sinocode-server/src/handlers/files.rs`）：
+  `get_file_tree_post` 把 `validate_path_within_root` 的结果当 `enforce_sandbox` 的 root。
+  保留 `project_root` 作基准。
+- **待应用更新多版本取最高口径不一致**（`crates/sinocode-cli/src/updater.rs`）：
+  `apply_pending_update_at` 用 `compare_versions_simple`（不比预发布后缀），与
+  `is_newer_version` 不一致；改用后者。
+- **lint 诊断路径被覆盖 / 解析器留空**（`gui/src-tauri/src/commands/editor.rs`）：
+  `lint_file` 强制把所有诊断 `file_path` 写成目标文件；`parse_cargo_clippy` /
+  `parse_tsc` 原先把 `file_path` 留空。改为解析器取真实文件，仅在为空时回填。
+- **`replace_in_files` 的正则模式走字面量 grep**（同上）：
+  `use_regex=true` 仍用 `line.contains`，带语法的模式（如 `\bfn\b`）找不到行。
+  新增 `grep_regex_lines`（`regex::Regex`、跳过隐藏/忽略目录、2MB 上限、100 条截断）。
+- **切换/新建会话时事件缓存未清**（`gui/src-tauri/src/commands/session.rs`）：
+  `current_events.clear()` 写在 `if let Some(callback)` 内，回调为空时旧事件串到新会话。
+- **`clearEvents` 未重置 `toolCallCount`**（`gui/src/hooks/useAgent.ts`）：状态栏残留
+  上一轮计数。回归测试 `clearEvents 必须把 toolCallCount 归零`。
+- **`loadSessions` 并发旧响应覆盖新列表**（`gui/src/hooks/useSessions.ts`）：
+  无请求序号；引入 `loadSeqRef`，过期响应与 finally 均按序号丢弃。回归测试
+  `并发 loadSessions 的旧响应不得覆盖新列表`。
+
 ## [1.0.709] — 2027-01-01
 
 ### 修复：v1.0.708 审计遗留的 5 个高/中优先级缺陷（B1–B5）

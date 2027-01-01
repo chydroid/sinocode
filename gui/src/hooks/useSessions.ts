@@ -24,6 +24,8 @@ export function useSessions(scope: SessionScope = "current") {
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 请求序列号，防止旧搜索结果覆盖新搜索结果（竞态条件）
   const searchSeqRef = useRef(0);
+  // 列表加载序号，防止并发 loadSessions 的旧响应覆盖新列表
+  const loadSeqRef = useRef(0);
   // 组件挂载状态，防止卸载后 setState
   const isMountedRef = useRef(true);
 
@@ -43,16 +45,18 @@ export function useSessions(scope: SessionScope = "current") {
   // `current` 走 list_sessions（v1.0.438 的按项目隔离）。scope 变化时组件会
   // 重新加载，无需手动刷新。
   const loadSessions = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setIsLoading(true);
     try {
       const command = scope === "all" ? "list_all_sessions" : "list_sessions";
       const result = await invoke<SessionMetadata[]>(command);
-      if (!isMountedRef.current) return;
+      // 过期响应直接丢弃：并发加载时旧响应（如切 scope 前）不得覆盖新列表
+      if (!isMountedRef.current || seq !== loadSeqRef.current) return;
       setSessions(result);
     } catch (err) {
       console.error("加载会话列表失败:", err);
     } finally {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && seq === loadSeqRef.current) {
         setIsLoading(false);
       }
     }

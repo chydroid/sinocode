@@ -733,6 +733,7 @@ export function useAgent() {
     setDroppedEventCount(0);
     eventsTotalRef.current = 0;
     setTokenCount(0);
+    setToolCallCount(0);
     setInputTokenCount(0);
     setOutputTokenCount(0);
     setCacheReadTokenCount(0);
