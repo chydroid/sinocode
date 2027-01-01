@@ -1741,6 +1741,22 @@ fn register_dedups_by_identity_key() {
     );
 }
 
+/// 回归：身份键必须包含 `if_condition`——同命令同 matcher 但 `if` 不同是两条
+/// 不同的 hook；键漏掉 `if` 会让后一条在注册层被静默丢弃（条件永远不生效）。
+#[test]
+fn identity_key_distinguishes_if_condition() {
+    let mut manager = HookManager::new();
+    assert!(manager.register(ok_command_hook()));
+
+    let mut conditional = ok_command_hook();
+    conditional.if_condition = Some("Bash(git push *)".to_string());
+    assert!(
+        manager.register(conditional),
+        "同命令不同 if_condition 是不同 hook，必须都能注册"
+    );
+    assert_eq!(manager.list_hooks().len(), 2);
+}
+
 /// settings.json 里的重复条目在加载阶段就被 register 拦下
 #[tokio::test]
 async fn load_from_settings_dedups_repeated_entries() {

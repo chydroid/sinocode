@@ -241,8 +241,11 @@ fn read_lock_owner_pid(path: &Path) -> Option<u32> {
 
 impl Drop for TriggerHost {
     fn drop(&mut self) {
-        // 只移除自己持有的锁文件；非持有不动，避免误删他人锁
-        if self._file.is_some() {
+        // 只移除仍属于本进程的锁文件：`_file` 只证明「本宿主曾持有」，
+        // stale 接管方可能已删除并重建同名锁（此时归属是别人）。
+        // 与 `TaskTableLock` / `usage_accounting::FileLock` 同口径：核对归属后再删，
+        // 否则降级/交接窗口里的 Drop 会删掉新持有者的锁，导致双宿主双触发。
+        if self._file.is_some() && read_lock_owner_pid(&self.path) == Some(std::process::id()) {
             let _ = std::fs::remove_file(&self.path);
         }
     }

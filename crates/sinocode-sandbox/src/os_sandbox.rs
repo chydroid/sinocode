@@ -365,7 +365,9 @@ async fn execute_with_seatbelt(
     let result = tokio::time::timeout(
         timeout_duration,
         tokio::process::Command::new("sandbox-exec")
-            .arg("-p")
+            // `-p` 收的是内联策略字符串，策略文件必须用 `-f <文件>`
+            // （用 `-p` 传路径会让 sandbox-exec 把路径当策略解析失败，macOS 上每条命令必败）
+            .arg("-f")
             .arg(&policy_file)
             .arg(command)
             .args(args)

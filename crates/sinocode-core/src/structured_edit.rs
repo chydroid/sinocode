@@ -457,6 +457,15 @@ impl StructuredEditor {
                         let start = line_starts[i];
                         let end =
                             (line_starts[last] + content_lines[last].len()).min(content.len());
+                        // 相邻起点可能命中同一段（search 首/末行相同或重复行），产生
+                        // 重叠区间 → apply_replacements 的 `&content[last_end..*start]`
+                        // 会反向切片 panic（exact/fuzzy 已同因修过）。跳过与上一区间重叠者。
+                        if matches
+                            .last()
+                            .is_some_and(|(_, prev_end)| start < *prev_end)
+                        {
+                            continue;
+                        }
                         matches.push((start, end));
                     }
                 }
@@ -978,6 +987,20 @@ mod tests {
         assert_eq!(&content[start..end], "beta\ngamma");
         let replaced = editor.apply_replacements(content, &matches, "OMEGA");
         assert_eq!(replaced, "alpha\nOMEGA");
+    }
+
+    /// 回归：search 首/末行相同（或内容有重复行）时，相邻起点会命中同一段，
+    /// 产生重叠区间——`apply_replacements` 的 `&content[last_end..*start]`
+    /// 反向切片 panic。重叠匹配必须被跳过。
+    #[test]
+    fn context_strategy_skips_overlapping_matches() {
+        let editor = StructuredEditor::new();
+        let content = "alpha\nalpha\nalpha\n";
+        let search = "alpha\nalpha";
+        let matches = editor.find_matches_context(content, search);
+        assert_eq!(matches.len(), 1, "重叠区间必须被跳过，只保留首个");
+        let replaced = editor.apply_replacements(content, &matches, "OMEGA");
+        assert_eq!(replaced, "OMEGA\nalpha\n");
     }
 
     #[test]

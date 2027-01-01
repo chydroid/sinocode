@@ -497,7 +497,10 @@ impl App {
         self.task_steps.clear();
         self.task_current = 0;
         self.goal_condition = None;
-        self.goal_restore_suppressed = false;
+        // /rewind 丢弃了目标：置墓碑（与 /clear 同口径），否则 runtime_goal_state
+        // 返回 None，落盘只在 Some 时覆盖 data.goal_state，旧会话文件里的 Active
+        // 目标会原样保留并在下次 /resume 时复活继续驱动 Goal Gate。
+        self.goal_restore_suppressed = true;
         self.goal_evaluations.clear();
         self.rebuild_tool_cards_from_messages();
         self.stream_tool_preview.clear();
@@ -1032,7 +1035,7 @@ impl App {
         }
         // 生成中派生会拿到一份「半轮」的消息前缀（assistant 已开始但工具结果
         // 还没回填），落盘的分支会缺 tool 配对。等本轮收口再派生。
-        if self.is_generating || self.compact_inflight {
+        if self.is_generating || self.compact_inflight || self.compaction_inflight {
             self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /fork。");
             return;
         }
@@ -1203,7 +1206,7 @@ impl App {
     fn cmd_rewind(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
         // 生成/压缩在途时拒绝：本轮收尾的 MessagesSynced / ManualCompactDone
         // 会整体替换 messages，把刚恢复的历史覆盖回去（与 /clear 同口径）。
-        if self.is_generating || self.compact_inflight {
+        if self.is_generating || self.compact_inflight || self.compaction_inflight {
             self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /rewind。");
             return;
         }
@@ -1949,7 +1952,9 @@ impl App {
     fn cmd_compact(&mut self, args: &str, tx: &mpsc::UnboundedSender<AppEvent>) {
         let directives = args.trim().to_string();
         // 空闲态压缩在途：重复 /compact 会并发烧两次 LLM，且两个结果互相覆盖。
-        if self.compact_inflight {
+        // `compaction_inflight` 是自动压缩收尾窗口（tui.rs 的「正在压缩上下文」），
+        // 此时手动 /compact 会与在途自动压缩互相覆盖结果，与 /clear 同口径拦住。
+        if self.compact_inflight || self.compaction_inflight {
             self.push_notice("上一次压缩仍在进行，请稍候…");
             return;
         }
@@ -3260,7 +3265,7 @@ impl App {
         // 生成/压缩在途时重载配置会中途换模型、换主题、换 Shell——本轮请求
         // 已经带着旧参数发出去了，中途改会让「界面显示 A、实际在跑 B」。
         // 与 /clear /new /compact 同口径：等本轮收口再重载。
-        if self.is_generating || self.compact_inflight {
+        if self.is_generating || self.compact_inflight || self.compaction_inflight {
             self.push_notice("当前仍在生成/压缩中：请等本轮结束（或 Esc 停止）后再 /reload。");
             return;
         }

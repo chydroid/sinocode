@@ -28,37 +28,42 @@ const DOOM_LOOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_s
 struct CurrentToolGuard {
     slot: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    owns_slot: bool,
 }
 
 impl CurrentToolGuard {
     fn enter(context: &crate::types::ToolContext, tool_name: &str) -> Self {
-        {
+        let owns_slot = {
             let mut ct = context
                 .current_tool_name
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             if ct.is_none() {
                 *ct = Some(tool_name.to_string());
+                true
+            } else {
+                false
             }
-        }
+        };
         context
             .tool_exec_inflight
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Self {
             slot: context.current_tool_name.clone(),
             inflight: context.tool_exec_inflight.clone(),
+            owns_slot,
         }
     }
 }
 
 impl Drop for CurrentToolGuard {
     fn drop(&mut self) {
-        // 先减计数再清槽：只有计数归零（无任何在飞调用）才允许清空，
-        // 否则并行批次里先退出的守卫会抹掉仍属其他在飞调用的槽位。
-        let remaining = self
-            .inflight
+        self.inflight
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        if remaining == 1 {
+        // 只有写入槽位的那个守卫退出时才清槽：已授权工具先退出、另一个未授权
+        // 工具仍在飞时，槽位若继续挂着授权工具名（在飞=1），后者的 resolve_path
+        // 会误判 `is_current_tool_approved` 走宽松分支（v1.0.709 B2 的残留缺口）。
+        if self.owns_slot {
             *self.slot.write().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
@@ -2061,5 +2066,52 @@ mod protected_file_tests {
             &pf(&[".ssh"]),
             "C:/Users/me/.SSH/id_rsa"
         ));
+    }
+}
+
+#[cfg(test)]
+mod current_tool_guard_tests {
+    use super::*;
+
+    /// 回归（bug-audit-2027-01-01）：已授权工具先退出、未授权工具仍在飞时，
+    /// 槽位不得继续挂着授权工具名——否则后者的 resolve_path 会误判
+    /// `is_current_tool_approved` 走宽松分支。只有写入槽位的守卫退出才清槽。
+    #[test]
+    fn owner_exit_clears_slot_while_non_owner_inflight() {
+        let ctx = crate::types::ToolContext::default();
+        let owner = CurrentToolGuard::enter(&ctx, "approved_tool");
+        let bystander = CurrentToolGuard::enter(&ctx, "other_tool");
+
+        assert_eq!(
+            *ctx.current_tool_name.read().unwrap(),
+            Some("approved_tool".to_string()),
+            "首个进入者写入槽位"
+        );
+        assert_eq!(
+            ctx.tool_exec_inflight
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+
+        // 写入者先退出：在飞仍为 1（bystander 未退出），但槽位必须已清空
+        drop(owner);
+        assert_eq!(
+            *ctx.current_tool_name.read().unwrap(),
+            None,
+            "写入者退出后槽位必须立即清空，不能等在飞计数归零"
+        );
+        assert_eq!(
+            ctx.tool_exec_inflight
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+
+        drop(bystander);
+        assert_eq!(
+            ctx.tool_exec_inflight
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert_eq!(*ctx.current_tool_name.read().unwrap(), None);
     }
 }

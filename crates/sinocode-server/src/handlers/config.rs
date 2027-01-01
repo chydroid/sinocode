@@ -89,19 +89,22 @@ pub async fn update_config(
     // 在获取 config 写锁前完成，避免无效默认模型写入后 /chat 全部被拒。
     validate_default_model(&state, &req).await?;
 
-    // 2. 获取写锁，应用变更后克隆供锁外保存
+    // 2. 取写锁应用变更，克隆供锁外保存；此时不写内存权威值。
+    //    save 失败时内存不能领先磁盘（否则返回 500 但路由/执行器已用新值）。
     let config_to_save = {
-        let mut config = state.config.write().await;
+        let config = state.config.read().await;
         let mut updated = config.clone();
         apply_update(&mut updated, &req, canonical_root)?;
-        *config = updated.clone();
         updated
-    }; // 写锁释放
+    };
 
-    // 3. 锁外执行 save（同步 IO，不阻塞读请求）
+    // 3. 锁外执行 save（同步 IO，不阻塞读请求）；失败即返回，内存配置保持旧值
     config_to_save
         .save()
         .map_err(|e| ApiError::config_save_failed(e.to_string()))?;
+
+    // 3.5 落盘成功后才写回内存（内存与磁盘一致）
+    *state.config.write().await = config_to_save.clone();
 
     // 4. 立即把新配置应用到派生组件（router / sandbox_guard / executor working_dir /
     //    permission_rules / plugin_runtime）。
@@ -167,21 +170,32 @@ async fn validate_default_model(
     state: &AppState,
     req: &UpdateConfigRequest,
 ) -> Result<(), ApiError> {
+    // 只改提供商（default_model 缺省）时，生效后的默认模型仍是当前配置里的那个，
+    // 必须按目标提供商校验；旧实现只查提供商已注册就放行，PUT 成功但默认模型
+    // 对新提供商不合法，下一次 /chat 全部被拒（与 switch_model 同口径）。
+    let carried_model = if req.default_model.is_none() && req.default_provider.is_some() {
+        state.config.read().await.general.default_model.clone()
+    } else {
+        String::new()
+    };
     let model = match &req.default_model {
         Some(model) => model.as_str(),
-        None => match &req.default_provider {
-            Some(provider) => {
-                let router = state.router.read().await;
-                if router.get_provider(provider).is_none() {
-                    return Err(ApiError::invalid_provider(format!(
-                        "提供商 '{}' 未注册",
-                        provider
-                    )));
+        None => {
+            if carried_model.trim().is_empty() {
+                // 尚无默认模型：仅校验提供商注册即可
+                if let Some(provider) = &req.default_provider {
+                    let router = state.router.read().await;
+                    if router.get_provider(provider).is_none() {
+                        return Err(ApiError::invalid_provider(format!(
+                            "提供商 '{}' 未注册",
+                            provider
+                        )));
+                    }
                 }
                 return Ok(());
             }
-            None => return Ok(()),
-        },
+            carried_model.as_str()
+        }
     };
 
     if model.trim().is_empty() {

@@ -7096,6 +7096,12 @@ impl App {
                 self.reply_in_flight = false;
                 // 压缩在途状态属于旧会话的进行中动作，不能带进新会话
                 self.compaction_inflight = false;
+                // 累计用量计数同理属于旧会话：/status、/context、/cost 直接读这几项，
+                // 不重置会把旧会话的 token/费用算进新会话（与 clear_screen 同口径）。
+                self.total_prompt_tokens = 0;
+                self.total_completion_tokens = 0;
+                self.total_cache_read_tokens = 0;
+                self.total_cache_creation_tokens = 0;
                 // 任务清单快照同样属于上一个会话；本会话下次 todo_write 会重灌
                 self.task_steps.clear();
                 self.task_current = 0;

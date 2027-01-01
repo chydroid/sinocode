@@ -108,6 +108,11 @@ pub(crate) async fn resume_session_into(
     session.messages = data.messages.clone();
     session.session_id = Some(session_id.clone());
     session.session_title = data.title.clone();
+    // 累计用量计数属于被换掉的会话：/status、/context、/cost 直接读这几项，
+    // 不清零会把上一会话的 token/费用算进新会话（与 /clear 的 reset_conversation 同口径）。
+    session.total_prompt_tokens = 0;
+    session.total_completion_tokens = 0;
+    session.total_cache_read_tokens = 0;
     sinocode_core::process_title::set_client_session_title(&session_id);
     // 进程标题先写，窗口标题最后写：Windows 上 proctitle 会改控制台标题，
     // 顺序反了会把会话标题覆盖成 sinocode:c:<id>。

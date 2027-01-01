@@ -2797,7 +2797,10 @@ pub(crate) async fn stop_inference(
                 &session_id,
                 state.current_messages.clone(),
                 state.current_events.clone(),
-                sinocode_core::session::SessionStatus::Running,
+                // 被 abort 的 spawn 任务不会再写 Completed；沿用 Running 会让手工中断的
+                // 会话在磁盘上永久停在 running，前端据此拒绝分支。终止原因已由
+                // interrupt_reason 表达，状态用 Completed。
+                sinocode_core::session::SessionStatus::Completed,
                 Some("用户手工中断".to_string()),
                 Some(state.context_snapshot.clone()),
                 iter,

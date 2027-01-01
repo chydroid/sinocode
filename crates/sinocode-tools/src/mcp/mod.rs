@@ -685,16 +685,13 @@ fn build_stdio_eof_reason(stderr_output: &Arc<Mutex<String>>) -> String {
     if let Ok(buf) = stderr_output.try_lock() {
         let trimmed = buf.trim();
         if !trimmed.is_empty() {
-            let tail: String = trimmed
-                .chars()
-                .rev()
-                .take(2000)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            let excerpt = if trimmed.len() > 2000 {
-                format!("...（省略 {} 字符）", trimmed.len() - 2000)
+            // 统一按 char 计数：`take(2000)` 截的是字符数，若省略量按字节算，
+            // 多字节 stderr（中文）会输出「省略 N 字符」但实际一个都没省略。
+            let total_chars = trimmed.chars().count();
+            let skipped = total_chars.saturating_sub(2000);
+            let tail: String = trimmed.chars().skip(skipped).collect();
+            let excerpt = if skipped > 0 {
+                format!("...（省略 {} 字符）", skipped)
             } else {
                 String::new()
             };

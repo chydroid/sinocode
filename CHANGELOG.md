@@ -1,3 +1,107 @@
+## [1.0.711] — 2027-01-01
+
+### 修复：第三轮全项目审计确认的 25 项缺陷
+
+基线 v1.0.710，全仓库（core / tools / plugins / sandbox / mcp / cli / server / gui）
+逐条按 `文件:行号` 取证确认。只修确认是 bug 的项；4 项存疑仅记录不修（详见本地
+`docs/bug-audit-2027-01-01-r3.md`，该目录被 `.gitignore` 忽略）。
+
+**sinocode-core（4）**
+
+- **`TriggerHost::drop` 误删他人锁文件**（`scheduler.rs`）：`Drop` 无条件
+  `remove_file`，同机另一进程持锁时会删掉对方的锁。改为删除前校验
+  `read_lock_owner_pid(&self.path) == Some(std::process::id())`。
+- **Context 策略重叠区间 panic**（`structured_edit.rs` `find_matches_context`）：
+  search 首/末行相同（或有重复行）时相邻起点命中同一段，产生重叠区间，
+  `apply_replacements` 的 `&content[last_end..*start]` 反向切片 panic。
+  跳过 `start < prev_end` 的匹配。回归测试 `context_strategy_skips_overlapping_matches`。
+- **同批同名缺 id tool_call 临时 id 碰撞**（`agent/stream_inference.rs`）：统一生成
+  `_auto_{name}`，下游按 id 配对 tool_result 时第二条被判孤立删除 → provider 400 +
+  丢结果。抽出 `unique_temp_tool_call_id`，用批内已占用 id 集合保证唯一（冲突追加
+  从 2 起的序号）。回归测试 `temp_id_tests::temp_tool_call_ids_are_unique_within_batch`。
+- **用量投影并发重建双计**（`usage_accounting.rs` `ensure_projection_ready`）：
+  GUI 与 CLI 同时判定空表、各自 DELETE 后全量重建，与对方增量 upsert 交错把同一
+  JSONL 记录加两次。加 `FileLock::acquire(dir.join("rollup_rebuild.lock"))`，拿锁后
+  重查空表，非空则跳过。
+
+**sinocode-tools / plugins / sandbox / mcp（5）**
+
+- **双引号 shell 载荷绕过硬拒门**（`executor/search_shell.rs`）：
+  `sh -c "rm -rf /etc"` / `bash -c "rm -rf /"` / `env -S "rm -rf /etc"` 首词不是
+  `rm`、引号内容不参与链拆分，旧实现只递归单引号段。抽出
+  `extract_quoted_segments(cmd, quote)` + `extract_double_quoted_segments`，递归链
+  改为单/双引号段 `chain`。回归测试
+  `double_quoted_shell_payloads_are_flagged_dangerous`。
+- **`CurrentToolGuard` 交错退出残留授权工具名**（`executor/impl_core.rs`）：
+  已授权工具先退、未授权工具仍在飞时槽位继续挂授权名，后者 `resolve_path` 误判
+  `is_current_tool_approved` 走宽松分支。加 `owns_slot: bool`，仅写入者退出才清槽。
+  回归测试 `current_tool_guard_tests::owner_exit_clears_slot_while_non_owner_inflight`。
+- **`Hook::identity_key` 漏 `if_condition`**（`sinocode-plugins/src/hooks/mod.rs`）：
+  同命令同 matcher 但 `if` 不同是两条合法 hook，键漏 `if` 会让后一条在注册层被静默
+  丢弃（条件永不生效）。键改为 `event|matcher|name|if_condition`。回归测试
+  `identity_key_distinguishes_if_condition`。
+- **macOS `sandbox-exec` 参数错误**（`sinocode-sandbox/src/os_sandbox.rs`）：
+  profile 文件应传 `-f`，旧实现传 `-p`（内联字符串语义），沙箱初始化失败。
+- **`build_stdio_eof_reason` 省略量按字节算**（`sinocode-tools/src/mcp/mod.rs`）：
+  多字节中文下省略号数量与实际可见字符不符。统一按 `chars().count()` 计算。
+
+**sinocode-cli / server（9）**
+
+- **压缩在飞守卫不全**（`tui/commands.rs`）：`/fork`、`/rewind`、`/reload` 守卫漏
+  `compaction_inflight`，`/compact` 守卫漏 `compaction_inflight`（后台压缩在飞时
+  切换/重载会撕裂压缩状态）。全部补齐。
+- **`/rewind` 后旧目标复活**（`tui/commands.rs` `restore_conversation`）：补
+  `goal_restore_suppressed = true`。
+- **`/resume` 累计 token 跨会话残留**（`slash/session.rs` `resume_session_into`）：
+  清零 `total_prompt_tokens` / `total_completion_tokens` / `total_cache_read_tokens`。
+- **`SessionLoaded` 同上**（`tui.rs`）：清零四个累计计数（含
+  `total_cache_creation_tokens`）。
+- **配置更新 save 失败后内存领先磁盘**（`server/handlers/config.rs` `update_config`）：
+  改为 save 成功后才写回 `state.config`。
+- **只改 provider 时默认模型校验误报**（同文件 `validate_default_model`）：请求体不含
+  `default_model` 时取当前 `default_model` 校验。
+- **模型切换同顺序问题**（`server/handlers/models.rs` `switch_model`）：save 成功后才
+  写回内存。
+- **下载缓存把超大本地文件当完整缓存**（`cli/updater.rs` `decide_download_cache`）：
+  `local_len > asset_size` 旧实现返回 `UseComplete`，交给 SHA256 必然失败再重下。改为
+  `local_len == asset_size` 才 UseComplete、`>` 返回 `Restart`（调用方 `File::create`
+  截断）。测试断言同步更新。
+- **升级残留清理不全 + 多版本 pending 取最高版直接放弃**（`cli/updater.rs`）：
+  `clean_exe_backups` 补 `sino.exe.old-` 前缀；多版本 pending 按版本降序逐个尝试，
+  缺主程序的版本清理后继续，不再因最高版缺失直接 `return None` 晾着次高版。
+
+**GUI（7）**
+
+- **切换标签只换 session_id 不换窗口级状态**（`gui/src-tauri/src/commands/session.rs`
+  `switch_session`）：下一次 `send_message` 会把上一会话的 `current_messages` 追加后按
+  新 session_id 落盘（旧历史写进新会话、新会话原历史丢失）。补齐
+  `current_messages` / `current_events` / `current_iteration_count` /
+  `current_tool_call_decisions` / `context_snapshot` / `current_session_meta` 整体重载。
+- **`new_session` abort 后历史镜像残留**（同文件）：被 abort 的 spawn 任务不会再清
+  镜像，新会话第一条消息会把旧会话在飞历史灌回。补 `discard_messages_mirror`。
+- **`contentTypes` 白名单误含无 content 事件**（`gui/src/hooks/useAgent.ts`）：
+  `subagent_progress` / `subagent_step` / `state_changed` 无 `content` 字段，被空
+  content 守卫全部丢弃（子代理进度卡片永不更新、`state_changed` 成死分支）。移出白名单。
+- **字段映射缺 `markdown`**（同文件）：`ReviewSummary` 只发 `markdown` 不发 `content`，
+  实时「自动审查小结」卡片恒为空。补 `markdown: agentEvent.data?.markdown`。
+- **`sendMessage` catch 分支漏落中断原因**（同文件）：invoke 失败伪造 error 事件不经
+  监听器分支，`interruptReason` 仍为 null，ChatPanel 误渲染「✅ 任务完成」。补
+  `setInterruptReason` + `invoke("set_session_interrupt")`。
+- **`stop_inference` 手工中断落盘状态永久 running**（`gui/src-tauri/src/commands/chat.rs`）：
+  被 abort 的任务不会再写 `Completed`，前端据此拒绝分支。改为 `Completed`（终止原因
+  仍由 `interrupt_reason` 表达）。
+- **`state_changed` 死分支**：与上条 `contentTypes` 修复同根因，一并覆盖。
+
+### 验证
+
+- `cargo fmt --all -- --check` 通过；`pwsh ./scripts/check-wiring.ps1` 通过（247 接线 +
+  16 发布链契约，零引用基线不变）。
+- `pwsh ./scripts/preflight.ps1` 12 项全绿（含 Linux cfg clippy / extension-wasm）。
+- `cargo test --workspace`、`cargo test -p sinocode-plugins --features extension-wasm`、
+  `cargo test -p sinocode-tools --test mcp_conformance`、
+  `cargo test -p sinocode-tools --test mcp_server_protocol` 全部通过。
+- 前端 `npm run typecheck`、`npm run test`（969 过）、`npm run test:e2e`（15 过）通过。
+
 ## [1.0.710] — 2027-01-01
 
 ### 修复：第二轮全项目审计确认的 16 项缺陷

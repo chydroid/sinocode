@@ -640,11 +640,14 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32) -> bool {
     }
 
     // 内联脚本字符串里的灾难性命令：`php -r "exec('rm -rf /');"` 的
-    // `rm -rf /` 藏在引号内，链拆分不会拆引号内容。提取成对单引号段
-    // 递归判定（双引号段已由链拆分/整串覆盖）。良性内容（'ls'、'USE db'）
-    // 递归后不命中，不误杀。
+    // `rm -rf /` 藏在引号内，链拆分不会拆引号内容。提取成对单/双引号段
+    // 递归判定（双引号段覆盖 `sh -c "rm -rf /etc"` 这类载荷）。
+    // 良性内容（'ls'、'USE db'）递归后不命中，不误杀。
     if depth < 3 {
-        for segment in extract_single_quoted_segments(&cmd_normalized) {
+        let nested = extract_single_quoted_segments(&cmd_normalized)
+            .into_iter()
+            .chain(extract_double_quoted_segments(&cmd_normalized));
+        for segment in nested {
             if is_dangerous_impl(&segment, depth + 1) {
                 return true;
             }
@@ -730,6 +733,19 @@ pub(super) fn is_dangerous_impl(command: &str, depth: u32) -> bool {
 /// 用于内联脚本（`php -r "exec('rm -rf /');"`）：链拆分不拆引号内容，
 /// 灾难性命令藏在单引号字符串里时须递归判定。未闭合单引号停止扫描。
 pub(super) fn extract_single_quoted_segments(cmd: &str) -> Vec<String> {
+    extract_quoted_segments(cmd, b'\'')
+}
+
+/// 提取命令中所有成对双引号段的内部文本（不含引号本身）。
+///
+/// 用于 shell `-c` 载荷（`sh -c "rm -rf /etc"`、`bash -c "rm -rf /"`、
+/// `env -S "rm -rf /etc"`）：只抽单引号段时这类命令首词不是 `rm`，
+/// 引号内容又不参与链拆分，会绕过灾难性硬拒门。
+fn extract_double_quoted_segments(cmd: &str) -> Vec<String> {
+    extract_quoted_segments(cmd, b'"')
+}
+
+fn extract_quoted_segments(cmd: &str, quote: u8) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut segments: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -738,7 +754,7 @@ pub(super) fn extract_single_quoted_segments(cmd: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        if bytes[i] == b'\'' {
+        if bytes[i] == quote {
             let start = i + 1;
             let mut j = start;
             while j < bytes.len() {
@@ -746,7 +762,7 @@ pub(super) fn extract_single_quoted_segments(cmd: &str) -> Vec<String> {
                     j += 2;
                     continue;
                 }
-                if bytes[j] == b'\'' {
+                if bytes[j] == quote {
                     break;
                 }
                 j += 1;
@@ -2579,4 +2595,17 @@ fn wrapper_prefix_is_stripped_before_dangerous_root_deletion_check() {
     assert!(dangerous_command_reason("sudo rm -rf /").is_some());
     // 非危险：sudo 但目标不是系统目录
     assert!(dangerous_command_reason("sudo rm -rf /tmp/build").is_none());
+}
+
+/// 回归：`sh -c "rm -rf /etc"` 这类双引号载荷——首词不是 `rm`、引号内容
+/// 不参与链拆分，旧实现只递归单引号段，灾难性命令绕过硬拒门。
+#[test]
+fn double_quoted_shell_payloads_are_flagged_dangerous() {
+    assert!(dangerous_command_reason("sh -c \"rm -rf /etc\"").is_some());
+    assert!(dangerous_command_reason("bash -c \"rm -rf /\"").is_some());
+    assert!(dangerous_command_reason("env -S \"rm -rf /etc\"").is_some());
+    // 良性双引号载荷不拦截
+    assert!(dangerous_command_reason("sh -c \"echo hello\"").is_none());
+    // 单引号段路径保持不变（php -r 内联脚本）
+    assert!(dangerous_command_reason("php -r \"exec('rm -rf /');\"").is_some());
 }

@@ -647,7 +647,28 @@ fn ensure_projection_ready() {
         count <= 0
     })
     .unwrap_or(false);
-    if empty {
+    if !empty {
+        return;
+    }
+    // 并发重建互斥：新库首启时两个进程（GUI 与 CLI）可能同时判定投影表为空，
+    // 各自 DELETE 再全量重建，与对方的增量 upsert 交错会把同一 JSONL 记录加两次
+    // （今日/本月用量翻倍）。用文件锁串行化，拿到锁后再重查一次是否仍为空；
+    // 拿不到锁说明另一进程正在重建（或刚重建完），本次直接跳过。
+    let dir = usage_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Some(_lock) = FileLock::acquire(dir.join("rollup_rebuild.lock")) else {
+        return;
+    };
+    let still_empty = with_catalog(|conn| {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_rollups", [], |r| r.get(0))
+            .unwrap_or(-1);
+        count <= 0
+    })
+    .unwrap_or(false);
+    if still_empty {
         rebuild_from_jsonl();
     }
 }

@@ -250,19 +250,22 @@ pub struct AgentHookConfig {
 }
 
 impl Hook {
-    /// 身份键：`event|matcher|name`。
+    /// 身份键：`event|matcher|name|if_condition`。
     ///
     /// 注册入口（`HookManager::register`）与资源解析层（`compat.rs`）判定
     /// 「同一个 hook」的同一把尺子——hooks.json、settings.json、插件包
     /// 三条来源共用，键不一致就会出现「解析层认为重复、注册层照单全收」
     /// 的双执行。不能只用 name：嵌套格式里 name 直接取命令字符串，
     /// 同一脚本挂两个事件、或同事件配两个 matcher，都是合法的不同 hook。
+    /// `if_condition` 同理：同命令同 matcher 但 `if` 不同的两条是不同 hook，
+    /// 键漏掉 `if` 会让后一条在解析层被静默丢弃（条件永远不生效）。
     pub fn identity_key(&self) -> String {
         format!(
-            "{:?}|{}|{}",
+            "{:?}|{}|{}|{}",
             self.event,
             self.matcher.as_deref().unwrap_or("*"),
-            self.name
+            self.name,
+            self.if_condition.as_deref().unwrap_or("")
         )
     }
 

@@ -1165,6 +1165,15 @@ impl AgentLoop {
         // - 两者都为空：丢弃（无意义的 tool_call）
         let before_count = tool_calls.len();
         let mut warnings_collected: Vec<String> = Vec::new();
+        // 同批同名 tool_call 若都缺 id，`_auto_{name}` 会互相碰撞：下游按 id
+        // 配对 tool_result（HashSet 命中即 remove），第二条结果会被判为孤立并删除，
+        // 请求变成「2 个同 id 调用只配 1 个结果」→ provider 400 + 丢结果。
+        // 这里用已占用 id 集合保证临时 id 批内唯一。
+        let mut used_ids: std::collections::HashSet<String> = tool_calls
+            .iter()
+            .filter(|tc| !tc.id.is_empty())
+            .map(|tc| tc.id.clone())
+            .collect();
         let tool_calls: Vec<ToolCall> = tool_calls
             .into_iter()
             .filter_map(|mut tc| {
@@ -1179,7 +1188,7 @@ impl AgentLoop {
                 }
 
                 if id_empty && !name_empty {
-                    let temp_id = format!("_auto_{}", tc.function.name);
+                    let temp_id = unique_temp_tool_call_id(&tc.function.name, &mut used_ids);
                     let msg = format!("tool_call 缺少 id，生成临时 id: '{}'", temp_id);
                     warn!("{}", msg);
                     warnings_collected.push(msg);
@@ -1502,5 +1511,57 @@ impl AgentLoop {
             .iter()
             .find(|t| t.function.name == name)
             .map(|def| def.function.parameters.clone())
+    }
+}
+
+/// 为缺失 id 的 tool_call 生成批内唯一的临时 id。
+///
+/// 同批同名 tool_call 若都缺 id，`_auto_{name}` 会互相碰撞：下游按 id 配对
+/// tool_result（HashSet 命中即 remove），第二条结果会被判为孤立并删除，
+/// 请求变成「2 个同 id 调用只配 1 个结果」→ provider 400 + 丢结果。
+/// 因此传入批内已占用的 id 集合，冲突时追加从 2 起的序号。
+fn unique_temp_tool_call_id(
+    name: &str,
+    used_ids: &mut std::collections::HashSet<String>,
+) -> String {
+    let mut temp_id = format!("_auto_{}", name);
+    let mut suffix = 1u32;
+    while used_ids.contains(&temp_id) {
+        suffix += 1;
+        temp_id = format!("_auto_{}_{}", name, suffix);
+    }
+    used_ids.insert(temp_id.clone());
+    temp_id
+}
+
+#[cfg(test)]
+mod temp_id_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// 回归：同批两个同名缺 id 的 tool_call 必须分到不同临时 id，
+    /// 且不得与批内已存在的显式 id 冲突（旧实现均生成 `_auto_{name}` 碰撞）。
+    #[test]
+    fn temp_tool_call_ids_are_unique_within_batch() {
+        let mut used_ids = HashSet::new();
+        used_ids.insert("call_explicit".to_string());
+        // 预先占掉默认临时 id，模拟批内已有同名调用
+        used_ids.insert("_auto_read_file".to_string());
+
+        let first = unique_temp_tool_call_id("read_file", &mut used_ids);
+        let second = unique_temp_tool_call_id("read_file", &mut used_ids);
+        let third = unique_temp_tool_call_id("read_file", &mut used_ids);
+
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_ne!(first, third);
+        assert_eq!(first, "_auto_read_file_2", "跳过已占用的默认临时 id");
+        assert_eq!(second, "_auto_read_file_3");
+        assert_eq!(third, "_auto_read_file_4");
+        // 不同工具名的临时 id 互相独立
+        assert_eq!(
+            unique_temp_tool_call_id("grep", &mut used_ids),
+            "_auto_grep"
+        );
     }
 }

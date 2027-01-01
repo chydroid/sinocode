@@ -129,18 +129,21 @@ pub async fn switch_model(
     // 阻塞所有读请求。同时分离 config 和 router 锁获取，避免嵌套锁。
     // 参照 update_config 的修复模式（R7.3k）。
     let config_to_save = {
-        let mut config = state.config.write().await;
+        let mut updated = state.config.read().await.clone();
         if let Some(provider) = &req.provider {
-            config.general.default_provider = provider.clone();
+            updated.general.default_provider = provider.clone();
         }
-        config.general.default_model = req.model.clone();
-        config.clone()
-    }; // config 写锁释放
+        updated.general.default_model = req.model.clone();
+        updated
+    };
 
-    // 锁外执行 save（同步 IO，不阻塞读请求）
+    // 锁外执行 save（同步 IO，不阻塞读请求）；失败即返回，内存默认模型保持不变
     config_to_save
         .save()
         .map_err(|e| ApiError::model_switch_failed(e.to_string()))?;
+
+    // 落盘成功后才写回内存（失败时内存不能领先磁盘，否则重启又切回旧模型）
+    *state.config.write().await = config_to_save;
 
     // 独立获取 router 写锁（不与 config 锁嵌套，避免死锁风险）
     {

@@ -1130,40 +1130,32 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
         return None;
     }
 
-    // 多版本并存时取最高（与 is_newer_version 同口径，含预发布后缀比较）
-    let (_, ver_dir) = candidates
-        .iter()
-        .max_by(|(a, _), (b, _)| {
-            if is_newer_version(a, b) {
-                std::cmp::Ordering::Greater
-            } else if is_newer_version(b, a) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .cloned()?;
-    let version = {
-        let v = ver_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let v = std::fs::read_to_string(ver_dir.join("version.txt"))
-            .map(|s| s.trim().to_string())
-            .unwrap_or(v);
-        v
-    };
-
-    // 主 payload：Windows sinocode.exe、POSIX sinocode、裸二进制退化 payload.bin
-    let main_name = match staged_main_name(&ver_dir) {
-        Some(n) => n,
-        None => {
-            tracing::warn!("pending {} 缺少主程序文件，跳过", version);
-            let _ = std::fs::remove_dir_all(&ver_dir);
-            return None;
+    // 多版本并存时按版本从高到低逐个尝试（与 is_newer_version 同口径，含预发布
+    // 后缀比较）。最高版缺失主程序时清理它并继续尝试次高版——旧实现直接 return
+    // None，把完整可用的次高版本一起晾着，用户重启也升不上去。
+    candidates.sort_by(|(a, _), (b, _)| {
+        if is_newer_version(a, b) {
+            std::cmp::Ordering::Less
+        } else if is_newer_version(b, a) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
         }
-    };
+    });
+    let mut picked: Option<(String, std::path::PathBuf, String)> = None;
+    for (version, ver_dir) in &candidates {
+        match staged_main_name(ver_dir) {
+            Some(n) => {
+                picked = Some((version.clone(), ver_dir.clone(), n.to_string()));
+                break;
+            }
+            None => {
+                tracing::warn!("pending {} 缺少主程序文件，跳过", version);
+                let _ = std::fs::remove_dir_all(ver_dir);
+            }
+        }
+    }
+    let (version, ver_dir, main_name) = picked?;
     let staged_main = ver_dir.join(main_name);
 
     if cfg!(target_os = "windows") {
@@ -1299,7 +1291,7 @@ fn clean_exe_backups(exe_dir: &Path, current_exe: &Path) {
     for entry in std::fs::read_dir(exe_dir).into_iter().flatten().flatten() {
         let n = entry.file_name();
         let s = n.to_string_lossy();
-        if is_exe_backup(&s, &exe_backup_prefix) {
+        if is_exe_backup(&s, &exe_backup_prefix) || is_exe_backup(&s, "sino.exe.old-") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1723,8 +1715,12 @@ enum DownloadCacheDecision {
 fn decide_download_cache(local_len: u64, asset_size: u64) -> DownloadCacheDecision {
     if asset_size == 0 || local_len == 0 {
         DownloadCacheDecision::Restart
-    } else if local_len >= asset_size {
+    } else if local_len == asset_size {
         DownloadCacheDecision::UseComplete
+    } else if local_len > asset_size {
+        // 本地比期望还大：不可能是一次完整下载（重复拼接/坏包），不能当完整缓存复用，
+        // 从头重下（调用方 File::create 截断）。
+        DownloadCacheDecision::Restart
     } else {
         DownloadCacheDecision::Resume(local_len)
     }
@@ -2570,10 +2566,10 @@ mod tests {
             decide_download_cache(0, 14_906_167),
             DownloadCacheDecision::Restart
         );
-        // 本地超过期望（异常残留）也当完整复用，交给后续 SHA256 兜底
+        // 本地超过期望（异常残留）不是完整缓存，必须重下（旧实现当 UseComplete）
         assert_eq!(
             decide_download_cache(15_000_000, 14_906_167),
-            DownloadCacheDecision::UseComplete
+            DownloadCacheDecision::Restart
         );
     }
 

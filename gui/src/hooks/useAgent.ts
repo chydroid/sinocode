@@ -204,13 +204,13 @@ export function useAgent() {
   // 主线程在各帧之间有足够时间处理 paint 和 IPC 消息。
   const push = useCallback((ev: AgentStreamEvent) => {
     const contentTypes: AgentStreamEvent["type"][] = [
-      "user", "token", "thinking", "system", "command_output", 
-      "compaction", "iteration_progress", "state_changed", 
+      "user", "token", "thinking", "system", "command_output",
+      "compaction", "iteration_progress",
       "inference_complete", "error", "warning",
-      // v1.0.433：子代理进度/步骤事件无 content，但必须放行——它们在
-      // contentTypes 之外的分支，放行后才会进 pendingRef 待 flush。
-      "subagent_progress", "subagent_step",
     ];
+    // 无 content 字段的事件（state_changed / subagent_progress / subagent_step）
+    // 不列入 contentTypes：它们走各自分支 push，列进来会被下面的空 content 守卫
+    // 全部丢弃（state_changed 分支即死代码、子代理进度卡片永不更新）。
     if (contentTypes.includes(ev.type) && !(ev.content || "").trim()) {
       // v1.0.478：`inference_complete` 即使 content 为空也必须放行。
       // 消费端（chatTransformers 的 inference_complete 分支）会调用 flushAssistant()，
@@ -295,6 +295,8 @@ export function useAgent() {
           // 实时与重放路径一致），供会话重建显示项时还原真实时间戳
           created_at: agentEvent.data?.created_at,
           diff_preview: agentEvent.data?.diff_preview,
+          // 自动审查小结只发 markdown（不发 content）：映射表漏透传会让实时卡片恒为空
+          markdown: agentEvent.data?.markdown,
           tools: agentEvent.data?.tools,
           summary: agentEvent.data?.summary || agentEvent.data?.compacted_summary,
           source: agentEvent.data?.source,
@@ -703,6 +705,12 @@ export function useAgent() {
       push({ type: "error", content: String(e), session_id: "" } as AgentStreamEvent);
       isRunningRef.current = false;
       setIsRunning(false);
+      // 与监听器 case "error" 同口径：invoke 失败也必须落中断原因，否则
+      // ChatPanel 按 interruptReason != null 判 interrupted，误渲染「✅ 任务完成」。
+      const reason = String((e as Error)?.message ?? e).trim() || "发送请求失败";
+      const short = reason.length > 200 ? `${reason.slice(0, 200)}…` : reason;
+      setInterruptReason(short);
+      invoke("set_session_interrupt", { reason: short }).catch(() => {});
     }
   }, []);
 

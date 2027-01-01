@@ -747,6 +747,53 @@ pub(crate) async fn switch_session(
         .load_with_continuations(&session_id)
         .await
         .ok();
+    // 与 resume_session 同口径：切换标签后后端窗口级状态必须整体换成目标会话的。
+    // 旧实现只换 current_session_id，下一次 send_message 会把上一会话的
+    // current_messages 追加后按新 session_id 落盘（旧历史写进新会话、新会话原历史丢失）。
+    {
+        let mut messages = state.current_messages.write().await;
+        messages.clear();
+        if let Some(data) = loaded.as_ref() {
+            for msg in clean_chat_messages(data.messages.clone()) {
+                messages.push(msg);
+            }
+        }
+    }
+    {
+        let mut events = state.current_events.write().await;
+        events.clear();
+        if let Some(data) = loaded.as_ref() {
+            if let Some(ref evts) = data.events {
+                for evt in evts {
+                    if !matches!(evt, AgentStreamEvent::StateChanged { .. }) {
+                        events.push(evt.clone());
+                    }
+                }
+            }
+        }
+    }
+    {
+        *state.current_iteration_count.write().await =
+            loaded.as_ref().map(|d| d.iteration_count).unwrap_or(0);
+        *state.current_tool_call_decisions.write().await = loaded
+            .as_ref()
+            .map(|d| d.tool_call_decisions.clone())
+            .unwrap_or_default();
+    }
+    *state.context_snapshot.write().await =
+        loaded.as_ref().and_then(|d| d.context_snapshot.clone());
+    {
+        let mut meta = state.current_session_meta.write().await;
+        *meta = loaded
+            .as_ref()
+            .map(|data| sinocode_core::session::SessionMeta {
+                title: data.title.clone(),
+                model: data.model.clone(),
+                parent_session_id: data.parent_session_id.clone(),
+                snapshot_count: data.snapshots.len(),
+                snapshot_index: data.snapshot_index,
+            });
+    }
     let new_title = loaded.as_ref().and_then(|d| d.title.clone());
     state.sync_session_window_title(new_title.as_deref());
     // 目标条件跟随切换后的会话（与 resume_session 同口径）：未落盘的新标签
@@ -1017,6 +1064,10 @@ pub(crate) async fn new_session(
             tracing::info!("创建新会话前取消正在运行的 Agent");
         }
     }
+
+    // 与 resume/switch 同口径：被 abort 的轮次不会再自己清理历史镜像，
+    // 不清掉的话新会话第一条消息会把旧会话的在飞历史整体灌回（跨会话污染）。
+    crate::persistence::discard_messages_mirror(&state.agent_messages_mirror).await;
 
     // 清空当前消息
     {
