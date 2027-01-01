@@ -13,7 +13,7 @@
   <a href="README.zh-CN.md">中文文档</a>
 </p>
 
-🟢 **Stable** | Current version `1.0.712`
+🟢 **Stable** | Current version `1.0.713`
 
 ## Why SinoCode
 
