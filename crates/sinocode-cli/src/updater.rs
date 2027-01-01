@@ -1236,32 +1236,8 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
                 }
             }
         }
-        // 4) 清理：pending 根 + 旧 .old-* 残留（在跑进程持有句柄的删不掉属正常）
-        // 只清理本程序生成的备份 `<exe_stem>.old-<毫秒时间戳>`，绝不按子串
-        // 误删 exe 同目录里名字碰巧含 `.old-` 的用户文件。
+        // 4) 清理 pending 根（旧 .old-* 备份交给平台分支外的统一步骤）
         let _ = std::fs::remove_dir_all(&staging_root);
-        let exe_stem = current_exe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sinocode");
-        let exe_backup_prefix = format!("{exe_stem}.old-");
-        for entry in std::fs::read_dir(exe_dir).into_iter().flatten().flatten() {
-            let n = entry.file_name();
-            let s = n.to_string_lossy();
-            if is_exe_backup(&s, &exe_backup_prefix) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-        let rg_dir = exe_dir.join("bin");
-        if rg_dir.is_dir() {
-            for entry in std::fs::read_dir(&rg_dir).into_iter().flatten().flatten() {
-                let name = entry.file_name();
-                let s = name.to_string_lossy();
-                if is_exe_backup(&s, "rg.exe.old-") {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
     } else {
         // POSIX：运行中的二进制可被直接覆盖写。优先 rename 原子替换
         // （copy 到 .new 再 rename 覆盖），任一步失败退化为直接覆盖写。
@@ -1286,6 +1262,11 @@ pub(crate) fn apply_pending_update_at(current_exe: &Path) -> Option<String> {
         }
     }
 
+    // 5) 平台无关的备份清理：上一次升级留下的 `.old-*` 在 Windows 与 POSIX
+    // 都要回收（两分支各自清理时 POSIX 漏掉，Linux CI 因断言失败红过）。
+    // 在跑进程可能持有句柄，删不掉属正常，留给下次启动。
+    clean_exe_backups(exe_dir, current_exe);
+
     // 注意区分两个调用时机：退出钩子调用时，当前进程即将结束，下次启动即新版；
     // 启动兜底调用时，当前进程已映入旧 exe，需再启动一次才生效。
     tracing::info!("已应用 pending 更新 v{version}（当前进程仍是旧映像，下次启动加载新版）");
@@ -1302,6 +1283,36 @@ fn is_exe_backup(name: &str, prefix: &str) -> bool {
         return false;
     };
     !ts.is_empty() && ts.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 清理升级器自己生成的 `.old-*` 备份（exe 同目录的 `<exe_stem>.old-<ts>`
+/// 与 `bin/rg.exe.old-<ts>`），绝不按子串误删用户文件。
+///
+/// 两个平台共用：OS 分支只负责换二进制，回收旧备份是共同收尾。
+/// 在跑进程持有句柄时（Windows）`remove_file` 会失败，属正常，留给下次启动。
+fn clean_exe_backups(exe_dir: &Path, current_exe: &Path) {
+    let exe_stem = current_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sinocode");
+    let exe_backup_prefix = format!("{exe_stem}.old-");
+    for entry in std::fs::read_dir(exe_dir).into_iter().flatten().flatten() {
+        let n = entry.file_name();
+        let s = n.to_string_lossy();
+        if is_exe_backup(&s, &exe_backup_prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let rg_dir = exe_dir.join("bin");
+    if rg_dir.is_dir() {
+        for entry in std::fs::read_dir(&rg_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if is_exe_backup(&s, "rg.exe.old-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// Windows 路径比较（大小写不敏感）；非 Windows 返回 false 走精确比较
