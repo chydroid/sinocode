@@ -1,3 +1,59 @@
+## [1.0.715] — 2027-01-02
+
+### 修复：第六轮全项目审计确认的 9 项缺陷 + 上一轮未提交的剪贴板/图片输入修复
+
+基线 v1.0.714，逐条按文件:行号取证确认。详细记录见 `docs/bug-audit-2027-01-02.md`。
+
+**安全（保护门 / 权限门 / 沙箱 / TLS）**
+
+- `crates/sinocode-core/src/agent/security_gate.rs`：`self_protection_reason` 的写类工具关键词表
+  漏 `delete`/`move`/`insert`/`replace`/`python`/`javascript` → `delete_file` / `move_file` /
+  `insert_at_line` / `replace_lines` / `run_python` / `run_javascript` 被当只读放行，可删除安全
+  证据日志且不留审计。补齐关键词表；新增 `self_protection_detects_all_write_class_tools`。
+- `crates/sinocode-core/src/agent/async_tools/impl_step.rs`：主循环并发/串行两分支缺
+  `agent_mode.is_tool_allowed` 检查（唯一实现在 `tool_execution.rs:1831`，只被子代理路径调用）→
+  Review/Compose/Debug 白名单在主循环失效。两分支补齐检查并配对 `emit_tool_finished_failed`。
+- `crates/sinocode-tools/src/executor/impl_core.rs` / `impl_background.rs`：`run_in_background` 与
+  `timeout_to_background` 直接 spawn shell，绕过 `context.os_sandbox_config` → 后台命令绕过 OS 沙箱。
+  OS 沙箱启用时显式返回失败并可行动提示（前台执行或关闭 os_sandbox）。
+- `crates/sinocode-tools/src/mcp/mod.rs`：`build_client()` 失败时 fail-open 回退
+  `reqwest::Client::new()`（可能绕过 TLS 校验配置）。改为返回 `ToolError::Internal`。
+
+**沙箱与上下文**
+
+- `crates/sinocode-sandbox/src/os_sandbox.rs`：`execute_directly` 硬编码 120s 超时，忽略
+  `wall_clock_timeout_secs`。新增 `effective_wall_clock_timeout_secs`（wall_clock → cpu → 8h 默认），
+  `execute_directly` 透传超时，4 处调用点与单测同步更新。
+- `crates/sinocode-core/src/context/compaction.rs`：`cap_tool_output_for_history` 用 `chars().count()`
+  判阈值却按字节截断。统一走 `output.len()` 字节口径，文案改 `bytes`。
+
+**CLI / GUI**
+
+- `crates/sinocode-cli/src/repl/run.rs`：`format_image_reference` 对含空白/引号/中文标点或尾部 ASCII
+  标点的路径不加引号，与 `extract_image_references` 往返不一致。命中条件时加引号解释。
+- `crates/sinocode-cli/src/tui.rs`：Ctrl+V 粘贴每次落 `%TEMP%/sinocode-clipboard-<uuid>.png` 无清理。
+  新增 `cleanup_stale_clipboard_images()`（删除 24h 前超龄文件，避免误删未发送的 `@image:` 引用），
+  粘贴落盘前调用；新增 `CLIPBOARD_TEST_LOCK` 串行化剪贴板测试防并发竞争。
+- `gui/src/utils/chatTransformers.ts`：1 字符 user 消息（`?`/`1`/`好`）在两路径被不一致丢弃，
+  纯图片 user 被过滤，且丢失跨轮合并边界时可改写上一轮 assistant；合并后 `timestamp` 两路径不一致。
+  user 过滤统一为「正文 `trim().length >= 1` 或 `images` 非空」，appendEvents 合并分支补
+  `timestamp: event.created_at ?? last.timestamp`；补 3 条回归测试。
+- 一并发布上一轮工作树未提交修复：`extract_image_references` 引号/中文标点解析、macOS
+  `parse_osascript_png_hex`、Windows `read_clipboard_image`/`dib_to_bmp`/CF_HDROP 图片文件列表、
+  Normal 模式 Ctrl+V 粘贴图片、`tui/chat_doc.rs` 图片附件提示、`tui/engine_adapter.rs` 流式重复、
+  `chatTransformers.ts` 提前 flush 合并（`isStreamFlushOf` / `findStreamFlushAssistantIdx`）。
+
+**上下文压缩留痕 / TUI Diff 配色**
+
+- 自动压缩（`step_compact` / 4 层管线裁剪 / 强制截断）现在在权威历史末尾写入一条
+  `compaction-notice` 提示消息「会话上下文已自动压缩。」：GUI 压缩卡片标题、TUI 暗色提示行、
+  REPL 输出统一为该文案（手动 `/compact` 仍显示「上下文已压缩」）；提示消息随会话持久化，
+  `/resume` 与重开 GUI 后聊天记录仍有痕迹。该消息只用于展示留痕，`ChatRequest::new` 发送前
+  剔除，不改变模型请求字节。`AgentStreamEvent::CompactionPerformed` 新增 `manual` 字段
+  （旧事件缺省按自动处理）。
+- TUI Diff 增删行背景色改为更深的固定 RGB：新增 `#25422b`、删除 `#4e3230`
+  （浅色主题仍映射为浅绿/浅红），其余颜色不变。
+
 ## [1.0.714] — 2027-01-01
 
 ### 修复：第五轮全项目审计确认的 14 项缺陷

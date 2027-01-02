@@ -1350,8 +1350,16 @@ fn light_theme_paints_light_canvas_and_rescues_dark_palette() {
             "浅色模式不该残留白字: {:?}",
             cell.symbol()
         );
-        assert_ne!(cell.bg, Color::Indexed(22), "深绿 diff 底必须提亮");
-        assert_ne!(cell.bg, Color::Indexed(52), "深红 diff 底必须提亮");
+        assert_ne!(
+            cell.bg,
+            super::render_card::ADDED_BG,
+            "深绿 diff 底必须提亮"
+        );
+        assert_ne!(
+            cell.bg,
+            super::render_card::REMOVED_BG,
+            "深红 diff 底必须提亮"
+        );
     }
 }
 
@@ -3042,11 +3050,11 @@ fn diff_panel_change_bars_use_card_style() {
 
     // 删除行：`let` 关键字 → 深色关键字色，底色仍是深红
     let removed = cell_of("let old").expect("面板应显示删除行");
-    assert_eq!(removed.bg, Color::Indexed(52));
+    assert_eq!(removed.bg, super::render_card::REMOVED_BG);
     assert_eq!(removed.fg, theme::Theme::dark().code_keyword);
     // 新增行：常量 `true` → 数字色，底色仍是深绿
     let added = cell_of("true;").expect("面板应显示新增行");
-    assert_eq!(added.bg, Color::Indexed(22));
+    assert_eq!(added.bg, super::render_card::ADDED_BG);
     assert_eq!(added.fg, theme::Theme::dark().code_number);
 }
 

@@ -56,24 +56,29 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// 新增行底色：深绿 #25422b（比原 256 色 Indexed(22) 更深，整行铺开不刺眼）
+pub(super) const ADDED_BG: Color = Color::Rgb(0x25, 0x42, 0x2b);
+/// 删除行底色：深红 #4e3230（比原 256 色 Indexed(52) 更深）
+pub(super) const REMOVED_BG: Color = Color::Rgb(0x4e, 0x32, 0x30);
+
 /// 变更行的色条底色（§9.22：Claude Code 同款整行底色条）
 ///
-/// 背景取 256 色盘的深绿/深红（22/52）而不是标准 16 色的 `Green`/`Red`：
-/// 标准盘的这两种底色在多数终端偏亮，整行铺开很刺眼，而 16 色里没有更暗
-/// 的红绿可选。前景不在此限定——内容由 [`bar_token_style`] 按语法高亮
-/// token 取色，文字颜色服从高亮（此前统一白字把 token 色全盖掉了）。
+/// 背景用固定的深绿 `#25422b` / 深红 `#4e3230` 而不是标准 16 色的
+/// `Green`/`Red`：标准盘的这两种底色在多数终端偏亮，整行铺开很刺眼。
+/// 前景不在此限定——内容由 [`bar_token_style`] 按语法高亮 token 取色，
+/// 文字颜色服从高亮（此前统一白字把 token 色全盖掉了）。
 ///
 /// 卡片与右侧全量 Diff 面板共用，保证同一份变更在两处看起来一致。
 pub(super) fn change_bar_style(added: bool) -> Style {
     Style::default().bg(bar_bg(added))
 }
 
-/// 色条底色：新增深绿 / 删除深红（256 色盘，不随明暗主题切换）
+/// 色条底色：新增深绿 / 删除深红（固定 RGB，不随明暗主题切换）
 fn bar_bg(added: bool) -> Color {
     if added {
-        Color::Indexed(22)
+        ADDED_BG
     } else {
-        Color::Indexed(52)
+        REMOVED_BG
     }
 }
 
@@ -635,19 +640,19 @@ mod tests {
         let removed_row = row_of(&rows, "let x = 1;");
         let removed = find_span(removed_row, "let");
         assert_eq!(removed.style.fg, Some(dark.code_keyword), "关键字前景色");
-        assert_eq!(removed.style.bg, Some(Color::Indexed(52)), "删除行深红底");
+        assert_eq!(removed.style.bg, Some(super::REMOVED_BG), "删除行深红底");
         let removed_num = find_span(removed_row, "1");
         assert_eq!(removed_num.style.fg, Some(dark.code_number), "数字前景色");
-        assert_eq!(removed_num.style.bg, Some(Color::Indexed(52)));
+        assert_eq!(removed_num.style.bg, Some(super::REMOVED_BG));
 
         // 新增行：关键字 `let` → 关键字色 + 深绿底；常量 `true` → 数字色
         let added_row = row_of(&rows, "let y = true;");
         let added = find_span(added_row, "let");
         assert_eq!(added.style.fg, Some(dark.code_keyword), "关键字前景色");
-        assert_eq!(added.style.bg, Some(Color::Indexed(22)), "新增行深绿底");
+        assert_eq!(added.style.bg, Some(super::ADDED_BG), "新增行深绿底");
         let added_const = find_span(added_row, "true");
         assert_eq!(added_const.style.fg, Some(dark.code_number), "常量前景色");
-        assert_eq!(added_const.style.bg, Some(Color::Indexed(22)));
+        assert_eq!(added_const.style.bg, Some(super::ADDED_BG));
     }
 
     /// §9.20：写文件类工具的展开卡渲染 diff 段——红删绿增、目标文件入头行
@@ -864,8 +869,8 @@ mod tests {
             .iter()
             .find(|r| text_of(r).contains("old();"))
             .expect("删除行");
-        assert_eq!(added_row.spans[1].style.bg, Some(Color::Indexed(22)));
-        assert_eq!(removed_row.spans[1].style.bg, Some(Color::Indexed(52)));
+        assert_eq!(added_row.spans[1].style.bg, Some(super::ADDED_BG));
+        assert_eq!(removed_row.spans[1].style.bg, Some(super::REMOVED_BG));
         // 两种底色保留；内容不再统一白字，前景跟语法高亮 token 走
         // （`new1`/`old` 跟 `(` 是函数调用 token → `code_fn`，底色不变）
         let dark = super::super::theme::Theme::dark();
@@ -875,14 +880,14 @@ mod tests {
             .find(|s| s.text.as_ref() == "new1")
             .expect("新增行应有函数 token span");
         assert_eq!(added_fn.style.fg, Some(dark.code_fn), "函数调用前景色");
-        assert_eq!(added_fn.style.bg, Some(Color::Indexed(22)), "底色不变");
+        assert_eq!(added_fn.style.bg, Some(super::ADDED_BG), "底色不变");
         let removed_fn = removed_row
             .spans
             .iter()
             .find(|s| s.text.as_ref() == "old")
             .expect("删除行应有函数 token span");
         assert_eq!(removed_fn.style.fg, Some(dark.code_fn), "函数调用前景色");
-        assert_eq!(removed_fn.style.bg, Some(Color::Indexed(52)), "底色不变");
+        assert_eq!(removed_fn.style.bg, Some(super::REMOVED_BG), "底色不变");
 
         // 色条收成矩形：同段里每行的总宽度一致
         let bar_width = |r: &CachedRow| -> usize { UnicodeWidthStr::width(text_of(r).as_str()) };
@@ -965,5 +970,22 @@ mod tests {
         assert!(plain.contains("✗"), "实际: {plain}");
         assert!(focused.starts_with("❯"), "聚焦标应在行首: {focused}");
         assert!(!plain.starts_with("❯"), "未聚焦不应有聚焦标: {plain}");
+    }
+
+    /// 用户指定的深色值：新增行 `#25422b`、删除行 `#4e3230`（防止改色时手滑）。
+    #[test]
+    fn diff_bar_colors_are_the_agreed_deep_green_and_red() {
+        assert_eq!(super::ADDED_BG, Color::Rgb(0x25, 0x42, 0x2b));
+        assert_eq!(super::REMOVED_BG, Color::Rgb(0x4e, 0x32, 0x30));
+        assert_eq!(
+            super::bar_bg(true),
+            Color::Rgb(0x25, 0x42, 0x2b),
+            "新增行深绿"
+        );
+        assert_eq!(
+            super::bar_bg(false),
+            Color::Rgb(0x4e, 0x32, 0x30),
+            "删除行深红"
+        );
     }
 }

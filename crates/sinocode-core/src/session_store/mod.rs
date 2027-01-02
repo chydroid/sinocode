@@ -2319,12 +2319,17 @@ impl SessionStore {
 
         // 消息列表
         for msg in &data.messages {
-            let (icon, label) = match msg.role.as_str() {
-                "system" => ("⚙️", "System"),
-                "user" => ("👤", "User"),
-                "assistant" => ("🤖", "Assistant"),
-                "tool" => ("🔧", "Tool"),
-                _ => ("❓", msg.role.as_str()),
+            // 自动压缩提示是引擎留痕，不是用户发言：导出时按系统提示展示
+            let (icon, label) = if msg.is_compaction_notice() {
+                ("⚙️", "System")
+            } else {
+                match msg.role.as_str() {
+                    "system" => ("⚙️", "System"),
+                    "user" => ("👤", "User"),
+                    "assistant" => ("🤖", "Assistant"),
+                    "tool" => ("🔧", "Tool"),
+                    _ => ("❓", msg.role.as_str()),
+                }
             };
 
             md.push_str(&format!("## {} {}\n\n", icon, label));
@@ -2416,12 +2421,16 @@ details pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font:13px/
         s.push_str("</dl>\n");
 
         for msg in &data.messages {
-            let (cls, label) = match msg.role.as_str() {
-                "system" => ("system", "System"),
-                "user" => ("user", "User"),
-                "assistant" => ("assistant", "Assistant"),
-                "tool" => ("tool", "Tool"),
-                other => ("other", other),
+            let (cls, label) = if msg.is_compaction_notice() {
+                ("system", "System")
+            } else {
+                match msg.role.as_str() {
+                    "system" => ("system", "System"),
+                    "user" => ("user", "User"),
+                    "assistant" => ("assistant", "Assistant"),
+                    "tool" => ("tool", "Tool"),
+                    other => ("other", other),
+                }
             };
             // `cls` 会进 class 属性：未知角色（可来自导入的 JSONL）若原样拼接，
             // 一个形如 `x" onload="...` 的 role 就能注入属性/脚本。只保留安全字符。

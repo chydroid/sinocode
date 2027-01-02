@@ -210,7 +210,7 @@ pub(super) fn light_fg_override(c: Color) -> Option<Color> {
 /// - `Reset`：模态层 `Block::style(bg(Reset))` / `Clear` 会打回终端默认底，
 ///   在浅色画布上会留下深色窟窿 → 填回浅色底。
 /// - `DarkGray`：选中态/次要底色在浅底上太重 → 换成浅灰蓝。
-/// - diff 的深绿/深红底（`Indexed(22/52)`）→ 换成浅绿/浅红，
+/// - diff 的深绿/深红底（`ADDED_BG` / `REMOVED_BG`）→ 换成浅绿/浅红，
 ///   配 `Theme::light` 的深色 token 前景正好可读（token 前景走同一张
 ///   override 表）。
 pub(super) fn light_bg_override(c: Color) -> Option<Color> {
@@ -218,8 +218,8 @@ pub(super) fn light_bg_override(c: Color) -> Option<Color> {
     Some(match c {
         Reset => LIGHT_BG,
         DarkGray => Color::Rgb(210, 216, 228),
-        Indexed(22) => Color::Rgb(214, 240, 214),
-        Indexed(52) => Color::Rgb(255, 222, 222),
+        super::render_card::ADDED_BG => Color::Rgb(214, 240, 214),
+        super::render_card::REMOVED_BG => Color::Rgb(255, 222, 222),
         _ => return None,
     })
 }
@@ -282,11 +282,11 @@ mod tests {
 
         assert_eq!(light_bg_override(Color::Reset), Some(LIGHT_BG));
         assert!(matches!(
-            light_bg_override(Color::Indexed(22)),
+            light_bg_override(super::super::render_card::ADDED_BG),
             Some(Color::Rgb(..))
         ));
         assert!(matches!(
-            light_bg_override(Color::Indexed(52)),
+            light_bg_override(super::super::render_card::REMOVED_BG),
             Some(Color::Rgb(..))
         ));
         // 浅色底 + 深色文字的徽标（黄底黑字）不该被改

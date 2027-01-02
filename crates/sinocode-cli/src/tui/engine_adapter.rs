@@ -202,6 +202,11 @@ fn is_tui_engine_injected_user_message(m: &ChatMessage) -> bool {
     if m.role != "user" {
         return false;
     }
+    // 自动压缩提示：core 写入权威历史的可见留痕，必须保留在 App.messages
+    // （展示层按 is_compaction_notice 单独渲染成暗色行，不占展示下标）。
+    if m.is_compaction_notice() {
+        return false;
+    }
     // 插话包装虽带 agent-injected 标记，但原话是用户说的：交给下面的
     // unwrap 还原成普通 user 消息，保留在 App.messages 供展示与下一轮。
     if sinocode_core::soft_interrupt::parse_injected_message(&m.content.as_text()).is_some() {
@@ -449,6 +454,7 @@ async fn handle_event(
             messages_before,
             messages_after,
             archived,
+            manual,
             ..
         } => {
             // core 直接透传被移除的完整 user/assistant 消息：4 层管线与常规
@@ -461,11 +467,18 @@ async fn handle_event(
                     .collect();
                 let _ = tx.send(AppEvent::MessagesArchived(dropped));
             }
-            // 压缩提示独立于归档：即使归档前缀为空，也要在对话流留下可见的一行。
-            // 落到 App.compaction_notices，不随 MessagesSynced 整体替换丢失。
-            let _ = tx.send(AppEvent::CompactionNotice(format!(
-                "⟳ 上下文已压缩：{messages_before} → {messages_after} 条消息"
-            )));
+            if manual {
+                // 手动 `/compact`：沿用原有提示行（落到 App.compaction_notices，
+                // 不随 MessagesSynced 整体替换丢失）。
+                let _ = tx.send(AppEvent::CompactionNotice(format!(
+                    "⟳ 上下文已压缩：{messages_before} → {messages_after} 条消息"
+                )));
+            } else {
+                // 自动压缩：core 已在权威历史末尾写入提示消息（随 MessagesSynced
+                // 落盘、/resume 后仍在）；这里只通知 App 立即本地补一条同文案行，
+                // 压缩发生时点即可见，轮末整段替换后与 core 历史一致、不重复。
+                let _ = tx.send(AppEvent::CompactionNoticeAuto);
+            }
         }
         AgentStreamEvent::MessagesSynced {
             messages: new_history,
@@ -1106,6 +1119,7 @@ mod tests {
                         .next()
                         .expect("测试历史非空"),
                 ],
+                manual: false,
             },
             &tx,
             &mut history,
@@ -1126,6 +1140,72 @@ mod tests {
         let archived = archived.expect("压缩事件必须直接归档被移除的消息");
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].content.as_text(), "旧问题");
+    }
+
+    /// 压缩事件的提示类型按 manual 区分：自动 → CompactionNoticeAuto（由 App
+    /// 本地补提示消息并随权威历史落盘），手动 → 原有带计数的 CompactionNotice。
+    #[tokio::test]
+    async fn compaction_event_notice_depends_on_manual_flag() {
+        let run = |manual: bool| async move {
+            let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+            let mut history = Vec::new();
+            let mut streamed = false;
+            let mut pending = None;
+            let cancel = CancellationToken::new();
+            let mut pending_calls = Vec::new();
+            handle_event(
+                AgentStreamEvent::CompactionPerformed {
+                    messages_before: 9,
+                    messages_after: 3,
+                    summary: None,
+                    source: Vec::new(),
+                    archived: Vec::new(),
+                    manual,
+                },
+                &tx,
+                &mut history,
+                &mut streamed,
+                &mut pending,
+                &cancel,
+                &None,
+                &mut pending_calls,
+            )
+            .await;
+            let mut events = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            events
+        };
+
+        let auto = run(false).await;
+        assert!(
+            auto.iter()
+                .any(|ev| matches!(ev, AppEvent::CompactionNoticeAuto)),
+            "自动压缩应通知 App 本地补提示消息: {}",
+            auto.len()
+        );
+        assert!(
+            !auto
+                .iter()
+                .any(|ev| matches!(ev, AppEvent::CompactionNotice(_))),
+            "自动压缩不再走旧提示行（避免与权威历史里的提示消息重复）"
+        );
+
+        let manual = run(true).await;
+        assert!(
+            manual.iter().any(|ev| matches!(
+                ev,
+                AppEvent::CompactionNotice(text) if text.contains("9 → 3")
+            )),
+            "手动压缩沿用带计数的提示行"
+        );
+        assert!(
+            !manual
+                .iter()
+                .any(|ev| matches!(ev, AppEvent::CompactionNoticeAuto)),
+            "手动压缩不得补自动提示"
+        );
     }
 
     #[tokio::test]
@@ -1441,6 +1521,87 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, AppEvent::InferenceComplete { .. })));
+    }
+
+    /// 回归：Token → StateChanged(Inferring→Deciding) → InferenceComplete(完整正文)
+    /// 不得把同一段非思考正文输出两遍。TUI 以 `streamed` 标志为准：StateChanged
+    /// 被忽略不打断流式状态，收尾 InferenceComplete 在已流式时空载。
+    #[tokio::test]
+    async fn state_changed_between_token_and_inference_complete_does_not_duplicate() {
+        let cancel = CancellationToken::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
+        let mut streamed = false;
+        let mut history = Vec::new();
+        let mut pending = None;
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+
+        handle_event(
+            AgentStreamEvent::Token("完整正文".into()),
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        handle_event(
+            AgentStreamEvent::StateChanged {
+                from: sinocode_core::AgentState::Inferring,
+                to: sinocode_core::AgentState::Deciding,
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+        handle_event(
+            AgentStreamEvent::InferenceComplete {
+                content: "完整正文".into(),
+                has_tool_calls: false,
+                prompt_tokens: None,
+                completion_tokens: None,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                cost_usd: None,
+                context_usage_ratio: None,
+                context_capacity: None,
+                model_name: None,
+                created_at: None,
+            },
+            &tx,
+            &mut history,
+            &mut streamed,
+            &mut pending,
+            &cancel,
+            &None,
+            &mut pending_calls,
+        )
+        .await;
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let tokens = events
+            .iter()
+            .filter(|e| matches!(e, AppEvent::StreamToken(_)))
+            .count();
+        assert_eq!(tokens, 1, "正文 token 只应输出一次");
+        let complete = events.iter().find_map(|e| match e {
+            AppEvent::InferenceComplete { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            complete.as_deref(),
+            Some(""),
+            "已流式输出时收尾 InferenceComplete 必须空载，防止气泡重复"
+        );
     }
 
     /// 子代理批次/后台命令派发瞬间 core 发的是**占位** ToolExecuted

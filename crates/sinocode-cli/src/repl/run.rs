@@ -220,12 +220,22 @@ impl ReplSession {
     /// 文本语法。返回 `(移除标记后的文本, (media_type, base64) 列表, 加载错误)`。
     /// 相对路径相对项目根解析；支持 png/jpeg/gif/webp；单张上限 20MB。
     /// 无任何 @image: 引用时原文返回（零拷贝路径不做无谓重建）。
+    ///
+    /// 解析规则：
+    /// - `@image:<路径>`：路径到空白为止；紧跟的标点（`,` `.` 中文句读/右括号等）
+    ///   不算路径、保留在正文里；
+    /// - `@image:"<路径>"` / `@image:'<路径>'`：带引号，支持含空格的路径（Windows
+    ///   `C:\Users\John Doe\...`、剪贴板临时图路径）；
+    /// - 不再要求 `@image:` 前必须有空白：中文正文后直接粘贴（无空格）也能识别。
     pub(crate) fn extract_image_references(
         message: &str,
         project_root: &std::path::Path,
     ) -> (String, Vec<(String, String)>, Vec<String>) {
         use base64::Engine as _;
-        let re = regex::Regex::new(r"(?:^|\s)@image:(?P<path>[^\s]+)").expect("固定正则");
+        let re = regex::Regex::new(
+            r#"@image:(?:"(?P<dq>[^"]+)"|'(?P<sq>[^']+)'|(?P<bare>[^\s，。；：！？、）】」』》]+))"#,
+        )
+        .expect("固定正则");
         if !message.contains("@image:") {
             return (message.to_string(), Vec::new(), Vec::new());
         }
@@ -235,10 +245,59 @@ impl ReplSession {
         let mut last = 0usize;
         for caps in re.captures_iter(message) {
             let whole = caps.get(0).expect("整体匹配必存在");
-            // 保留匹配之前的正文（含 @ 前的空白），仅丢弃 "@image:xxx" 本体
+            let is_bare = caps.name("bare").is_some();
+            let raw_full = caps
+                .name("dq")
+                .or_else(|| caps.name("sq"))
+                .or_else(|| caps.name("bare"))
+                .expect("path 组必存在")
+                .as_str();
+            // 裸路径紧跟的标点不属于文件名：剥离后保留在正文里
+            let raw = if is_bare {
+                raw_full.trim_end_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | '.'
+                            | ';'
+                            | ':'
+                            | '!'
+                            | '?'
+                            | '，'
+                            | '。'
+                            | '；'
+                            | '：'
+                            | '！'
+                            | '？'
+                            | '）'
+                            | ')'
+                            | '】'
+                            | ']'
+                            | '」'
+                            | '』'
+                            | '》'
+                    )
+                })
+            } else {
+                raw_full
+            };
+            let trimmed_tail = raw_full.len() - raw.len();
+            let consumed_end = whole.end() - trimmed_tail;
+            // 保留匹配之前的正文，仅丢弃 "@image:xxx" 本体
             out.push_str(&message[last..whole.start()]);
-            last = whole.end();
-            let raw = caps.name("path").expect("path 组必存在").as_str();
+            // 标记前已有空白、标记后紧跟空白 → 合并为一个空白，保持
+            // "请看 @image:a.png 这张图" → "请看 这张图" 的既有口径
+            let rest = &message[consumed_end..];
+            last = if out.chars().last().is_some_and(char::is_whitespace) {
+                match rest.chars().next() {
+                    Some(first) if first.is_whitespace() => consumed_end + first.len_utf8(),
+                    _ => consumed_end,
+                }
+            } else {
+                consumed_end
+            };
+            if raw.is_empty() {
+                continue;
+            }
             let path = std::path::PathBuf::from(raw);
             let full = if path.is_absolute() {
                 path
@@ -289,6 +348,41 @@ impl ReplSession {
         }
         out.push_str(&message[last..]);
         (out, images, errors)
+    }
+
+    /// 把本地图片路径格式化为 [`extract_image_references`] 可解析的 `@image:` 引用。
+    /// 路径含空白、引号、中文标点或尾部 ASCII 标点时自动加引号（TUI Ctrl+V 剪贴板
+    /// 图片落到 `%TEMP%` 时用户名可能带空格/标点；裸路径解析会在这些位置截断）。
+    pub(crate) fn format_image_reference(path: &std::path::Path) -> String {
+        let s = path.to_string_lossy();
+        let needs_quotes = s.chars().any(|c| {
+            c.is_whitespace()
+                || c == '\''
+                || matches!(
+                    c,
+                    '，' | '。'
+                        | '；'
+                        | '：'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '）'
+                        | '】'
+                        | '」'
+                        | '』'
+                        | '》'
+                )
+        }) || s
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']'));
+        if s.contains('"') && !s.contains('\'') {
+            format!("@image:'{s}'")
+        } else if needs_quotes {
+            format!("@image:\"{s}\"")
+        } else {
+            format!("@image:{s}")
+        }
     }
 
     /// A2 任务图接线（规划 M5「对外暴露」）：每轮 run 前把任务事件 sink
@@ -811,11 +905,18 @@ impl ReplSession {
                         // Result 事件不带工具名：turn_metrics 按 Started 配对补齐
                         events.files.on_call_finished(&call_id, "", success, &content);
                     }
-                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, .. } => {
+                    AgentStreamEvent::CompactionPerformed { messages_before, messages_after, summary, manual, .. } => {
                         stop_repl_spinner(&mut spinner);
                         activity = "思考中".to_string();
                         last_token_time = std::time::Instant::now();
-                        println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
+                        if manual {
+                            println!("\n[AgentLoop] 上下文已压缩: {} → {} 条消息", messages_before, messages_after);
+                        } else {
+                            println!(
+                                "\n[AgentLoop] 会话上下文已自动压缩。（{} → {} 条消息）",
+                                messages_before, messages_after
+                            );
+                        }
                         if let Some(s) = summary {
                             // 仅打印摘要头（首行），避免刷屏；摘要全文已持久化
                             let head = s.lines().next().unwrap_or(&s).trim();

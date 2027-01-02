@@ -40,17 +40,20 @@ pub fn emergency_truncate_tool_result(content: &str, max_chars: usize) -> String
 /// 两者可以叠加使用：先 `guard_context_overflow` 动态截断，
 /// 再 `cap_tool_output_for_history` 硬上限兜底。
 pub fn cap_tool_output_for_history(tool_name: &str, output: &str) -> String {
-    let char_count = output.chars().count();
-    if char_count <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+    // 2027-01-02 审计：阈值判定原先用 chars().count()，但截断按字节
+    // （truncate_str_boundary 的 max_bytes）——多字节文本会「判定未超限」而
+    // 实际超出 512KB 硬上限，且文案谎报 chars。统一按字节口径。
+    let byte_count = output.len();
+    if byte_count <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
         return output.to_string();
     }
 
     let kept = truncate_str_boundary(output, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
     format!(
-        "{}\n\n[Tool output truncated: tool `{}` produced {} chars; kept first {} chars \
+        "{}\n\n[Tool output truncated: tool `{}` produced {} bytes; kept first {} bytes \
          to protect the remote protocol, session history, and prompt cache. \
          Use more targeted queries or pagination to retrieve specific sections.]",
-        kept, tool_name, char_count, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+        kept, tool_name, byte_count, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
     )
 }
 

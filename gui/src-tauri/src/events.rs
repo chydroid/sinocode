@@ -219,10 +219,16 @@ pub(crate) fn agent_stream_event_json(event: &AgentStreamEvent) -> serde_json::V
             messages_after,
             summary,
             source,
+            manual,
             ..
         } => serde_json::json!({
             "type": "compaction",
-            "content": format!("上下文已自动压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after),
+            "manual": manual,
+            "content": if *manual {
+                format!("上下文已压缩（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after)
+            } else {
+                format!("会话上下文已自动压缩。（{} 条消息 → {} 条消息），继续执行中...", messages_before, messages_after)
+            },
             "summary": summary.clone().unwrap_or_default(),
             "messages_before": messages_before,
             "messages_after": messages_after,

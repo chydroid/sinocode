@@ -594,6 +594,31 @@ impl ChatMessage {
         self.role == "user" && self.name.as_deref() == Some(Self::INJECTED_MARKER)
     }
 
+    /// `compaction-notice` 标记的取值：自动压缩后写入权威历史的可见提示消息
+    /// （聊天记录里留痕）。它不是用户输入，也不发往模型——`ChatRequest::new`
+    /// 会把它滤掉，`is_agent_injected_user_message` 会把它当作非用户轮次。
+    pub const COMPACTION_NOTICE_MARKER: &str = "compaction-notice";
+
+    /// 自动压缩提示文案（三端聊天记录统一展示）。
+    pub const COMPACTION_NOTICE_TEXT: &str = "会话上下文已自动压缩。";
+
+    /// 创建自动压缩提示消息（标记 [`Self::COMPACTION_NOTICE_MARKER`]）。
+    ///
+    /// 以 `user` 角色承载只为随会话历史持久化（三端都只持久化 `messages`），
+    /// 展示层按标记渲染成一行提示，不渲染成用户气泡；发送给模型的请求在
+    /// [`ChatRequest::new`] 里剔除。
+    pub fn compaction_notice() -> Self {
+        Self {
+            name: Some(Self::COMPACTION_NOTICE_MARKER.to_string()),
+            ..Self::user(Self::COMPACTION_NOTICE_TEXT)
+        }
+    }
+
+    /// 该消息是否为自动压缩提示消息（按 `name` 标记判定）
+    pub fn is_compaction_notice(&self) -> bool {
+        self.name.as_deref() == Some(Self::COMPACTION_NOTICE_MARKER)
+    }
+
     /// 创建系统消息
     pub fn system(content: impl Into<String>) -> Self {
         Self {
@@ -798,7 +823,11 @@ impl ChatRequest {
         //      无文本输出是正常行为），但 convert_messages 必须输出 null 而非 ""
         //    - tool 角色消息有 tool_call_id，content 即使为空也要保留（协议约束）
         //    - 其他空消息（纯空的 user/system/assistant）丢弃，完全无信息价值
+        //    - 自动压缩提示消息只用于聊天记录留痕（不发给模型，保持请求字节不变）
         messages.retain(|m| {
+            if m.is_compaction_notice() {
+                return false;
+            }
             if m.content.is_empty() {
                 match m.role.as_str() {
                     // tool 消息：即使 content 为空，tool_call_id 仍有协议价值
@@ -2123,5 +2152,33 @@ mod tests {
         let back: ChatMessage = serde_json::from_value(json).unwrap();
         assert_eq!(back.thinking_signature.as_deref(), Some("sig-123"));
         assert_eq!(back.reasoning_content.as_deref(), Some("思考"));
+    }
+
+    /// 自动压缩提示消息：带标记、持久化形状可还原，但不发往模型（请求字节不变）
+    #[test]
+    fn test_compaction_notice_is_filtered_from_request() {
+        let notice = ChatMessage::compaction_notice();
+        assert!(notice.is_compaction_notice());
+        assert_eq!(
+            notice.content.as_text(),
+            ChatMessage::COMPACTION_NOTICE_TEXT
+        );
+        assert_eq!(
+            notice.name.as_deref(),
+            Some(ChatMessage::COMPACTION_NOTICE_MARKER)
+        );
+        // 不是 agent-injected：展示层要把它渲染成提示行，不能被注入过滤吞掉
+        assert!(!notice.is_user_injected());
+
+        let req = ChatRequest::new(
+            "m",
+            vec![
+                ChatMessage::user("你好"),
+                notice.clone(),
+                ChatMessage::assistant("在"),
+            ],
+        );
+        assert_eq!(req.messages.len(), 2);
+        assert!(req.messages.iter().all(|m| !m.is_compaction_notice()));
     }
 }

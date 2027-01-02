@@ -77,6 +77,10 @@ const makeEvent = (partial: Partial<AgentStreamEvent> & { type: string }): Agent
     id: partial.id,
     name: partial.name,
     arguments: partial.arguments,
+    // 压缩事件：摘要正文 / 被压缩原始消息 / 是否手动触发
+    summary: partial.summary,
+    source: partial.source,
+    manual: partial.manual,
   }) as AgentStreamEvent;
 
 /** ChatDisplayItem 是判别联合：用例自己构造了 tool_call 形态，读取其字段前显式收窄 */
@@ -301,6 +305,18 @@ describe("displayItemsFromMessages", () => {
     const items = displayItemsFromMessages([makeAssistantMsg("world")]);
     expect(items).toHaveLength(1);
     expect(items[0]).toEqual({ type: "assistant", content: "world", timestamp: "2026-07-02T10:00:05Z", _id: "m0" });
+  });
+
+  it("自动压缩提示消息（compaction-notice）渲染为 system 行而非用户气泡", () => {
+    const notice: SessionMessage = {
+      ...makeUserMsg("会话上下文已自动压缩。"),
+      name: "compaction-notice",
+    };
+    const items = displayItemsFromMessages([makeUserMsg("hi"), notice]);
+    expect(items.map((it) => it.type)).toEqual(["user", "system"]);
+    expect(items[1]).toEqual(
+      expect.objectContaining({ type: "system", content: "会话上下文已自动压缩。" })
+    );
   });
 
   it("未知角色消息转换为 system item", () => {
@@ -812,6 +828,26 @@ describe("appendEvents", () => {
     expect(
       r2.items.some((it) => it.type === "warning" && it.content.includes("正在压缩上下文"))
     ).toBe(false);
+  });
+
+  it("自动压缩卡片标题统一为「会话上下文已自动压缩。」，手动压缩不写「自动」", () => {
+    const auto = appendEvents([], null, new Map(), [
+      makeEvent({ type: "compaction", content: "", summary: "摘要" }),
+    ]);
+    const autoItem = auto.items.find((it) => it.type === "compaction_summary");
+    if (!autoItem || autoItem.type !== "compaction_summary") {
+      throw new Error("应生成 compaction_summary 卡片");
+    }
+    expect(autoItem.header).toBe("会话上下文已自动压缩。");
+
+    const manual = appendEvents([], null, new Map(), [
+      makeEvent({ type: "compaction", content: "", summary: "摘要", manual: true }),
+    ]);
+    const manualItem = manual.items.find((it) => it.type === "compaction_summary");
+    if (!manualItem || manualItem.type !== "compaction_summary") {
+      throw new Error("应生成 compaction_summary 卡片");
+    }
+    expect(manualItem.header).toBe("上下文已压缩");
   });
 
   it("压缩进度提示：本轮结束时兜底移除（压缩失败/取消不留残行）", () => {
@@ -1874,6 +1910,148 @@ describe("appendEvents", () => {
     );
     expect(assistants).toHaveLength(1);
     expect(assistants[0].content).toBe("## 任务完成\n功能已实现");
+  });
+
+  it("回归（实时分批）：state_changed 落在 token 与 inference_complete 之间时正文只渲染一条", () => {
+    // 真实事件序：Token*（Inferring）→ StateChanged(Inferring→Deciding) →
+    // InferenceComplete（完整正文）。旧实现 state_changed 会 flushStreaming，
+    // 把累积正文提前落成 assistant，随后 inference_complete 又推一条，
+    // 同一段非思考正文渲染两遍（用户截图 08:35 两份同文气泡）。
+    let items: ChatDisplayItem[] = [];
+    let streaming: { content: string; reasoning: string; likelySummary?: boolean } | null = null;
+    const toolIdx = new Map<string, number>();
+    const batches: AgentStreamEvent[][] = [
+      [
+        makeEvent({ type: "user", content: "看看这个" }),
+        makeEvent({ type: "thinking", content: "先定位 VMT" }),
+        makeEvent({ type: "token", content: "0x4ba508 指向 TStringList" }),
+      ],
+      [
+        makeEvent({ type: "state_changed" }),
+        makeEvent({ type: "token", content: " 的 VMT" }),
+      ],
+      [
+        makeEvent({ type: "state_changed" }),
+        makeEvent({
+          type: "inference_complete",
+          content: "0x4ba508 指向 TStringList 的 VMT",
+          has_tool_calls: false,
+        }),
+        makeEvent({ type: "done" }),
+      ],
+    ];
+    for (const batch of batches) {
+      const r = appendEvents(items, streaming, toolIdx, batch);
+      items = r.items;
+      streaming = r.streaming;
+    }
+    const assistants = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content).toBe("0x4ba508 指向 TStringList 的 VMT");
+    expect(assistants[0].reasoning).toBe("先定位 VMT");
+  });
+
+  it("回归（重放重建）：state_changed 夹在 token 与 inference_complete 之间时不重复", () => {
+    const events: AgentStreamEvent[] = [
+      makeEvent({ type: "user", content: "看看这个" }),
+      makeEvent({ type: "thinking", content: "先定位 VMT" }),
+      makeEvent({ type: "token", content: "0x4ba508 指向 TStringList" }),
+      makeEvent({ type: "state_changed" }),
+      makeEvent({
+        type: "inference_complete",
+        content: "0x4ba508 指向 TStringList 的 VMT",
+        has_tool_calls: false,
+      }),
+      makeEvent({ type: "done" }),
+    ];
+    const items = rebuildDisplayItemsFromEvents(events);
+    const assistants = items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content).toBe("0x4ba508 指向 TStringList 的 VMT");
+    expect(assistants[0].reasoning).toBe("先定位 VMT");
+  });
+
+  it("回归（兜底合并）：流式正文被 warning 提前 flush 后 inference_complete 就地合并而非重复", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "前半段正文" }),
+      makeEvent({ type: "warning", content: "推理重试" }),
+      makeEvent({
+        type: "inference_complete",
+        content: "前半段正文的后半段",
+        has_tool_calls: false,
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].content).toBe("前半段正文的后半段");
+  });
+
+  it("回归：1 字符 user 消息保留且阻断跨轮合并（不覆盖上一轮 assistant）", () => {
+    // 旧实现 appendEvents 把 "(?/1/好)" 这类 1 字符 user 事件直接丢弃：既导致消息在
+    // 实时路径消失，又让 inference_complete 的「提前 flush 合并」越过它命中上一轮
+    // assistant 正文并就地改写。
+    const first = appendEvents([], null, new Map(), [
+      makeEvent({ type: "user", content: "第一轮问题" }),
+      makeEvent({ type: "inference_complete", content: "好的", created_at: "2027-01-01T00:00:01Z" }),
+      makeEvent({ type: "done" }),
+    ]);
+    expect(first.items.some((i) => i.type === "user" && i.content === "第一轮问题")).toBe(true);
+
+    // 第二轮：1 字符 user "?" + 无 token 的 inference_complete，正文以上一轮 assistant 内容开头
+    const second = appendEvents(first.items, null, new Map(), [
+      makeEvent({ type: "user", content: "?", created_at: "2027-01-01T00:00:05Z" }),
+      makeEvent({ type: "inference_complete", content: "好的，我来处理", created_at: "2027-01-01T00:00:06Z" }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = second.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(second.items.some((i) => i.type === "user" && i.content === "?")).toBe(true);
+    expect(assistants.map((a) => a.content)).toEqual(["好的", "好的，我来处理"]);
+  });
+
+  it("回归：纯图片 user 消息（正文为空）不被过滤掉", () => {
+    const event = makeEvent({
+      type: "user",
+      content: "",
+      created_at: "2027-01-01T00:00:01Z",
+    });
+    (event as unknown as { images?: Array<{ media_type: string; data: string }> }).images = [
+      { media_type: "image/png", data: "iVBORw0KGgo=" },
+    ];
+
+    const appended = appendEvents([], null, new Map(), [event]);
+    const appendUser = appended.items.find((i) => i.type === "user");
+    expect(appendUser && appendUser.type === "user" ? appendUser.images?.length : 0).toBe(1);
+
+    const rebuilt = rebuildDisplayItemsFromEvents([event]);
+    expect(rebuilt.some((i) => i.type === "user")).toBe(true);
+  });
+
+  it("回归：提前 flush 合并后时间戳采用权威事件 created_at", () => {
+    const result = appendEvents([], null, new Map(), [
+      makeEvent({ type: "token", content: "前半段正文" }),
+      makeEvent({ type: "warning", content: "推理重试" }),
+      makeEvent({
+        type: "inference_complete",
+        content: "前半段正文的后半段",
+        has_tool_calls: false,
+        created_at: "2027-01-01T12:34:56Z",
+      }),
+      makeEvent({ type: "done" }),
+    ]);
+    const assistants = result.items.filter(
+      (i): i is Extract<ChatDisplayItem, { type: "assistant" }> => i.type === "assistant"
+    );
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0].timestamp).toBe("2027-01-01T12:34:56Z");
   });
 
   it("中断场景：残留流式缓冲存在时 inference_complete 总结不重复渲染", () => {

@@ -143,7 +143,9 @@ pub fn try_fix_truncated_json(input: &str) -> Option<String> {
 /// （[`ChatMessage::user_injected`] 写入，随会话持久化）；旧会话存量消息
 /// 没有标记，退回按已知注入文本前缀识别（与 [`AgentLoop::is_agent_hint`] 同源）。
 pub fn is_agent_injected_user_message(m: &sinocode_models::types::ChatMessage) -> bool {
-    m.is_user_injected() || (m.role == "user" && AgentLoop::is_agent_hint(&m.content.as_text()))
+    m.is_user_injected()
+        || m.is_compaction_notice()
+        || (m.role == "user" && AgentLoop::is_agent_hint(&m.content.as_text()))
 }
 
 /// 工具参数在流式传输中被截断/损坏、且无法安全修复时，回给模型的统一提示。
@@ -1299,6 +1301,10 @@ pub enum AgentStreamEvent {
         /// 只有 user/assistant，内容与工具字段原样保留。
         #[serde(default)]
         archived: Vec<CompactionArchivedMsg>,
+        /// 是否手动触发（`/compact`）。`false` = 自动压缩（阈值/管线触发）。
+        /// 旧会话事件缺该字段时按自动处理（历史上绝大多数压缩都是自动的）。
+        #[serde(default)]
+        manual: bool,
     },
 
     /// 迭代进度

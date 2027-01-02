@@ -119,7 +119,13 @@ pub(crate) fn self_protection_reason(
         "patch",
         "create",
         "append",
+        "delete",
+        "move",
+        "insert",
+        "replace",
         "run_command",
+        "python",
+        "javascript",
         "bash",
         "shell",
     ]
@@ -355,6 +361,29 @@ mod tests {
 
         let other = json!({ "path": "src/main.rs", "content": "fn main() {}" });
         assert!(self_protection_reason("edit_file", &other, &journal).is_none());
+    }
+
+    /// 2027-01-02 审计：写类工具关键词表曾漏掉 delete_file / move_file /
+    /// insert_at_line / replace_lines / run_python / run_javascript，模型可用
+    /// 它们删除/覆盖安全证据日志且不被 self-protection 命中。
+    #[test]
+    fn self_protection_detects_all_write_class_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("security_journal.jsonl");
+        let args = json!({ "path": journal.to_string_lossy() });
+        for tool in [
+            "delete_file",
+            "move_file",
+            "insert_at_line",
+            "replace_lines",
+            "run_python",
+            "run_javascript",
+        ] {
+            assert!(
+                self_protection_reason(tool, &args, &journal).is_some(),
+                "{tool} 应命中 self-protection"
+            );
+        }
     }
 
     /// P3：证据日志摘要必须按档位计数，且只回传规则 id（不带 arguments 原文）。

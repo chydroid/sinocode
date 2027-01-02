@@ -108,7 +108,7 @@ pub(super) fn help_text() -> String {
          \n  · 编辑按键：Delete 删后一个字符、Alt+D 删后一个词、Ctrl+W 删前一个词；Ctrl+Y 粘贴剪切内容、Alt+Y 轮换更早的剪切；Ctrl+Z 撤销。\
          \n  · 换行：Alt+Enter 或 Ctrl+J（支持 kitty 键盘协议的终端 Shift+Enter 也可）。\
          \n  · 本机命令：!命令 执行后结果进入模型上下文；!!命令 仅本端可见、不进上下文。\
-         \n  · 长文本：Ctrl+G 用外部编辑器编辑输入；Ctrl+V 或 Shift+Insert 粘贴（大段内容自动折叠为标记）。\
+         \n  · 长文本与图片：Ctrl+G 用外部编辑器编辑输入；Ctrl+V 或 Shift+Insert 粘贴（剪贴板有截图/图片文件时自动以 @image: 引用附加，普通或编辑态均可；大段文本自动折叠为标记）。\
          \n  · 选择与复制：鼠标拖选对话或输入文本，Ctrl+C 或 Ctrl+Insert 复制；Ctrl+A 全选输入框。\
          \n  · 历史与回看：空输入时 ↑/↓ 翻输入历史；Ctrl+R 搜索历史；Ctrl+Home / Ctrl+End 跳对话首尾；/find 搜索对话。\
          \n  · 会话选择器（/resume）：直接输入即搜索；Ctrl+R 重命名、Ctrl+D 删除（需确认）、回车载入。\

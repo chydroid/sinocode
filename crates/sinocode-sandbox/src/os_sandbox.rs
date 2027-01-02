@@ -137,6 +137,16 @@ pub enum OsSandboxError {
 // 核心执行函数
 // =============================================================================
 
+/// 解析有效壁钟超时（秒）：优先 `wall_clock_timeout_secs`，回退
+/// `cpu_time_limit_secs`，再 None 用默认 8 小时（与其它沙箱分支同口径）。
+fn effective_wall_clock_timeout_secs(config: &OsSandboxConfig) -> u64 {
+    config
+        .wall_clock_timeout_secs
+        .or(config.cpu_time_limit_secs)
+        .map(|s| s as u64)
+        .unwrap_or(DEFAULT_WALL_CLOCK_TIMEOUT_SECS)
+}
+
 /// 在 OS 沙箱中执行命令
 ///
 /// 根据当前平台选择合适的沙箱实现：
@@ -153,7 +163,13 @@ pub async fn execute_in_sandbox(
 ) -> Result<SandboxOutput, OsSandboxError> {
     if !config.enabled {
         // 未启用 OS 沙箱，直接执行
-        return execute_directly(command, args, working_dir).await;
+        return execute_directly(
+            command,
+            args,
+            working_dir,
+            effective_wall_clock_timeout_secs(config),
+        )
+        .await;
     }
 
     info!(
@@ -181,7 +197,13 @@ pub async fn execute_in_sandbox(
     // 对于其他平台（如 wasm 等），直接执行
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        execute_directly(command, args, working_dir).await
+        execute_directly(
+            command,
+            args,
+            working_dir,
+            effective_wall_clock_timeout_secs(config),
+        )
+        .await
     }
 }
 
@@ -205,7 +227,13 @@ async fn execute_with_bubblewrap(
             ));
         }
         warn!("bwrap 不可用，降级为直接执行（strict_mode=false）");
-        return execute_directly(command, args, working_dir).await;
+        return execute_directly(
+            command,
+            args,
+            working_dir,
+            effective_wall_clock_timeout_secs(config),
+        )
+        .await;
     }
 
     let mut bwrap_args = vec!["--unshare-all".to_string(), "--die-with-parent".to_string()];
@@ -350,7 +378,13 @@ async fn execute_with_seatbelt(
             ));
         }
         warn!("sandbox-exec 不可用，降级为直接执行（strict_mode=false）");
-        return execute_directly(command, args, working_dir).await;
+        return execute_directly(
+            command,
+            args,
+            working_dir,
+            effective_wall_clock_timeout_secs(config),
+        )
+        .await;
     }
 
     // 生成 Seatbelt 策略
@@ -658,6 +692,7 @@ async fn execute_directly(
     command: &str,
     args: &[&str],
     working_dir: &Path,
+    timeout_secs: u64,
 ) -> Result<SandboxOutput, OsSandboxError> {
     // R12-F6: 添加 kill_on_drop 防止子进程在 panic/abort 路径泄漏
     let mut cmd = tokio::process::Command::new(command);
@@ -671,10 +706,11 @@ async fn execute_directly(
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
-    // R12-F6: 添加 120s 超时，防止交互式命令永久阻塞 tokio runtime
-    const DIRECT_EXEC_TIMEOUT_SECS: u64 = 120;
+    // 2027-01-02 审计：超时原先硬编码 120s，忽略 wall_clock_timeout_secs，
+    // 导致降级/无沙箱路径与 bwrap/Seatbelt/Job Object 分支口径不一致
+    // （长构建被 2 分钟提前杀掉）。改为由调用方按配置传入。
     let output = match tokio::time::timeout(
-        std::time::Duration::from_secs(DIRECT_EXEC_TIMEOUT_SECS),
+        std::time::Duration::from_secs(timeout_secs),
         cmd.output(),
     )
     .await
@@ -686,7 +722,7 @@ async fn execute_directly(
         Err(_) => {
             return Err(OsSandboxError::ExecutionError(format!(
                 "命令执行超时（{}秒）: {} {}",
-                DIRECT_EXEC_TIMEOUT_SECS,
+                timeout_secs,
                 command,
                 args.join(" ")
             )));
@@ -799,6 +835,7 @@ mod tests {
                 &["hello"]
             },
             Path::new("."),
+            60,
         )
         .await;
         assert!(result.is_ok());

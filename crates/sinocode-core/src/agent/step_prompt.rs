@@ -270,6 +270,15 @@ impl AgentLoop {
         // 只报告实际移除的消息，避免把仍可见的历史重复归档。
         let archived_count = pipeline_result.archived.len();
         if pipeline_result.snip_compacted && archived_count > 0 {
+            // 自动压缩：权威历史末尾留一条可见提示（三端聊天记录可见，随会话持久化）。
+            // 连续裁剪且中间没有新消息时不重复插，避免一次压力期刷出多行相同提示。
+            if !self
+                .messages
+                .last()
+                .is_some_and(|m| m.is_compaction_notice())
+            {
+                self.messages.push(ChatMessage::compaction_notice());
+            }
             let archived = pipeline_result
                 .archived
                 .iter()
@@ -283,6 +292,7 @@ impl AgentLoop {
                     summary: None,
                     source: Vec::new(),
                     archived,
+                    manual: false,
                 })
                 .await;
         }

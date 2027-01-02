@@ -178,6 +178,8 @@ pub(crate) async fn compress_context_impl(
                 "messages_after": after,
                 "summary": summary,
                 "content": summary,
+                // 空闲态 `/compact` 是用户手动触发：前端据此显示「上下文已压缩」而非自动提示
+                "manual": true,
             }
         }),
     );

@@ -1644,9 +1644,13 @@ impl McpHttpClient {
                 }))
                 .build()
         };
-        let client = build_client()
-            .or_else(|_| build_client())
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = build_client().or_else(|_| build_client()).map_err(|e| {
+            // 2027-01-02 审计：原先 build 失败会退回 `reqwest::Client::new()`（fail-open），
+            // 丢掉逐跳重定向复校（SSRF）与超时设置。改为向上返回错误。
+            ToolError::Internal(format!(
+                "初始化 MCP HTTP 客户端失败（TLS/网络配置异常）: {e}"
+            ))
+        })?;
         Ok(Self {
             server_url,
             headers,

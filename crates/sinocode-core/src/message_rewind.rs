@@ -78,7 +78,10 @@ pub fn compute_rewind_targets(messages: &[ChatMessage]) -> Vec<usize> {
     messages
         .iter()
         .enumerate()
-        .filter(|(_, msg)| matches!(msg.role.as_str(), "user" | "assistant"))
+        .filter(|(_, msg)| {
+            // 自动压缩提示是引擎留痕，不是可回滚的对话回合
+            matches!(msg.role.as_str(), "user" | "assistant") && !msg.is_compaction_notice()
+        })
         .map(|(i, _)| i)
         .collect()
 }

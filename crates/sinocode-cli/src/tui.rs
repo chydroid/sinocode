@@ -57,6 +57,7 @@ use crate::tui_edit;
 /// 渲染层（见文件头：只画不改）
 mod chat_doc;
 mod checkpoint_setup;
+mod clipboard;
 mod commands;
 mod complete;
 mod component;
@@ -78,6 +79,8 @@ mod textutil;
 mod theme;
 mod wheel;
 mod wrap;
+
+use clipboard::*;
 
 // =============================================================================
 // TUI 事件定义
@@ -183,6 +186,10 @@ pub(crate) enum AppEvent {
     /// 且归档排在对话最前；本事件保证每次压缩都在对话流里留下可见的一行，
     /// 落进 `compaction_notices`（不随 `MessagesSynced` 整体替换而丢失）。
     CompactionNotice(String),
+    /// 自动压缩完成：core 已在权威历史末尾写入提示消息「会话上下文已自动压缩。」，
+    /// App 立即本地补一条同文案提示让压缩时点可见；轮末 `MessagesSynced` 用
+    /// 权威历史整体替换后两者合一，不重复也不丢失（`/resume` 后仍在）。
+    CompactionNoticeAuto,
     /// 本地斜杠命令的异步结果（保存/列表/撤销/诊断等），以系统通知入对话
     CommandNotice(String),
     /// DSH 插件安装 + 热重载完成（后台任务回投）：新运行时的 Skills 元数据与
@@ -3555,11 +3562,9 @@ impl App {
     fn paste_from_clipboard(&mut self) {
         // 门控与 handle_paste 一致：模态/审批态下文本会被吞掉或改道搜索框，
         // 图片分支若不在这里同判，会把 @image: 引用漏进搜索串或白写临时文件。
-        if self.session_tree.is_some()
-            || self.search_overlay.is_some()
-            || self.pending_approval.is_some()
-            || self.input_mode != InputMode::Editing
-        {
+        // 会话树/搜索 overlay 打开时，粘贴内容需进搜索串（handle_paste 不读输入框），
+        // 这时才需要读剪贴板文本。
+        if self.session_tree.is_some() || self.search_overlay.is_some() {
             match read_clipboard() {
                 Ok(text) if !text.is_empty() => self.handle_paste(text),
                 Ok(_) => {}
@@ -3567,22 +3572,44 @@ impl App {
             }
             return;
         }
+        // 审批挂起/非编辑态：handle_paste 会直接丢弃文本（也会拦图片引用），
+        // 不必打开全局剪贴板——否则无谓占用剪贴板，并发场景还可能读到被
+        // 其它线程关闭的句柄（1418）。
+        if self.pending_approval.is_some() || self.input_mode != InputMode::Editing {
+            return;
+        }
         // 图片优先（对标 Pi clipboard-image.ts）：剪贴板有图时存临时 PNG，
         // 以 @image: 引用插入输入框，发送链与 REPL 共用同一套多模态解析。
         match read_clipboard_image() {
             Ok(Some(png)) => {
+                cleanup_stale_clipboard_images();
                 let path = std::env::temp_dir()
                     .join(format!("sinocode-clipboard-{}.png", uuid::Uuid::new_v4()));
                 if let Err(e) = std::fs::write(&path, &png) {
                     self.set_status_flash(format!("保存剪贴板图片失败：{e}"));
                     return;
                 }
-                self.handle_paste(format!("@image:{} ", path.display()));
+                let reference = crate::repl::ReplSession::format_image_reference(&path);
+                self.handle_paste(format!("{reference} "));
                 self.set_status_flash("已粘贴剪贴板图片（@image: 引用，发送时随消息附带）");
                 return;
             }
             Ok(None) => {}
             Err(e) => tracing::debug!("读取剪贴板图片失败，回退文本粘贴: {e}"),
+        }
+        // 其次：剪贴板是文件列表（资源管理器「复制」图片文件）→ 直接生成 @image: 引用
+        let image_files = read_clipboard_image_files();
+        if !image_files.is_empty() {
+            let refs: Vec<String> = image_files
+                .iter()
+                .map(|p| crate::repl::ReplSession::format_image_reference(p))
+                .collect();
+            self.handle_paste(format!("{} ", refs.join(" ")));
+            self.set_status_flash(format!(
+                "已粘贴 {} 张图片文件（@image: 引用，发送时随消息附带）",
+                image_files.len()
+            ));
+            return;
         }
         match read_clipboard() {
             Ok(text) if !text.is_empty() => self.handle_paste(text),
@@ -5664,6 +5691,17 @@ impl App {
     fn handle_normal_mode(&mut self, key: KeyEvent, _tx: &mpsc::UnboundedSender<AppEvent>) -> bool {
         use keymap::TuiAction;
 
+        // Ctrl+V / Shift+Insert：普通模式也支持粘贴（含剪贴板图片）。
+        // 自动切回编辑态再走与编辑态同一条入口，避免停在导航模式按粘贴毫无反应。
+        if (key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL))
+            || (key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            self.input_mode = InputMode::Editing;
+            self.invalidate_completion();
+            self.paste_from_clipboard();
+            return true;
+        }
+
         // 聚焦中的卡片先接管按键：Esc 是取消聚焦而不是退出（未聚焦时 Esc 仍退出），
         // Enter/Space 切展开而不是进编辑模式。Esc 是语义锚不可配置；
         // 展开键走键位表（ToggleCardExpand 与 EnterEdit 共享 enter 是
@@ -6911,6 +6949,21 @@ impl App {
                 self.compaction_inflight = false;
                 self.compaction_notices.push(text);
             }
+            AppEvent::CompactionNoticeAuto => {
+                // 自动压缩：撤掉在途状态行；core 已在权威历史末尾写入提示消息
+                // （随 MessagesSynced 落盘），本地先补同一条让压缩时点立即可见。
+                // 轮末整段替换后与 core 历史一致，不重复。
+                self.compaction_inflight = false;
+                if !self
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.is_compaction_notice())
+                {
+                    self.messages.push(ChatMessage::compaction_notice());
+                }
+                self.sig_memo.borrow_mut().valid = false;
+                self.follow_to_bottom();
+            }
             AppEvent::CommandNotice(text) => {
                 // 压缩进度是**在途状态**，不是完成通知：core 在压缩开始时发
                 // `Warning("正在压缩上下文...")`，旧实现把它当系统通知落进对话区，
@@ -8022,21 +8075,6 @@ fn resume_terminal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 复制文本到系统剪贴板（OSC52）
-///
-/// 不依赖外部 `clip`/`pbcopy`：写 `ESC ] 52 ; c ; <base64> BEL`，Windows
-/// Terminal / iTerm2 / kitty 等现代终端直接把 base64 解进系统剪贴板，SSH 会话
-/// 也能透传（剪贴板在**本地**端，正是所求）。不支持的终端忽略序列，无副作用。
-fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
-    use base64::Engine;
-    use std::io::Write;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
-    let mut out = io::stdout();
-    write!(out, "\x1b]52;c;{}\x07", b64)?;
-    out.flush()?;
-    Ok(())
-}
-
 // =============================================================================
 // 终端程序状态（OSC 9;4 任务栏进度 + OSC 7501 Ghostty/WezTerm 标签状态）
 // =============================================================================
@@ -8087,167 +8125,6 @@ fn emit_program_status(status: AppStatus, last: Option<&'static str>) -> Option<
 /// 退出/挂起前清空进度与标签状态（与 OSC 序列对称，必须写）
 fn clear_program_status() {
     emit_osc("\x1b]9;4;0;0\x07", "\x1b]7501;state=idle\x1b\\");
-}
-
-/// 读取系统剪贴板（Ctrl+V / Shift+Insert）
-///
-/// 与 [`copy_to_clipboard`] 的 OSC52 对称：读的是**本地**终端所在机器的剪贴板。
-/// SSH 会话下 OSC52 写的是客户端剪贴板、这里读的是远端剪贴板，两者不互通——
-/// 这是终端协议的限制，不在此处兜底。
-#[cfg(windows)]
-fn read_clipboard() -> anyhow::Result<String> {
-    // 必须走 `get_clipboard_string`：它先 `OpenClipboard`（带重试）再读。
-    // 直接调 `formats::Unicode.read_clipboard` 只做 `GetClipboardData`，
-    // 不先打开剪贴板 → 必然返回 1418「线程没有打开的剪贴板」。
-    // 会话实证：WezTerm 把 Ctrl+V 原样送给应用（pwsh 由终端自己处理），
-    // 旧实现因此只报错、贴不进来。
-    clipboard_win::get_clipboard_string().map_err(|e| anyhow::anyhow!("{e:?}"))
-}
-
-#[cfg(not(windows))]
-fn read_clipboard() -> anyhow::Result<String> {
-    // 依次尝试平台常见的剪贴板读取命令（首个成功即返回）
-    let candidates: &[(&str, &[&str])] = &[
-        ("pbpaste", &[]),
-        ("wl-paste", &["--no-newline"]),
-        ("xclip", &["-selection", "clipboard", "-o"]),
-        ("xsel", &["--clipboard", "--output"]),
-    ];
-    let mut last_err = String::new();
-    for (cmd, args) in candidates {
-        match std::process::Command::new(cmd).args(*args).output() {
-            Ok(out) if out.status.success() => {
-                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
-            Ok(out) => last_err = format!("{cmd} 退出码 {:?}", out.status.code()),
-            Err(e) => last_err = format!("{cmd}: {e}"),
-        }
-    }
-    Err(anyhow::anyhow!("没有可用的剪贴板读取工具（{last_err}）"))
-}
-
-/// 读取系统剪贴板里的图片，转成 PNG 字节（Ctrl+V 图片粘贴，对标 Pi）。
-///
-/// 返回 `Ok(None)` = 剪贴板没有图片（正常情况，回退文本粘贴）；
-/// `Err` = 有图但读取/转码失败（调用方记日志后同样回退文本）。
-#[cfg(windows)]
-fn read_clipboard_image() -> anyhow::Result<Option<Vec<u8>>> {
-    use clipboard_win::{formats, raw};
-    // 与 get_clipboard_string 同款带重试打开：其它进程短暂持有剪贴板时
-    // 直接 open 会失败（截图工具/浏览器复制瞬间尤其常见）。
-    let _clip = clipboard_win::Clipboard::new_attempts(10)
-        .map_err(|e| anyhow::anyhow!("打开剪贴板失败：{e:?}"))?;
-    // 注册格式 "PNG"（浏览器复制图片时提供）优先：无需转码。
-    if let Some(png_format) = raw::register_format("PNG") {
-        if raw::is_format_avail(png_format.get()) {
-            let mut data = Vec::new();
-            raw::get_vec(png_format.get(), &mut data)
-                .map_err(|e| anyhow::anyhow!("读取剪贴板 PNG 失败：{e:?}"))?;
-            if !data.is_empty() {
-                return Ok(Some(data));
-            }
-        }
-    }
-    // 截图/画图复制走 CF_DIBV5 / CF_DIB：BITMAPINFOHEADER + 像素，
-    // 补上 14 字节 BMP 文件头即是完整 BMP，交给 image crate 解码转 PNG。
-    for format in [formats::CF_DIBV5, formats::CF_DIB] {
-        if !raw::is_format_avail(format) {
-            continue;
-        }
-        let mut dib = Vec::new();
-        raw::get_vec(format, &mut dib).map_err(|e| anyhow::anyhow!("读取剪贴板位图失败：{e:?}"))?;
-        let Some(bmp) = dib_to_bmp(&dib) else {
-            continue;
-        };
-        let img = image::load_from_memory(&bmp)
-            .map_err(|e| anyhow::anyhow!("解码剪贴板位图失败：{e}"))?;
-        let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(|e| anyhow::anyhow!("编码剪贴板图片失败：{e}"))?;
-        return Ok(Some(png));
-    }
-    Ok(None)
-}
-
-/// CF_DIB(V5) 裸字节 → 完整 BMP 文件（补 BITMAPFILEHEADER）。
-///
-/// 像素偏移必须按头算：BITMAPINFOHEADER(40) 后可能有调色板；
-/// BI_BITFIELDS(3)/BI_ALPHABITFIELDS(6) 时 40 字节头后还跟着 3/4 个
-/// u32 掩码（截图工具常见的 32 位 top-down DIB 即此形态）。
-/// 偏移算错会把掩码/调色板当像素，解出整幅花屏。
-#[cfg(windows)]
-fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 12 {
-        return None;
-    }
-    let read_u32 = |at: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?))
-    };
-    let read_u16 = |at: usize| -> Option<u16> {
-        Some(u16::from_le_bytes(dib.get(at..at + 2)?.try_into().ok()?))
-    };
-    let header_size = read_u32(0)? as usize;
-    let pixel_offset = if header_size == 12 {
-        // BITMAPCOREHEADER：调色板项 3 字节（RGBTRIPLE）
-        let bits = read_u16(10)?;
-        let colors = if bits <= 8 { 1usize << bits } else { 0 };
-        header_size + colors * 3
-    } else {
-        if header_size < 40 || header_size > dib.len() || dib.len() < 40 {
-            return None;
-        }
-        let bits = read_u16(14)?;
-        let compression = read_u32(16)?;
-        let mut colors = read_u32(32)? as usize;
-        if colors == 0 && bits <= 8 {
-            colors = 1usize << bits;
-        }
-        let mut offset = header_size + colors * 4;
-        if header_size == 40 && compression == 3 {
-            offset += 3 * 4;
-        }
-        if header_size == 40 && compression == 6 {
-            offset += 4 * 4;
-        }
-        offset
-    };
-    if pixel_offset > dib.len() {
-        return None;
-    }
-    let file_size = 14usize.checked_add(dib.len())?;
-    if file_size > u32::MAX as usize {
-        return None;
-    }
-    let mut bmp = Vec::with_capacity(file_size);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
-    bmp.extend_from_slice(&[0u8; 4]);
-    bmp.extend_from_slice(&((14 + pixel_offset) as u32).to_le_bytes());
-    bmp.extend_from_slice(dib);
-    Some(bmp)
-}
-
-#[cfg(not(windows))]
-fn read_clipboard_image() -> anyhow::Result<Option<Vec<u8>>> {
-    // Wayland 优先（wl-paste 能列出类型，空剪贴板不会串到 X11 的旧内容），
-    // 其次 X11 的 xclip；macOS 的 pbpaste 不支持图片，交由文本分支处理。
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-paste", &["--type", "image/png", "--no-newline"]),
-        (
-            "xclip",
-            &["-selection", "clipboard", "-t", "image/png", "-o"],
-        ),
-    ];
-    for (cmd, args) in candidates {
-        match std::process::Command::new(cmd).args(*args).output() {
-            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                return Ok(Some(out.stdout));
-            }
-            Ok(_) => {}
-            Err(_) => {}
-        }
-    }
-    Ok(None)
 }
 
 /// 把偏移收到字符边界上（不越界、不 panic）

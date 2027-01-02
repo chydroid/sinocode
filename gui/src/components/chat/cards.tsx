@@ -185,7 +185,7 @@ export const CompactionSummaryCard = memo(function CompactionSummaryCard({
     role === "user" ? "你" : role === "assistant" ? "助手" : `[工具结果]`;
 
   // v1.0.479：视觉改为聊天流中的「一行分隔提示」，去掉原先的卡片外框
-  // （背景/边框/圆角），用两侧横线与居中文字呈现「—— 上下文已自动压缩 ——」。
+  // （背景/边框/圆角），用两侧横线与居中文字呈现「—— 会话上下文已自动压缩。 ——」。
   // 整行仍是 button（热区不缩小），展开/收起详情交互保持不变；
   // 线条与文字颜色全部走主题 CSS 变量，浅色/深色主题自动适配。
   return (

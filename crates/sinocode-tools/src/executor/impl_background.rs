@@ -94,6 +94,18 @@ impl ToolExecutor {
             return Err(ToolError::RequiresApproval(reason));
         }
 
+        // 2027-01-02 审计：OS 沙箱启用时 timeout_to_background 路径直接 spawn，
+        // 不经过 execute_in_sandbox → 绕过隔离。显式拒绝并给可行动提示。
+        if let Some(cfg) = &self.context.os_sandbox_config {
+            if cfg.enabled {
+                return Ok(ToolExecutionResult::failure(
+                    "run_command",
+                    "OS 沙箱启用时暂不支持 timeout_to_background（后台进程无法套用沙箱隔离）。\
+                     请去掉 timeout_to_background 以前台方式执行，或关闭 os_sandbox 后重试。",
+                ));
+            }
+        }
+
         let cwd = match get_optional_string_arg(args, "cwd") {
             Some(p) => match resolve_path(p, &self.context) {
                 Ok(path) => path,

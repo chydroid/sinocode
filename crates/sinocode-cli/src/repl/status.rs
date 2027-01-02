@@ -162,7 +162,13 @@ impl ReplSession {
             }
             Err(_) => {
                 // 降级：使用简单统计摘要
-                let user_count = self.messages.iter().filter(|m| m.role == "user").count();
+                let user_count = self
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.role == "user" && !sinocode_core::agent::is_agent_injected_user_message(m)
+                    })
+                    .count();
                 let assistant_count = self
                     .messages
                     .iter()
@@ -181,7 +187,9 @@ impl ReplSession {
                 let topics: Vec<String> = self
                     .messages
                     .iter()
-                    .filter(|m| m.role == "user")
+                    .filter(|m| {
+                        m.role == "user" && !sinocode_core::agent::is_agent_injected_user_message(m)
+                    })
                     .take(3)
                     .map(|m| m.content.as_text().chars().take(80).collect::<String>())
                     .collect();

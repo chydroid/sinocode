@@ -4761,6 +4761,74 @@ async fn test_step_compact_emits_visible_progress_notice() {
     );
 }
 
+/// 自动压缩必须在权威历史末尾留一条可见提示消息「会话上下文已自动压缩。」，
+/// 事件带 `manual=false`；手动 `/compact` 不写这条「自动」提示（事件 `manual=true`）。
+#[tokio::test]
+async fn test_auto_compaction_inserts_visible_notice_message() {
+    let mut agent = create_test_agent(MockProvider::new());
+    agent.set_session_id("compact-notice-message");
+    agent.transition_to(AgentState::Compacting, None);
+    for text in ["第一个问题", "第一个回答", "第二个问题", "第二个回答"] {
+        agent.messages.push(ChatMessage::user(text));
+    }
+
+    agent.step_compact().await.expect("自动压缩应干净返回");
+
+    let notice = agent.messages.last().expect("压缩后仍有历史");
+    assert!(
+        notice.is_compaction_notice(),
+        "自动压缩后权威历史末尾应留下提示消息: {:?}",
+        notice.content.as_text()
+    );
+    assert_eq!(
+        notice.content.as_text(),
+        "会话上下文已自动压缩。",
+        "提示文案须与三端约定一致"
+    );
+    let mut manual_flag = None;
+    if let Some(rx) = agent.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::CompactionPerformed { manual, .. } = event {
+                manual_flag = Some(manual);
+            }
+        }
+    }
+    assert_eq!(
+        manual_flag,
+        Some(false),
+        "自动压缩的 CompactionPerformed 必须带 manual=false"
+    );
+
+    // 手动 `/compact`：事件 manual=true，历史里不写「自动」提示
+    let mut manual = create_test_agent(MockProvider::new());
+    manual.set_session_id("compact-notice-message-manual");
+    manual.transition_to(AgentState::Compacting, None);
+    for text in ["第一个问题", "第一个回答", "第二个问题", "第二个回答"] {
+        manual.messages.push(ChatMessage::user(text));
+    }
+    manual
+        .step_compact_with("")
+        .await
+        .expect("手动压缩应干净返回");
+    assert!(
+        manual.messages.iter().all(|m| !m.is_compaction_notice()),
+        "手动压缩不应写入「自动压缩」提示"
+    );
+    let mut manual_flag = None;
+    if let Some(rx) = manual.event_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            if let AgentStreamEvent::CompactionPerformed { manual, .. } = event {
+                manual_flag = Some(manual);
+            }
+        }
+    }
+    assert_eq!(
+        manual_flag,
+        Some(true),
+        "手动压缩的 CompactionPerformed 必须带 manual=true"
+    );
+}
+
 /// P0-1：FinishTurn 钩子未设置 HookManager 时应静默无副作用
 #[tokio::test]
 async fn test_p01_finish_turn_no_hook_manager() {

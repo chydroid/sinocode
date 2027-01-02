@@ -60,6 +60,8 @@ export interface AgentStreamEvent extends BaseAgentStreamEvent {
     | "done";
   /** 压缩事件的 LLM 摘要正文（若后端提供），供 ChatPanel 独立展示压缩进度 */
   summary?: string;
+  /** 压缩事件是否手动触发（`/compact`）；缺省/false 为自动压缩 */
+  manual?: boolean;
   /** 压缩时被移除的原始消息快照（懒加载"查看被压缩的原始消息"用） */
   source?: Array<{ role: string; content: string }>;
   /** 用户消息附带的多模态图像（media_type + base64 data），用于聊天 UI 缩略图展示 */
@@ -275,6 +277,7 @@ export function useAgent() {
           line: agentEvent.data?.line,
           messages_before: agentEvent.data?.messages_before,
           messages_after: agentEvent.data?.messages_after,
+          manual: agentEvent.data?.manual,
           current: agentEvent.data?.current,
           max: agentEvent.data?.max,
           steps: agentEvent.data?.steps,

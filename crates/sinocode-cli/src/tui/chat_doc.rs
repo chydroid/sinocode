@@ -108,6 +108,26 @@ pub(super) fn display_message_count_in(messages: &[ChatMessage]) -> usize {
         .count()
 }
 
+/// 压缩提示行：暗色斜体，前后留空行；不占展示下标、不挂卡片。
+///
+/// 自动压缩提示消息（`ChatMessage::compaction_notice`）与手动压缩提示
+/// （`App.compaction_notices`）共用同一外观。
+fn push_compaction_notice_rows(lines: &mut Vec<CachedRow>, theme: &Theme, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !lines.is_empty() {
+        lines.push(CachedRow::empty());
+    }
+    lines.push(CachedRow::styled(
+        Style::default()
+            .fg(theme.muted)
+            .add_modifier(Modifier::ITALIC),
+        format!("  {text}"),
+    ));
+}
+
 /// 构建归档段的文档（只有压缩时才会变；流式 token 不重建这一段）
 pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
     let mut lines: Vec<CachedRow> = Vec::new();
@@ -117,6 +137,12 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
 
     let mut display_idx = 0usize;
     for msg in &app.archived_messages {
+        // 自动压缩提示（core 写入权威历史的留痕）：渲染成暗色系统行，
+        // 不占展示下标（与 compaction_notices 同口径）。
+        if msg.is_compaction_notice() {
+            push_compaction_notice_rows(&mut lines, &app.theme, &msg.content.as_text());
+            continue;
+        }
         if msg.role != "user" && msg.role != "assistant" {
             continue;
         }
@@ -165,15 +191,7 @@ pub(super) fn build_archived(app: &App, width: usize) -> ChatDocument {
     // 上下文压缩提示：排在归档旧消息之后、实时消息之前（压缩发生的时点）。
     // 只渲染成暗色系统行，不带卡片/用户下标——不影响实时段 msg_index_base。
     for notice in &app.compaction_notices {
-        if !lines.is_empty() {
-            lines.push(CachedRow::empty());
-        }
-        lines.push(CachedRow::styled(
-            Style::default()
-                .fg(app.theme.muted)
-                .add_modifier(Modifier::ITALIC),
-            format!("  {notice}"),
-        ));
+        push_compaction_notice_rows(&mut lines, &app.theme, notice);
     }
     finish_document(lines, card_rows, prompt_rows, thinking_rows, width)
 }
@@ -201,6 +219,11 @@ pub(super) fn build_live_history(app: &App, width: usize, msg_index_base: usize)
     // 还没到位的留给 `build_live_tail` 兜底。
     let mut echoes = app.interjections.iter().peekable();
     for msg in &app.messages {
+        // 自动压缩提示：暗色系统行，不占展示下标（权威历史里真实存在，/resume 后仍在）
+        if msg.is_compaction_notice() {
+            push_compaction_notice_rows(&mut lines, &app.theme, &msg.content.as_text());
+            continue;
+        }
         if msg.role != "user" && msg.role != "assistant" {
             continue;
         }
@@ -725,6 +748,18 @@ fn push_message_rows(
             let body = msg.content.as_text_cow();
             for text_line in textutil::strip_ansi(&body).lines() {
                 lines.extend(user_body_rows(text_line, w, user));
+            }
+            // 多模态用户消息：图片块不在 as_text 里，补一行附件提示，避免用户
+            // 以为图片没随消息发出（TUI Ctrl+V 剪贴板图片 / @image: 引用发送后可见）。
+            let image_count = match &msg.content {
+                sinocode_models::types::MessageContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter(|b| matches!(b, sinocode_models::types::ContentBlock::Image { .. }))
+                    .count(),
+                _ => 0,
+            };
+            if image_count > 0 {
+                lines.extend(user_body_rows(&format!("🖼 图片 ×{image_count}"), w, user));
             }
             lines.push(CachedRow::styled(user, user_rule(w)));
             lines.push(CachedRow::empty()); // 空行分隔

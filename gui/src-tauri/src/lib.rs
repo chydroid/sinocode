@@ -1915,6 +1915,7 @@ mod agent_event_data_tests {
                     content: "原始消息".to_string(),
                 }],
                 archived: Vec::new(),
+                manual: false,
             },
             AgentStreamEvent::IterationProgress {
                 current: 3,
@@ -2012,6 +2013,7 @@ mod agent_event_data_tests {
                 content: "被压缩的原文".to_string(),
             }],
             archived: Vec::new(),
+            manual: false,
         };
         let flat = agent_stream_event_json(&event);
         assert_eq!(

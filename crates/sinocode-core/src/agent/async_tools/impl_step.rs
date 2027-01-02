@@ -541,6 +541,24 @@ impl AgentLoop {
                                         .await;
                                     }
                                 }
+                            } else if !self.state.agent_mode.is_tool_allowed(&tc.function.name) {
+                                // 2027-01-02 审计：AgentMode 白名单此前只在子代理
+                                // process_tool_calls 路径检查，Review/Compose/Debug
+                                // 在主循环并发路径失效。与 tool_execution.rs 同一判定。
+                                let reason = format!(
+                                    "当前模式 {} 不允许执行工具 '{}'（仅允许只读操作）",
+                                    self.state.agent_mode, tc.function.name
+                                );
+                                warn!("{}", reason);
+                                self.messages
+                                    .push(ChatMessage::tool_result(&tc.id, &reason));
+                                self.emit_tool_finished_failed(
+                                    &tc.id,
+                                    &tc.function.name,
+                                    reason,
+                                    true,
+                                )
+                                .await;
                             } else {
                                 // I4：同轮只读工具重复调用阻断（并发路径，跨层 + 同批去重）。
                                 // 同一推理轮内，同一只读工具以相同参数【已成功执行过】（跨层）
@@ -820,6 +838,21 @@ impl AgentLoop {
                                 .await;
                         }
                     }
+                    continue;
+                }
+
+                // 2027-01-02 审计：AgentMode 工具白名单（与子代理 process_tool_calls
+                // 同一判定；此前主循环串行路径缺检查）。
+                if !self.state.agent_mode.is_tool_allowed(&tool_name) {
+                    let reason = format!(
+                        "当前模式 {} 不允许执行工具 '{}'（仅允许只读操作）",
+                        self.state.agent_mode, tool_name
+                    );
+                    warn!("{}", reason);
+                    self.messages
+                        .push(ChatMessage::tool_result(&call_id, &reason));
+                    self.emit_tool_finished_failed(&call_id, &tool_name, reason, true)
+                        .await;
                     continue;
                 }
 
@@ -2075,11 +2108,16 @@ impl AgentLoop {
     /// 手动压缩（/compact）也可通过 `directives` 传入用户自定义压缩指令，
     /// 自动压缩路径传空字符串。
     pub async fn step_compact(&mut self) -> CoreResult<()> {
-        self.step_compact_with("").await
+        self.step_compact_inner("", false).await
     }
 
-    /// 执行上下文压缩，`directives` 为可选的用户自定义压缩指令（自动压缩传入空字符串）。
+    /// 执行上下文压缩，`directives` 为可选的用户自定义压缩指令（手动 `/compact` 路径）。
     pub(crate) async fn step_compact_with(&mut self, directives: &str) -> CoreResult<()> {
+        self.step_compact_inner(directives, true).await
+    }
+
+    /// 压缩实现。`manual = true` 表示用户手动 `/compact`；`false` 为自动压缩。
+    async fn step_compact_inner(&mut self, directives: &str, manual: bool) -> CoreResult<()> {
         trace!("步骤: 压缩上下文");
 
         // 压缩前的权威历史快照：常规摘要路径递归调用 auto_compact 时也会
@@ -2203,6 +2241,27 @@ impl AgentLoop {
             // 引擎注入的压缩续行提示（user_injected：进 prompt 但不渲染成用户气泡）
             self.messages
                 .push(ChatMessage::user_injected(forced_continue_msg));
+            // 自动压缩：权威历史末尾留一条可见提示（三端聊天记录可见，随会话持久化；
+            // 发送给模型时由 ChatRequest::new 剔除，不改变请求字节）
+            if !manual {
+                self.messages.push(ChatMessage::compaction_notice());
+            }
+            // 强制截断同样是一次压缩：照常通知前端（否则 TUI/REPL/GUI 实时无感知）
+            let archived = crate::agent::CompactionArchivedMsg::removed_between(
+                &messages_before_compaction,
+                &self.messages,
+            );
+            let _ = self
+                .event_tx
+                .send(AgentStreamEvent::CompactionPerformed {
+                    messages_before: messages_before_compaction.len(),
+                    messages_after: self.messages.len(),
+                    summary: self.context.compacted_summary.clone(),
+                    source: Vec::new(),
+                    archived,
+                    manual,
+                })
+                .await;
             self.state.compaction_tolerance_remaining = if already_concluded { 0 } else { 1 };
             self.stop_reminder_injected = false;
 
@@ -2530,6 +2589,7 @@ impl AgentLoop {
                 summary: self.context.compacted_summary.clone(),
                 source: source_msgs,
                 archived,
+                manual,
             })
             .await;
 
@@ -2590,6 +2650,11 @@ impl AgentLoop {
         // 用户实际报告的「压缩后『原始用户任务目标』被渲染成用户输入」即此处泄漏）。
         self.messages
             .push(ChatMessage::user_injected(forced_continue_msg));
+        // 自动压缩：权威历史末尾留一条可见提示（三端聊天记录可见，随会话持久化；
+        // 发送给模型时由 ChatRequest::new 剔除，不改变请求字节）
+        if !manual {
+            self.messages.push(ChatMessage::compaction_notice());
+        }
 
         // R21-FIX-003: 压缩后增加 3 次"额外容忍次数"——在此期间 should_continue 的
         // stop_reminder 检查被豁免，给 LLM 足够机会回忆起挂起任务并继续工作。

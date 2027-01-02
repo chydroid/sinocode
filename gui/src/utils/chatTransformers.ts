@@ -251,12 +251,15 @@ export function clearCompactionProgress(items: ChatDisplayItem[]): void {
 function pushCompactionItem(items: ChatDisplayItem[], event: AgentStreamEvent): void {
   const summary = event.summary?.trim() || event.content?.trim() || "";
   const parsed = summary ? parseCompactionSummary(summary) : null;
+  const manual = event.manual === true;
   // 压缩已完成后，移除压缩开始时的临时「正在压缩上下文...」提示，
   // 该提示仅在压缩进行中展示，压缩摘要卡片出现后不再有意义。
   clearCompactionProgress(items);
   items.push({
     type: "compaction_summary",
-    header: "上下文已自动压缩",
+    // 自动压缩提示文案与 TUI/REPL 统一为「会话上下文已自动压缩。」；
+    // 手动 `/compact` 不写「自动」。
+    header: manual ? "上下文已压缩" : "会话上下文已自动压缩。",
     body: parsed?.body || summary || "（无可用的压缩摘要）",
     readFiles: parsed?.readFiles ?? [],
     modifiedFiles: parsed?.modifiedFiles ?? [],
@@ -584,6 +587,11 @@ export function displayItemsFromMessages(
     .filter((m) => m.content.trim().length > 0)
     .map((m): ChatDisplayItem => {
       const messageId = m.id ?? undefined;
+      // 自动压缩留痕（core 写入权威历史的提示消息）：渲染成一行系统提示，
+      // 不渲染成用户气泡（无事件流的会话打开时也能看到压缩痕迹）。
+      if (m.name === "compaction-notice") {
+        return { type: "system", content: m.content };
+      }
       if (m.role === "user") return { type: "user", content: m.content, timestamp: m.timestamp, messageId };
       if (m.role === "assistant") return { type: "assistant", content: m.content, timestamp: m.timestamp, messageId };
       return { type: "system", content: stripAnsiEscapes(m.content) };
@@ -670,6 +678,7 @@ export function backfillOriginalTimestamps(
   const userMsgs = (messages || []).filter(
     (m) =>
       m.role === "user" &&
+      m.name !== "compaction-notice" &&
       !isAgentInjectedMessage(m) &&
       m.content.trim().length > 0 &&
       Boolean(m.timestamp)
@@ -1183,6 +1192,26 @@ export function rebuildDisplayItemsFromEvents(
           // 仅当有残留 token 且 InferenceComplete 是中断总结时才保留 token 累积
           const keepPending = hasPending && isInterruptSummary && !pendingIsInterrupt;
           if (!keepPending) {
+            // 流式正文已因中途事件提前 flush 成上一条 assistant：用权威正文就地
+            // 合并回该条（保留已累积的思考），避免同一轮正文重复渲染。
+            const mergeIdx = hasPending
+              ? -1
+              : findStreamFlushAssistantIdx(items, content);
+            if (mergeIdx >= 0) {
+              const last = items[mergeIdx] as Extract<ChatDisplayItem, { type: "assistant" }>;
+              const pendingReasoningStr = pendingReasoning.join("");
+              const mergedReasoning = `${last.reasoning ?? ""}${pendingReasoningStr}`;
+              items[mergeIdx] = {
+                ...last,
+                content,
+                ...(mergedReasoning.trim().length > 0 ? { reasoning: mergedReasoning } : {}),
+                timestamp: pendingAssistantTs ?? last.timestamp,
+              };
+              if (sawToolCall) summaryAssistantIdx = mergeIdx;
+              pendingAssistantTs = undefined;
+              currentBuilder = null;
+              break;
+            }
             currentBuilder = {
               contentParts: [content],
               reasoningParts: pendingReasoning,
@@ -1196,7 +1225,6 @@ export function rebuildDisplayItemsFromEvents(
       }
       // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
       case "command_output":
-      case "state_changed":
       case "plan_generated":
       case "plan_approved":
       case "plan_rejected":
@@ -1323,7 +1351,12 @@ export function rebuildDisplayItemsFromEvents(
 
   // 确保 task_summary 始终在末尾
   const items2 = items.filter((item) => {
-    if (item.type === "user" || item.type === "system" || item.type === "error" || item.type === "warning") {
+    if (item.type === "user") {
+      // 用户消息只要正文非空（如 "?" / "1"）或带图片就必须保留：既保证重开会话后
+      // 消息不凭空消失，也保证它作为跨轮合并的边界项（见 findStreamFlushAssistantIdx）。
+      return item.content.trim().length >= 1 || (item.images?.length ?? 0) > 0;
+    }
+    if (item.type === "system" || item.type === "error" || item.type === "warning") {
       return item.content.trim().length >= 2;
     }
     if (item.type === "assistant") {
@@ -1398,6 +1431,38 @@ export function flushStreamingToItem(
     : { type: "assistant", content, timestamp };
 }
 
+/// 本轮流式正文是否已被提前 flush 成上一条 assistant（内容是权威正文的前缀/全等）。
+///
+/// 背景：core 在 `Token` 流结束与 `InferenceComplete` 之间会发
+/// `StateChanged(Inferring → Deciding)`（以及推理中途的 warning）。旧实现
+/// 在这些「无展示项」事件上调用 flushStreaming/flushAssistant，把累积正文
+/// 提前落成一条 assistant；随后 `inference_complete` 携带完整正文再推一条
+/// → 同一段非思考正文渲染两遍（GUI 实测截图 08:35 两份同文气泡）。
+/// 命中时把权威完整正文就地合并回上一条，不再新增第二条。
+function isStreamFlushOf(prevContent: string, fullContent: string): boolean {
+  const prev = (prevContent || "").trim();
+  const full = (fullContent || "").trim();
+  if (!prev || !full) return false;
+  return full === prev || full.startsWith(prev);
+}
+
+/// 找到「本轮流式正文被提前 flush 出来的那条 assistant」下标（可跨 warning/system
+/// 这类无正文项），找不到返回 -1。一旦中间出现新的对话/工具项就视为不是同一轮。
+function findStreamFlushAssistantIdx(
+  items: ChatDisplayItem[],
+  fullContent: string
+): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.type === "assistant") {
+      return isStreamFlushOf(it.content, fullContent) ? i : -1;
+    }
+    if (it.type === "warning" || it.type === "system") continue;
+    return -1;
+  }
+  return -1;
+}
+
 /// 增量追加事件到 displayItems（避免全量 rebuild 的 O(n²)）
 /// fallbackStats：session_stats 事件缺失时，由 done 事件兜底构造统计行（数据来自 useAgent 状态）
 export function appendEvents(
@@ -1449,7 +1514,7 @@ export function appendEvents(
     switch (event.type) {
       case "user":
         flushStreaming();
-        if ((event.content || "").trim().length >= 2) {
+        if ((event.content || "").trim().length >= 1 || (event.images?.length ?? 0) > 0) {
           // R-插话-004：插话已由前端乐观渲染为无 timestamp 的 user 气泡；
           // 注入点 emit 的 User 事件是"回执"，应就地回填时间戳合并为一条，
           // 而非新增气泡。判定：存在无 timestamp 且正文一致的 user 项即合并
@@ -1887,8 +1952,11 @@ export function appendEvents(
         }
         break;
       // 以下事件类型不产生显示项（避免与 token/thinking 流式内容重复）
+      // 注意：`state_changed` 是纯阶段信号（core 在 Token 流结束与
+      // InferenceComplete 之间必发 Inferring→Deciding），**不能 flush**——
+      // 否则把同一轮正文提前落成一条 assistant，随后 inference_complete
+      // 又推一条，正文重复渲染两遍（见 isStreamFlushOf）。
       case "command_output":
-      case "state_changed":
       case "plan_generated":
       case "plan_approved":
       case "plan_rejected":
@@ -1930,6 +1998,25 @@ export function appendEvents(
           const pendingIsInterrupt = pendingBody.trimStart().startsWith("<interrupt-start>");
           const keepPending = hasPending && isInterruptSummary && !pendingIsInterrupt;
           if (!keepPending) {
+            // 流式正文已因中途事件（warning 等）提前 flush 成上一条 assistant：
+            // 把权威完整正文就地合并回该条，不新增第二条（防同轮正文重复渲染）。
+            const mergeIdx = hasPending
+              ? -1
+              : findStreamFlushAssistantIdx(newItems, content);
+            const pendingReasoning = currentBuilder.reasoningParts.join("");
+            if (mergeIdx >= 0) {
+              const last = newItems[mergeIdx] as Extract<ChatDisplayItem, { type: "assistant" }>;
+              const mergedReasoning = `${last.reasoning ?? ""}${pendingReasoning}`;
+              newItems[mergeIdx] = {
+                ...last,
+                content,
+                ...(mergedReasoning.trim().length > 0 ? { reasoning: mergedReasoning } : {}),
+                // 与 rebuildDisplayItemsFromEvents 同口径：合并后用权威事件时间戳
+                timestamp: event.created_at ?? last.timestamp,
+              };
+              currentBuilder = null;
+              break;
+            }
             if (sawToolCall) currentBuilder.likelySummary = true;
             currentBuilder.contentParts = [content];
           }

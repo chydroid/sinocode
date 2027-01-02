@@ -1741,4 +1741,49 @@ mod tests {
         // 两个标记都应从正文移除
         assert!(!text.contains("@image:"), "{}", text);
     }
+
+    #[test]
+    fn extract_image_references_handles_adjacent_text_and_punctuation() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("shot.png"), b"fake-png-bytes").unwrap();
+
+        // 中文正文后直接粘贴（无空格）也能识别；标记后的中文标点保留在正文
+        let msg = "看看这张图@image:shot.png，然后说结论".to_string();
+        let (text, images, errors) = ReplSession::extract_image_references(&msg, tmp.path());
+        assert!(errors.is_empty(), "不应有错误: {:?}", errors);
+        assert_eq!(images.len(), 1);
+        assert_eq!(text, "看看这张图，然后说结论", "{text}");
+
+        // 英文标点紧跟裸路径同样不算文件名
+        let msg = "see @image:shot.png. done";
+        let (text, images, errors) = ReplSession::extract_image_references(msg, tmp.path());
+        assert!(errors.is_empty(), "不应有错误: {:?}", errors);
+        assert_eq!(images.len(), 1);
+        assert_eq!(text, "see . done", "{text}");
+    }
+
+    #[test]
+    fn extract_image_references_supports_quoted_paths_with_spaces() {
+        use base64::Engine as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("my shots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("a b.png");
+        std::fs::write(&png, b"fake-png-bytes").unwrap();
+
+        // format_image_reference 生成的引用必须能被解析回同一路径
+        let reference = ReplSession::format_image_reference(&png);
+        assert!(reference.starts_with("@image:\""), "{reference}");
+        let msg = format!("看图 {reference} 谢谢");
+        let (text, images, errors) = ReplSession::extract_image_references(&msg, tmp.path());
+        assert!(errors.is_empty(), "不应有错误: {:?}", errors);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, "image/png");
+        assert_eq!(
+            images[0].1,
+            base64::engine::general_purpose::STANDARD.encode(b"fake-png-bytes")
+        );
+        assert_eq!(text, "看图 谢谢", "{text}");
+        assert!(!text.contains("@image:"));
+    }
 }

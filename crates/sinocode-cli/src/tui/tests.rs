@@ -6028,6 +6028,77 @@ fn compaction_notice_survives_sync_and_renders() {
     );
 }
 
+/// 自动压缩：core 在权威历史末尾写入提示消息「会话上下文已自动压缩。」。
+/// TUI 事件到达时本地立即补同一条（压缩时点可见），轮末 MessagesSynced 后
+/// 不重复；提示消息不占展示下标、不登记为用户跳转点；/resume（clean 清洗）
+/// 保留它，重开后在聊天记录里仍可见。
+#[test]
+fn auto_compaction_notice_message_renders_without_shifting_index() {
+    let mut app = test_app();
+    app.messages
+        .push(sinocode_models::types::ChatMessage::user("旧问题"));
+    app.messages
+        .push(sinocode_models::types::ChatMessage::assistant("旧回答"));
+
+    app.handle_app_event(AppEvent::CompactionNoticeAuto);
+    assert!(!app.compaction_inflight, "自动压缩收口要撤掉在途状态");
+    assert!(
+        app.messages
+            .last()
+            .is_some_and(|m| m.is_compaction_notice()),
+        "本地应立即补一条自动压缩提示消息"
+    );
+    // 注入过滤口径：提示消息不是用户输入，不计入展示下标
+    assert_eq!(app.display_message_count(), 2, "提示消息不占展示下标");
+    assert!(
+        app.display_messages().all(|m| !m.is_compaction_notice()),
+        "display_messages 不得把提示消息当用户消息迭代"
+    );
+
+    let doc = super::chat_doc::build(&app, 60);
+    let text = doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("会话上下文已自动压缩。"),
+        "自动压缩提示应出现在对话区渲染行里: {text}"
+    );
+    assert_eq!(doc.prompt_rows.len(), 1, "提示行不登记为用户消息跳转点");
+
+    // 轮末权威历史替换：core 历史里带同一条提示（位置在压缩时点之后）
+    app.handle_app_event(AppEvent::MessagesSynced(vec![
+        sinocode_models::types::ChatMessage::user("旧问题"),
+        sinocode_models::types::ChatMessage::assistant("旧回答"),
+        sinocode_models::types::ChatMessage::compaction_notice(),
+        sinocode_models::types::ChatMessage::assistant("压缩后继续"),
+    ]));
+    assert_eq!(
+        app.messages
+            .iter()
+            .filter(|m| m.is_compaction_notice())
+            .count(),
+        1,
+        "MessagesSynced 替换后提示只保留权威历史里的那一条（不重复）"
+    );
+
+    // /resume 口径：clean_engine_history 必须保留提示消息（否则重开后痕迹丢失）
+    let cleaned = super::engine_adapter::clean_engine_history(&[
+        sinocode_models::types::ChatMessage::system("系统层"),
+        sinocode_models::types::ChatMessage::user("问题"),
+        sinocode_models::types::ChatMessage::compaction_notice(),
+        sinocode_models::types::ChatMessage::user_injected("<system-reminder>续行"),
+    ]);
+    assert_eq!(
+        cleaned.len(),
+        2,
+        "只保留真实用户消息与压缩提示: {cleaned:?}"
+    );
+    assert!(cleaned.iter().any(|m| m.is_compaction_notice()));
+}
+
 /// 打开期间自动安装事件：装好写入底栏「已装」并清「仅可用」；同号视为无更新
 #[test]
 fn update_installed_sets_and_guards_same_version() {
@@ -10043,4 +10114,142 @@ async fn checkpoints_command_lists_only_current_session() {
     );
     let empty = commands::format_checkpoints(&[]);
     assert!(empty.contains("本会话暂无检查点"));
+}
+
+/// 多模态用户消息在 TUI 对话区带「🖼 图片 ×N」附件提示（图片块不在 as_text 里，
+/// 不补这一行用户会以为图片没随消息发出）。
+#[test]
+fn user_message_with_images_shows_attachment_row() {
+    let mut app = test_app();
+    app.messages.push(ChatMessage::user_multimodal(
+        "看看这张图",
+        vec![("image/png".to_string(), "AAAA".to_string())],
+    ));
+    app.chat_inner = Some(Rect::new(0, 0, 80, 24));
+    app.sync_chat_cache(80);
+    let doc: String = app
+        .chat_cache
+        .doc
+        .rows
+        .iter()
+        .map(|r| r.spans.iter().map(|s| s.text.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(doc.contains("看看这张图"), "{doc}");
+    assert!(doc.contains("🖼 图片 ×1"), "应显示图片附件提示: {doc}");
+}
+
+/// Windows 剪贴板真链路：CF_DIB（截图）→ read_clipboard_image 转 PNG；
+/// CF_HDROP（资源管理器复制的图片文件）→ read_clipboard_image_files；
+/// Normal 模式 Ctrl+V 自动切回编辑态并插入 @image: 引用。
+#[cfg(windows)]
+#[test]
+fn ctrl_v_pastes_clipboard_image_and_file_list() {
+    let _serial = super::CLIPBOARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(t) => {
+                    let _ = clipboard_win::set_clipboard_string(t);
+                }
+                None => {
+                    let _ = clipboard_win::set_clipboard_string("");
+                }
+            }
+        }
+    }
+    let _restore = Restore(clipboard_win::get_clipboard_string().ok());
+
+    // 2×2 24 位 bottom-up DIB（模拟截图工具写入的 CF_DIB）
+    let mut dib = vec![0u8; 40 + 16];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+    {
+        let _clip = clipboard_win::Clipboard::new_attempts(10).expect("打开剪贴板");
+        clipboard_win::raw::set(clipboard_win::formats::CF_DIB, &dib).expect("写 CF_DIB");
+    }
+    let png = super::read_clipboard_image()
+        .expect("读取剪贴板图片")
+        .expect("应识别出 CF_DIB");
+    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "应转成 PNG");
+
+    let mut app = test_app();
+    app.input_mode = InputMode::Normal;
+    let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+    let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    assert!(app.handle_key_event(ctrl_v, &tx));
+    assert_eq!(
+        app.input_mode,
+        InputMode::Editing,
+        "Normal 态粘贴应切回编辑态"
+    );
+    assert!(
+        app.input.contains("@image:"),
+        "输入框应插入 @image: 引用: {}",
+        app.input
+    );
+    let raw = app
+        .input
+        .trim()
+        .strip_prefix("@image:")
+        .expect("引用前缀")
+        .trim_matches('"');
+    let path = std::path::PathBuf::from(raw);
+    assert!(path.exists(), "临时图片应已落盘: {}", path.display());
+    let _ = std::fs::remove_file(&path);
+
+    // CF_HDROP：资源管理器复制 png + txt，只认图片
+    let dir = tempfile::tempdir().unwrap();
+    let png_path = write_test_png(dir.path());
+    let txt_path = dir.path().join("notes.txt");
+    std::fs::write(&txt_path, b"x").unwrap();
+    {
+        use clipboard_win::Setter as _;
+        let _clip = clipboard_win::Clipboard::new_attempts(10).expect("打开剪贴板");
+        let files = vec![
+            png_path.to_string_lossy().into_owned(),
+            txt_path.to_string_lossy().into_owned(),
+        ];
+        clipboard_win::formats::FileList
+            .write_clipboard(&files)
+            .expect("写文件列表");
+    }
+    let found = super::read_clipboard_image_files();
+    assert_eq!(found, vec![png_path], "只应返回图片文件");
+}
+
+/// macOS osascript `«data PNGf<hex>»` 输出解析（纯函数，任意平台可测）。
+#[test]
+fn cleanup_stale_clipboard_images_removes_old_keeps_fresh() {
+    let dir = std::env::temp_dir();
+    let stamp = uuid::Uuid::new_v4();
+    let old = dir.join(format!("sinocode-clipboard-old-{stamp}.png"));
+    let fresh = dir.join(format!("sinocode-clipboard-fresh-{stamp}.png"));
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&fresh, b"fresh").unwrap();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+    {
+        let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        f.set_modified(old_time).unwrap();
+    }
+    super::cleanup_stale_clipboard_images();
+    assert!(!old.exists(), "超龄临时图片应被清理");
+    assert!(fresh.exists(), "未超龄临时图片不得被删");
+    let _ = std::fs::remove_file(&fresh);
+}
+
+/// macOS osascript `«data PNGf<hex>»` 输出解析（纯函数，任意平台可测）。
+#[test]
+fn parse_osascript_png_hex_decodes_hex_payload() {
+    let png = super::parse_osascript_png_hex("«data PNGf89504E47»").expect("应解出字节");
+    assert_eq!(png, vec![0x89, 0x50, 0x4E, 0x47]);
+    assert!(super::parse_osascript_png_hex("«data PNGfZZ»").is_none());
+    assert!(super::parse_osascript_png_hex("nothing here").is_none());
+    assert!(super::parse_osascript_png_hex("«data PNGf»").is_none());
 }
