@@ -1248,11 +1248,27 @@ impl SinoCodeConfig {
         Self::from_merged_value(merged)
     }
 
+    /// 读取单个作用域文件的**原始** TOML 值（默认值基底 + 文件深合并），不做任何内存迁移。
+    ///
+    /// 供 GUI 配置「写盘基线」使用：写盘基线必须是磁盘上用户自己写下的那份内容。
+    /// [`from_merged_value_inner`] 里的内存迁移（历史默认值归一、非法值修正、自动选择
+    /// 模型链规范化）注释明确写着「仅本次运行内存迁移，未改写配置文件」；若写盘基线
+    /// 改走 [`load_scope_file_without_env`]，这些迁移值会被整份写回固化进用户配置文件，
+    /// 静默改写用户显式写下的旧默认值（`max_low_output_iterations = 64` 等）。
+    pub fn scope_file_value_for_write(path: &Path) -> toml::Value {
+        let mut merged = default_config_value();
+        if path.exists() {
+            merge_file_into(&mut merged, path);
+        }
+        merged
+    }
+
     /// 读取**单个**配置文件自身（不合并其他作用域，**不应用**环境变量覆盖）
     ///
-    /// 供 GUI 配置写回使用：写盘基线必须只含用户级文件自身内容，「用户级→项目级→
-    /// 环境变量」的合并结果不得被固化进用户配置（否则退出项目/环境后值不还原）。
-    /// 文件不存在时从 `SinoCodeConfig::default()` 起步。
+    /// 供 GUI 读取用户级配置使用：只读用户级文件自身内容，「用户级→项目级→
+    /// 环境变量」的合并结果不得被当成用户自己的值。文件不存在时从
+    /// `SinoCodeConfig::default()` 起步。
+    /// 注意：本函数会应用内存迁移，写盘基线请用 [`Self::scope_file_value_for_write`]。
     pub fn load_scope_file_without_env(path: &Path) -> Self {
         let mut merged = default_config_value();
         if path.exists() {

@@ -591,6 +591,22 @@ pub(super) async fn execute_grep_fallback(
             continue;
         }
 
+        // 2027-01-02 审计：rg 不可用时逐文件读全文，必须与 read_file 对齐 512MB
+        // 内存安全上限（read_file.rs:117），否则大文件可让 search_files 回退路径 OOM。
+        const MAX_FALLBACK_READ_BYTES: u64 = 512 * 1024 * 1024;
+        match tokio::fs::metadata(&entry).await {
+            Ok(meta) if meta.len() > MAX_FALLBACK_READ_BYTES => {
+                tracing::warn!(
+                    "search_files: 跳过超大文件 '{}'（{} MB > {} MB 上限）",
+                    entry.display(),
+                    meta.len() / (1024 * 1024),
+                    MAX_FALLBACK_READ_BYTES / (1024 * 1024)
+                );
+                continue;
+            }
+            Err(_) => continue,
+            Ok(_) => {}
+        }
         // 使用 decode_output 支持多编码（UTF-8/GBK/Shift_JIS/Big5）
         let raw_bytes = match tokio::fs::read(&entry).await {
             Ok(b) => b,

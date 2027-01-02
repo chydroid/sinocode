@@ -146,8 +146,12 @@ pub(crate) fn self_protection_reason(
         .unwrap_or_default();
 
     let normalized = text.replace('\\', "/");
-    let hit = normalized.contains(&journal_name)
-        || (!journal_dir.is_empty() && normalized.contains(&journal_dir));
+    // 2027-01-02 审计：Windows 文件名大小写不敏感，旧实现按 `contains` 区分大小写
+    // 比较，模型用 `SECURITY_JOURNAL.JSONL` / `Security_Journal.Jsonl` 写证据日志即可
+    // 绕过 self-protection（Enforce 模式下是真实越权放行面）。统一转小写后比较。
+    let lower_text = normalized.to_ascii_lowercase();
+    let hit = lower_text.contains(&journal_name.to_ascii_lowercase())
+        || (!journal_dir.is_empty() && lower_text.contains(&journal_dir.to_ascii_lowercase()));
     if hit {
         Some("self-protection: 试图改动安全证据日志".to_string())
     } else {
@@ -382,6 +386,26 @@ mod tests {
             assert!(
                 self_protection_reason(tool, &args, &journal).is_some(),
                 "{tool} 应命中 self-protection"
+            );
+        }
+    }
+
+    /// 2027-01-02 审计：Windows 文件名大小写不敏感，旧实现按区分大小写的
+    /// `contains` 比较，模型用 `SECURITY_JOURNAL.JSONL` 写证据日志即可绕过
+    /// self-protection（Enforce 模式下是真实越权放行面）。
+    #[test]
+    fn self_protection_is_case_insensitive_on_journal_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("security_journal.jsonl");
+        for name in [
+            "SECURITY_JOURNAL.JSONL",
+            "Security_Journal.Jsonl",
+            "security_JOURNAL.jsonl",
+        ] {
+            let args = json!({ "path": dir.path().join(name).to_string_lossy() });
+            assert!(
+                self_protection_reason("edit_file", &args, &journal).is_some(),
+                "{name} 应命中 self-protection（大小写不敏感）"
             );
         }
     }

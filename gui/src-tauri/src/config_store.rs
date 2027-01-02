@@ -136,7 +136,7 @@ pub(crate) fn commit_delta(
     // 的覆盖值不得被固化进用户配置，退出项目/环境后读到的仍是用户自己的值。
     commit_delta_at(
         &user_path,
-        || SinoCodeConfig::load_scope_file_without_env(&user_path),
+        || SinoCodeConfig::scope_file_value_for_write(&user_path),
         before,
         after,
     )?;
@@ -176,7 +176,7 @@ fn commit_delta_at<L>(
     after: &SinoCodeConfig,
 ) -> Result<SinoCodeConfig, String>
 where
-    L: FnOnce() -> SinoCodeConfig,
+    L: FnOnce() -> toml::Value,
 {
     // 渠道敏感字段（飞书/钉钉/企微 AppSecret、ClawBot 凭据）转存系统凭据库，
     // 且绝不进差异 / 落盘：明文永不写进配置文件。
@@ -212,8 +212,13 @@ where
 
     // 锁内重读用户级文件自身 + 三方合并：别的窗口在「算差异」之后写下的内容在这里被吸收，
     // 我们只用自己的差异覆盖自己改到的叶子，其余原样保留。项目级与环境变量覆盖值不在此列。
-    let latest = reload();
-    let mut merged_value = config_to_value(&latest)?;
+    //
+    // 2027-01-02 审计：重读必须拿**原始 TOML**（`scope_file_value_for_write`）而不是
+    // 反序列化后的 `SinoCodeConfig`——后者含 core 的内存迁移（历史默认值归一、非法值修正、
+    // 自动选择模型链规范化），core 注释明确写着「仅本次运行内存迁移，未改写配置文件」。
+    // 旧实现把迁移值整份写回，用户显式写下的旧默认值（如 max_low_output_iterations = 64）
+    // 会在保存任意其它设置时被静默改写并落盘。
+    let mut merged_value = reload();
     apply_delta(&mut merged_value, &delta);
     let mut merged: SinoCodeConfig = match merged_value.clone().try_into() {
         Ok(config) => config,
@@ -383,7 +388,7 @@ where
     let out = mutate(&mut after)?;
     let merged = commit_delta_at(
         user_config_path,
-        || SinoCodeConfig::load_scope_file_without_env(user_config_path),
+        || SinoCodeConfig::scope_file_value_for_write(user_config_path),
         &before,
         &after,
     )?;
@@ -575,7 +580,7 @@ mod tests {
         // 提交时锁内重读磁盘，A 的字段不在 B 的差异里，必须原样保留
         commit_delta_at(
             &path,
-            || SinoCodeConfig::load_scope_file_without_env(&path),
+            || SinoCodeConfig::scope_file_value_for_write(&path),
             &stale_baseline,
             &b_target,
         )
@@ -718,7 +723,7 @@ mod tests {
         after.agent.max_iterations = 77;
         commit_delta_at(
             &user_path,
-            || SinoCodeConfig::load_scope_file_without_env(&user_path),
+            || SinoCodeConfig::scope_file_value_for_write(&user_path),
             &before,
             &after,
         )
@@ -758,6 +763,46 @@ mod tests {
         assert_eq!(
             restored.general.default_provider,
             defaults.general.default_provider
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 2027-01-02 审计：写盘基线不得把 core 的「仅本次运行内存迁移」值固化进用户文件。
+    ///
+    /// 用户显式写下历史默认 `max_low_output_iterations = 64`，加载时 core 只在内存里
+    /// 迁到当前默认 16 并明确日志「未改写配置文件」。旧实现以
+    /// `load_scope_file_without_env`（含迁移）为锁内重读基线，保存任意其它字段时
+    /// 会把 16 整份写回，静默覆盖用户磁盘上的 64。
+    #[test]
+    fn commit_does_not_persist_in_memory_migrations_into_user_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = test_dir("no_freeze_migration");
+        let user_path = config_path(&dir);
+        fs::write(&user_path, "[agent]\nmax_low_output_iterations = 64\n").expect("写用户级配置");
+
+        // UI 持有的 before/after 是内存迁移后的值（64 → 16）
+        let before = SinoCodeConfig::try_load_merged_from_paths(std::slice::from_ref(&user_path))
+            .expect("加载会应用内存迁移");
+        assert_eq!(before.agent.max_low_output_iterations, 16);
+        let mut after = before.clone();
+        after.agent.max_iterations = 77;
+
+        commit_delta_at(
+            &user_path,
+            || SinoCodeConfig::scope_file_value_for_write(&user_path),
+            &before,
+            &after,
+        )
+        .expect("保存");
+
+        let raw = fs::read_to_string(&user_path).expect("读回用户级文件");
+        assert!(
+            raw.contains("max_low_output_iterations = 64"),
+            "内存迁移值被静默写盘，覆盖了用户显式配置：{raw}"
+        );
+        assert!(
+            raw.contains("max_iterations = 77"),
+            "本次修改必须落地：{raw}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

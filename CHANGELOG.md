@@ -1,3 +1,28 @@
+## [1.0.717] — 2027-01-02
+
+### 修复：第七轮审计确认的 4 项缺陷（自保护绕过 / 配置写盘固化 / 摘要漏项 / 回退读无上限）
+
+基线 v1.0.716，逐条按文件:行号取证确认；其余候选经复核为误报或已有防护覆盖，未改动。详细记录见 `docs/bug-audit-2027-01-02-r2.md`。
+
+**自保护（`crates/sinocode-core/src/agent/security_gate.rs`）**
+
+- `self_protection_reason`：证据日志名与目录按区分大小写 `contains` 比较，Windows 文件名大小写不敏感，模型用 `SECURITY_JOURNAL.JSONL` 写同一证据日志即可绕过 self-protection（Enforce 模式下是真实越权放行面）。改为两侧统一 `to_ascii_lowercase()` 后比较，并补回归单测 `self_protection_is_case_insensitive_on_journal_name`。
+
+**配置写盘（`crates/sinocode-core/src/config.rs` + `gui/src-tauri/src/config_store.rs`）**
+
+- 新增 `SinoCodeConfig::scope_file_value_for_write(path) -> toml::Value`：默认值基底 + 单文件深合并的**原始 TOML**，不反序列化、不应用内存迁移。
+- GUI `commit_delta_at` 的锁内重读基线由 `load_scope_file_without_env`（含 core 的「仅本次运行内存迁移」）改为 `scope_file_value_for_write`。旧实现下用户显式写下的历史默认 `max_low_output_iterations = 64` 在保存任意其它设置时会被内存迁移值 16 静默覆写落盘（同理波及 `agent_timeout_secs`、`command_idle_timeout_secs`、`permission_mode`、自动选择模型链）。补回归单测 `commit_does_not_persist_in_memory_migrations_into_user_file`。
+
+**关键文件摘要（`crates/sinocode-core/src/agent/async_tools/impl_step.rs`）**
+
+- `file_tool_names` 数组把 `"edit_file"` 写两次、漏历史别名 `"write_file"`（v1.0.655 起规范化为 `edit_file`，历史会话回放仍保留原名），导致其路径不进「关键文件」摘要。重复项替换为 `"write_file"`。
+
+**grep 回退读（`crates/sinocode-tools/src/executor/list_grep.rs`）**
+
+- `execute_grep_fallback` 逐文件 `tokio::fs::read` 全文无大小上限，与 `read_file.rs:117` 的 512MB 内存安全上限不一致，大文件可拖入 OOM。读前 `metadata` 预检，超限记 warn 并跳过。
+
+**验证**：`cargo fmt --all -- --check`、`pwsh ./scripts/preflight.ps1`（12 项全绿，含宿主/Linux cfg clippy、extension-wasm、接线契约、文档链接、体积棘轮）、`cargo test --workspace`、前端 typecheck 与 977 项单测全部通过。
+
 ## [1.0.716] — 2027-01-02
 
 ### 修复：第七轮审计确认的 8 项更新器 / shell 解析缺陷

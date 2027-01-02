@@ -1693,9 +1693,12 @@ impl AgentLoop {
         //   - 用 HashSet 查 file_tool_names 和已收集文件，O(1) 查找
         //   - 整体降为 O(M*T)，常数因子从 24 降到 ~1
         use std::collections::HashSet;
+        // 2027-01-02 审计：原数组把 "edit_file" 写了两次，漏掉历史别名
+        // "write_file"（v1.0.655 起规范化为 edit_file，历史会话回放仍保留原名），
+        // 导致 write_file 调用的路径不进「关键文件」摘要。
         let file_tool_names: HashSet<&str> = [
             "edit_file",
-            "edit_file",
+            "write_file",
             "multi_edit",
             "read_file",
             "delete_file",
