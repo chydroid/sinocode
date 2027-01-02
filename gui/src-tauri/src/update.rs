@@ -533,10 +533,20 @@ fn expected_sha256_for(checksum_text: &str, file_name: &str) -> Option<String> {
         .filter(|l| !l.is_empty())
         .collect();
     if lines.len() <= 1 {
-        return lines
-            .first()
-            .and_then(|l| l.split_whitespace().next())
-            .map(|s| s.to_lowercase());
+        // 单行清单 / 单哈希 `.sha256`：首 token 是哈希，但若带文件名
+        // （`<hash>  <name>`）必须与本文件基名一致。旧实现无条件取首 token，
+        // 当 release 只发了一个**其它**资产（如只有 CLI zip）时，会把该资产的
+        // 哈希当成本安装包的期望值 → 必然不匹配 → 删除已下载文件并报校验失败。
+        let mut it = lines.first()?.split_whitespace();
+        let hash = it.next()?.to_lowercase();
+        if let Some(name) = it.next() {
+            let name = name.trim_start_matches('*');
+            let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if !base.eq_ignore_ascii_case(file_name) {
+                return None;
+            }
+        }
+        return (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash);
     }
     for line in lines {
         let mut it = line.split_whitespace();
@@ -1010,6 +1020,49 @@ pub fn generate_install_script(
     Ok(())
 }
 
+/// 转义 cmd 批处理 `set "VAR=..."` 中的路径：cmd 延迟/二次展开会把 `%`
+/// 当变量定界符，路径含 `%`（如 `C:\Users\100%\...`）时变量值被截断，
+/// 导致 `if not exist "%SETUP%"` 误判安装失败并重启旧版。
+/// 在 `setlocal enabledelayedexpansion` 下 `%%` 会展开为字面 `%`，
+/// 同时把 `"` 替换为 `""` 防止提前闭合引号。
+fn cmd_set_escape(value: &str) -> String {
+    value.replace('%', "%%").replace('"', "\"\"")
+}
+
+/// 转义 POSIX sh 双引号字符串中的路径：`"`、`$`、`` ` `` 在双引号内仍有
+/// 特殊语义（`$foo` 会被展开成空串导致 `hdiutil attach` 失败）。反斜杠只在
+/// 位于 `$`、`` ` ``、`"`、`\`、换行之前才需要转义；其余位置（路径里的
+/// Windows 风格分隔符等）在双引号内本就是字面量，原样保留即可。
+fn sh_double_quote_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let chars: Vec<char> = value.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' => {
+                if chars
+                    .get(i + 1)
+                    .is_some_and(|&n| matches!(n, '$' | '`' | '"' | '\\' | '\n' | '\r'))
+                {
+                    out.push('\\');
+                    out.push(ch);
+                    i += 1;
+                } else {
+                    out.push(ch);
+                }
+            }
+            '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Windows：原生 .cmd 批处理。全程无窗口（NSIS 静默安装）。
 ///
 /// v1.0.381 修复（此前"只重启、没装上"的根因）：
@@ -1028,20 +1081,35 @@ pub fn generate_install_script(
 ///      否则写 failed 标记并重启旧版，绝不再"没装成也报成功"
 ///   5) 全程追加写 install_update.log（与脚本同目录）
 fn windows_install_cmd(pending: &UpdatePending, current_pid: u32) -> String {
-    let install_dir = &pending.install_dir;
-    let exe_path = &pending.exe_path;
+    let install_dir = cmd_set_escape(&pending.install_dir);
+    let exe_path = cmd_set_escape(&pending.exe_path);
     let current_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| "sinocode-gui.exe".to_string());
-    let launch_exe = std::path::Path::new(install_dir)
-        .join(&current_name)
-        .to_string_lossy()
-        .to_string();
-    let log_path = get_update_dir()
-        .join("install_update.log")
-        .to_string_lossy()
-        .to_string();
+    let launch_exe = cmd_set_escape(
+        &std::path::Path::new(&pending.install_dir)
+            .join(&current_name)
+            .to_string_lossy()
+            .to_string(),
+    );
+    let log_path = cmd_set_escape(
+        &get_update_dir()
+            .join("install_update.log")
+            .to_string_lossy()
+            .to_string(),
+    );
+    // taskkill /IM 按映像名匹配，参数含空格/`&` 会被 cmd 截断或注入；
+    // 只保留安全文件名字符，异常时退回默认映像名。
+    let current_name_arg = if !current_name.is_empty()
+        && current_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        current_name
+    } else {
+        "sinocode-gui.exe".to_string()
+    };
     format!(
         r#"@echo off
 setlocal enabledelayedexpansion
@@ -1065,7 +1133,7 @@ del /q "%INSTALL_DIR%\update_failed.json" >nul 2>&1
 rem === Stage 1: stop every old instance (graceful wait, then kill by PID and image name) ===
 ping -n 4 127.0.0.1 >nul 2>&1
 taskkill /PID %OLDPID% /F >nul 2>&1
-taskkill /IM {current_name} /F >nul 2>&1
+taskkill /IM {current_name_arg} /F >nul 2>&1
 ping -n 3 127.0.0.1 >nul 2>&1
 echo [%date% %time%] [1] old processes killed >> "%LOG%"
 
@@ -1120,7 +1188,7 @@ exit /b 0
         install_dir = install_dir,
         exe_path = exe_path,
         launch_exe = launch_exe,
-        current_name = current_name,
+        current_name_arg = current_name_arg,
         version = pending.version,
         log_path = log_path,
     )
@@ -1129,8 +1197,8 @@ exit /b 0
 /// macOS：全自动安装 + 自动重启。挂载 dmg → 拷贝 .app 到用户 Applications（免 root）
 /// → 结束旧实例 → 打开新版。真实实现"自动下载→自动安装→自动重启"。
 fn macos_install_sh(pending: &UpdatePending) -> String {
-    let install_dir = &pending.install_dir;
-    let pkg_path = &pending.exe_path;
+    let install_dir = sh_double_quote_escape(&pending.install_dir);
+    let pkg_path = sh_double_quote_escape(&pending.exe_path);
     format!(
         r#"#!/bin/sh
 # SinoCode Auto-Update Bootstrap (macOS). Auto-generated. DO NOT EDIT.
@@ -1202,8 +1270,9 @@ exit 1
 /// Linux：AppImage 结束旧进程后直接运行新版；deb/rpm 交给系统软件中心安装，
 /// 装完后轮询探测安装产物并自动启动新版（补全"自动重启"）。
 fn linux_install_sh(pending: &UpdatePending, exe_name: &str) -> String {
-    let install_dir = &pending.install_dir;
-    let pkg_path = &pending.exe_path;
+    let install_dir = sh_double_quote_escape(&pending.install_dir);
+    let pkg_path = sh_double_quote_escape(&pending.exe_path);
+    let exe_name = sh_double_quote_escape(exe_name);
     format!(
         r#"#!/bin/sh
 # SinoCode Auto-Update Bootstrap (Linux). Auto-generated. DO NOT EDIT.
@@ -2077,15 +2146,33 @@ mod tests {
             Some("eeee")
         );
 
-        // 单行裸哈希清单：首 token 即期望值（可带文件名后缀），小写化
+        // 单行裸哈希清单：首 token 即期望值，小写化；哈希必须是 64 位十六进制
         assert_eq!(
-            expected_sha256_for("ABCD\n", "any.exe").as_deref(),
-            Some("abcd")
+            expected_sha256_for(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n",
+                "any.exe"
+            )
+            .as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         assert_eq!(
-            expected_sha256_for("ABCD  any.exe", "any.exe").as_deref(),
-            Some("abcd")
+            expected_sha256_for(
+                "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  any.exe",
+                "any.exe"
+            )
+            .as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
         );
+        // 单行清单带**别的**文件名：不能拿该文件的哈希硬比本文件（旧实现无条件取首 token）
+        assert_eq!(
+            expected_sha256_for(
+                "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  cli.zip",
+                "setup.exe"
+            ),
+            None
+        );
+        // 非 64 位十六进制的伪哈希一律拒绝，避免把文件名等 token 当哈希比
+        assert_eq!(expected_sha256_for("ABCD\n", "any.exe"), None);
         // 空清单
         assert_eq!(expected_sha256_for("", "x.exe"), None);
         assert_eq!(expected_sha256_for("\n  \n", "x.exe"), None);

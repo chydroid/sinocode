@@ -1,3 +1,28 @@
+## [1.0.716] — 2027-01-02
+
+### 修复：第七轮审计确认的 8 项更新器 / shell 解析缺陷
+
+基线 v1.0.715，逐条按文件:行号取证确认；其余报告项经核对均被既有防护覆盖，未改动。
+
+**CLI 更新器（`crates/sinocode-cli/src/updater.rs`）**
+
+- `parse_semver`：旧实现先切 `-` 再切 `+`，`1.0.0+build-1` 被误判为 pre=`build-1` 的预发布版（正式版被当成预发布而错过更新），`1.0.0-rc.1+build.5` 的 pre 混入 build metadata。改为先切 `+` 再切 `-`，并补回归单测。
+- `find_platform_asset_for`：第四轮通用名资产回退缺架构词过滤，arm64 机器上只有 amd64 专用包时会误选 amd64 包。补齐 `mentions_other_arch` 过滤。
+- `expected_sha256_for`：单行清单无条件取首 token，当 release 只发其它资产时会把别的文件的哈希当本安装包期望值 → 必然校验失败并删包。改为校验带文件名时基名必须匹配，且哈希必须是 64 位十六进制。
+
+**GUI 更新器（`gui/src-tauri/src/update.rs`）**
+
+- `expected_sha256_for`：同类单行清单缺陷，补文件名基名校验与 64 位十六进制校验，更新原 4 字符假哈希测试口径并补错配回归用例。
+- `windows_install_cmd`：`set "VAR=..."` 路径含 `%` 会被 cmd 延迟展开截断、`"` 会提前闭合引号；新增 `cmd_set_escape` 统一转义。同时 `taskkill /IM` 只对安全文件名字符放行，异常时退回默认映像名，防止空格/`&` 截断或注入。
+- `macos_install_sh` / `linux_install_sh`：新增 `sh_double_quote_escape`，按 POSIX 双引号语义精确转义 `$`、`` ` ``、`"` 及有效反斜杠，避免路径含 `$` 时被展开成空串导致挂载/安装失败；普通路径分隔符原样保留。
+
+**Shell 解析（`crates/sinocode-tools/src/executor/search_shell.rs`）**
+
+- `split_chain_inner`：旧实现不识别 `\;`、`\|`、`\&` 转义，把一条命令误拆成多段，导致白名单按「子命令不在白名单」误判。改为识别引号外反斜杠转义并补回归单测。
+- `extract_quoted_segments`：旧实现把双引号的反斜杠转义规则套用到单引号段，`'a\'` 提前闭合引号，使后续单引号内的灾难性命令被安全门漏检。改为仅双引号段启用反斜杠转义并补回归单测。
+
+**验证**：`cargo fmt --all -- --check`、workspace clippy（含 `extension-wasm`）、`cargo test --workspace`、extension-wasm 测试、MCP conformance 基线、前端 typecheck 与 977 项单测、`check-wiring.ps1`（247 条接线 + 28 项零引用基线）、`cargo metadata --locked` 全部通过。
+
 ## [1.0.715] — 2027-01-02
 
 ### 修复：第六轮全项目审计确认的 9 项缺陷 + 上一轮未提交的剪贴板/图片输入修复

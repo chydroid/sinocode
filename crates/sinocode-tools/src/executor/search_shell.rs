@@ -783,8 +783,12 @@ fn extract_quoted_segments(cmd: &str, quote: u8) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut segments: Vec<String> = Vec::new();
     let mut i = 0usize;
+    // POSIX 单引号内没有转义语义：`'a\'` 的单引号段在 `\'` 处**不**闭合
+    // （反斜杠是普通字符）。双引号内才有 `\` 转义。旧实现对两者用同一规则，
+    // 导致单引号段在 `\'` 处提前闭合 → 引号内灾难性命令漏配 → 递归判定漏检。
+    let backslash_escapes = quote == b'"';
     while i < bytes.len() {
-        if bytes[i] == b'\\' {
+        if backslash_escapes && bytes[i] == b'\\' {
             i += 2;
             continue;
         }
@@ -792,7 +796,7 @@ fn extract_quoted_segments(cmd: &str, quote: u8) -> Vec<String> {
             let start = i + 1;
             let mut j = start;
             while j < bytes.len() {
-                if bytes[j] == b'\\' {
+                if backslash_escapes && bytes[j] == b'\\' {
                     j += 2;
                     continue;
                 }
@@ -1073,6 +1077,20 @@ fn split_chain_inner(command: &str) -> Vec<String> {
         if ch == '\'' || ch == '"' {
             quote_char = Some(ch);
             current.push(ch);
+            continue;
+        }
+
+        // 反斜杠转义：`\;`、`\|`、`\&` 里的分隔符是字面量，不是命令分隔。
+        // 不识别转义会把一条命令拆成多段（白名单校验因此把「同一命令」当成
+        // 多个子命令，逐段比对首词 → 误判「子命令不在白名单」）。
+        if ch == '\\' {
+            current.push(ch);
+            if let Some(&e) = chars.peek() {
+                if e != '\n' && e != '\r' {
+                    chars.next();
+                    current.push(e);
+                }
+            }
             continue;
         }
 
@@ -2642,4 +2660,32 @@ fn double_quoted_shell_payloads_are_flagged_dangerous() {
     assert!(dangerous_command_reason("sh -c \"echo hello\"").is_none());
     // 单引号段路径保持不变（php -r 内联脚本）
     assert!(dangerous_command_reason("php -r \"exec('rm -rf /');\"").is_some());
+}
+
+#[test]
+fn split_chain_respects_backslash_escaped_separators() {
+    // 反斜杠转义的分隔符是字面量，不得把一条命令拆成多段
+    assert_eq!(split_command_chain(r"echo a\;b"), vec![r"echo a\;b"]);
+    assert_eq!(split_command_chain(r"echo a\|b"), vec![r"echo a\|b"]);
+    assert_eq!(split_command_chain(r"echo a\&b"), vec![r"echo a\&b"]);
+    // 未转义的分隔符仍要拆分
+    assert_eq!(
+        split_command_chain("echo a; echo b"),
+        vec!["echo a", "echo b"]
+    );
+}
+
+#[test]
+fn single_quoted_segments_have_no_backslash_escapes() {
+    // POSIX 单引号内反斜杠是普通字符：`'a\'` 不构成闭合引号，
+    // 后续 `'rm -rf /'` 才是完整单引号段（旧实现在 `\'` 处提前闭合导致漏检）。
+    assert_eq!(
+        extract_single_quoted_segments(r"echo 'a\' 'rm -rf /'"),
+        vec![r"a\", "rm -rf /"]
+    );
+    // 双引号内反斜杠仍按转义处理
+    assert_eq!(
+        extract_double_quoted_segments(r#"echo "a\"b" "rm -rf /""#),
+        vec![r#"a\"b"#, "rm -rf /"]
+    );
 }

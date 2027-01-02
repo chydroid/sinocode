@@ -322,16 +322,20 @@ pub fn is_newer_version(b: &str, a: &str) -> bool {
 fn parse_semver(version: &str) -> Option<(u32, u32, u32, Option<String>)> {
     let version = version.trim_start_matches('v').trim_start_matches('V');
 
-    // 分离 pre-release 后缀
-    let (numeric_part, pre_release) = if let Some(pos) = version.find('-') {
-        let (main, pre) = version.split_at(pos);
+    // 分离 pre-release 后缀与 build metadata。semver 顺序是
+    // `major.minor.patch[-pre][+build]`：先切 `+`（build metadata 不参与
+    // 版本优先序，永远忽略），再在主段里切 `-`（pre-release）。
+    // 旧实现先查 `-` 再查 `+`，`1.0.0-rc.1+build` 的 pre 会带上 `+build`，
+    // 且 `1.0.0+build-1` 被误判成正式版含 pre=`build-1`（正式版被判成预发布版）。
+    let numeric_part: &str = match version.find('+') {
+        Some(pos) => &version[..pos],
+        None => version,
+    };
+    let (numeric_part, pre_release) = if let Some(pos) = numeric_part.find('-') {
+        let (main, pre) = numeric_part.split_at(pos);
         (main, Some(pre[1..].to_string()))
-    } else if let Some(pos) = version.find('+') {
-        // 处理 build metadata (如 1.0.0+20130313144700)
-        let (main, _) = version.split_at(pos);
-        (main, None)
     } else {
-        (version, None)
+        (numeric_part, None)
     };
 
     let parts: Vec<&str> = numeric_part.split('.').collect();
@@ -1481,7 +1485,11 @@ fn find_platform_asset_for<'a>(
         if mentions_other_platform(&name_lower, os) {
             continue;
         }
-        if name_lower.ends_with(".exe") || name_lower.contains("sinocode") {
+        // 与前三轮一致：通用名回退也必须排除其它架构（如 arm64 机器上
+        // 只有 amd64 专用包时不能把 amd64 包当「通用二进制」选中）。
+        if !mentions_other_arch(&name_lower, arch)
+            && (name_lower.ends_with(".exe") || name_lower.contains("sinocode"))
+        {
             return Ok(asset);
         }
     }
@@ -1628,11 +1636,18 @@ fn expected_sha256_for(checksum_text: &str, file_name: &str) -> Option<String> {
         .filter(|l| !l.is_empty())
         .collect();
     if lines.len() <= 1 {
-        // 单哈希文件：首 token 即哈希（`<hash>` 或 `<hash>  <name>` 均可）
-        return lines
-            .first()
-            .and_then(|l| l.split_whitespace().next())
-            .map(|s| s.to_lowercase());
+        // 单哈希文件：首 token 即哈希，但若带文件名（`<hash>  <name>`）
+        // 必须与本附件基名一致，不能拿别的文件的哈希硬比。
+        let mut it = lines.first()?.split_whitespace();
+        let hash = it.next()?.to_lowercase();
+        if let Some(name) = it.next() {
+            let name = name.trim_start_matches('*');
+            let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if !base.eq_ignore_ascii_case(file_name) {
+                return None;
+            }
+        }
+        return (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash);
     }
     for line in lines {
         let mut it = line.split_whitespace();
@@ -2144,6 +2159,20 @@ mod tests {
 
         // build metadata
         assert_eq!(parse_semver("1.0.0+20130313144700"), Some((1, 0, 0, None)));
+
+        // build metadata 与 pre-release 共存：先切 `+` 再切 `-`，
+        // pre 不能带上 build metadata
+        assert_eq!(
+            parse_semver("1.0.0-rc.1+build.5"),
+            Some((1, 0, 0, Some("rc.1".to_string())))
+        );
+        // build metadata 内含 `-` 时不得被当成 pre-release
+        // （旧实现先查 `-`，`1.0.0+build-1` 被判成 pre=`build-1` 的预发布版）
+        assert_eq!(parse_semver("1.0.0+build-1"), Some((1, 0, 0, None)));
+        assert_eq!(
+            parse_semver("1.0.0-alpha+build"),
+            Some((1, 0, 0, Some("alpha".to_string())))
+        );
 
         // 无效版本
         assert_eq!(parse_semver("abc"), None);
